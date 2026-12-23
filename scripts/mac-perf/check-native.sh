@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p work/native
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+if test -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; then
+    sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+fi
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 native/mac/{Channel,Decoder,Metrics}.mm \
+    scripts/mac-perf/NativeTests.mm -framework CoreFoundation -framework Foundation \
+    -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o work/native/check
+work/native/check
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 scripts/mac-perf/DisplayRestoreTests.mm \
+    -framework Foundation -framework CoreGraphics -o work/native/display-restore
+if nm -u work/native/display-restore | grep -E 'CG(Display|.*DisplayList|Configure|MainDisplay|.*DisplayConfiguration)|NSClassFromString'; then
+    echo 'Unexpected display access in simulation' >&2
+    exit 1
+fi
+work/native/display-restore
+
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Inative/mac \
+    -mmacosx-version-min=14.0 scripts/mac-perf/AdaptiveRateTests.cpp -o work/native/adaptive-rate
+work/native/adaptive-rate
+
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Inative/mac \
+    -mmacosx-version-min=14.0 scripts/mac-perf/CaptureRateTests.cpp -o work/native/capture-rate
+work/native/capture-rate

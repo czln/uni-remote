@@ -1,0 +1,16 @@
+#pragma once
+#import <Foundation/Foundation.h>
+
+// Account-local opt-in for exactly one previously paired Mac. No paths,
+// credential arguments or account selectors cross this boundary.
+NS_ASSUME_NONNULL_BEGIN
+@interface UREnrollment : NSObject
+@property(nonatomic,readonly,copy) NSString *owner;
+@property(nonatomic,readonly,copy) NSString *peer;
++ (nullable instancetype)readCurrent;
+- (BOOL)stillAuthorized;
+- (nullable NSData *)localIdentity;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+NS_ASSUME_NONNULL_END

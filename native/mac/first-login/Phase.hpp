@@ -1,0 +1,46 @@
+#pragma once
+#include <cstdint>
+
+namespace ur::login {
+// State transitions may only be made on the broker's serial queue. The
+// authorization deadline never extends when messages keep arriving.
+enum class Phase { idle, hello, consent, preparing, proof, starting, offered, viewing, leaving, confirmed };
+class Session {
+    uint64_t limit=0,idle=0,step=0,rateWindow=0;
+    unsigned messages=0;
+public:
+    Phase phase=Phase::idle;
+    uint64_t token=0;
+    uint32_t peer=0;
+    bool display=false;
+
+    bool alive(uint64_t now) const {
+        return phase!=Phase::idle && now<limit && now<idle && now<step;
+    }
+    bool begin(uint64_t session,uint32_t address,uint64_t now) {
+        if (!session || !address || phase!=Phase::idle) return false;
+        token=session;peer=address;
+        rateWindow=now;messages=0;display=false;
+        limit=now+120000;idle=now+12000;step=now+6000;
+        phase=Phase::hello;
+        return true;
+    }
+    bool heard(uint64_t now) {
+        if (!alive(now)) return false;
+        if (now-rateWindow>=1000) {rateWindow=now;messages=0;}
+        if (++messages>400) return false;
+        idle=now+12000;
+        return true;
+    }
+    bool advance(Phase next,uint64_t now) {
+        if (!alive(now) || unsigned(next)!=unsigned(phase)+1) return false;
+        phase=next;
+        if (phase==Phase::consent || phase==Phase::viewing) step=limit;
+        else if (phase==Phase::leaving) step=now+6500;
+        else if (phase==Phase::confirmed) step=now+1000;
+        else step=now+7500;
+        return true;
+    }
+    void reset() { *this=Session{}; }
+};
+}

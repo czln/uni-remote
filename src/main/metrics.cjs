@@ -34,6 +34,14 @@ const METRIC_KEYS = Object.freeze([
   'powerEfficientEncoder',
   'powerEfficientDecoder',
   'limitation',
+  'transport','captureMs','captureDropped','transitMs','renderMs','clockBoundMs',
+  'inputFrameMs','inputFrameP95Ms','inputSamples','captureQueueMs','transitP95Ms',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'captureCoalesced',
+  'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
+  'hostIntervalMs','hostSampleAgeMs','hostSampleId',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -45,6 +53,11 @@ const HOST_STATS_KEYS = Object.freeze([
   'packetQueueMs',
   'powerEfficientEncoder',
   'limitation',
+  'captureMs','captureDropped','captureQueueMs','captureCoalesced',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  // Age is measured on the viewer after arrival and never accepted from a peer.
+  'hostIntervalMs','hostSampleId',
 ]);
 
 const CODECS = Object.freeze(['H264', 'H265', 'VP8', 'VP9', 'AV1']);
@@ -60,6 +73,19 @@ const HOST_STATS_BOUNDS = Object.freeze({
   sendMbps: [0, 10000],
   encodeMs: [0, 60000],
   packetQueueMs: [0, 60000],
+  captureMs:[0,60000],
+  captureQueueMs:[0,60000],
+  captureDropped:[0,65535],
+  captureCoalesced:[0,65535],
+  tcpPackets:[0,Number.MAX_SAFE_INTEGER],
+  tcpRetransmits:[0,Number.MAX_SAFE_INTEGER],
+  tcpRetransmitBytes:[0,Number.MAX_SAFE_INTEGER],
+  tcpBufferedBytes:[0,0xffffffff],
+  mediaAckMs:[0,30000],
+  mediaAckP95Ms:[0,30000],
+  targetKbps:[500,160000],
+  hostIntervalMs:[1,60000],
+  hostSampleId:[1,Number.MAX_SAFE_INTEGER],
 });
 
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -83,20 +109,26 @@ function emptyMetrics() {
   return out;
 }
 
+function hostNumber(key,value) {
+  const [min,max] = HOST_STATS_BOUNDS[key];
+  const n = finiteInRange(value,min,max);
+  const integral = key.startsWith('tcp') || key==='captureCoalesced' || key==='targetKbps' || key==='hostSampleId';
+  return integral && !Number.isSafeInteger(n) ? null : n;
+}
+
 function sanitizeHostStats(input) {
   if (!isPlainObject(input)) return null;
   if (Object.keys(input).length > MAX_INPUT_KEYS) return null;
   const out = {};
-  let seen = 0;
+  let measured = false;
   for (const key of HOST_STATS_KEYS) {
     const value = hasOwn.call(input, key) ? input[key] : null;
     if (value == null) {
       out[key] = null;
       continue;
     }
-    // JSON represents NaN/Infinity as null. Empty reports must not take
-    // a rate-limit slot away from the next real sample.
-    seen++;
+    // Empty or metadata-only reports must not consume the next rate-limit slot.
+    if (key!=='hostIntervalMs' && key!=='hostSampleId') measured=true;
     if (key === 'powerEfficientEncoder') {
       if (typeof value !== 'boolean') return null;
       out[key] = value;
@@ -107,12 +139,11 @@ function sanitizeHostStats(input) {
       out[key] = value;
       continue;
     }
-    const [min, max] = HOST_STATS_BOUNDS[key];
-    const num = finiteInRange(value, min, max);
+    const num = hostNumber(key,value);
     if (num === null) return null;
     out[key] = num;
   }
-  return seen > 0 ? out : null;
+  return measured ? out : null;
 }
 
 function sanitizeControlRtt(raw) {
@@ -122,12 +153,17 @@ function sanitizeControlRtt(raw) {
 
 function sanitizeMetrics(input) {
   if (!isPlainObject(input)) return null;
-  if (Object.keys(input).length > MAX_INPUT_KEYS) return null;
+  // Keep a small allowance for discarded renderer-only keys as the fixed
+  // export schema grows. The inbound host message budget stays unchanged.
+  if (Object.keys(input).length > Math.max(MAX_INPUT_KEYS,METRIC_KEYS.length+8)) return null;
   const out = emptyMetrics();
   for (const key of METRIC_KEYS) {
     const value = hasOwn.call(input, key) ? input[key] : null;
     if (value == null) continue;
-    if (key === 'codec') {
+    if (key === 'transport') {
+      if (value!=='metal' && value!=='webrtc') return null;
+      out[key]=value;
+    } else if (key === 'codec') {
       if (typeof value !== 'string' || !CODECS.includes(value)) return null;
       out[key] = value;
     } else if (key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder') {
@@ -136,10 +172,16 @@ function sanitizeMetrics(input) {
     } else if (key === 'limitation') {
       if (typeof value !== 'string' || !LIMITATIONS.includes(value)) return null;
       out[key] = value;
+    } else if (key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
+               key==='targetKbps' || key==='hostIntervalMs' || key==='hostSampleId') {
+      const num=hostNumber(key,value);
+      if (num===null) return null;
+      out[key]=num;
     } else {
-      const max = key === 'loss' ? 100 : Number.MAX_SAFE_INTEGER;
+      const max = key === 'loss' ? 100 : key==='rttSamples' ? 64 : key==='hostSampleAgeMs' ? 2500 :
+        key.startsWith('rtt') && key.endsWith('Ms') ? 8000 : Number.MAX_SAFE_INTEGER;
       const num = finiteInRange(value, 0, max);
-      if (num === null) return null;
+      if (num === null || (key==='rttSamples' && !Number.isInteger(num))) return null;
       out[key] = num;
     }
   }

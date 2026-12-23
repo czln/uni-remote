@@ -1,5 +1,5 @@
 'use strict';
-const {readFileSync, mkdirSync, writeFileSync} = require('node:fs');
+const {readFileSync, readdirSync, mkdirSync, writeFileSync} = require('node:fs');
 const path = require('node:path');
 const {CSV_COLUMNS, MAX_ROWS, APPROVED_CODECS, APPROVED_LIMITATIONS} = require('../../src/main/report.cjs');
 const {parseSession} = require('./parse.cjs');
@@ -25,6 +25,55 @@ function table(file) {
   });
 }
 
+function comparisons() {
+  const [header, ...lines] = doc('mac-components.csv').trim().split(/\r?\n/);
+  const [extraHeader, ...extra] = doc('mac-retina-components.csv').trim().split(/\r?\n/);
+  if (header!==extraHeader || extra.length!==8) throw Error('Incomplete display-size comparison');
+  lines.push(...extra);
+  const keys = header.split(',');
+  const labels = {
+    stage: /^(encode|present)$/, workload:/^(text|motion|retina-motion|retina-text|1280x720|2304x1296|1280x720-sync)$/,
+    reference:/^(moonlight|sunshine)$/, codec:/^(h264|hevc|NV12)$/, verdict:/^[a-z0-9+]+$/
+  };
+  if (keys.some(k=>!/^[a-z][a-z0-9]*$/i.test(k))) throw Error('Invalid component columns');
+  return lines.map(line=>{
+    const cells=line.split(',');
+    if (cells.length!==keys.length) throw Error('Invalid component row');
+    return Object.fromEntries(keys.map((k,i)=>{
+      const v=cells[i];
+      if (Object.hasOwn(labels,k) && labels[k].test(v)) return [k,v];
+      if (v==='') return [k,null];
+      if (!Number.isFinite(Number(v))) throw Error('Invalid '+k);
+      return [k,Number(v)];
+    }));
+  });
+}
+
+function sampleArchive(files, readCsv) {
+  const samples = {};
+  const legacy = /^(?:final[1-9]\d*-(?:motion|text)|real(?:-[a-z0-9]+)?|sustain-[a-z0-9-]+)-((?:4k|1440p)(?:60|120)|desktop)\.csv$/;
+  const capture = /^capture[1-9]\d*-window-((?:4k|1440p|1600p)(?:60|120))\.csv$/;
+  const retina = /^retina[1-9]\d*-(?:motion|text)-((?:1600p|1964p)(?:60|120))\.csv$/;
+  const replay = /^replay[1-9]\d?-(?:normal|controlled)-(tall|wide)-(?:uni|sunshine|adaptive)-(1600p60|1600p120|1440p60|4k60)\.csv$/;
+  const sizes = {'4k':[3840,2160], '1440p':[2560,1440], '1600p':[2560,1600], '1964p':[3024,1964]};
+  for (const file of [...files].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))) {
+    const trial = file.match(replay);
+    if (trial && (trial[1] === 'tall') !== trial[2].startsWith('1600p')) continue;
+    const checked = trial?.[2] || file.match(retina)?.[1] || file.match(capture)?.[1];
+    const profile = checked || file.match(legacy)?.[1];
+    if (!profile || (profile === 'desktop' && !file.startsWith('real'))) continue;
+    const data = parseSession(readCsv(file), schema);
+    if (data.some(r => r.transport !== 'metal')) throw Error(file);
+    if (checked) {
+      // Verify every sample, including warmup, before combining matched runs.
+      const [width, height] = sizes[profile.replace(/(60|120)$/, '')];
+      if (data.some(r => r.width !== width || r.height !== height)) throw Error(file);
+    }
+    samples[file.slice(0,-4)] = data;
+  }
+  return samples;
+}
+
 function build() {
   const runs = table('mac-native.csv');
   const frames = table('mac-native-frames.csv');
@@ -34,7 +83,8 @@ function build() {
     if (run.steadyFrames !== run.frames.length || run.frames.some((f, i) =>
       f.elapsedMs == null || (i && f.elapsedMs < run.frames[i-1].elapsedMs))) throw Error(run.run);
   }
-  const json = JSON.stringify({schema, runs, session}).replaceAll('<', '\\u003c');
+  const samples = sampleArchive(readdirSync(path.join(root,'docs/mac-sessions')), file=>doc('mac-sessions/'+file));
+  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons()}).replaceAll('<', '\\u003c');
   return read('report.html')
     .replace('<!--DATA-->', () => json)
     .replace('/*PARSE*/', () => read('parse.cjs'))
@@ -47,4 +97,4 @@ if (require.main === module) {
   writeFileSync(file, build());
   console.log(file);
 }
-module.exports = {build};
+module.exports = {build, sampleArchive};

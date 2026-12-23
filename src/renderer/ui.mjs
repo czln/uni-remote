@@ -1,6 +1,7 @@
 const $ = id => document.getElementById(id);
 const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || '电脑';
 const osIcon = os => ({darwin: 'mac', win32: 'windows'})[os] || 'display';
+const trustedMac = peer => peer?.platform==='darwin' && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -22,8 +23,42 @@ function icon(name) {
 
 export function createUI(actions) {
   const video = $('remote-video');
-  let state, toastTimer, refreshTimer;
+  let state, toastTimer, refreshTimer, loginTimer;
   let addressesKey, devicesKey, trustKey, sessionKey;
+  let firstOptionsKey, permissionsOpened=false;
+
+  // The main process owns the timeout. Keep its original deadline across
+  // confirmation, negotiation and playback, even after a delayed UI tick.
+  function loginCountdown(session, enabled) {
+    clearTimeout(loginTimer);
+    const target = !enabled ? null : session.phase==='streaming' ? $('stream-timer') : $('login-timer');
+    for (const el of [$('login-timer'), $('stream-timer')]) {
+      el.hidden = el!==target;
+      if (el.hidden) el.textContent = '';
+    }
+    if (!target) return;
+    const deadline = session.loginDeadlineMs;
+    function tick() {
+      if (session!==state.session) return;
+      const remaining = Number.isSafeInteger(deadline) ? deadline - Date.now() : NaN;
+      if (!Number.isFinite(remaining) || deadline<=0 || remaining>120000) {
+        target.classList.remove('urgent');
+        target.textContent = '登录剩余时间暂不可用';
+        return;
+      }
+      const seconds = Math.max(0, Math.ceil(remaining/1000));
+      target.classList.toggle('urgent', seconds<=15);
+      if (!seconds) {
+        target.textContent = '登录已超时，请重新连接';
+        $('open-login').disabled = true;
+        return;
+      }
+      const pad = value => String(value).padStart(2,'0');
+      target.textContent = '登录剩余 ' + pad(Math.floor(seconds/60)) + ':' + pad(seconds%60);
+      loginTimer = setTimeout(tick, remaining - (seconds-1)*1000 + 5);
+    }
+    tick();
+  }
 
   function notify(text) {
     clearTimeout(toastTimer);
@@ -34,7 +69,7 @@ export function createUI(actions) {
 
   async function call(action, ...args) {
     // While a peer controls this machine, keep account, trust and access controls inert.
-    if (state?.session && !['stop','approve','fullscreen'].includes(action)) return;
+    if (state?.session && !['stop','approve','openLogin','fullscreen'].includes(action)) return;
     try {
       await actions[action](...args);
     } catch (err) {
@@ -43,15 +78,20 @@ export function createUI(actions) {
   }
 
   function updateFrameLimit() {
-    const is4K = $('resolution').value === '3840x2160';
+    const native = state?.nativeVideo === true;
+    $('res-4k').textContent = native ? '3840 × 2160' : '3840 × 2160 · 最高 60 FPS';
+    const is4K = !native && $('resolution').value === '3840x2160';
     $('fps-120').disabled = is4K;
-    if (is4K) $('fps').value = '60';
+    if (is4K && $('fps').value==='120') $('fps').value = '60';
   }
 
   function quality() {
     const [width, height] = $('resolution').value.split('x').map(Number);
     const fps = Number($('fps').value);
-    return {width, height, fps: width === 3840 ? Math.min(fps, 60) : fps};
+    const native = state?.nativeVideo === true;
+    const opts = {width, height, fps: !native && width === 3840 ? Math.min(fps, 60) : fps};
+    if (native && $('display-virtual').checked) opts.virtual = true;
+    return opts;
   }
 
   function manual(event) {
@@ -109,10 +149,63 @@ export function createUI(actions) {
     return wrap;
   }
 
+  function describePreLogin(probe) {
+    if (!probe || probe.status==='missing') return '';
+    if (probe.status==='stale') return '开机预检记录来自上次启动，现已过期。';
+    if (probe.status!=='current') return '开机预检结果无法核实。';
+    if (!probe.available || !probe.console || probe.loginDone)
+      return '开机预检没有确认首次登录窗口。';
+    const items=[['显示器','display'],['录屏','screen'],['辅助功能','accessibility'],['输入投递','canPost']];
+    const missing=items.filter(([,key])=>probe[key]!==true).map(([label])=>label);
+    return (missing.length?'开机预检未就绪的项目有'+missing.join('、')+'。':'开机预检已通过权限检查。')+
+      '实际登录和控制仍需验证。';
+  }
+
+  function selectedMac() {
+    const entry=state?.firstLogin;
+    if (state?.platform!=='darwin' || state.session || entry?.installed!==true ||
+        entry.eligible!==true || entry.enabledPeer!==null) return;
+    return state.trusted?.find(peer=>trustedMac(peer) && peer.id===$('first-login-peer').value);
+  }
+
+  function renderFirstLogin(s) {
+    const entry=s.platform==='darwin' && s.firstLogin;
+    const installed=entry?.installed===true;
+    const assigned=typeof entry?.enabledPeer==='string' && entry.enabledPeer.length>0;
+    const visible=installed || assigned;
+    $('first-login-row').hidden=!visible;
+    $('first-permissions').hidden=!installed;
+    $('first-permissions').disabled=!installed || !!s.session || permissionsOpened;
+    $('first-permissions').textContent=permissionsOpened ? '已请求授权窗口' : '打开组件授权窗口';
+    const peers=visible ? (s.trusted || []).filter(trustedMac) : [];
+    const owner=assigned && peers.find(peer=>peer.id===entry.enabledPeer);
+    const name=owner ? owner.name+' · '+owner.id.slice(0,12) : '原授权设备已不在信任列表中';
+    $('first-login-name').hidden=!assigned;
+    $('first-login-name').textContent=$('first-login-name').title=assigned ? name : '';
+    $('first-login-revoke').hidden=!assigned;
+    $('first-login-revoke').disabled=!assigned || !!s.session;
+    $('first-login-choice').hidden=$('first-login-grant').hidden=assigned;
+    const select=$('first-login-peer');
+    const choices=assigned ? [] : peers;
+    const key=JSON.stringify(choices.map(peer=>[peer.id,peer.name]));
+    if (key!==firstOptionsKey) {
+      firstOptionsKey=key;
+      select.replaceChildren(new Option(choices.length?'选择已信任的 Mac':'请先配对并记住一台 Mac',''),
+        ...choices.map(peer=>new Option(peer.name+' · '+peer.id.slice(0,12),peer.id)));
+    }
+    select.disabled=!choices.length || entry?.eligible!==true || !!s.session;
+    if (select.disabled) select.value='';
+    $('first-login-grant').disabled=!selectedMac();
+    const message=visible ? entry.message || '' : '';
+    if ($('first-login-state').textContent!==message) $('first-login-state').textContent=message;
+    return visible;
+  }
+
+  const permissionHelp=$('permission-tip').textContent;
   function renderHome(s) {
     $('local-name').textContent = s.name;
     $('local-name').title = s.name;
-    $('local-platform').textContent = osName(s.platform);
+    $('local-platform').textContent = osName(s.platform) + (s.version ? '  ·  v' + s.version : '');
     $('local-os').setAttribute('href', '#i-' + osIcon(s.platform));
     const {addresses = [], devices = [], trusted = []} = s;
     const online = addresses.length > 0;
@@ -126,13 +219,32 @@ export function createUI(actions) {
     }
     $('allow').disabled = false;
     $('allow').setAttribute('aria-checked', String(Boolean(s.enabled)));
-    $('access-hint').textContent = s.enabled ? '已开启。新设备连接时需核对配对码。' : '关闭时仍可连接其他电脑。';
+    const item = s.platform==='darwin' && s.loginItem;
+    const first=renderFirstLogin(s);
+    $('manage-label').textContent = $('trust-title').textContent = item || first ? '信任与启动' : '信任管理';
+    $('login-item-row').hidden = !item;
+    $('login-item').disabled = !!s.session || item?.available!==true;
+    $('login-item').setAttribute('aria-checked', String(item?.enabled===true));
+    const message = item?.message || '';
+    if ($('login-item-state').textContent!==message) $('login-item-state').textContent = message;
+    const readiness=item ? describePreLogin(s.preLogin) : '';
+    $('startup-probe').hidden=!readiness;
+    $('startup-probe').textContent=readiness;
+    $('display-mode-row').hidden = s.nativeVideo !== true;
+    const postingDenied=s.platform==='darwin' && s.permissions?.input && s.canPost===false;
+    const missing=s.platform==='darwin' && (!s.permissions?.screen || !s.permissions?.input || postingDenied);
+    $('access-hint').textContent = !s.enabled ? '关闭时仍可连接其他电脑。' : missing
+      ? '接入已开启，补全下方权限后才能共享。' : '已开启。新设备连接时需核对配对码。';
+    $('permission-tip').hidden=!(s.enabled && missing);
+    $('permission-tip').textContent=postingDenied
+      ?'辅助功能已允许，系统仍拒绝键鼠投递。请核对授权的应用路径，退出后重开。':permissionHelp;
     $('permissions').hidden = s.platform !== 'darwin';
     for (const kind of ['screen', 'input']) {
       const btn = $('permit-' + kind);
-      const granted = !!s.permissions?.[kind];
+      const blocked = kind==='input' && postingDenied;
+      const granted = !!s.permissions?.[kind] && !blocked;
       btn.disabled = granted;
-      btn.querySelector('.grant span').textContent = granted ? '已授权' : '去授权';
+      btn.querySelector('.grant span').textContent = granted ? '已授权' : blocked ? '待核对' : '去授权';
       btn.querySelector('.grant use').setAttribute('href', granted ? '#i-check' : '#i-north');
     }
     $('device-count').textContent = devices.length;
@@ -156,51 +268,87 @@ export function createUI(actions) {
     }
   }
 
-  function stats({width, height, fps, mbps, rtt, loss, frameAgeMs} = {}) {
+  function stats({width, height, fps, presentFps, transport, mbps, rtt, loss, frameAgeMs} = {}) {
     const format = (v, decimals = 0) => Number.isFinite(v) ? v.toFixed(decimals) : '—';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
-    $('fps-stat').textContent = format(fps) + ' FPS';
+    const native=transport==='metal';
+    $('fps-stat').textContent = format(native ? presentFps : fps) + ' FPS';
+    $('fps-stat').title = native ? 'Metal 实际呈现帧率' : '视频解码帧率';
     $('age-stat').textContent = Number.isFinite(frameAgeMs) ? '延迟 ≈ ' + format(frameAgeMs) + ' ms' : '延迟 —';
+    $('age-stat').title=native?'最近 10 秒采集回调至 Metal 呈现的估算中位数':'采集至预计显示的估算中位数';
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
-    $('rtt-stat').textContent = 'RTT ' + format(rtt) + ' ms';
-    $('loss-stat').textContent = '丢包 ' + format(loss, 1) + '%';
+    $('rtt-stat').textContent = 'RTT ' + format(rtt,rtt<10?1:0) + ' ms';
+    $('loss-stat').textContent = native ? 'Metal' : '丢包 ' + format(loss, 1) + '%';
+    $('loss-stat').title = native ? '原生视频通过 TLS 传输，无法从应用获取底层丢包率' : 'WebRTC 丢包率';
   }
 
   function renderSession(s) {
     const viewer = s?.role === 'viewer';
     const streaming = s?.phase === 'streaming';
     const watching = viewer && streaming;
-    const pairing = s?.phase === 'pairing';
-    const key = s ? s.id + ':' + s.phase : '';
+    const authentication = s?.authentication === true;
+    const first = authentication && s.firstLogin===true;
+    const known = authentication && s.peer?.id && state.trusted?.find(device => device.id === s.peer.id);
+    const login = viewer && authentication && s.phase === 'login' && !!known;
+    const pairing = !authentication && s?.phase === 'pairing';
+    const virtual = !authentication && Boolean(s?.video?.virtual);
+    const key = s ? [s.id, s.phase, authentication, login, first].join(':') : '';
     const changed = key !== sessionKey;
     sessionKey = key;
     if (s && $('trust').open) $('trust').close();
     $('home').inert = !!s;
-    $('overlay').hidden = !s || watching;
+    $('overlay').hidden = !s || watching || (authentication && !viewer);
     $('stage').hidden = !watching;
-    if (!s) {
-      if (changed) {
-        $('code').textContent = '';
-        $('remember').checked = false;
-        stats();
-      }
-      return;
+    $('stage').classList.toggle('authentication', authentication);
+    const loginKind = first ? 'macOS 首次登录' : 'macOS 系统登录';
+    $('login-kind').textContent = loginKind;
+    $('stage').setAttribute('aria-label', authentication ? loginKind : '远程桌面');
+    video.setAttribute('aria-label', authentication ? '远程 Mac 的系统登录窗口，仅显示本机指针' : '远程桌面，点按以输入');
+    $('session-metrics').hidden = authentication;
+    $('perf-toggle').hidden = authentication;
+    $('perf-toggle').disabled = authentication;
+    $('perf-hud').inert = authentication;
+    $('viewer-login').hidden = !(watching && authentication);
+    $('viewer-virtual').hidden = !(watching && virtual);
+    $('host-virtual').hidden = !(!viewer && streaming && virtual);
+    $('open-login').hidden = !login;
+    if (changed) {
+      $('open-login').disabled = !login;
+      $('code').textContent = '';
+      $('remember').checked = false;
+      if (!s || authentication) stats();
     }
-    const name = s.peer?.name || s.host;
+    loginCountdown(s, viewer && known && ['login','negotiating','streaming'].includes(s.phase));
+    const titleBar = authentication && viewer ? loginKind+' · Uni Remote' : 'Uni Remote';
+    if (document.title !== titleBar) document.title = titleBar;
+    if (!watching) $('viewer-name').textContent = $('viewer-name').title = '';
+    if (!s) return;
+    const name = known?.name || s.peer?.name || s.host;
     if (watching) {
       $('viewer-name').textContent = name;
       $('viewer-name').title = name;
       if (changed) video.focus({preventScroll:true});
       return;
     }
-    const labels = {
+    const shortcutHint = s.shortcut
+      ? '可按 ' + (state.platform === 'darwin' ? '⌘ + ⌥ + ⇧ + Esc' : 'Ctrl + Alt + Shift + Esc') + ' 停止共享。'
+      : '可随时点击下方按钮停止共享。';
+    const labels = authentication ? {
+      handoff: ['正在确认系统状态', '已停止登录画面和输入，等待系统确认。'],
+      login: !known ? ['设备信任未确认', '系统登录已停用，请重新核对设备。']
+        : first ? ['Mac 等待首次登录', '请核对设备名称和地址，再在 Apple 系统登录窗口中亲自认证。若系统未接收输入，请停止并断开连接。']
+        : ['Mac 已锁定', '请核对已信任的设备名称和地址。确认后只显示这台 Mac 的系统登录窗口，请在该窗口中完成认证。'],
+      negotiating: ['正在连接系统登录窗口', '正在核对 Apple 系统登录窗口。认证前不会显示远程桌面。'],
+      connecting: ['正在核对设备', '正在建立加密连接…']
+    } : {
       connecting: ['正在连接', '正在建立加密连接…'],
       pairing: [viewer ? '核对配对码' : '有设备请求控制这台电脑',
         '请核对两台电脑显示的配对码。仅在一致且确认设备可信时继续，60 秒内有效。'],
       waiting: ['等待对方确认', '请在另一台电脑上核对配对码并确认。配对请求有效期为 60 秒。'],
       negotiating: ['正在准备桌面', viewer ? '等待对方共享主屏幕…' : '正在获取本机主屏幕…'],
-      streaming: ['这台电脑正在被控制', '对方可以看到主屏幕并操作键盘和鼠标。' +
-        (s.shortcut ? '可按 ' + (state.platform === 'darwin' ? '⌘ + ⌥ + ⇧ + Esc' : 'Ctrl + Alt + Shift + Esc') + ' 停止共享。' : '可随时点击下方按钮停止共享。')]
+      streaming: ['这台电脑正在被控制', (virtual
+        ? '对方可以查看并操作独立主屏。断开后会请求系统恢复原布局。'
+        : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint]
     };
     const [title, hint] = labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);
@@ -210,52 +358,91 @@ export function createUI(actions) {
     $('peer-name').textContent = name;
     $('peer-name').title = name;
     $('peer-ip').textContent = s.peer?.platform ? osName(s.peer.platform) + '  ·  ' + s.host : '';
-    const code = String(s.code || '');
+    const code = authentication ? '' : String(s.code || '');
     $('verify').hidden = !pairing && !(s.phase === 'waiting' && code);
     $('remember').parentElement.hidden = !pairing;
     $('code').textContent = code.length === 8 ? code.slice(0,4) + ' ' + code.slice(4) : code;
     $('approve').hidden = !pairing;
-    $('approve').disabled = !code;
+    $('approve').disabled = !pairing || !code;
     $('approve').textContent = viewer ? '一致，连接' : '一致，允许控制';
     $('cancel').textContent = streaming ? '停止共享' : pairing ? '拒绝' : '取消连接';
     $('cancel').className = streaming ? 'danger' : 'secondary';
-    if (changed) {
-      $('remember').checked = false;
-      // Remote Enter/Space must not trigger the focused Stop button on the host.
-      $(streaming ? 'phase' : 'cancel').focus({preventScroll:true});
-    }
+    // Focus the heading first. A held Return or Space from the preceding
+    // screen must never activate Cancel when the session changes phase.
+    if (changed && !$('overlay').hidden) $('phase').focus({preventScroll:true});
   }
 
   function render(next) {
     const previousError = state?.error;
     state = next;
+    updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
     if (next.error && next.error !== previousError) {
       const hint=next.error==='无法连接或安全连接已中断' ?
-        '。请确认对方已解锁、保持清醒且已开启「允许被控」。':'';
+        '。请确认对方保持清醒且已开启「允许被控」。锁屏登录需双方已记住对方。':'';
       notify(next.error+hint);
     }
     if (previousError && !next.error) notify('');
   }
 
   $('resolution').onchange = updateFrameLimit;
+  for (const area of [$('session'), $('stage'), $('trust')]) {
+    area.addEventListener('keydown', event => {
+      if (event.repeat && event.target.closest?.('button') &&
+          ['Enter','NumpadEnter','Space'].includes(event.code)) event.preventDefault();
+    });
+  }
   updateFrameLimit();
   $('manual').onsubmit = manual;
   $('allow').onclick = () => call('setEnabled', !state.enabled);
+  const localSetting = event => event.isTrusted && document.hasFocus() && $('trust').open &&
+    !state?.session && state?.platform==='darwin' && !event.currentTarget.disabled;
+  $('login-item').onclick = event => {
+    if (!localSetting(event) || !state.loginItem?.available) return;
+    call('setLoginItem', !state.loginItem.enabled);
+  };
+  $('first-login-peer').onchange = () => {$('first-login-grant').disabled=!selectedMac();};
+  $('first-login-grant').onclick = event => {
+    if (!localSetting(event)) return;
+    const peer=selectedMac();
+    if (peer) call('firstLogin',peer.id);
+  };
+  $('first-login-revoke').onclick = event => {
+    if (localSetting(event) && state.firstLogin?.enabledPeer) call('firstLogin',null);
+  };
+  $('first-permissions').onclick = event => {
+    if (!localSetting(event) || state.firstLogin?.installed!==true || permissionsOpened) return;
+    permissionsOpened=true;
+    renderFirstLogin(state);
+    call('firstPermissions');
+  };
   $('refresh').onclick = () => {
     clearTimeout(refreshTimer);
     $('refresh').classList.add('busy');
     refreshTimer = setTimeout(() => $('refresh').classList.remove('busy'), 680);
     call('refresh');
   };
-  $('manage').onclick = () => { if (!state.session) $('trust').showModal(); };
+  $('manage').onclick = () => {
+    if (!state || state.session || $('trust').open) return;
+    permissionsOpened=false;
+    $('first-login-peer').value='';
+    renderFirstLogin(state);
+    $('trust').showModal();
+  };
   $('trust-close').onclick = () => $('trust').close();
   $('permit-screen').onclick = () => call('permission', 'screen');
   $('permit-input').onclick = () => call('permission', 'input');
   $('cancel').onclick = $('end').onclick = () => call('stop');
   $('approve').onclick = () => {
-    if (state.session?.phase === 'pairing') call('approve', $('remember').checked);
+    if (state.session?.phase === 'pairing' && !state.session.authentication) call('approve', $('remember').checked);
+  };
+  $('open-login').onclick = () => {
+    const s = state.session;
+    if (s?.role !== 'viewer' || s.phase !== 'login' || s.authentication !== true || $('open-login').disabled) return;
+    if (!s.peer?.id || !state.trusted?.some(device=>device.id===s.peer.id)) return;
+    $('open-login').disabled = true;
+    call('openLogin', s.id);
   };
   $('fullscreen').onclick = () => {
     call('fullscreen');

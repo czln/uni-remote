@@ -10,7 +10,7 @@ const button = (button, down, x = 0.5, y = 0.5) => ({ type: 'button', x, y, butt
 const wheel = (dx, dy) => ({ type: 'wheel', x: 0, y: 1, dx, dy });
 
 // Never open real system input libraries in tests, including on macOS.
-function host(platform, displayId) {
+function host(platform, displayId, options={}) {
   const state = {
     display: { id: 2, bounds: { x: 0, y: 0, width: 1280, height: 800 }, scaleFactor: 2 },
     events: [], freed: [], fail: false
@@ -22,6 +22,7 @@ function host(platform, displayId) {
     CGEventCreateScrollWheelEvent2: (_, unit, count, y, x) => ({ unit, count, y, x }),
     CGEventSetFlags: (e, flags) => { e.flags = flags; },
     CGEventSetIntegerValueField: (e, field, value) => { e[field] = value; },
+    CGEventPostToPid: (pid,event) => state.events.push({pid,event}),
     CGEventPost: (_, event) => {
       if (state.fail) throw Error('mock post failed');
       state.events.push(event);
@@ -43,7 +44,7 @@ function host(platform, displayId) {
     load: () => ({ func: name => { assert.ok(Object.hasOwn(funcs, name)); return funcs[name]; } }),
     struct: fields => fields, sizeof: () => 8
   };
-  return Object.assign(state, createInput(screen, { displayId, platform, ffi }));
+  return Object.assign(state, createInput(screen, { displayId, platform, ffi,...options }));
 }
 
 test('input rejects unknown commands, invalid coordinates and non-whitelisted key values before native calls', () => {
@@ -159,4 +160,25 @@ test('a failed mouse release keeps its original position until retry even withou
   assert.equal(h.releaseAll(), true);
   assert.deepEqual(h.events.map(e => e.type), [3, 4]);
   assert.deepEqual(h.events[1].point, { x: 320, y: 400 });
+});
+
+test('login input only targets the locally verified system owner, never the global desktop',()=>{
+  let owner=200, allowed=true;
+  const h=host('darwin',2,{loginOwner:()=>owner,authorize:()=>allowed});
+  assert.equal(h.handle(key('MetaLeft')),false);
+  assert.equal(h.handle(key('F1')),false);
+  assert.equal(h.handle(wheel(1,1)),false);
+  assert.equal(h.handle(button(2,true)),false);
+  assert.equal(h.handle(key('KeyA')),true);
+  assert.equal(h.handle(key('KeyA')),false);
+  assert.equal(h.handle(move()),true);
+  assert.equal(h.events.length,2);
+  assert(h.events.every(e=>e.pid===200));
+  owner=0;
+  assert.throws(()=>h.handle(key('Enter')),/已失效/);
+  allowed=false;
+  assert.throws(()=>h.handle(move()),/已改变/);
+  assert.equal(h.releaseAll(),true);
+  assert.equal(h.events.length,2);
+  assert.equal(h.freed.length,3);
 });

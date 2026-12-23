@@ -1,0 +1,20 @@
+#pragma once
+#import <AppKit/AppKit.h>
+#include "Channel.hpp"
+
+@protocol URSession <NSObject>
+- (void)stop;
+- (void)start;
+@end
+
+@interface URHost : NSObject<URSession>
+- (instancetype)initWithLink:(ur::Link)link display:(CGDirectDisplayID)display authentication:(bool)authentication;
+- (pid_t)loginOwnerPID;
+@property(nonatomic) double sourceHz;
+@end
+
+@interface URViewer : NSObject<URSession>
+- (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
+- (void)setDisplaySync:(BOOL)enabled;
+- (void)layout:(NSRect)rect exclude:(NSRect)hole;
+@end

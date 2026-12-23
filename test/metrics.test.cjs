@@ -22,11 +22,23 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
     'assemblyMs', 'packetQueueMs', 'frameAgeMs', 'frameAgeP95Ms',
     'presentWaitMs', 'lastFrameAgoMs', 'frames', 'jitterTargetMs',
     'codec', 'powerEfficientEncoder', 'powerEfficientDecoder', 'limitation',
+    'transport','captureMs','captureDropped','transitMs','renderMs','clockBoundMs',
+  'inputFrameMs','inputFrameP95Ms','inputSamples','captureQueueMs','transitP95Ms',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'captureCoalesced',
+  'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
+  'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
     'captureFps', 'encodeFps', 'sendFps', 'sendMbps',
     'encodeMs', 'packetQueueMs', 'powerEfficientEncoder', 'limitation',
+    'captureMs','captureDropped','captureQueueMs','captureCoalesced',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  'hostIntervalMs','hostSampleId',
   ]);
   assert.deepEqual([...CODECS], ['H264', 'H265', 'VP8', 'VP9', 'AV1']);
   assert.deepEqual([...LIMITATIONS], ['none', 'cpu', 'bandwidth', 'other']);
@@ -44,6 +56,8 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     sendMbps: 42.75,
     encodeMs: 2.4,
     packetQueueMs: -0,
+    mediaAckMs: 7.25, mediaAckP95Ms: 9.875, targetKbps: 27500,
+    hostIntervalMs:999.5,hostSampleId:2,hostSampleAgeMs:300,
     powerEfficientEncoder: true,
     limitation: 'none',
     extra: 'ignored',
@@ -55,6 +69,10 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     sendMbps: 42.75,
     encodeMs: 2.4,
     packetQueueMs: 0,
+    mediaAckMs: 7.25, mediaAckP95Ms: 9.875, targetKbps: 27500,
+    hostIntervalMs:999.5,hostSampleId:2,
+    captureMs:null, captureDropped:null, captureCoalesced:null, captureQueueMs:null,
+    tcpPackets:null,tcpRetransmits:null,tcpRetransmitBytes:null,tcpBufferedBytes:null,
     powerEfficientEncoder: true,
     limitation: 'none',
   });
@@ -67,6 +85,10 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     sendMbps: null,
     encodeMs: null,
     packetQueueMs: null,
+    mediaAckMs:null,mediaAckP95Ms:null,targetKbps:null,
+    hostIntervalMs:null,hostSampleId:null,
+    captureMs:null, captureDropped:null, captureCoalesced:null, captureQueueMs:null,
+    tcpPackets:null,tcpRetransmits:null,tcpRetransmitBytes:null,tcpBufferedBytes:null,
     powerEfficientEncoder: null,
     limitation: null,
   });
@@ -79,6 +101,10 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     sendMbps: 10000,
     encodeMs: 60000,
     packetQueueMs: 60000,
+    captureMs:60000, captureDropped:65535, captureCoalesced:6, captureQueueMs:60000,
+    mediaAckMs:0,mediaAckP95Ms:30000,targetKbps:160000,
+    hostIntervalMs:60000,hostSampleId:Number.MAX_SAFE_INTEGER,
+    tcpPackets:125,tcpRetransmits:1,tcpRetransmitBytes:1200,tcpBufferedBytes:0,
     powerEfficientEncoder: false,
     limitation: 'other',
   }), {
@@ -88,6 +114,10 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     sendMbps: 10000,
     encodeMs: 60000,
     packetQueueMs: 60000,
+    captureMs:60000, captureDropped:65535, captureCoalesced:6, captureQueueMs:60000,
+    mediaAckMs:0,mediaAckP95Ms:30000,targetKbps:160000,
+    hostIntervalMs:60000,hostSampleId:Number.MAX_SAFE_INTEGER,
+    tcpPackets:125,tcpRetransmits:1,tcpRetransmitBytes:1200,tcpBufferedBytes:0,
     powerEfficientEncoder: false,
     limitation: 'other',
   });
@@ -116,12 +146,75 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     { sendMbps: 10001 },
     { encodeMs: 60001 },
     { packetQueueMs: -1 },
+    { captureCoalesced: -1 },
+    { captureCoalesced: 1.5 },
+    { captureCoalesced: 65536 },
+    { tcpPackets: -1 },
+    { tcpRetransmits: 0.5 },
+    { tcpRetransmitBytes: Infinity },
+    { tcpBufferedBytes: 0x100000000 },
     { powerEfficientEncoder: 1 },
     { powerEfficientEncoder: 'true' },
     { limitation: 'thermal' },
     { limitation: 0 },
   ]) {
     assert.equal(sanitizeHostStats(bad), null);
+  }
+});
+
+test('host report identity and duration are bounded metadata, with age assigned only by the viewer', () => {
+  const metadata={hostIntervalMs:1,hostSampleId:1,hostSampleAgeMs:0};
+  for (const fields of [{hostIntervalMs:999},{hostSampleId:8},{hostSampleAgeMs:1},metadata,
+    {...metadata,captureFps:null,encodeMs:null}]) assert.equal(sanitizeHostStats(fields),null);
+  const sample=sanitizeHostStats({...metadata,captureFps:0});
+  assert.equal(sample.hostIntervalMs,1);
+  assert.equal(sample.hostSampleId,1);
+  assert(!Object.hasOwn(sample,'hostSampleAgeMs'));
+  assert.equal(sanitizeMetrics({...sample,hostSampleAgeMs:0}).hostSampleAgeMs,0);
+  assert.equal(sanitizeMetrics({hostSampleAgeMs:2500}).hostSampleAgeMs,2500);
+  for (const [key,values] of Object.entries({
+    hostIntervalMs:[0,0.999,60000.01], hostSampleId:[0,1.5,Number.MAX_SAFE_INTEGER+1],
+    hostSampleAgeMs:[2500.01]
+  })) {
+    for (const value of [...values,-1,'1',true,NaN,Infinity,{},'=1']) {
+      const input={sendFps:60,[key]:value};
+      assert.equal(sanitizeMetrics(input),null);
+      if (key==='hostSampleAgeMs') assert.deepEqual(sanitizeHostStats(input),sanitizeHostStats({sendFps:60}));
+      else assert.equal(sanitizeHostStats(input),null);
+    }
+  }
+});
+
+test('frame confirmation uses bounded sender values and never exposes frame IDs or raw times', () => {
+  for (const sanitize of [sanitizeMetrics,sanitizeHostStats]) {
+    const sample=sanitize({mediaAckMs:0,mediaAckP95Ms:0,targetKbps:500,
+      encodedUS:10000,ackUS:10500,seq:45,receiver:'private'});
+    assert.equal(sample.mediaAckMs,0);
+    assert.equal(sample.mediaAckP95Ms,0);
+    assert.equal(sample.targetKbps,500);
+    for (const key of ['encodedUS','ackUS','seq','receiver']) assert(!Object.hasOwn(sample,key));
+    for (const key of ['mediaAckMs','mediaAckP95Ms']) {
+      for (const bad of [-1,30000.01,NaN,Infinity,'12','=A1',true]) assert.equal(sanitize({[key]:bad}),null);
+    }
+    for (const bad of [0,499,160001,500.5,Infinity,'60000',{}]) assert.equal(sanitize({targetKbps:bad}),null);
+  }
+  assert.equal(sanitizeHostStats({mediaAckMs:null,mediaAckP95Ms:null,targetKbps:null}),null);
+});
+
+test('media heartbeat distribution is viewer-only, bounded, and independent of host frame acknowledgements', () => {
+  const snapshot={rttP50Ms:0,rttP95Ms:41.25,rttMaxMs:8000,rttSamples:64};
+  const row=sanitizeMetrics({...snapshot,rtt:3.5,mediaAckMs:8.4,controlRtt:4.8});
+  for (const key of Object.keys(snapshot)) assert.equal(row[key],snapshot[key]);
+  assert.equal(row.rtt,3.5);
+  assert.equal(row.mediaAckMs,8.4);
+  assert.equal(row.controlRtt,4.8);
+  assert.equal(sanitizeHostStats(snapshot),null);
+  const host=sanitizeHostStats({...snapshot,sendFps:120});
+  for (const key of Object.keys(snapshot)) assert(!Object.hasOwn(host,key));
+  for (const key of Object.keys(snapshot)) {
+    const bad=key==='rttSamples'?[0.1,65]:[8000.01];
+    for (const value of [...bad,-1,NaN,Infinity,{},'1','=99'])
+      assert.equal(sanitizeMetrics({[key]:value}),null);
   }
 });
 

@@ -1,8 +1,295 @@
 # Mac 原生性能测试
 
+[实测结果与限制](../../docs/mac-comparison.md)分别列出应用媒体链路、同机开源分项对照与真实主屏。以下命令从项目根目录执行，用新的工作副本保留旧结果。两个版本的工具、信号源和传输方式不同，请分开汇总。
+
+## 日常会话与主屏复测
+
+进入远端桌面后，在会话栏点「性能」或按 **⌘ ⇧ S** 随时切换面板。关闭面板后继续采样。「导出 CSV」保存本次会话最近 1,800 条采样。核对协商分辨率和刷新率，再比较采集、编码、解码与呈现 FPS、画面 P50/P95 和网络 RTT。静止桌面可能没有新帧，此时查看距末帧时间和有效样本数，缺失的延迟不能按 0 ms 处理。
+
+真实主屏复测先独立连接并确认首帧和键鼠。记录普通桌面、连续滚动、窗口缩放等场景的起止时间与垂直同步状态，跨机测试固定双方显示模式。需要可重复的滚动负载时，可在已连接的被控桌面内执行 `bash scripts/mac-perf/build-stimulus.sh` 和 `work/bench/Stimulus 30`。只对窗口存在期间的样本计算动态帧率。日常采样无需测试窗口。
+
+## 0.4.0 本机自测
+
+使用 Apple 芯片 Mac、macOS 14 及以上、Xcode 命令行工具、Python 3 和 arm64 Node.js ≥ 22.16。窗口测试需要 macOS 14.4 及以上。运行图形测试时登录桌面，保持接收窗口可见，记录显示器刷新率、缩放、电源和网络。结束其他录屏、视频转码及系统「屏幕共享」连接。仅隐藏共享窗口仍会影响结果。
+
+```sh
+npm ci
+npm run build:mac
+python3 -B -m unittest discover -s scripts/mac-perf -p 'test_*.py'
+npm run test:mac
+npm run test:mac-window
+```
+
+`test:mac` 包括原生测试、合成源回环会话、调试面板与首帧丢失恢复，可能保存合成窗口的面板截图。`test:mac-window` 只采集测试进程自己的 768 × 432 点窗口，验证 ScreenCaptureKit 到 Metal 的路径。两者均不验证远端主屏权限、系统登录和键鼠控制。
+
+## 0.4.0 两机局域网合成源
+
+这组开发测试用已有、已核验主机密钥的 SSH 入口启动临时发送端并交换测试身份指纹。控制和视频走应用自己的 TLS 连接。发送端只生成画面并接收计时标记，无需打开系统共享。真实登录验收必须从 Uni Remote 内完成认证，不能用本节的 SSH 入口代替。
+
+在接收端完成上述编译并准备 `Fixture.dylib`。发送端须已有 `/opt/homebrew/bin/node` 及同版 `~/Applications/Uni Remote.app/Contents/Resources/app/node_modules`。把示例改为已授权的用户名和局域网 IPv4 地址，保持以下命令在同一 Bash 会话中运行。每次创建独立的远端目录，只复制所列测试文件。
+
+```sh
+set -euo pipefail
+bash native/mac/build.sh work/bench/Fixture.dylib fixture
+export UR_DESTINATION='tester@192.168.1.10'
+fixture_ssh() {
+  ssh -T -o StrictHostKeyChecking=yes -o BatchMode=yes -o ForwardAgent=no \
+    -o ClearAllForwardings=yes -o UpdateHostKeys=no "$UR_DESTINATION" "$@"
+}
+UR_TEST_DIR=$(fixture_ssh 'umask 077 && mktemp -d /private/tmp/uni-remote-perf.XXXXXX')
+[[ "$UR_TEST_DIR" =~ ^/private/tmp/uni-remote-perf\.[A-Za-z0-9]+$ ]]
+export UR_TEST_DIR
+COPYFILE_DISABLE=1 tar -cf - work/bench/Fixture.dylib scripts/mac-perf/fixture-host.cjs \
+  src/main/{discovery,session,pairing,media-tls,metrics,native-video}.cjs |
+  fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
+```
+
+下例复现 `final5` 的正序和 `final6` 的倒序。每条命令按 1440p60、1440p120、4K60、4K120 或相反顺序连接四次，每档 15 秒。1440p 的实际画面为 2560 × 1440。四个目录和同名日志应预先不存在。
+
+```sh
+export UR_SECONDS=15 UR_OWN_WINDOW=0
+UR_RUN=final5 UR_MOTION=1 UR_REVERSE=0 node scripts/mac-perf/loop-run.cjs --lan > work/bench/final5-motion.log 2>&1
+UR_RUN=final6 UR_MOTION=0 UR_REVERSE=1 node scripts/mac-perf/loop-run.cjs --lan > work/bench/final6-text.log 2>&1
+UR_RUN=final5 UR_MOTION=0 UR_REVERSE=0 node scripts/mac-perf/loop-run.cjs --lan > work/bench/final5-text.log 2>&1
+UR_RUN=final6 UR_MOTION=1 UR_REVERSE=1 node scripts/mac-perf/loop-run.cjs --lan > work/bench/final6-motion.log 2>&1
+python3 -B scripts/mac-perf/lan-results.py work/bench work/results \
+  final5-motion final6-motion final5-text final6-text
+```
+
+检查每组 `visibility.json`、日志及每秒 CSV。记录被遮挡、无呈现、启动失败和后台共享等情况，保留异常组，换新组名重测。脚本检查四档首帧记录和采样格式，跳过前两次采样后按实际时长汇总 FPS，延迟分位数取末次滚动窗口。输出为 `work/results/mac-lan.csv` 和 `work/results/mac-sessions/`。超时、窗口状态和外部竞争需另核对。远端进程随连接结束退出，临时目录中的测试文件保留到清理时。
+
+### 可选的双机窗口采集
+
+在同一 Bash 会话中可加入 ScreenCaptureKit 测试。发送端须有已登录的 macOS 14.4 及以上桌面，并能提供实际 3840 × 2160、约 60 Hz 或更高的窗口。以下命令仅采集当前进程的 AppKit 滚动窗口，依次请求 1440p60 和 4K60。检查日志中的 `Application-owned source` 与两档 CSV。窗口尺寸或刷新率不满足要求时应记录失败，结果与合成源、完整主屏各自汇总。
+
+```sh
+bash native/mac/build.sh work/bench/Window.dylib window
+bash scripts/mac-perf/build-own-window.sh
+COPYFILE_DISABLE=1 tar -cf - work/bench/{Window,TestWindow}.dylib scripts/mac-perf/window-host.cjs |
+  fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
+UR_RUN=sustain UR_MOTION=0 UR_OWN_WINDOW=1 UR_REVERSE=0 UR_SECONDS=15 \
+  node scripts/mac-perf/loop-run.cjs --lan > work/bench/sustain-window.log 2>&1
+python3 -B scripts/mac-perf/lan-results.py work/bench work/window-results sustain-window
+```
+
+## 0.4.2 同窗口采集和编码器对照
+
+这里的性能测试只允许应用自己的窗口。完整主屏的登录和键鼠要另外按[无屏验收](../../docs/mac-unattended.md)执行。测试前先在被控机确认当前主屏实际像素和刷新率。以下命令接续上面的同一 Bash 环境，要求已经核实的 `UR_TEST_DIR` 和固定提交的 `work/ref/sunshine`。这份上游实现仅用于本地实验，主应用的构建和分发不包含该库或上游源码。
+
+```sh
+npm run build:mac
+bash native/mac/build.sh work/bench/Window.dylib window
+bash scripts/mac-perf/build-own-window.sh
+bash scripts/mac-perf/build-local-window.sh
+bash scripts/mac-perf/compare/build-window-reference.sh
+COPYFILE_DISABLE=1 tar -cf - work/bench/{Window.dylib,TestWindow.dylib,LocalWindow} \
+  work/ref-window/Reference.dylib scripts/mac-perf/window-host.cjs \
+  src/main/{discovery,session,pairing,media-tls,metrics,native-video}.cjs |
+  fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
+```
+
+`Window.dylib` 要求 ABI 102，对照库 `Reference.dylib` 要求 ABI 103。两者都只向 ScreenCaptureKit 请求本进程内容，再核对进程和窗口 ID。控制端只投递计时标记。两端必须保持程序和显示模式不变，接收窗口不得最小化或遮挡。测试日志可能含环境信息，请只导出完成结构检查的 CSV。
+
+```sh
+export UR_OWN_WINDOW=1 UR_MOTION=0 UR_REQUIRE_PRIMARY=1 UR_DEFAULT_SERVICE=0
+export UR_WINDOW_INTERVAL=auto UR_WINDOW_DISPLAY_LINK=0 UR_WINDOW_OVERSAMPLE=0
+export UR_SECONDS=24 UR_CONSTANT_TARGET=1
+measure_window() {
+  local n="$1" reference="$2" reverse="$3" mode="$4"
+  local log="work/bench/capture${n}-window.log"
+  [[ ! -e "${log%.log}" && ! -e "$log" ]] || return 1
+  UR_RUN="capture$n" UR_REFERENCE_ENCODER="$reference" UR_REVERSE="$reverse" UR_WINDOW_120="$mode" \
+    node scripts/mac-perf/loop-run.cjs --lan > "$log" 2>&1 || return 1
+  grep -E '^(Window encoder|Application-owned source)| first ' "$log"
+}
+# 仅在核实主屏为 3840 × 2160、60 Hz 后执行这一组
+measure_window 34 0 0 0
+measure_window 35 1 0 0
+measure_window 36 1 1 0
+measure_window 37 0 1 0
+```
+
+主屏配置要单独处理。在确认已使用本项目 2560 × 1600、120 Hz 独立主屏后，执行第二组。若未满足条件，应保留失败状态，不把副屏或较低协商值列为通过。开发工具 `bash scripts/mac-perf/build-display.sh --borrow-only` 仅构建受限模式的借用检查器。它只在锁定且仅有本项目虚拟屏时短暂调整主屏。测试前仍需确认没有活动会话，测试后核对原主屏、实际模式、拓扑和恢复状态。
+
+```sh
+measure_window 38 0 0 1
+measure_window 39 1 0 1
+measure_window 40 1 1 1
+measure_window 41 0 1 1
+python3 -B scripts/mac-perf/lan-results.py work/bench work/window-results capture{34..41}-window
+python3 -B scripts/mac-perf/window_pairs.py --revised work/window-results/mac-lan.csv
+```
+
+- 不加 `--revised` 对照历史第 22–29 轮。两套结果单列，不能当作同一版混合汇总。A 为本项目编码器，B 为固定上游编码器。汇总先剔除头两行，再用呈现总帧差除以实际时间。最低 FPS 和 P05 取自约一秒的采样区间，低于 95% 目标的比例按区间时长加权。延迟、输入和 RTT 分位数取末次可用窗口，查看逐秒文件以免漏掉中途抖动。
+- `UR_CONSTANT_TARGET=0` 使用产品动态码率，配合 `UR_REFERENCE_ENCODER=0` 测试。`UR_DEFAULT_SERVICE=1` 对照系统默认传输等级。`UR_WINDOW_DISPLAY_LINK=1` 通过测试视图的实际显示回调提交滚动图层，若没有回调会报错。`UR_WINDOW_OVERSAMPLE=1` 以两倍提交频率施压，禁止和显示回调模式一起用。双倍提交只用于验证合并和限速。
+- `npm run test:report` 在本机隐藏的 Electron 窗口遍历已收录的样本，检查桌面与窄屏宽度、切换样本、导入与错误恢复。浏览器版查看器由 `node scripts/diagnostics/build.cjs` 生成。
+
+### 仅在 Mac mini 内部计时
+
+`LocalWindow` 校验两份同目录测试库的哈希并检查主屏实际模式，最长运行 60 秒。它读取本机匿名套接字对中的完整码流，立即按序反馈，只输出每秒统计。更新任一库后须重建可执行文件。它没有网络监听器，也不做解码、呈现或输入。默认与双倍测试按定时器提交画面，`displayLink` 段按系统回调提交。下例分别在对应的主屏模式上运行，两组之间须先核实实际主屏已切换。
+
+```sh
+collect_local_window() {
+  local group="$1" profile="$2" seconds="$3" round mode extra
+  local out="work/bench/isolated-$group.jsonl"
+  [[ ! -e "$out" ]] || return 1
+  local order=(timer displayLink)
+  [[ "$profile" != 1600p120 ]] || order+=(double)
+  for round in 0 1; do
+    if [[ $round == 1 ]]; then
+      order=(displayLink timer)
+      [[ "$profile" != 1600p120 ]] || order=(double displayLink timer)
+    fi
+    for mode in "${order[@]}"; do
+      extra=''
+      [[ "$mode" != displayLink ]] || extra='UR_WINDOW_DISPLAY_LINK=1'
+      [[ "$mode" != double ]] || extra='UR_WINDOW_OVERSAMPLE=1'
+      echo "RUN$round-$mode" >> "$out"
+      fixture_ssh "cd '$UR_TEST_DIR' && UR_CONSTANT_TARGET=1 $extra work/bench/LocalWindow $profile $seconds" >> "$out" || return 1
+    done
+  done
+}
+collect_local_window e1 4k60 14
+# 确认 120 Hz 主屏已就绪后再执行下一组
+collect_local_window e2 1600p120 15
+python3 -B scripts/mac-perf/local_results.py work/bench work/local-results e1 e2
+```
+
+原始样本按段分别去掉前两秒计算汇总。后缀 `Median1s` 表示段内各秒数值的中位数。各段的瞬时 P95 不能用于推算整段所有帧的 P95。历史 D 组仅在隔离测试端显式设置 `UR_WINDOW_INTERVAL=0`，汇总工具据此核实未限帧状态。
+
+## 0.4.0 同机分项对照
+
+### 发送端 M4 编码
+
+需要 Git 及带 H.264、HEVC 解码和 `extractplanes`、`psnr` 滤镜的 FFmpeg。构建脚本检查 Sunshine 提交和编码器源文件。`--hevc` 同时跑 H.264 和 HEVC，`--quality` 临时写入合成码流，正常校验后删除。两种素材各跑四轮，每轮 8 秒。四档目标码率依次为 40、60、60、100 Mbps。
+
+```sh
+git clone --no-checkout https://github.com/LizardByte/Sunshine.git work/ref/sunshine
+git -C work/ref/sunshine checkout --detach 63ef8c9f4de307356b39a5df3fe466fffc7e6d31
+bash scripts/mac-perf/compare/build.sh work/ref/sunshine work/bench
+python3 -B scripts/mac-perf/compare/run.py work/bench/compare work/bench/m4busy --seconds 8 --rounds 4 --hevc --motion --quality
+python3 -B scripts/mac-perf/compare/run.py work/bench/compare work/bench/m4scroll --seconds 8 --rounds 4 --hevc --quality
+```
+
+另测桌面滚动时的并发负载，可在同一台 Mac 已登录的图形桌面执行下列命令。`Stimulus` 仅绘图，编码器持续处理相同的 4K60 合成输入。目录名由操作者记录共享状态，脚本不会开关系统共享。
+
+```sh
+bash scripts/mac-perf/build-stimulus.sh
+python3 -B scripts/mac-perf/compare/competition.py work/bench/shared-off --seconds 5
+```
+
+### 接收端 M5 Pro 呈现
+
+使用 Git 和 Homebrew 的 `sdl2`、`ffmpeg` 头文件及库。构建脚本核对 Moonlight Qt 渲染器和着色器的文件哈希。运行目录必须包含 `present` 与 `vt_renderer.metal`。
+
+```sh
+git clone --no-checkout https://github.com/moonlight-stream/moonlight-qt.git work/ref/moonlight
+git -C work/ref/moonlight checkout --detach 552bc3b59a2c9afd863a13d564da19d5f2827192
+bash scripts/mac-perf/render/build.sh work/ref/moonlight work/render
+(
+  cd work/render
+  unset UR_BIG UR_MOTION
+  python3 -B ../../scripts/mac-perf/render/run.py direct --seconds 6 --rounds 4
+  UR_BIG=1 python3 -B ../../scripts/mac-perf/render/run.py large --seconds 5 --rounds 2
+  python3 -B ../../scripts/mac-perf/render/run.py vsync --seconds 5 --rounds 2 --sync sync
+)
+```
+
+先核对各轮 `.log` 中的实际渲染尺寸，`direct` 和 `vsync` 应为 1280 × 720，`large` 应为 2304 × 1296。汇总脚本按目录赋予尺寸标签，其他缩放比例的结果须单独标记。将五组 `summary.csv` 放在同一工作副本的 `work/bench/{m4busy,m4scroll}` 和 `work/render/{direct,large,vsync}` 下再执行。
+
+```sh
+python3 -B scripts/mac-perf/assess.py work work/results
+```
+
+`work/results/mac-components.csv` 给出 16 组编码与 12 组呈现的相对判定。每轮略去首秒。编码 FPS 按稳态时间内实际完成的帧数计算，亮度 PSNR 包含首秒。完整远控体验还需单独检查主屏采集、网络、输入、重连与登录。
+
+## 0.4.3 的复查步骤
+
+### 两种 MacBook 画幅
+
+复用上面的固定提交、已编译的比较工具和空结果目录。发送机上先运行编码对照，输出的两套目录放回汇总机的 `work/bench/` 后执行最后一行。两种分辨率分别为 2560 × 1600 和 3024 × 1964，编码只用 HEVC。
+
+```sh
+python3 -B scripts/mac-perf/compare/run.py work/bench/compare work/bench/retina-motion --retina --motion --seconds 8 --rounds 4 --quality
+python3 -B scripts/mac-perf/compare/run.py work/bench/compare work/bench/retina-text --retina --seconds 8 --rounds 4 --quality
+python3 -B scripts/mac-perf/assess.py work work/results --retina
+```
+
+两机合成源沿用本文件前面的已核实 SSH 测试目录和固定指纹交换。报告第 8 节使用 0.4.2 的发送媒体库，每轮记录 21 秒。复现时另记实际测试的构建。用当前版本重编会包含 0.4.3 的调码和采样变更。
+
+```sh
+(
+  set -eu
+  export UR_SECONDS=21 UR_OWN_WINDOW=0 UR_RETINA=1
+  for item in 1-motion 2-text 1-text 2-motion; do
+    n=${item%-*}
+    motion=0
+    if [[ "${item#*-}" == motion ]]; then motion=1; fi
+    log="work/bench/retina$item.log"
+    [[ ! -e "$log" && ! -e "${log%.log}" ]]
+    UR_RUN="retina$n" UR_MOTION="$motion" UR_REVERSE="$((n-1))" \
+      node scripts/mac-perf/loop-run.cjs --lan > "$log" 2>&1
+  done
+  python3 -B scripts/mac-perf/lan-results.py work/bench work/retina-results \
+    retina1-motion retina2-motion retina1-text retina2-text
+)
+```
+
+### 同机 TLS 停顿回放
+
+本机需要 Metal、硬件编解码与可见窗口。使用临时测试身份和已认证的 127.0.0.1 视频连接，数据源为高动态 NV12。只有受控组对每个方向增加最少 2 ms 延迟，并在视频发送方向按第 9 节所列时段暂停队列。常规组不增加延迟。示例在空白实验目录运行，产生 20 组、每组两个档位。历史数据的第 1、2 轮自适应使用旧策略，另有第 3、4 轮用新策略。用当前源码执行以下命令时，所有自适应回放均使用当前策略。
+
+```sh
+(
+  set -eu
+  bash native/mac/build.sh work/bench/Fixture.dylib fixture
+  bash scripts/mac-perf/compare/build-window-reference.sh --synthetic
+  export UR_SECONDS=16
+  groups=()
+  for round in 1 2; do
+    for scenario in normal controlled; do
+      for mode in wide tall; do
+        variants=(uni sunshine)
+        if [[ "$scenario" == controlled ]]; then variants+=(adaptive); fi
+        if [[ "$round" == 2 ]]; then
+          variants=(sunshine uni)
+          if [[ "$scenario" == controlled ]]; then variants=(adaptive sunshine uni); fi
+        fi
+        for variant in "${variants[@]}"; do
+          name="replay$round-$scenario-$mode-$variant"
+          [[ ! -e "work/bench/$name" && ! -e "work/bench/$name.log" ]]
+          encoder=$variant
+          adaptive=0
+          if [[ "$variant" == adaptive ]]; then encoder=uni; adaptive=1; fi
+          UR_REPLAY_SCENARIO="$scenario" UR_REPLAY_GEOMETRY="$mode" UR_REPLAY_RUN="$round" \
+            UR_REPLAY_ENCODER="$encoder" UR_REPLAY_ADAPTIVE="$adaptive" UR_REVERSE="$((round-1))" \
+            node scripts/mac-perf/loop-run.cjs --replay > "work/bench/$name.log" 2>&1
+          groups+=("$name")
+        done
+      done
+    done
+  done
+  python3 -B scripts/mac-perf/lan-results.py work/bench work/replay-results "${groups[@]}"
+)
+```
+
+### 主机计时与低帧区间
+
+用前文的 `measure_window`，将 `UR_CONSTANT_TARGET=0`、`UR_WINDOW_DISPLAY_LINK=1` 和 `UR_WINDOW_OVERSAMPLE=0` 导出到环境。4K 主屏两轮分别执行 `measure_window 52 0 0 0` 和 `measure_window 53 0 1 0`，每档 40 秒。2560 × 1600 主屏实测刷新率为 120 Hz 后，两轮分别执行 `measure_window 50 0 0 1` 和 `measure_window 51 0 1 1`，每档 42 秒。运行前另行设置 `UR_SECONDS`，以主屏核验结果为准。脚本不会更改本机显示设置。
+
+接收端采样周期约 1 秒。主机单独报告本次统计时长、会话内样本序号。主控在采样后额外等待 80 ms 再合并诊断事件，留下控制消息到达的时间，视频呈现和键鼠不等待。主机报告最多保留两份，按收到顺序各使用一次，超过 2.5 秒丢弃。缺号或缺测不得补零。两端采样边界依然可能不同，序号和本机等待时间可用于判断可比性。
+
+```sh
+python3 -B scripts/mac-perf/audit_intervals.py docs/mac-sessions > work/mac-stalls.csv
+```
+
+这项核查只接受有已知目标的连续动态测试，不用于静止桌面或任意导入文件。从第三次采样开始，按累计呈现帧的差和接收端区间时长计算每段帧率。低于目标 95% 的区间计入低速时长。输出区分传输或视频 RTT 的 P95 超过两个目标帧周期、编码或呈现等待均值超过一个帧周期、相邻行累计重传增加的出现次数和可观测次数。某个区间可有多项同时出现。RTT 使用最近 10 秒数据，时间窗会重叠。区间统计不能替代逐帧时序，不能独自证明因果。
+
+## 0.2.0 独立诊断程序（历史数据复现）
+
 这是独立的诊断程序，用于确定 Mac 上各段的能力上限。日常会话不依赖这个程序。测试应用不注册监听端口，不模拟键鼠，不读取其他应用的窗口。原生时序写入标准错误，编码数据只通过私有管道进入 SSH，不保存图像或视频文件。
 
-## 环境和编译
+### 环境和编译
 
 两端为 Apple 芯片 Mac，macOS 14 或更高版本，命令行工具和 Python 3 可用。主控需已有经过主机密钥核对的 SSH 入口，且远端用户就是已登录图形桌面的用户。不要在连接时关闭主机密钥核对。
 
@@ -13,7 +300,7 @@ python3 -B -m unittest discover -s scripts/mac-perf -p 'test_*.py'
 
 生成 `work/native/bench.zip` 和本机 `work/native/viewer`。将 zip 解压到被测 Mac 的用户应用程序目录，使其路径为 `~/Applications/Uni Remote Bench.app`。在被测端校验应用签名后由用户打开这个独立应用，按系统提示确认录屏授权。临时签名可能在重新构建后变化。原生应用只向 ScreenCaptureKit 提交属于其自身进程的测试窗口。若没有这个窗口或系统拒绝权限，本次测量失败。
 
-## 运行
+### 运行
 
 以下以已授权 SSH 别名 mini 为例。在主控上为本次测试创建一个专属临时目录，放入中转脚本。不要与其他用户共用目录。
 
@@ -37,7 +324,7 @@ python3 scripts/mac-perf/run.py mini "$workdir" pure-120 generated 2560 120 6 lo
 open -n -W --stderr "$PWD/bench-run.log" "$HOME/Applications/Uni Remote Bench.app" --args --measure 2560 60 12 low 40
 ```
 
-## 读数
+### 读数
 
 每次传输测试在本机 `work/native/` 下生成同名 JSON 和 CSV。只写入相对时长、计数和参数。前一秒不计入接收端稳态统计。发送端结果包含启动阶段。每帧各字段的关系如下。
 

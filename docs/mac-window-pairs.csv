@@ -1,0 +1,5 @@
+profile,a_presentFps_median,b_presentFps_median,a_captureFps_median,b_captureFps_median,a_encodeMs_median,b_encodeMs_median,a_frameAgeMs_median,b_frameAgeMs_median,a_frameAgeP95Ms_median,b_frameAgeP95Ms_median,a_tcpRetransmits_median,b_tcpRetransmits_median,a_viewerDropped_median,b_viewerDropped_median,a_below95TimePct_median,b_below95TimePct_median,a_mbps_median,b_mbps_median,presentFps_ab_ratio,captureFps_ab_ratio,frameAgeP50_a_minus_b_ms,frameAgeP95_a_minus_b_ms
+1440p60,60.0035,60.0220,59.9960,60.1010,5.9140,6.5080,29.0520,27.1210,38.7600,36.5200,2.0000,1.0000,0.0000,0.0000,0.0000,0.0000,39.9805,40.0360,0.9997,0.9983,1.9310,2.2400
+4k60,59.9710,60.0110,60.0130,60.0500,11.7925,11.5570,29.7910,31.0065,38.9460,41.1385,2.0000,1.0000,0.0000,0.0000,0.0000,0.0000,6.6960,6.7355,0.9993,0.9994,-1.2155,-2.1925
+1600p60,55.7085,52.7725,97.8685,87.9930,6.0290,6.1215,26.0340,28.0055,65.0240,65.7325,41.0000,57.5000,19.0000,30.0000,50.0000,76.3165,40.9275,41.9310,1.0556,1.1122,-1.9715,-0.7085
+1600p120,80.9465,78.5970,97.6815,86.6800,6.1100,6.2845,22.3495,21.4155,57.7415,56.7055,58.0000,38.0000,131.0000,87.0000,100.0000,100.0000,45.8965,37.9975,1.0299,1.1269,0.9340,1.0360

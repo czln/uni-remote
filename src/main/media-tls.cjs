@@ -1,0 +1,98 @@
+'use strict';
+const tls = require('node:tls');
+const {timingSafeEqual} = require('node:crypto');
+
+const VIDEO_ALPN = 'uni-remote/video-2';
+const MAX_WAIT = 8000;
+
+// The video connection uses the control listener's port, certificates and LAN
+// restriction. A one-time, connection-specific proof also binds it to the
+// authorized control session, even if the same peers connect again immediately.
+function mediaTransport(options, fingerprint) {
+  const waiting = new Map();
+  const channel = {...options, ALPNProtocols:[VIDEO_ALPN]};
+  function verify(socket) {
+    if (socket.alpnProtocol !== VIDEO_ALPN || socket.isSessionReused()) throw Error('视频协商失败');
+    return fingerprint(socket.getPeerX509Certificate());
+  }
+  function accept(socket) {
+    socket.on('error', () => socket.destroy());
+    let id;
+    try { id=verify(socket); } catch { return socket.destroy(); }
+    const candidate=waiting.get(id);
+    if (!candidate || socket.remoteAddress!==candidate.address) return socket.destroy();
+    const timer=setTimeout(()=>socket.destroy(),MAX_WAIT);
+    socket.once('close',()=>clearTimeout(timer));
+    function readProof() {
+      const bytes=socket.read(32);
+      if (!bytes) return;
+      socket.off('readable',readProof);
+      clearTimeout(timer);
+      if (candidate !== waiting.get(id) || !timingSafeEqual(candidate.proof,bytes)) return socket.destroy();
+      waiting.delete(id);
+      socket.setNoDelay(true);
+      socket.write(Buffer.from([1]));
+      candidate.use(socket);
+    }
+    socket.on('readable',readProof);
+  }
+
+  function attach(session, control, incoming) {
+    let active, reservation, requested=false;
+    const proof=()=>control.exportKeyingMaterial(32,'EXPORTER-UniRemote-Media-v1',Buffer.alloc(0));
+    function track(socket) {
+      active=socket;
+      socket.on('error',()=>socket.destroy());
+      socket.once('close',()=>{
+        if (!session.ready || active!==socket) return;
+        // An OS login surface can disappear just before the authenticated
+        // control peer reports the transition. Hold only the control link.
+        if (session.loginRequired && session.emit('loginMediaEnded')) return;
+        session.close('视频连接已中断，请重新连接。');
+      });
+    }
+    session.once('close',()=>{
+      if (reservation && waiting.get(session.peerId)===reservation) waiting.delete(session.peerId);
+      active?.destroy();
+    });
+    session.openVideo=use=>{
+      if (!session.ready || !session.nativeVideo || requested || typeof use!=='function') return false;
+      requested=true;
+      const id=session.peerId;
+      const connectionProof=proof();
+      if (incoming) {
+        if (waiting.has(id)) return false;
+        reservation={address:control.remoteAddress,proof:connectionProof,use:socket=>{
+          if (!session.ready) return socket.destroy();
+          track(socket);
+          use(socket);
+        }};
+        waiting.set(id,reservation);
+      } else {
+        const socket=tls.connect({...channel,host:control.remoteAddress,port:control.remotePort});
+        track(socket);
+        const timer=setTimeout(()=>socket.destroy(),MAX_WAIT);
+        socket.once('close',()=>clearTimeout(timer));
+        socket.once('secureConnect',()=>{
+          try {
+            if (!session.ready || verify(socket)!==id) return socket.destroy();
+          } catch { return socket.destroy(); }
+          socket.setNoDelay(true);
+          socket.write(connectionProof);
+          function ack() {
+            const byte=socket.read(1);
+            if (!byte) return;
+            clearTimeout(timer);
+            socket.off('readable',ack);
+            if (!session.ready || byte[0]!==1) return socket.destroy();
+            use(socket);
+          }
+          socket.on('readable',ack);
+        });
+      }
+      return true;
+    };
+  }
+  return {accept,attach};
+}
+module.exports={mediaTransport,VIDEO_ALPN};

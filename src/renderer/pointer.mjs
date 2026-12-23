@@ -1,6 +1,18 @@
 // Co-ordinates are fractions of the actual image, not of the black letterbox.
 export const MOVE_INTERVAL_MS = 6;
 
+// The first-login receiver rejects the whole connection on unknown codes.
+// Keep this set aligned with the physical keys in native/mac/first-login/Wire.mm.
+const loginKeys=new Set(`
+  Escape Backquote Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace
+  Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Backslash
+  KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote Enter
+  IntlBackslash KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash Space ShiftLeft ShiftRight
+  ArrowLeft ArrowRight ArrowDown ArrowUp Delete
+  Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9
+  NumpadDecimal NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter
+`.trim().split(/\s+/));
+
 function now() {
   return typeof performance === 'object' && performance && typeof performance.now === 'function'
     ? performance.now()
@@ -17,7 +29,7 @@ export function mapPoint(rect,w,h,x,y,clamp=false) {
   return {x:limit(x),y:limit(y)};
 }
 
-export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
+export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false}={}) {
   const interval=Number.isFinite(moveIntervalMs)&&moveIntervalMs>0?moveIntervalMs:MOVE_INTERVAL_MS;
   const keys=new Set();
   // DOM button indices are left/middle/right, while buttons uses left/right/middle.
@@ -63,17 +75,22 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
       },delay);
     }
   }
+  function releaseCapture() {
+    const captured=pointerId;
+    pointerId=null;
+    if (captured===null) return;
+    try {
+      if (video.hasPointerCapture(captured)) video.releasePointerCapture(captured);
+    } catch {}
+  }
   function reset() {
     if (stopped) return;
-    const captured=pointerId;
-    buttons=0; pointerId=null;
+    buttons=0;
+    releaseCapture();
     keys.clear();
     cancelMove();
     lastMoveAt=-Infinity;
     send({type:'reset'});
-    if (captured!==null && video.hasPointerCapture(captured)) {
-      try {video.releasePointerCapture(captured);} catch {}
-    }
   }
   reset.stop=()=>{
     if (stopped) return;
@@ -82,16 +99,19 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
     stopped=true;
   };
   function point(e) {
-    return mapPoint(video.getBoundingClientRect(),video.videoWidth,video.videoHeight,
+    return mapPoint(video.getBoundingClientRect(),Number(video.dataset?.nativeWidth)||video.videoWidth,
+      Number(video.dataset?.nativeHeight)||video.videoHeight,
       e.clientX,e.clientY,buttons!==0);
   }
   function updateButtons(next,p) {
+    const allowed=isLogin()?1:7;
+    next &= allowed;
     if (next===buttons) return false;
     flush();
-    const prev=buttons;
+    const changed=(buttons^next)&allowed;
     buttons=next;
     for (const [button,mask] of masks.entries()) {
-      if ((prev^next)&mask) send({type:'button',button,down:!!(next&mask),...p});
+      if (changed&mask) send({type:'button',button,down:!!(next&mask),...p});
     }
     return true;
   }
@@ -100,12 +120,24 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
     if (pointerId!==null && pointerId!==e.pointerId) return;
     // The intermediate transitions of a chord arrive as pointermove, not down/up.
     // Never adopt a button that was first pressed outside the image.
-    if (pointerId===null && e.buttons) return;
-    const p=point(e); if (!p) return;
-    if (pointerId!==null && updateButtons(e.buttons & 7,p)) return;
+    if (pointerId===null && e.buttons) {
+      // A new left press while a secondary button is held has no pointerdown.
+      if (isLogin() && e.button===0 && (e.buttons&1) && (e.buttons&6)) press(e);
+      return;
+    }
+    const p=point(e);
+    if (!p) {
+      if (pointerId!==null && isLogin() && !(e.buttons&1)) reset();
+      return;
+    }
+    if (pointerId!==null && updateButtons(e.buttons,p)) {
+      if (!buttons && isLogin()) releaseCapture();
+      return;
+    }
     scheduleMove(p);
   },{signal});
-  video.addEventListener('pointerdown',e=>{
+  function press(e) {
+    if (isLogin() && e.button!==0) return e.preventDefault();
     if (pointerId!==null || !masks[e.button]) return;
     const p=point(e); if (!p) return;
     e.preventDefault();
@@ -113,26 +145,29 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
     try {video.setPointerCapture(e.pointerId);} catch {return;}
     pointerId=e.pointerId;
     updateButtons(masks[e.button],p);
-  },{signal});
+  }
+  video.addEventListener('pointerdown',press,{signal});
   video.addEventListener('pointerup',e=>{
     if (pointerId!==e.pointerId) return;
+    if (isLogin() && (e.buttons&1)) return;
     const p=point(e); if (!p) return reset();
     e.preventDefault();
     updateButtons(0,p);
-    pointerId=null;
+    releaseCapture();
   },{signal});
   function lost(e) {if (pointerId===e.pointerId) reset();}
   video.addEventListener('pointercancel',lost,{signal});
   video.addEventListener('lostpointercapture',lost,{signal});
   video.addEventListener('wheel',e=>{
     e.preventDefault();
+    if (isLogin()) return;
     const p=point(e); if(!p) return;
     flush();
     const multiplier=e.deltaMode===1?16:e.deltaMode===2?video.clientHeight:1;
     send({type:'wheel',dx:e.deltaX*multiplier,dy:e.deltaY*multiplier,...p});
   },{passive:false,signal});
   function release(code) {
-    if (!keys.delete(code)) return;
+    if (!keys.delete(code) || (isLogin() && !loginKeys.has(code))) return;
     flush();
     send({type:'key',code,down:false});
   }
@@ -141,10 +176,21 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS}={}) {
     for (const code of [...keys]) if (!/^(Meta|Shift|Alt|Control)(Left|Right)$/.test(code)) release(code);
   }
   function key(e,down) {
-    if(e.metaKey && ['KeyQ','KeyW','Tab'].includes(e.code)) return;
-    e.preventDefault();
     const code=e.code;
+    const local=e.metaKey && ['KeyQ','KeyW','Tab'].includes(code);
+    if (!local) e.preventDefault();
     if (!code) return;
+    // Login sends physical codes. Dropping only the modifier would turn
+    // shortcuts into plain text. Still release keys pressed before the chord.
+    if (isLogin()) {
+      if (!loginKeys.has(code)) return;
+      if (!down) return release(code);
+      if (e.metaKey || e.altKey || e.ctrlKey) return;
+    }
+    if (local) return;
+    // A held key can outlive login or focus. Ignore orphan events before
+    // Command recovery so they cannot release keys in the new session.
+    if ((!down || e.repeat) && !keys.has(code)) return;
     if (code==='MetaLeft' || code==='MetaRight') {
       if (!down && !e.metaKey) releaseChord();
     } else if (!e.metaKey && (keys.has('MetaLeft') || keys.has('MetaRight'))) {

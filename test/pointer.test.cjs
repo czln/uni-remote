@@ -332,3 +332,249 @@ test('missing Meta-up is reconciled on the next ordinary key, blur clears stale 
     ['KeyA', true], ['KeyA', true], 'reset'
   ]);
 });
+
+test('login handoff discards held Enter until a new press and keeps normal auto-repeat', async t => {
+  const {key, events, reset} = await setup(t);
+  key('keydown', 'Enter');
+  // clearSession resets the shared video input on the way to the desktop.
+  reset();
+  assert.equal(key('keydown', 'Enter', false, true), true);
+  key('keydown', 'Enter', false, true);
+  key('keyup', 'Enter');
+  assert.deepEqual(events, [{type: 'key', code: 'Enter', down: true}, {type: 'reset'}]);
+
+  key('keydown', 'Enter');
+  key('keydown', 'Enter', false, true);
+  key('keydown', 'Enter', false, true);
+  key('keyup', 'Enter');
+  key('keydown', 'Enter', false, true);
+  assert.deepEqual(events.slice(2), [true, true, true, false].map(down => ({type: 'key', code: 'Enter', down})));
+});
+
+test('stale repeats and releases cannot disturb a new session Command chord', async t => {
+  const {key, events, reset} = await setup(t);
+  key('keydown', 'KeyA');
+  key('keydown', 'MetaLeft', true);
+  reset();
+  key('keydown', 'MetaRight', true);
+  key('keydown', 'KeyC', true);
+  key('keydown', 'KeyA', false, true);
+  key('keyup', 'KeyA');
+  key('keyup', 'MetaLeft');
+  assert.deepEqual(events.slice(3).map(e => [e.code, e.down]), [
+    ['MetaRight', true], ['KeyC', true]
+  ]);
+  key('keyup', 'MetaRight');
+  assert.deepEqual(events.slice(5).map(e => [e.code, e.down]), [
+    ['KeyC', false], ['MetaRight', false]
+  ]);
+});
+
+test('new input, blur and pagehide require a fresh press for each key before repeating', async t => {
+  const {key, events, dispatch} = await setup(t);
+  key('keydown', 'KeyA', false, true);
+  key('keydown', 'KeyB');
+  key('keydown', 'KeyA', false, true);
+  dispatch('blur');
+  key('keydown', 'KeyB', false, true);
+  key('keydown', 'KeyA');
+  dispatch('pagehide', {}, window);
+  key('keydown', 'KeyA', false, true);
+  assert.deepEqual(events, [
+    {type: 'key', code: 'KeyB', down: true}, {type: 'reset'},
+    {type: 'key', code: 'KeyA', down: true}, {type: 'reset'}
+  ]);
+});
+
+test('login drops both sides of Command, Option and Control shortcuts, including repeats', async t => {
+  const {events, dispatch, key} = await setup(t, {isLogin: () => true});
+  for (const [modifier, flag] of [['Meta', 'metaKey'], ['Alt', 'altKey'], ['Control', 'ctrlKey']]) {
+    for (const side of ['Left', 'Right']) {
+      const code = modifier + side;
+      dispatch('keydown', {code, [flag]: true});
+      assert.equal(dispatch('keydown', {code: 'KeyV', [flag]: true}), true);
+      dispatch('keydown', {code: 'KeyV', [flag]: true, repeat: true});
+      key('keyup', code);
+      key('keydown', 'KeyV', false, true);
+      key('keyup', 'KeyV');
+    }
+    // Focus can change while a modifier is already held.
+    dispatch('keydown', {code: 'KeyA', shiftKey: true, [flag]: true});
+    dispatch('keyup', {code: 'KeyA', [flag]: true});
+    key('keydown', modifier + 'Left');
+    key('keyup', modifier + 'Left');
+  }
+  assert.deepEqual(events, []);
+  key('keydown', 'KeyV');
+  key('keyup', 'KeyV');
+  assert.deepEqual(events.map(e => [e.code, e.down]), [['KeyV', true], ['KeyV', false]]);
+});
+
+test('login allows Shift and releases previously sent keys even under a blocked modifier', async t => {
+  const {events, dispatch, key} = await setup(t, {isLogin: () => true});
+  key('keydown', 'ShiftLeft');
+  dispatch('keydown', {code: 'Digit1', shiftKey: true});
+  dispatch('keydown', {code: 'ControlRight', ctrlKey: true, shiftKey: true});
+  dispatch('keyup', {code: 'Digit1', ctrlKey: true, shiftKey: true});
+  dispatch('keyup', {code: 'ShiftLeft', ctrlKey: true});
+  key('keyup', 'ControlRight');
+  key('keydown', 'KeyW');
+  assert.equal(key('keyup', 'KeyW', true), false);
+  assert.deepEqual(events.map(e => [e.code, e.down]), [
+    ['ShiftLeft', true], ['Digit1', true], ['Digit1', false], ['ShiftLeft', false],
+    ['KeyW', true], ['KeyW', false]
+  ]);
+});
+
+test('login filter follows session changes and leaves local and desktop shortcuts intact', async t => {
+  let login = true;
+  const {events, key, reset} = await setup(t, {isLogin: () => login});
+  for (const code of ['KeyQ', 'KeyW', 'Tab']) {
+    assert.equal(key('keydown', code, true), false);
+    assert.equal(key('keyup', code, true), false);
+  }
+  key('keydown', 'MetaLeft', true);
+  key('keydown', 'KeyV', true);
+  reset();
+  login = false;
+  key('keydown', 'KeyV', false, true);
+  key('keydown', 'MetaLeft', true);
+  key('keydown', 'KeyV', true);
+  key('keyup', 'MetaLeft');
+  assert.deepEqual(events.map(e => e.type === 'reset' ? 'reset' : [e.code, e.down]), [
+    'reset', ['MetaLeft', true], ['KeyV', true], ['KeyV', false], ['MetaLeft', false]
+  ]);
+});
+
+test('login accepts every physical code in the native wire table and rejects other keys', async t => {
+  const {key, events} = await setup(t, {isLogin: () => true});
+  const wire = require('node:fs').readFileSync(require.resolve('../native/mac/first-login/Wire.mm'), 'utf8');
+  const codes = Array.from(wire.matchAll(/\{\s*@"(\w+)"\s*,\s*\d+\s*\}/g), match => match[1]);
+  assert.ok(codes.includes('KeyA') && codes.includes('ShiftRight') && codes.includes('NumpadEnter'));
+  for (const code of [...codes, 'F1', 'F12', 'F20', 'Home', 'End', 'Insert', 'PageUp', 'PageDown',
+    'CapsLock', 'NumLock', 'NumpadEqual', 'AudioVolumeUp', 'IntlRo', 'Unidentified', 'KeyAB', 'Digit10']) {
+    key('keydown', code);
+    key('keyup', code);
+  }
+  assert.deepEqual(events, codes.flatMap(code => [
+    {type: 'key', code, down: true}, {type: 'key', code, down: false}
+  ]));
+});
+
+test('login consumes trackpad scrolling and secondary clicks without capture or disturbing queued moves', async t => {
+  const {events, mouse, timers, captured, advance} = await setup(t, {isLogin: () => true});
+  mouse('pointermove', 0, -1);
+  advance(1);
+  mouse('pointermove', 0, -1, {clientX: 600});
+  assert.equal(mouse('wheel', 0, -1, {deltaX: 1, deltaY: -3, deltaMode: 0}), true);
+  for (const [buttons, button] of [[2, 2], [4, 1]]) {
+    assert.equal(mouse('pointerdown', buttons, button), true);
+    mouse('pointermove', buttons, -1);
+    assert.equal(captured.size, 0);
+    mouse('pointerup', 0, button);
+  }
+  assert.equal(timers.size, 1);
+  advance(20);
+  assert.deepEqual(events, [
+    {type: 'move', x: 0.5, y: 0.5}, {type: 'move', x: 0.75, y: 0.5}
+  ]);
+});
+
+test('login drag ignores secondary buttons and releases left at the image edge before the final up', async t => {
+  const {events, mouse, captured, advance} = await setup(t, {isLogin: () => true});
+  mouse('pointerdown', 1, 0);
+  mouse('pointermove', 3, 2);
+  mouse('pointermove', 7, 1);
+  mouse('pointermove', 7, -1, {clientX: 600});
+  mouse('pointermove', 6, 0, {clientX: 901, clientY: 40});
+  assert.equal(captured.size, 0);
+  assert.deepEqual(events.at(-1), {type: 'button', button: 0, down: false, x: 1, y: 0});
+  assert.deepEqual(events.at(-2), {type: 'move', x: 0.75, y: 0.5});
+  const count = events.length;
+  mouse('lostpointercapture', 6, -1);
+  mouse('pointermove', 2, 1);
+  mouse('pointerup', 0, 2, {clientX: 901, clientY: 40});
+  advance(20);
+  assert.equal(events.length, count);
+  assert.deepEqual(events.filter(e => e.type !== 'move'), [
+    {type: 'button', button: 0, down: true, x: 0.5, y: 0.5},
+    {type: 'button', button: 0, down: false, x: 1, y: 0}
+  ]);
+});
+
+test('login recognizes a new left press during a secondary chord but never adopts an outside drag', async t => {
+  const {events, mouse, captured, dispatch} = await setup(t, {isLogin: () => true});
+  mouse('pointerdown', 2, 2);
+  mouse('pointermove', 3, 0, {clientY: 55});
+  mouse('pointermove', 3, -1);
+  mouse('pointermove', 2, 0);
+  assert.equal(captured.size, 0);
+  assert.deepEqual(events, []);
+  mouse('pointermove', 3, 0);
+  assert.equal(captured.size, 1);
+  mouse('pointermove', 1, 2);
+  mouse('pointermove', 1, -1, {clientX: 600});
+  dispatch('blur', {}, window);
+  assert.equal(captured.size, 0);
+  mouse('pointerup', 0, 0);
+  assert.deepEqual(events.filter(e => e.type !== 'move'), [
+    {type: 'button', button: 0, down: true, x: 0.5, y: 0.5}, {type: 'reset'}
+  ]);
+});
+
+test('login resets on an unmappable left release during a chord and cancels pending drag input', async t => {
+  const {events, key, mouse, captured, timers, advance} = await setup(t, {isLogin: () => true});
+  key('keydown', 'ShiftRight');
+  mouse('pointerdown', 1, 0);
+  mouse('pointermove', 5, 1);
+  mouse('pointermove', 5, -1, {clientX: 600});
+  assert.equal(timers.size, 1);
+  mouse('pointermove', 4, 0, {clientX: NaN});
+  mouse('lostpointercapture', 4, -1);
+  key('keyup', 'ShiftRight');
+  advance(20);
+  assert.equal(captured.size, 0);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(events, [
+    {type: 'key', code: 'ShiftRight', down: true},
+    {type: 'button', button: 0, down: true, x: 0.5, y: 0.5},
+    {type: 'move', x: 0.5, y: 0.5}, {type: 'reset'}
+  ]);
+});
+
+test('stale desktop chord recovery cannot emit unsupported releases in login mode', async t => {
+  let login = false;
+  const {events, key, mouse} = await setup(t, {isLogin: () => login});
+  key('keydown', 'MetaLeft', true);
+  key('keydown', 'F1', true);
+  mouse('pointerdown', 2, 2);
+  login = true;
+  const start = events.length;
+  mouse('pointerup', 0, 2);
+  key('keydown', 'Tab');
+  key('keyup', 'Tab');
+  assert.deepEqual(events.slice(start), [
+    {type: 'key', code: 'Tab', down: true}, {type: 'key', code: 'Tab', down: false}
+  ]);
+});
+
+test('desktop wheel, middle click and function keys resume after login reset', async t => {
+  let login = true;
+  const {events, mouse, key, reset} = await setup(t, {isLogin: () => login});
+  mouse('pointerdown', 1, 0);
+  reset();
+  login = false;
+  mouse('pointerup', 0, 0);
+  mouse('wheel', 0, -1, {deltaX: 0, deltaY: 2, deltaMode: 0});
+  mouse('pointerdown', 4, 1);
+  mouse('pointerup', 0, 1);
+  key('keydown', 'F2');
+  key('keyup', 'F2');
+  assert.deepEqual(events, [
+    {type: 'button', button: 0, down: true, x: 0.5, y: 0.5}, {type: 'reset'},
+    {type: 'wheel', dx: 0, dy: 2, x: 0.5, y: 0.5},
+    {type: 'button', button: 1, down: true, x: 0.5, y: 0.5},
+    {type: 'button', button: 1, down: false, x: 0.5, y: 0.5},
+    {type: 'key', code: 'F2', down: true}, {type: 'key', code: 'F2', down: false}
+  ]);
+});

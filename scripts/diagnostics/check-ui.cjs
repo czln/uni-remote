@@ -1,0 +1,93 @@
+'use strict';
+// The page is assembled from fixed, anonymous benchmark schemas. Only its
+// own local file and embedded data may load. No desktop or system input APIs.
+const {app,BrowserWindow}=require('electron');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const fs=require('node:fs');
+const {pathToFileURL}=require('node:url');
+const {setTimeout:wait}=require('node:timers/promises');
+const {build}=require('./build.cjs');
+const {serializeCsv}=require('../../src/main/report.cjs');
+const work=path.resolve(__dirname,'../../work');
+const profile=app.getPath('userData');
+if (path.dirname(profile)!==work || !/^loop-[A-Za-z0-9]+$/.test(path.basename(profile))) app.exit(64);
+else {
+  app.setActivationPolicy?.('accessory');
+  setTimeout(()=>app.exit(124),30000);
+  app.whenReady().then(test).then(()=>app.exit(0),err=>{console.error(err.stack);app.exit(1);});
+}
+for (const output of [process.stderr,process.stdout]) output.on('error',()=>app.exit(1));
+
+async function test(){
+  const win=new BrowserWindow({width:1280,height:860,show:false,useContentSize:true,
+    webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,
+      partition:'report-ui-test',backgroundThrottling:false}});
+  const wc=win.webContents;
+  const target=path.join(profile,'report.html');
+  fs.writeFileSync(target,build(),{mode:0o600,flag:'wx'});
+  const url=pathToFileURL(target).href;
+  let blocked=0;
+  wc.setWindowOpenHandler(()=>({action:'deny'}));
+  wc.session.setPermissionRequestHandler((_a,_b,cb)=>cb(false));
+  wc.session.webRequest.onBeforeRequest(({url:value},cb)=>{
+    const cancel=value!==url && !value.startsWith('data:');
+    if(cancel) blocked++;
+    cb({cancel});
+  });
+  const js=expr=>wc.executeJavaScript('(async()=>{const $=id=>document.getElementById(id);'+expr+'})()');
+  try {
+    await win.loadFile(target);
+    const count=await js(`
+      let count=0;
+      const select=$("dataset");
+      for (const option of select.options) {
+        select.value=option.value;
+        select.onchange();
+        if (!$("summary").childElementCount || !$("detail").textContent.trim()) throw Error("Missing values");
+        const slider=$("sample");
+        for (let idx of [0, Math.floor(Number(slider.max)/2),Number(slider.max)]) {
+          slider.value=String(idx); slider.oninput();
+          if (/NaN|Infinity|undefined/.test($("detail").textContent)) throw Error("Invalid readout");
+        }
+        count++;
+      }
+      for (const option of $("condition").options) {
+        $("condition").value=option.value;$("condition").onchange();
+        if (!$("compare-body").childElementCount) throw Error("No comparison");
+      }
+      select.value="capture22-window-4k60";select.onchange();
+      return count;`);
+    assert(count>30);
+    for (const width of [1280,860,390,320]) {
+      win.setContentSize(width,860);
+      await wait(95);
+      const result=await js(`return [innerWidth,document.documentElement.scrollWidth,
+        $("a").width,$("b").width,$("source").textContent.length];`);
+      assert.equal(result[0],width);
+      assert(result[1]<=width+1,'Overflow at '+width+'px: '+result);
+      assert(result.slice(2).every(v=>v>0));
+      if(width===1280 || width===390) {
+        const image=await wc.capturePage();
+        fs.mkdirSync(path.join(work,'bench'),{recursive:true});
+        fs.writeFileSync(path.join(work,'bench','report-'+width+'.png'),image.toPNG());
+      }
+    }
+    const csv=serializeCsv([{elapsedMs:1001,intervalMs:1000,width:3840,height:2160,transport:'metal',
+      fps:59,presentFps:58,hostSampleId:17,hostSampleAgeMs:20.125,hostIntervalMs:1003.75,rtt:7.5,rttP50Ms:5,rttP95Ms:23.45,rttMaxMs:27,rttSamples:4}]);
+    async function importTest(data) {
+      return js(`const transfer=new DataTransfer();
+        transfer.items.add(new File([${JSON.stringify(data)}],"test.csv",{type:"text/csv"}));
+        $("file").files=transfer.files;await $("file").onchange();
+        return [$("dataset").value,$("err").hidden,$("detail").textContent];`);
+    }
+    const good=await importTest(csv);
+    assert.equal(good[0],'custom');assert(good[1]);assert.match(good[2],/23\.45/);
+    assert.match(good[2],/主机采样/);
+    assert.match(good[2],/1003\.75|1,003\.75/);
+    const bad=await importTest('invalid,extra\n1,2');
+    assert(!bad[1]);assert.equal(bad[2],good[2]);
+    assert.equal(blocked,0);
+    console.log('PASS: '+count+' offline records at four widths, timeline, P95 feedback and import isolation');
+  } finally {win.destroy();}
+}

@@ -7,16 +7,28 @@ function parseSession(text, schema) {
     throw Error('请选择不超过 2 MB 的会话 CSV。');
   }
   const {CSV_COLUMNS, APPROVED_CODECS, APPROVED_LIMITATIONS, MAX_ROWS} = schema;
-  const legacy = CSV_COLUMNS.filter(k => k !== 'intervalMs' && k !== 'ageSamples')
+  const v6 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('rttSamples')+1);
+  const v5 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('targetKbps')+1);
+  const v4 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('presentIntervalSamples')+1);
+  const intervalPreview = v4.filter(k=>k!=='captureCoalesced');
+  const v3 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('tcpBufferedBytes')+1);
+  const v2 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('limitation')+1);
+  const legacy = v2.filter(k => k !== 'intervalMs' && k !== 'ageSamples')
     .map(k => k === 'powerEfficientEncoder' ? 'hardware' : k);
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v6.join(',') ? v6
+    : header === v5.join(',') ? v5
+    : header === v4.join(',') ? v4
+    : header === intervalPreview.join(',') ? intervalPreview
+    : header === v3.join(',') ? v3
+    : header === v2.join(',') ? v2
     : header === legacy.join(',') ? legacy : null;
   if (!columns) throw Error('列名不匹配，请选择 Uni Remote 面板导出的会话 CSV。');
   if (lines.at(-1) === '') lines.pop();
   if (lines.length < 1 || lines.length > MAX_ROWS) throw Error('记录条数应在 1 到 1,800 之间。');
-  let previous = -1;
+  let previous = -1, lastHostId = 0;
   return lines.map((line, index) => {
     const fail = () => { throw Error('第 ' + (index + 2) + ' 行的采样格式无效。'); };
     const cells = line.split(',', columns.length + 1);
@@ -29,6 +41,9 @@ function parseSession(text, schema) {
         if (value !== 'true' && value !== 'false') fail();
         // The early hardware flag and the final energy efficiency flag differ.
         if (key !== 'hardware') row[key] = value === 'true';
+      } else if (key === 'transport') {
+        if (value!=='metal' && value!=='webrtc') fail();
+        row[key]=value;
       } else if (key === 'codec' || key === 'limitation') {
         const allowed = key === 'codec' ? APPROVED_CODECS : APPROVED_LIMITATIONS;
         if (!allowed.includes(value)) fail();
@@ -37,10 +52,24 @@ function parseSession(text, schema) {
         const number = Number(value);
         if (value !== String(number) || !Number.isFinite(number) || number < 0 ||
             number > (key === 'loss' ? 100 : Number.MAX_SAFE_INTEGER)) fail();
+        if (key === 'captureCoalesced' && (!Number.isInteger(number) || number > 65535)) fail();
+        if ((key === 'mediaAckMs' || key === 'mediaAckP95Ms') && number > 30000) fail();
+        if (key === 'targetKbps' && (!Number.isInteger(number) || number < 500 || number > 160000)) fail();
+        if (key === 'rttSamples' && (!Number.isInteger(number) || number > 64)) fail();
+        if (key.startsWith('rtt') && key.endsWith('Ms') && number > 8000) fail();
+        if (key === 'hostIntervalMs' && (number < 1 || number > 60000)) fail();
+        if (key === 'hostSampleAgeMs' && number > 2500) fail();
+        if (key === 'hostSampleId' && (!Number.isSafeInteger(number) || number < 1)) fail();
+        if (key === 'presentIntervalSamples' && (!Number.isInteger(number) || number > 2048)) fail();
+        if (key.startsWith('presentInterval') && key.endsWith('Ms') && (!number || number > 500)) fail();
         row[key] = number;
       }
     }
     if (row.elapsedMs == null || row.elapsedMs < previous) fail();
+    if (row.hostSampleId != null) {
+      if (row.hostSampleId <= lastHostId) fail();
+      lastHostId = row.hostSampleId;
+    }
     previous = row.elapsedMs;
     return row;
   });

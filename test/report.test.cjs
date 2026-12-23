@@ -2,13 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const schema = require('../src/main/report.cjs');
+const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const {
   serializeCsv,
   MAX_ROWS,
   CSV_COLUMNS,
   APPROVED_CODECS,
   APPROVED_LIMITATIONS,
-} = require('../src/main/report.cjs');
+} = schema;
 
 const EXPECTED_COLUMNS = [
   'elapsedMs', 'intervalMs', 'ageSamples',
@@ -44,6 +46,14 @@ const EXPECTED_COLUMNS = [
   'powerEfficientEncoder',
   'powerEfficientDecoder',
   'limitation',
+  'transport','captureMs','captureDropped','transitMs','renderMs','clockBoundMs',
+  'inputFrameMs','inputFrameP95Ms','inputSamples','captureQueueMs','transitP95Ms',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'captureCoalesced',
+  'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
+  'hostIntervalMs','hostSampleAgeMs','hostSampleId',
 ];
 
 function makeFullRow(overrides = {}) {
@@ -81,6 +91,14 @@ function makeFullRow(overrides = {}) {
     powerEfficientEncoder: true,
     powerEfficientDecoder: false,
     limitation: 'none',
+    transport:'metal', captureMs:2, captureDropped:0, transitMs:3, renderMs:4, clockBoundMs:1,
+    inputFrameMs:24,inputFrameP95Ms:37,inputSamples:9,captureQueueMs:4,transitP95Ms:10,
+    tcpPackets:12456,tcpRetransmits:1,tcpRetransmitBytes:1300,tcpBufferedBytes:2048,
+    captureCoalesced:4,
+    presentIntervalMs:16.667,presentIntervalP95Ms:22.002,presentIntervalMaxMs:50,presentIntervalSamples:59,
+    mediaAckMs:8.125,mediaAckP95Ms:12.75,targetKbps:28500,
+    rttP50Ms:4.123,rttP95Ms:22.03,rttMaxMs:115.005,rttSamples:48,
+    hostIntervalMs:1000.375,hostSampleAgeMs:8.5,hostSampleId:1,
     ...overrides,
   };
 }
@@ -146,14 +164,96 @@ test('serializes full typed diagnostic rows accurately', () => {
     'false',
     'true',
     'bandwidth',
+    'metal','2','0','3','4','1','24','37','9','4','10','12456','1','1300','2048',
+    '4','16.667','22.002','50','59',
+    '8.125','12.75','28500',
+    '4.123','22.03','115.005','48',
+    '1000.375','8.5','1',
   ];
   assert.deepEqual(cells, expectedValues);
+});
+
+test('continuous presentation timing round-trips while previous native exports keep missing intervals', () => {
+  const csv=serializeCsv([makeFullRow(),{elapsedMs:2000,presentIntervalSamples:0}]);
+  const [active,idle]=parseSession(csv,schema);
+  assert.equal(active.presentIntervalMs,16.667);
+  assert.equal(active.presentIntervalP95Ms,22.002);
+  assert.equal(active.presentIntervalMaxMs,50);
+  assert.equal(active.presentIntervalSamples,59);
+  assert.equal(idle.presentIntervalSamples,0);
+  assert.equal(idle.presentIntervalMs,null);
+  const lines=splitCsvLines(csv);
+  assert.equal(active.mediaAckMs,8.125);
+  assert.equal(active.mediaAckP95Ms,12.75);
+  assert.equal(active.targetKbps,28500);
+  assert.equal(active.rttP50Ms,4.123);
+  assert.equal(active.rttP95Ms,22.03);
+  assert.equal(active.rttMaxMs,115.005);
+  assert.equal(active.rttSamples,48);
+  assert.equal(active.hostIntervalMs,1000.375);
+  assert.equal(active.hostSampleAgeMs,8.5);
+  assert.equal(active.hostSampleId,1);
+  const v6=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('rttSamples')+1));
+  const [withHeartbeat]=parseSession(v6.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(withHeartbeat.rttSamples,48);
+  for (const key of EXPECTED_COLUMNS.slice(v6[0].length)) assert.equal(withHeartbeat[key],null);
+  const v5=v6.map(cells=>cells.slice(0,-4));
+  const [withFeedback]=parseSession(v5.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(withFeedback.mediaAckMs,8.125);
+  assert.equal(withFeedback.targetKbps,28500);
+  assert.equal(withFeedback.rtt,14.5);
+  for (const key of EXPECTED_COLUMNS.slice(v5[0].length)) assert.equal(withFeedback[key],null);
+  const v4=v5.map(cells=>cells.slice(0,-3));
+  const [previous]=parseSession(v4.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(previous.presentIntervalMs,16.667);
+  assert.equal(previous.captureCoalesced,4);
+  for (const key of EXPECTED_COLUMNS.slice(v4[0].length)) assert.equal(previous[key],null);
+  const preview=v4.map(cells=>cells.filter((_,i)=>EXPECTED_COLUMNS[i]!=='captureCoalesced').join(',')).join('\n');
+  const [previewRow]=parseSession(preview,schema);
+  assert.equal(previewRow.presentIntervalSamples,59);
+  assert.equal(previewRow.captureCoalesced,null);
+  const older=v4.map(cells=>cells.slice(0,-5).join(',')).join('\n');
+  const [legacy]=parseSession(older,schema);
+  assert.equal(legacy.tcpBufferedBytes,2048);
+  assert.equal(legacy.transport,'metal');
+  const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
+  for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
+  for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
+    if ([v4,v5,v6].some(version=>version[0].length===n)) continue;
+    const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
+    assert.throws(()=>parseSession(partial,schema));
+  }
+});
+
+test('export and import reject impossible continuous presentation and media feedback fields', () => {
+  const [header,raw]=splitCsvLines(serializeCsv([makeFullRow()]));
+  for (const key of EXPECTED_COLUMNS.slice(EXPECTED_COLUMNS.indexOf('presentIntervalMs'))) {
+    const invalid=key==='presentIntervalSamples' ? [2049,0.5,-1] :
+      key==='hostIntervalMs' ? [0,0.99,60000.01,-1] :
+      key==='hostSampleId' ? [0,1.5,Number.MAX_SAFE_INTEGER+1,-1] :
+      key==='hostSampleAgeMs' ? [2500.01,-1] :
+      key==='rttSamples' ? [65,0.5,-1] :
+      key.startsWith('rtt') ? [8000.001,-1] :
+      key==='targetKbps' ? [499,160001,500.5,-1] :
+      key.startsWith('mediaAck') ? [30000.001,-1] : [500.001,0,-1];
+    for (const val of invalid) {
+      assert.throws(()=>serializeCsv([makeFullRow({[key]:val})]),TypeError);
+      const cells=raw.split(',');
+      cells[EXPECTED_COLUMNS.indexOf(key)]=String(val);
+      assert.throws(()=>parseSession(header+'\n'+cells.join(','),schema));
+    }
+  }
+  const row=makeFullRow({presentIntervalMaxMs:500,presentIntervalSamples:2048,
+    mediaAckMs:0,mediaAckP95Ms:30000,targetKbps:160000,
+    rttP50Ms:0,rttP95Ms:50,rttMaxMs:8000,rttSamples:64,
+    hostIntervalMs:60000,hostSampleAgeMs:2500,hostSampleId:Number.MAX_SAFE_INTEGER});
+  assert.deepEqual(parseSession(serializeCsv([row]),schema),[row]);
 });
 
 test('accepts all approved codec and limitation enum values', () => {
   const rows = APPROVED_CODECS.map((codec, idx) =>
     makeFullRow({
-      elapsedMs: idx * 1000,
+      elapsedMs: idx * 1000, hostSampleId: idx + 1,
       codec,
       limitation: APPROVED_LIMITATIONS[idx % APPROVED_LIMITATIONS.length],
     })
@@ -331,4 +431,10 @@ test('validates single-read getter safety and ensures no output cell starts with
       assert.doesNotMatch(cell, /^[=+\-@\t\r\n]/);
     }
   }
+});
+
+test('host report ids may skip reports but never repeat across missing fields',()=>{
+  const series=[{hostSampleId:5},{}, {hostSampleId:8}];
+  assert.doesNotThrow(()=>serializeCsv(series));
+  for (const hostSampleId of [4,5]) assert.throws(()=>serializeCsv([series[0],{}, {hostSampleId}]),/host sample/);
 });

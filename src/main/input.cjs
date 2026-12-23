@@ -54,8 +54,8 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi') } = {}) {
-  const native = platform === 'darwin' ? createMac(ffi) : platform === 'win32' ? createWindows(ffi) : null;
+function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize } = {}) {
+  const native = platform === 'darwin' ? createMac(ffi,loginOwner) : platform === 'win32' ? createWindows(ffi) : null;
   if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
   const held = new Set();
   const buttons = new Set();
@@ -105,6 +105,13 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
   function handle(event) {
     if (!valid(event)) return false;
     if (event.type === 'reset') return releaseAll();
+    if (authorize && !authorize()) throw Error('系统状态已改变，输入已停止。');
+    if (loginOwner) {
+      if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
+      if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert)/.test(event.code)) return false;
+      if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
+      if (!(loginOwner()>1)) throw Error('系统登录界面已失效。');
+    }
     // A hot-plug may change the primary monitor between environment checks.
     // Only reset/release is still safe before a new capture is negotiated.
     const display = screen.getPrimaryDisplay();

@@ -126,13 +126,15 @@ function buildMac(temp, app, output) {
   }
   const binding = install(temp, resources, 'darwin-arm64', app);
   const png = mac.icons(temp, join(app, 'src/renderer/icon.svg'), resources);
+  execFileSync('/bin/bash',['native/mac/build.sh',join(bundle,'Contents/Frameworks/UniVideo.dylib'),'production'],{cwd:root});
+  execFileSync('/bin/bash',['native/mac/build-display-mode.sh',join(bundle,'Contents/Helpers/UniDisplayMode')],{cwd:root});
   mac.prepareMac(bundle, pkg, binding);
   const zip = join(output, 'Uni-Remote-' + pkg.version + '-macOS-arm64.zip');
   run('ditto', ['-c', '-k', '--keepParent', '--norsrc', '--noextattr', bundle, zip]);
   const verify = join(temp, 'mac-test');
   run('ditto', ['-x', '-k', zip, verify]);
   mac.verifyMac(join(verify, path.basename(bundle)), pkg);
-  console.log('已验证 macOS ZIP 解压后的签名、架构和 Electron 原生模块');
+  console.log('已验证 macOS ZIP 的签名、架构、原生视频组件和运行时模块');
   return { zip, png };
 }
 

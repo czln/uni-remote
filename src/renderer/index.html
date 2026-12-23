@@ -62,9 +62,10 @@
           <svg class="icon"><use href="#i-keyboard"/></svg>辅助功能
           <span class="grant"><span></span><svg class="icon"><use/></svg></span>
         </button>
+        <p id="permission-tip" hidden>若系统开关已开启，请退出重开。升级后仍无效时，移除旧授权并重新添加本应用。</p>
       </section>
       <button id="manage" type="button" class="manage">
-        <svg class="icon"><use href="#i-shield"/></svg>信任管理
+        <svg class="icon"><use href="#i-shield"/></svg><span id="manage-label">信任管理</span>
         <span id="trust-count">0</span>
         <svg class="icon"><use href="#i-chevron"/></svg>
       </button>
@@ -93,28 +94,40 @@
         <p id="empty-desc">在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。</p>
       </div>
       <footer class="quality">
-        <h3><svg class="icon"><use href="#i-sliders"/></svg>连接偏好</h3>
-        <label>分辨率
-          <span class="select">
-            <select id="resolution" aria-label="目标分辨率">
-              <option value="1920x1080">1920 × 1080</option>
-              <option value="2560x1600" selected>2560 × 1600</option>
-              <option value="3024x1964">3024 × 1964</option>
-              <option value="3840x2160">3840 × 2160 · 最高 60 FPS</option>
-            </select>
-            <svg class="icon"><use href="#i-down"/></svg>
-          </span>
-        </label>
-        <label>帧率
-          <span class="select">
-            <select id="fps" aria-label="目标帧率">
-              <option value="30">30 FPS</option>
-              <option value="60" selected>60 FPS</option>
-              <option id="fps-120" value="120">120 FPS · 实验</option>
-            </select>
-            <svg class="icon"><use href="#i-down"/></svg>
-          </span>
-        </label>
+        <div class="quality-row">
+          <h3><svg class="icon"><use href="#i-sliders"/></svg>连接偏好</h3>
+          <label>分辨率
+            <span class="select">
+              <select id="resolution" aria-label="目标分辨率">
+                <option value="1920x1080">1920 × 1080</option>
+                <option value="2560x1600" selected>2560 × 1600</option>
+                <option value="3024x1964">3024 × 1964</option>
+                <option id="res-4k" value="3840x2160">3840 × 2160 · 最高 60 FPS</option>
+              </select>
+              <svg class="icon"><use href="#i-down"/></svg>
+            </span>
+          </label>
+          <label>帧率
+            <span class="select">
+              <select id="fps" aria-label="目标帧率">
+                <option value="30">30 FPS</option>
+                <option value="60" selected>60 FPS</option>
+                <option id="fps-120" value="120">120 FPS · 实验</option>
+              </select>
+              <svg class="icon"><use href="#i-down"/></svg>
+            </span>
+          </label>
+        </div>
+        <div id="display-mode-row" class="display-mode" hidden>
+          <div class="display-mode-bar">
+            <span id="display-mode-label" class="display-mode-label">主屏模式</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="display-mode-label" aria-describedby="display-mode-hint">
+              <label class="segment"><input type="radio" id="display-original" name="display-mode" value="original" checked><span>原主屏</span></label>
+              <label class="segment"><input type="radio" id="display-virtual" name="display-mode" value="virtual"><span>独立主屏</span></label>
+            </div>
+          </div>
+          <p id="display-mode-hint" class="display-mode-hint">「独立主屏」按所选尺寸创建或复用虚拟屏。断开后会请求 macOS 恢复原布局。</p>
+        </div>
       </footer>
     </main>
   </div>
@@ -123,12 +136,43 @@
     <div class="row"><h2 id="trust-title">信任管理</h2><button type="button" id="trust-close" class="square" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div>
     <p>双方都记住对方且允许被控时，可以免确认重连。撤销后需要重新配对。</p>
     <div id="trusted"></div>
+    <section id="login-item-row" hidden>
+      <div class="row">
+        <h3 id="login-item-label">登录后启动</h3>
+        <button type="button" id="login-item" role="switch" aria-checked="false" aria-labelledby="login-item-label" aria-describedby="login-item-hint login-item-state" disabled></button>
+      </div>
+      <p id="login-item-hint">登录这台 Mac 的桌面后自动打开 Uni Remote。重启后的首次登录仍需单独完成。</p>
+      <p id="login-item-state" role="status"></p>
+      <p id="startup-probe" hidden></p>
+    </section>
+    <section id="first-login-row" aria-labelledby="first-login-label" hidden>
+      <div class="row">
+        <h3 id="first-login-label">重启后首次登录 <span>实验</span></h3>
+        <button type="button" id="first-permissions" title="请在系统窗口中自行确认组件权限" disabled>打开组件授权窗口</button>
+      </div>
+      <p id="first-login-hint">重启后仍需在 Uni Remote 内向 macOS 认证。系统可能拒绝远程输入，无法保证登录成功。</p>
+      <div class="row first-login-controls">
+        <span class="select flexible" id="first-login-choice">
+          <select id="first-login-peer" aria-label="允许发起首次登录的 Mac" disabled></select>
+          <svg class="icon"><use href="#i-down"/></svg>
+        </span>
+        <span class="flexible truncate" id="first-login-name" hidden></span>
+        <button type="button" id="first-login-grant" aria-describedby="first-login-hint first-login-state" disabled>授权设备</button>
+        <button type="button" id="first-login-revoke" aria-describedby="first-login-name first-login-state" hidden disabled>撤销授权</button>
+      </div>
+      <p id="first-login-state" role="status"></p>
+    </section>
   </dialog>
 
   <section id="stage" aria-label="远程桌面" hidden>
     <header class="bar">
-      <div class="peer"><span class="dot"></span><strong class="truncate" id="viewer-name"></strong></div>
-      <div class="metrics" aria-label="实际接收统计">
+      <div class="peer">
+        <span id="viewer-login" class="login-badge" title="登录时仅显示本机鼠标指针" hidden><svg class="icon"><use href="#i-shield"/></svg><span id="login-kind">macOS 系统登录</span></span>
+        <span class="dot"></span><strong class="truncate" id="viewer-name"></strong>
+        <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控 Mac 的虚拟主屏" hidden>独立主屏</span>
+      </div>
+      <span id="stream-timer" class="login-timer" role="timer" aria-atomic="true" hidden></span>
+      <div class="metrics" id="session-metrics" aria-label="实际接收统计">
         <span id="size-stat" title="实际分辨率"></span>
         <span id="fps-stat" title="解码帧率"></span>
         <span id="age-stat" title="采集到预计显示的延迟估算 · 近 10 秒中位数"></span>
@@ -145,12 +189,14 @@
   </section>
 
   <section id="overlay" hidden>
-    <div id="session" role="dialog" aria-modal="true" aria-labelledby="phase">
+    <div id="session" role="dialog" aria-modal="true" aria-labelledby="phase" aria-describedby="peer-name instruction login-timer">
       <div class="session-icon"><svg class="icon"><use id="phase-icon" href="#i-shield"/></svg></div>
       <h2 id="phase" tabindex="-1"></h2>
       <strong id="peer-name" class="truncate"></strong>
       <small id="peer-ip"></small>
+      <div id="host-virtual" class="session-badge" hidden><span class="mode-badge">独立主屏</span></div>
       <p id="instruction"></p>
+      <div id="login-timer" class="login-timer" role="timer" aria-atomic="true" hidden></div>
       <div id="verify" hidden>
         <output id="code"></output>
         <label><input type="checkbox" id="remember">记住此设备，双方勾选后可免确认重连</label>
@@ -158,6 +204,7 @@
       <div class="session-actions">
         <button type="button" id="cancel" class="secondary">取消</button>
         <button type="button" id="approve" class="primary" hidden>核对一致，继续</button>
+        <button type="button" id="open-login" class="primary" hidden>查看系统登录窗口</button>
       </div>
     </div>
   </section>

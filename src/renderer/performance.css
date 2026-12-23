@@ -371,6 +371,11 @@
 .perf-dot-p95 { fill: #fb923c; }
 .perf-dot-rtt { fill: #2dd4bf; }
 
+.perf-chart-foot-note[data-tone="warn"] {
+  color: #fcd08e;
+  text-align: right;
+}
+
 .perf-chart-foot {
   display: flex;
   align-items: center;
@@ -536,4 +541,18 @@
   .perf-cell-val {
     font-size: 11.5px;
   }
+}
+
+#perf-vsync[aria-pressed="true"] {
+  background:#225ede;
+  border-color:#5386f7;
+  color:white;
+}
+
+@media (max-height: 645px) {
+  .perf-hud { gap: 4px; padding: 6px 8px; }
+  .perf-meta { padding-block: 2px; }
+  .perf-kpi, .perf-stage-cell, .perf-delay-cell, .perf-health-cell { padding-block: 3px; }
+  .perf-charts { padding-block: 4px; gap: 2px; }
+  .perf-svg { height: 32px; }
 }

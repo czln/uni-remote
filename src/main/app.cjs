@@ -1,13 +1,24 @@
 'use strict';
 const {app,BrowserWindow,Menu,ipcMain,desktopCapturer,screen,systemPreferences,shell,
   powerSaveBlocker,powerMonitor,dialog,globalShortcut} = require('electron');
-const fs=require('node:fs');
+const {sharingPreference}=require('./sharing-preference.cjs');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 const os=require('node:os');
 const {makePairing}=require('./pairing.cjs');
 const {discover,allowed,interfaces,PORT}=require('./discovery.cjs');
+const {nativeVideo}=require('./native-video.cjs');
+const {macConsole}=require('./mac-console.cjs');
+const {installHostWindow}=require('./host-window.cjs');
+const {createAgentAccess}=require('./login-agent-access.cjs');
+const {createLoginItem}=require('./login-item.cjs');
+const {firstLoginSettings}=require('./first-login.cjs');
+const {setTimeout:wait}=require('node:timers/promises');
+const {makePermissions}=require('./mac-permissions.cjs');
+const {consoleMode,sameScreen}=require('./console-state.cjs');
+const {createVirtualDisplay}=require('./virtual-display.cjs');
 const {Controller}=require('./session.cjs');
+const {selectHostDisplay,currentPrimary}=require('./host-display.cjs');
 const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
 
@@ -28,7 +39,7 @@ function installPermissions(wc,controller,state) {
     const c=controller.active;
     if (!c?.link.ready || state.session!==c.view) return false;
     if (name==='local-network' || name==='local-network-access') return true;
-    if (name!=='display-capture' || c.view.role!=='host' || c.view.phase!=='negotiating' ||
+    if (c.native || name!=='display-capture' || c.view.role!=='host' || c.view.phase!=='negotiating' ||
         !state.enabled || !c.input || c.captureGranted || !state.permissions.screen || !state.permissions.input) return false;
     if (consume) {
       if (details.mediaTypes?.length!==1 || details.mediaTypes[0]!=='video') return false;
@@ -54,21 +65,19 @@ function buildWindow({show=true,partition}={}) {
   wc.session.setPermissionCheckHandler(()=>false);
   return win;
 }
-function permissions() {
-  return {screen: !isMac || systemPreferences.getMediaAccessStatus('screen')==='granted',
-    input: !isMac || systemPreferences.isTrustedAccessibilityClient(false)};
-}
+const access=makePermissions({platform:process.platform,systemPreferences});
+const permissions=access.check;
 
 // Local preflight for support and build verification. Does not ask for access,
 // start listeners, capture pixels, create device credentials or inject input.
 async function diagnostic() {
   const win=buildWindow({show:false,partition:'diagnostic'});
   const p=permissions();
-  const primary=screen.getPrimaryDisplay();
+  const primary=currentPrimary(screen);
   const info={name:'Uni Remote',platform:process.platform,arch:process.arch,
     version:app.getVersion(),electron:process.versions.electron,permissions:p,
-    display:{width:Math.round(primary.bounds.width*primary.scaleFactor),
-      height:Math.round(primary.bounds.height*primary.scaleFactor),hz:primary.displayFrequency},
+    display:primary ? {width:Math.round(primary.bounds.width*primary.scaleFactor),
+      height:Math.round(primary.bounds.height*primary.scaleFactor),hz:primary.displayFrequency}:null,
     privateInterfaces:interfaces().length};
   const ready=new Promise((resolve,reject)=>{
     const guard=setTimeout(()=>reject(Error('UI 启动超时')),8000);
@@ -79,6 +88,22 @@ async function diagnostic() {
   });
   await Promise.all([win.loadFile(page),ready]);
   info.interfaceReady=true;
+  const current=macConsole(app.isPackaged);
+  if (current) {
+    info.session=current.session();
+    info.canPost=access.canPost();
+    info.primarySupport=!!current.display;
+    if (current.display?.reusable) info.reusableVirtualModes=await current.display.reusable();
+    info.firstLoginInstalled=current.firstLoginInstalled?.()===true;
+    // Diagnostics run with an isolated profile but report the OS registration.
+    info.loginItem=createLoginItem({app, platform:process.platform, busy:()=>true}).read();
+    info.preLogin=require('./login-readiness.cjs').readLoginReadiness();
+    info.osLocked=powerMonitor.getSystemIdleState(1)==='locked';
+    if (process.argv.includes('--diagnose-session') && p.screen && info.session.locked && current.inventory) {
+      info.authenticationSurface=await current.inventory();
+    }
+  }
+  info.nativeVideo=!!nativeVideo(win,app.isPackaged);
   info.inputBindingsLoaded=typeof createInput(screen).handle==='function';
   console.log(JSON.stringify(info));
   win.destroy();
@@ -86,18 +111,51 @@ async function diagnostic() {
 
 async function boot() {
   const dir=app.getPath('userData');
-  const pref=path.join(dir,'sharing.json');
+  const pref=sharingPreference(dir);
   const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
   const platform=process.platform;
-  const pairing=await makePairing({dir,name,platform});
   const win=buildWindow();
+  const native=nativeVideo(win,app.isPackaged);
+  const machine=macConsole(app.isPackaged);
+  const primary=native && machine?.display ? createVirtualDisplay({api:machine.display,screen,
+    onRestoreError:message=>{if(!disposed) warn(message);}}):null;
+  const canAuthenticate=!!(native && machine?.inventory);
+  const pairing=await makePairing({dir,name,platform,nativeVideo:!!native,
+    independentDisplay:!!primary,lockScreen:canAuthenticate});
   const wc=win.webContents;
-  const state={name,platform,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
-    permissions:permissions(),session:null,error:''};
-  let server,lan,blocker,listenEpoch=0,disposed=false,displayId;
+  const state={name,platform,version:app.getVersion(),nativeVideo:!!native,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
+    permissions:permissions(),canPost:access.canPost(),session:null,error:''};
+  let server,lan,blocker,listenEpoch=0,disposed=false,activeDisplay;
+  // User login items run after a graphical login. They cannot establish
+  // pre-login access and must never be enabled as a side effect of hosting.
+  const standardProfile=isMac && app.isPackaged && dir===path.join(app.getPath('appData'),'Uni Remote');
+  const loginItem=createLoginItem({app,platform,standardProfile,busy:()=>disposed || !!state.session});
+  const installed=()=>machine?.firstLoginInstalled?.()===true;
+  const firstLogin=standardProfile
+    ? firstLoginSettings({dir,pairing,enabled:()=>state.enabled,
+        installed,checkAccess:createAgentAccess({installed}),
+        approved:()=>loginItem.read()?.enabled===true,
+        ready:()=>{
+          const p=permissions();
+          return canAuthenticate && p.screen && p.input && access.canPost()===true;
+        },
+        foreground:()=>!state.session && available() && !win.isDestroyed() && win.isFocused(),
+        confirm:async options=>(await dialog.showMessageBox(win,options)).response===1,
+        open:target=>shell.openPath(target)}) : null;
+  function readStartup() {
+    state.loginItem=loginItem.read();
+    state.firstLogin=firstLogin?.read()??null;
+    if (state.loginItem) state.preLogin=require('./login-readiness.cjs').readLoginReadiness();
+  }
   let locked=powerMonitor.getSystemIdleState(1)==='locked', suspended=false;
-  const available=()=>!locked && !suspended && !disposed;
-  const canHost=()=>state.enabled && available();
+  function mode() {
+    try {
+      return consoleMode({session:machine?.session(),lockEvent:locked,asleep:suspended,disposed,canAuthenticate,requiresSession:isMac});
+    } catch {return 'blocked';}
+  }
+  const available=()=>!disposed && !suspended && !locked && (!machine || mode()==='desktop');
+  readStartup();
+  const canHost=()=>state.enabled && !firstLogin?.busy && mode()!=='blocked';
   wc.on('before-input-event',(_event,key)=>{
     const watching=state.session?.role==='viewer' && state.session.phase==='streaming';
     wc.setIgnoreMenuShortcuts(watching && !(key.meta && ['KeyW','KeyQ'].includes(key.code)));
@@ -111,56 +169,98 @@ async function boot() {
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
-  const onEnd=()=>{
-    displayId=undefined;
+  const onEnd=(_role,{resuming=false}={})=>{
+    activeDisplay=undefined;
+    primary?.release();
     if (blocker!==undefined) {powerSaveBlocker.stop(blocker);blocker=undefined;}
     if(!disposed) {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
       globalShortcut.unregister('CommandOrControl+Alt+Shift+Escape');
+      if (resuming) return;
       if (win.isFullScreen()) win.setFullScreen(false);
       win.setTitle('Uni Remote');
     }
   };
-  async function prepare() {
+  async function prepare(useNative,settings,authentication=false,mayCreateLoginDisplay=false,loginMode) {
     const saved=controller.active;
-    if(!canHost()) throw Error('当前不可共享，请先解锁电脑并开启允许被控。');
+    const alive=()=>saved===controller.active && state.enabled && mode()===(authentication?'login':'desktop');
+    if (!alive()) throw Error('系统会话已改变，请重新连接。');
+    if (authentication && (!useNative || !saved.link.loginRequired || !saved.link.trustedReconnect))
+      throw Error('系统登录仅向双方已记住的设备开放。');
     state.permissions=permissions();
     if (!state.permissions.screen) throw Error('请在被控 Mac 上允许屏幕录制，再退出并重新打开应用。');
     if (!state.permissions.input) throw Error('请在被控 Mac 的辅助功能中授权 Uni Remote。');
-    const display=screen.getPrimaryDisplay();
-    if (!display || display.id===-1) throw Error('没有可用的主显示器，请先连接显示器或启用虚拟屏。');
-    const sources=await desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:0,height:0}});
-    if (saved!==controller.active || !canHost()) throw Error('会话已结束');
+    state.canPost=access.canPost();
+    if (state.canPost===false) throw Error('macOS 未允许 Uni Remote 投递键鼠事件。请检查辅助功能权限后重开应用。');
+    if (settings.virtual && (authentication || !useNative || !primary))
+      throw Error('当前系统不能创建独立主屏。');
+    const display=await selectHostDisplay({screen,primary,settings,alive,authentication,loginMode,
+      mayCreateLoginDisplay:mayCreateLoginDisplay===true && useNative && saved.link.independentDisplay===true});
+    if (!alive()) throw Error('会话已结束');
+    const sources=useNative ? [] : await desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:0,height:0}});
+    if (!alive()) throw Error('会话已结束');
     const source=sources.find(s=>s.display_id===String(display.id));
-    if (!source || screen.getPrimaryDisplay().id!==display.id) {
+    if ((!useNative && !source) || currentPrimary(screen)?.id!==display.id) {
       throw Error('未找到可共享的主屏，请检查录屏权限和显示器连接。');
     }
-    const input=createInput(screen,{displayId:display.id});
-    displayId=display.id;
+    if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
+      throw Error('准备期间权限或显示模式已改变。');
+    const input=createInput(screen,{displayId:display.id,
+      authorize:()=>alive() && sameScreen(display,currentPrimary(screen)),
+      loginOwner:authentication ? ()=>saved.video?.loginOwner?.()??0 : undefined});
+    activeDisplay=display;
     blocker=powerSaveBlocker.start('prevent-app-suspension');
-    win.setTitle('正在共享主屏 · Uni Remote');
-    saved.view.shortcut=globalShortcut.register('CommandOrControl+Alt+Shift+Escape',()=>controller.stop());
-    return {sourceId:source.id,input};
+    win.setTitle(authentication?'系统登录 · Uni Remote':'正在共享主屏 · Uni Remote');
+    if (!authentication) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
+      if (settings.virtual) {
+        const bounds=win.getBounds();
+        win.setPosition(Math.round(display.bounds.x+Math.max(0,display.bounds.width-bounds.width)/2),
+          Math.round(display.bounds.y+Math.max(0,display.bounds.height-bounds.height)/2));
+      }
+      saved.view.shortcut=globalShortcut.register('CommandOrControl+Alt+Shift+Escape',()=>controller.stop());
+    }
+    return {sourceId:source?.id,input,display,virtual:settings.virtual===true};
   }
-  const controller=new Controller({pairing,state,emit,update,prepare,onEnd,onPair:role=>{
-    if(role==='host' && !disposed) {
+  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,canResume:available,onPair:role=>{
+    if(role==='host' && available()) {
       if(win.isMinimized()) win.restore();
       win.show();
     }
   }});
   installPermissions(wc,controller,state);
 
-  async function enable(value) {
+  async function enable(value,restore=false) {
+    if (value && state.enabled && server) return;
     const epoch=++listenEpoch;
     if(!value) {
       state.enabled=false;
       server?.close(); server=undefined;
       if(state.session?.role==='host') controller.stop();
+      try {firstLogin?.revoke();} catch {warn('首次登录授权清除失败，请检查此应用的数据目录。');}
     } else if (!server) {
+      if (isMac && !machine) {
+        warn('无法核实 macOS 登录状态，已禁止被控。请更新原生组件。');
+        return;
+      }
       try {
-        const listener=await pairing.listen({host:'0.0.0.0',port:PORT,
-          allowAddress: ip=>canHost() && allowed(ip),
-          onSession:(link,ip)=>controller.incoming(link,ip)});
+        // The pre-login listener relinquishes its port when LoginWindow
+        // exits. Only retry this very short overlap on an existing opt-in.
+        let listener;
+        const retries=restore && firstLogin?.active()?16:0;
+        for (let attempt=0;;attempt++) {
+          if (disposed || epoch!==listenEpoch) return;
+          try {
+            listener=await pairing.listen({host:'0.0.0.0',port:PORT,
+              allowAddress:ip=>allowed(ip) && canHost(),isLocked:()=>mode()!=='desktop',
+              onSession:(link,ip)=>canHost()?controller.incoming(link,ip):link.close()});
+            break;
+          } catch (error) {
+            if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;
+            await wait(300);
+          }
+        }
         if (disposed || epoch!==listenEpoch) return listener.close();
         server=listener;
         listener.on('error',()=>{
@@ -175,47 +275,94 @@ async function boot() {
       }
     }
     if (disposed) return;
-    try { fs.writeFileSync(pref,JSON.stringify({enabled:state.enabled}),{mode:0o600}); }
-    catch {warn('本次设置未能保存，请检查应用数据目录是否可写。');}
-    update(); lan?.refresh();
+    // Rewriting unchanged consent on login would revoke the broker's
+    // authorization snapshot while it is confirming the handoff.
+    try { if (!restore) pref.save(state.enabled); }
+    catch {
+      warn(state.enabled?'允许被控已临时开启，无法保存设置。':'当前接入已停止，设置保存失败。重启可能恢复旧授权，请检查应用数据目录。');
+    }
+    readStartup();update();lan?.refresh();
   }
   function checkEnvironment() {
     if (disposed) return;
-    const before=JSON.stringify([state.permissions,state.addresses]);
+    const before=JSON.stringify([state.permissions,state.canPost,state.addresses]);
     state.permissions=permissions();
+    state.canPost=access.canPost();
     state.addresses=interfaces().map(i=>i.address);
-    if (state.session?.role==='host' && displayId!==undefined &&
-        (!state.permissions.screen || !state.permissions.input || screen.getPrimaryDisplay()?.id!==displayId)) {
-      controller.stop('系统权限或主屏已更改，请重新检查并连接。');
+    reconcileConsole();
+    if (state.session?.role==='host' && activeDisplay) {
+      if (!state.permissions.screen || !state.permissions.input || state.canPost===false) {
+        controller.stop('系统权限已更改，请重新检查并连接。');
+      } else if (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid())) {
+        // A monitor switch may be part of an unlock. Cut all access now,
+        // retaining only the bounded, authenticated control handshake.
+        if (state.session.authentication) controller.endLoginMedia();
+        else controller.stop('主屏已更改，请重新检查并连接。');
+      }
     }
     if(state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
-    if(before!==JSON.stringify([state.permissions,state.addresses])) update();
+    if(before!==JSON.stringify([state.permissions,state.canPost,state.addresses])) update();
+  }
+  function reconcileConsole() {
+    if (disposed || !state.session) return;
+    const actual=mode();
+    if (state.session.role==='host' && state.session.authentication) {
+      if (actual==='desktop') controller.consoleReady();
+      else if (actual!=='login') controller.endLoginMedia();
+    } else if (state.session.role==='host' ? actual!=='desktop' : !available()) {
+      controller.stop('系统锁定或睡眠，桌面共享已停止。');
+    }
   }
   async function showPermission(which) {
     if(!isMac || state.session) return;
-    if (which==='input') systemPreferences.isTrustedAccessibilityClient(true);
-    if (which==='screen') {
-      // Only request OS consent following an explicit local action. No image is sent.
-      try { await desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:0,height:0}}); } catch {}
-    }
-    if (!permissions()[which]) {
+    if (!access.request(which)[which] || (which==='input' && access.canPost()===false)) {
       const pane=which==='screen'?'ScreenCapture':'Accessibility';
       await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_'+pane);
     }
     checkEnvironment();
   }
   const exportStats=createExporter({
-    getSession:()=>disposed ? null : state.session,
+    getSession:()=>disposed || state.session?.authentication ? null : state.session,
     pick:options=>dialog.showSaveDialog(win,options),
     notify:(id,message)=>emit('exportResult',{id,message})
   });
+  function failedRevocation() {
+    void enable(false);
+    warn('接入已停止。首次登录授权未能完整清除，重启前请检查设置并重新撤销。');
+  }
+  async function configureFirstLogin(action,payload) {
+    if (!firstLogin || firstLogin.busy || state.session || !available() || !win.isFocused()) return;
+    try {
+      if (action!=='firstLogin' && payload!==undefined) return;
+      const operation=action==='firstLogin'?firstLogin.change(payload):firstLogin.permissions();
+      if (firstLogin.busy && !disposed) {state.firstLogin=firstLogin.read();update();}
+      await operation;
+    } catch {
+      if (action==='firstLogin' && payload===null) failedRevocation();
+      else warn('更新首次登录设置失败，请检查已安装的组件及授权。');
+    }
+    if (!disposed) {readStartup();update();}
+  }
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) return;
     try {
       switch(action) {
         case 'initial': return update();
-        case 'refresh': checkEnvironment();lan?.refresh();state.error='';return update();
-        case 'stop': if(state.session?.id===id) controller.stop(); return;
+        case 'refresh': readStartup();checkEnvironment();lan?.refresh();state.error='';return update();
+        case 'loginItem':
+          if (isMac && available() && win.isFocused() && !state.session && typeof payload==='boolean') {
+            state.loginItem=loginItem.set(payload);
+            if (!payload && !state.loginItem?.enabled) {
+              try {firstLogin?.revoke();} catch {failedRevocation();}
+            }
+            state.firstLogin=firstLogin?.read()??null;
+          }
+          return update();
+        case 'firstLogin':
+        case 'firstPermissions':
+          if (id===undefined) void configureFirstLogin(action,payload);
+          return;
+        case 'stop': controller.cancel(id); return;
         case 'exportStats': void exportStats(id,payload); return;
         case 'fullscreen': if(state.session?.role==='viewer') win.setFullScreen(!win.isFullScreen());return;
         case 'allow':
@@ -228,7 +375,7 @@ async function boot() {
           return;
         case 'forget':
           if(typeof payload==='string') {
-            try { pairing.forget(payload);update(); }
+            try { pairing.forget(payload);firstLogin?.revoke(payload);readStartup();update(); }
             catch {
               void enable(false);
               warn('当前已撤销并关闭接入，但无法保存撤销记录。重启可能恢复旧信任，请检查存储后重新撤销。');
@@ -236,7 +383,7 @@ async function boot() {
           }
           return;
         case 'connect':
-          if(available() && !state.session) controller.connect(payload.host,payload.port,payload.quality);
+          if(available() && !firstLogin?.busy && !state.session) controller.connect(payload.host,payload.port,payload.quality);
           return;
         default: controller.command(id,action,payload);
       }
@@ -244,6 +391,7 @@ async function boot() {
   }
   ipcMain.on('uni:cmd',handle);
   const check=setInterval(checkEnvironment,2500);
+  const gate=setInterval(reconcileConsole,250);
   const powerEvents={
     'suspend':()=>{suspended=true;},
     'resume':()=>{suspended=false;locked=locked || powerMonitor.getSystemIdleState(1)==='locked';},
@@ -252,14 +400,19 @@ async function boot() {
   };
   const handlers=Object.entries(powerEvents).map(([event,change])=>[event,()=>{
     change();
-    if(!available()) controller.stop('系统锁定或睡眠，共享已停止。');
+    if (event==='lock-screen' || event==='suspend') controller.stop('系统锁定或睡眠，共享已停止。');
     else checkEnvironment();
     lan?.refresh();
   }]);
   for(const [event,handlePower] of handlers) powerMonitor.on(event,handlePower);
   const displayEvents=['display-removed','display-added','display-metrics-changed'];
   for(const event of displayEvents) screen.on(event,checkEnvironment);
-  win.on('focus',checkEnvironment);
+  win.on('focus',()=>{
+    if (disposed) return;
+    checkEnvironment();
+    if (!state.session && isMac) {readStartup();update();}
+  });
+  installHostWindow({app,win,dialog,powerMonitor,platform,state,available,busy:()=>firstLogin?.busy===true});
   wc.on('render-process-gone',()=>{controller.stop();win.close();});
   win.on('unresponsive',()=>{
     controller.stop('界面未响应，共享已停止。');
@@ -270,6 +423,7 @@ async function boot() {
     disposed=true; ++listenEpoch;
     ipcMain.off('uni:cmd',handle);
     clearInterval(check);
+    clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
     for(const event of displayEvents) screen.off(event,checkEnvironment);
     controller.stop(); server?.close(); lan?.close();
@@ -278,9 +432,7 @@ async function boot() {
   if (disposed) return;
   lan=discover({identity:{name,platform,id:pairing.id},advertise:canHost,
     update:devices=>{state.devices=devices;update();},warn});
-  let previouslyEnabled=false;
-  try {previouslyEnabled=JSON.parse(fs.readFileSync(pref,'utf8')).enabled===true;} catch {}
-  if(previouslyEnabled) await enable(true);
+  if (pref.read()) await enable(true,true);
   update();
 }
 
@@ -291,7 +443,6 @@ function launch() {
     app.whenReady().then(diagnostic).then(()=>app.exit(0),error=>{console.error(error);app.exit(1);});
   } else if(!app.requestSingleInstanceLock()) app.quit();
   else {
-    app.on('second-instance',()=>BrowserWindow.getAllWindows()[0]?.show());
     app.on('window-all-closed',()=>app.quit());
     app.whenReady().then(()=>{
       Menu.setApplicationMenu(isMac ? Menu.buildFromTemplate([{role:'appMenu'},{role:'editMenu'}]) : null);

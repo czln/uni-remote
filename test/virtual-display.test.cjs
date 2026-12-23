@@ -1,0 +1,386 @@
+'use strict';
+
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {createVirtualDisplay}=require('../src/main/virtual-display.cjs');
+const {resolveFormat}=require('../src/main/native-video.cjs');
+
+const hd={width:1920,height:1080,fps:60};
+function display(id=101,{width,height,fps}=hd,scaleFactor=1,displayFrequency=Math.max(60,fps)) {
+  return {id,scaleFactor,bounds:{width:width/scaleFactor,height:height/scaleFactor},displayFrequency};
+}
+function fixture({primary=display(),timeoutMs=500,wait,screen,api,restoreTimeoutMs,onRestoreError}={}) {
+  const ctx={time:0,opens:[],closed:[],primary,reads:0};
+  ctx.api={
+    open(...args){ctx.opens.push(args);return {id:100+ctx.opens.length};},
+    id:p=>p.id,
+    promote:()=>1,
+    valid:p=>!ctx.closed.includes(p.id),
+    close:p=>ctx.closed.push(p.id),
+    ...api
+  };
+  ctx.vd=createVirtualDisplay({
+    api:ctx.api,now:()=>ctx.time,wait:wait??(async ms=>{ctx.time+=ms;}),timeoutMs,restoreTimeoutMs,onRestoreError,
+    screen:screen??{getPrimaryDisplay(){ctx.reads++;return ctx.primary;}}
+  });
+  return ctx;
+}
+
+test('supports each physical mode and promotes a 30 fps request at 60 Hz',async()=>{
+  for (const [width,height,fps,scale,hz] of [
+    [1920,1080,30,1,60],[2560,1600,60,2,59.5],[3024,1964,120,2,120.8],[3840,2160,30,2,0]
+  ]) {
+    const settings={width,height,fps};
+    const f=fixture({primary:display(101,settings,scale,hz)});
+    assert.equal(f.vd.active,false);
+    assert.equal(f.vd.valid(),false);
+    assert.equal(await f.vd.acquire(settings),f.primary);
+    assert.deepEqual(f.opens,[[width,height,Math.max(60,fps)]]);
+    assert.equal(f.vd.active,true);
+    assert.equal(f.vd.valid(),true);
+    f.vd.release();
+    f.vd.release();
+    assert.equal(f.vd.valid(),false);
+    assert.equal(f.vd.active,false);
+    assert.deepEqual(f.closed,[101]);
+  }
+});
+
+test('converts signed native and Chromium IDs to the same unsigned ID',async()=>{
+  for (const [native,electron] of [[0x80000001,-2147483647],[-2147483647,0x80000001],[0x80000001n,-2147483647]]) {
+    const f=fixture({primary:display(electron),api:{id:()=>native,verify:async(id,d,settings)=>{
+      assert.equal(id,0x80000001);
+      assert.equal(d,f.primary);
+      assert.deepEqual(settings,hd);
+      return true;
+    }}});
+    assert.equal(await f.vd.acquire(hd),f.primary);
+    assert.ok(f.vd.valid());
+    f.vd.release();
+  }
+});
+
+test('needs two consecutive matching polls, including stable point scaling and refresh',async()=>{
+  const target=display(101,hd,2,61);
+  const sequence=[null,display(1),display(101,{...hd,width:1919}),display(101,hd,1,30),
+    display(101,hd,1,61.1),display(),null,display(),display(101,hd,2,59),target];
+  let i=0;
+  const f=fixture({screen:{getPrimaryDisplay:()=>sequence[i++]}});
+  assert.equal(await f.vd.acquire(hd),target);
+  assert.equal(i,sequence.length);
+});
+
+test('retries promotion without requiring a primary before it is promoted',async()=>{
+  let attempts=0;
+  const f=fixture({api:{promote:()=>++attempts<3?0:1,valid:()=>attempts>=3}});
+  await f.vd.acquire(hd);
+  assert.equal(attempts,3);
+  assert.equal(f.reads,2);
+});
+
+test('alive check cancels before open or on a later poll',async()=>{
+  const f=fixture();
+  await assert.rejects(f.vd.acquire(hd,()=>false),/取消/);
+  assert.deepEqual(f.opens,[]);
+  const pending=f.vd.acquire(hd,()=>f.time===0);
+  await assert.rejects(pending,/取消/);
+  assert.deepEqual(f.closed,[101]);
+  assert.equal(f.vd.active,false);
+});
+
+test('a single deadline covers promotion, primary lag and failed independent verification',async()=>{
+  for (const config of [{api:{promote:()=>0}},{primary:null},{api:{verify:async()=>false}},
+    {api:{verify:async()=>1}}]) {
+    const f=fixture({...config,timeoutMs:125});
+    await assert.rejects(f.vd.acquire(hd),/超时/);
+    assert.equal(f.time,125);
+    assert.deepEqual(f.closed,[101]);
+    assert.equal(f.vd.active,false);
+  }
+});
+
+test('reports local errors without leaking foreign error text or leaking a pointer',async()=>{
+  const fail=()=>{throw Error('untrusted detail');};
+  for (const [config,message,opened=true] of [
+    [{api:{open:()=>null}},/无法创建/,false],
+    [{api:{open:()=>0}},/无法创建/,false],
+    [{api:{open:fail}},/无法创建/,false],
+    [{api:{id:()=>0}},/标识/],
+    [{api:{id:fail}},/标识/],
+    [{api:{promote:fail}},/无法将虚拟显示器/],
+    [{api:{promote:()=>-1}},/无法将虚拟显示器/],
+    [{api:{valid:()=>false}},/已失效/],
+    [{api:{valid:fail}},/已失效/],
+    [{screen:{getPrimaryDisplay:fail}},/读取主显示器/],
+    [{wait:async()=>fail()},/初始化失败/],
+    [{api:{verify:async()=>fail()}},/初始化失败/],
+  ]) {
+    const f=fixture(config);
+    await assert.rejects(f.vd.acquire(hd),err=>{
+      assert.match(err.message,message);
+      assert.doesNotMatch(err.message,/untrusted detail/);
+      return true;
+    });
+    assert.deepEqual(f.closed,opened?[101]:[]);
+    assert.equal(f.vd.active,false);
+  }
+});
+
+test('pending poll cancellation and replacement cannot free another session',async()=>{
+  for (const disconnect of [false,true]) {
+    const gate=Promise.withResolvers();
+    let first=true;
+    const f=fixture({wait:()=>{if(first){first=false;return gate.promise;}return Promise.resolve();}});
+    const rejected=assert.rejects(f.vd.acquire(hd),/取消/);
+    if (disconnect) f.vd.release();
+    f.primary=display(102);
+    assert.equal(await f.vd.acquire(hd),f.primary);
+    if (disconnect) gate.resolve();
+    else gate.reject(Error('late failure'));
+    await rejected;
+    assert.equal(f.vd.valid(),true);
+    assert.deepEqual(f.closed,[101]);
+    f.vd.release();
+    assert.deepEqual(f.closed,[101,102]);
+  }
+});
+
+test('an open callback can release its own lease before returning a handle',async()=>{
+  const f=fixture({api:{
+    open(){f.vd.release();return {id:103};},
+    close(p){f.closed.push(p.id);throw Error('close failed');}
+  }});
+  await assert.rejects(f.vd.acquire(hd),/取消/);
+  f.vd.release();
+  assert.deepEqual(f.closed,[103]);
+});
+
+test('active lease revalidates primary, geometry and native handle without closing it',async()=>{
+  const screen={getPrimaryDisplay:()=>f.primary};
+  const f=fixture({screen});
+  await f.vd.acquire(hd);
+  for (const d of [null,display(1),display(101,hd,2),display(101,hd,1,120),{...display(),scaleFactor:2}]) {
+    f.primary=d;
+    assert.equal(f.vd.valid(),false);
+  }
+  f.primary=display();
+  const valid=f.api.valid;
+  f.api.valid=()=>false;
+  assert.equal(f.vd.valid(),false);
+  f.api.valid=()=>{throw Error('invalid');};
+  assert.equal(f.vd.valid(),false);
+  f.api.valid=valid;
+  assert.equal(f.vd.valid(),true);
+  screen.getPrimaryDisplay=()=>{throw Error('screen not ready');};
+  assert.equal(f.vd.valid(),false);
+  assert.deepEqual(f.closed,[]);
+});
+
+test('a probe must pass and the primary must still match after it resolves',async()=>{
+  let attempts=0;
+  const f=fixture({api:{async verify(id,primary){
+    attempts++;
+    if (attempts===1) return false;
+    if (attempts===2) f.primary=display(101,hd,2);
+    if (attempts===3) assert.equal(primary.scaleFactor,2);
+    return true;
+  }}});
+  assert.equal(await f.vd.acquire(hd),f.primary);
+  assert.equal(attempts,3);
+  assert.equal(f.vd.valid(),true);
+});
+
+test('late success and late failure of a released probe cannot affect a successor',async()=>{
+  for (const disconnect of [true,false]) {
+    const started=Promise.withResolvers(),pending=Promise.withResolvers();
+    const f=fixture({api:{verify(id){
+      if (id===102) return true;
+      started.resolve();
+      return pending.promise;
+    }}});
+    const cancelled=assert.rejects(f.vd.acquire(hd),/取消/);
+    await started.promise;
+    assert.equal(f.vd.active,false);
+    if (disconnect) f.vd.release();
+    f.primary=display(102);
+    await f.vd.acquire(hd);
+    await cancelled;
+    if (disconnect) pending.resolve(true);
+    else pending.reject(Error('obsolete probe'));
+    await Promise.resolve();
+    assert.equal(f.vd.valid(),true);
+    assert.deepEqual(f.closed,[101]);
+    f.vd.release();
+    assert.deepEqual(f.closed,[101,102]);
+  }
+});
+
+test('a positive probe cannot authorize an invalid or cancelled session',async()=>{
+  for (const [change,msg] of [
+    [f=>{f.api.valid=()=>false;},/失效/],
+    [f=>{f.time=600;},/超时/],
+    [f=>{f.connected=false;},/取消/]
+  ]) {
+    const f=fixture({api:{async verify(){change(f);return true;}}});
+    f.connected=true;
+    await assert.rejects(f.vd.acquire(hd,()=>f.connected),msg);
+    assert.deepEqual(f.closed,[101]);
+  }
+});
+
+test('a hung native mode reader cannot hold a lease past the deadline',async()=>{
+  const f=fixture({timeoutMs:65,api:{verify:()=>new Promise(()=>{})}});
+  await assert.rejects(f.vd.acquire(hd),/超时/);
+  assert.deepEqual(f.closed,[101]);
+});
+
+test('release drops the handle synchronously and polls only the returned token until restored',async()=>{
+  const observed=[],states=[2,2,0,1],warnings=[];
+  const f=fixture({onRestoreError:s=>warnings.push(s),api:{
+    close(p){f.closed.push(p.id);return 0xffffffff;},
+    restored(token){observed.push(token);return states.shift();}
+  }});
+  await f.vd.acquire(hd);
+  assert.equal(f.vd.restoring,null);
+  const end=f.vd.release();
+  assert.equal(f.vd.restoring,end);
+  assert.deepEqual(f.closed,[101]);
+  assert.equal(f.vd.active,false);
+  assert.equal(f.vd.release(),end);
+  assert.equal(await end,true);
+  assert.equal(f.vd.restoring,null);
+  assert.deepEqual(observed,Array(4).fill(0xffffffff));
+  assert.deepEqual(warnings,[]);
+  assert.deepEqual(f.closed,[101]);
+});
+
+test('unconfirmed restoration reports one local message and never retries close',async()=>{
+  for (const [state,match] of [[-2,/未能还原/],[-1,/保留当前设置/],[0,/未确认/],[2,/仍保留/],
+    [true,/未确认/],[-3,/未确认/],['throw',/未确认/],['pointer',/未确认/],['close',/未确认/]]) {
+    const warnings=[];
+    const f=fixture({restoreTimeoutMs:105,onRestoreError:s=>{warnings.push(s);throw Error('closed UI');},api:{
+      close(p){f.closed.push(p.id);if(state==='close')throw Error('private');return state==='pointer'?p:5;},
+      restored(){if (state==='throw') throw Error('private');return state;}
+    }});
+    await f.vd.acquire(hd);
+    assert.equal(await f.vd.release(),false);
+    assert.equal(warnings.length,1);
+    assert.match(warnings[0],match);
+    assert.doesNotMatch(warnings[0],/private/);
+    if (state===0 || state===2) assert.equal(f.time,155);
+    await f.vd.release();
+    assert.deepEqual(f.closed,[101]);
+  }
+});
+
+test('reconnect waits for native teardown, survives cancellation, and can borrow a matching residual',async()=>{
+  const blocked=Promise.withResolvers(),started=Promise.withResolvers(),warnings=[];
+  const f=fixture({onRestoreError:s=>warnings.push(s),restoreTimeoutMs:80,api:{
+    close(p){f.closed.push(p.id);return f.closed.length;},
+    restored(token){return token===1?2:1;},
+    open(...args){f.opens.push(args);return {id:101,lease:f.opens.length};},
+    valid:p=>p.lease>f.closed.length,
+  },async wait(ms){
+    if (ms===80) {started.resolve();await blocked.promise;}
+    f.time+=ms;
+  }});
+  await f.vd.acquire(hd);
+  const cancelled=assert.rejects(f.vd.acquire(hd),/取消/);
+  await started.promise;
+  const reconnect=f.vd.acquire(hd);
+  await cancelled;
+  assert.equal(f.opens.length,1);
+  blocked.resolve();
+  assert.equal(await reconnect,f.primary);
+  assert.equal(f.opens.length,2);
+  assert.equal(warnings.length,1);
+  assert.match(warnings[0],/保留独立主屏/);
+  assert.equal(await f.vd.release(),true);
+  assert.deepEqual(f.closed,[101,101]);
+});
+
+test('a pending restore cannot extend the next connection deadline',async()=>{
+  const unblock=Promise.withResolvers();
+  let active=true;
+  const f=fixture({timeoutMs:65,api:{close:()=>1,restored:()=>active?2:1},
+    wait:async ms=>{if(ms===80)await unblock.promise;f.time+=ms;}});
+  await f.vd.acquire(hd);
+  const cleanup=f.vd.release();
+  await assert.rejects(f.vd.acquire(hd),/超时/);
+  assert.equal(f.opens.length,1);
+  active=false;unblock.resolve();
+  assert.equal(await cleanup,true);
+});
+
+test('an incompatible residual is reported without requesting an additional screen',async()=>{
+  const f=fixture({api:{open(...args){f.opens.push(args);return null;},waiting:()=>true}});
+  await assert.rejects(f.vd.acquire(hd),/系统仍保留独立主屏/);
+  assert.equal(f.opens.length,1);
+  assert.deepEqual(f.closed,[]);
+});
+
+test('a matching borrowed 120 Hz source keeps the requested 30 or 60 FPS transport',async()=>{
+  for (const fps of [30,60]) for (const electronHz of [0,120]) {
+    const goal={width:2560,height:1600,fps};
+    const f=fixture({primary:display(101,goal,2,electronHz),api:{
+      hz(p){assert.equal(p.id,101);return 120;},
+      async verify(id,d,settings,hz) {
+        assert.equal(id,101);
+        assert.equal(hz,120);
+        assert.equal(d,f.primary);
+        assert.deepEqual(settings,goal);
+        return {hz:119.88};
+      }
+    }});
+    const source=await f.vd.acquire({...goal,hz:30,sourceHz:30});
+    assert.deepEqual(f.opens,[[2560,1600,60]]);
+    assert.equal(source.displayFrequency,electronHz||119.88);
+    assert.equal(f.primary.displayFrequency,electronHz);
+    assert.equal(resolveFormat(goal,source).fps,fps);
+    assert.equal(f.vd.valid(),true);
+    f.primary=display(101,goal,2,60);
+    assert.equal(f.vd.valid(),false);
+    await f.vd.release();
+  }
+});
+
+test('a source rate cannot be downgraded, invented, or overridden by the request',async()=>{
+  for (const [fps,hz] of [[120,60],[60,90],[60,0],[60,NaN],[30,30],[60,'120']]) {
+    const f=fixture({api:{hz:()=>hz,verify:()=>true}});
+    await assert.rejects(f.vd.acquire({...hd,fps,hz:120,sourceHz:120}),/刷新率/);
+    assert.deepEqual(f.closed,[101]);
+  }
+  const missing=fixture({api:{hz:()=>120}});
+  await assert.rejects(missing.vd.acquire(hd),/刷新率/);
+  for (const [native,check,frequency] of [[120,60,0],[60,120,0],[120,120,60],[120,NaN,120],[undefined,120,120]]) {
+    const f=fixture({timeoutMs:160,primary:display(101,hd,1,frequency),api:{
+      hz:native===undefined ? undefined : ()=>native,verify:()=>({hz:check})
+    }});
+    await assert.rejects(f.vd.acquire({...hd,hz:120,sourceHz:120}),/超时/);
+    assert.deepEqual(f.closed,[101]);
+  }
+});
+
+test('only recognized current virtual modes can be suggested after a blocked display request',async()=>{
+  const {decodeReusableModes}=require('../src/main/mac-console.cjs');
+  assert.deepEqual(decodeReusableModes('0\n'),[]);
+  const modes=decodeReusableModes('72\n');
+  assert.deepEqual(modes,[{width:2560,height:1600,hz:120},{width:3840,height:2160,hz:60}]);
+  assert.deepEqual(decodeReusableModes('12\n'),[modes[0]]);
+  for (const bad of [null,72,'00\n','72','72\r\n','256\n',' A\n','-1\n','1\n2\n'])
+    assert.equal(decodeReusableModes(bad),null);
+  for (const error of [null,Error('private')]) {
+    const f=fixture({api:{open(){return null;},waiting:()=>true,async reusable(){
+      if(error) throw error;
+      return [...modes,{width:3024,height:1964,hz:1000},null];
+    }}});
+    await assert.rejects(f.vd.acquire(hd),e=>{
+      assert.match(e.message,/系统仍保留独立主屏/);
+      assert.doesNotMatch(e.message,/private|3024|1000/);
+      if (!error) assert.match(e.message,/2560 × 1600.*120 FPS.*3840 × 2160.*60 FPS/);
+      return true;
+    });
+    assert(!f.vd.active);
+    assert.deepEqual(f.closed,[]);
+  }
+});

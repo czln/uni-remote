@@ -1,0 +1,100 @@
+#pragma once
+#import <Foundation/Foundation.h>
+#include "Encoder.hpp"
+#include <array>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace ur {
+enum Result { waiting=0, running=1, stopped=2, ioError=-1, noCapture=-2, noEncoder=-3,
+              noDecoder=-4, noRenderer=-5, badMessage=-6, stalled=-7 };
+
+// A pair of authenticated Apple Silicon peers negotiate version and format
+// over the control session before either may create a video endpoint.
+// All integers are little endian. No pointer values or variable-size structs.
+enum Kind : uint32_t { video=1, ack=2, ping=3, pong=4 };
+struct Packet {
+    uint32_t magic = 0x31565255; // URV1
+    Kind kind;
+    uint64_t seq = 0, display = 0, capture = 0, submit = 0, encoded = 0;
+    uint32_t sets[3] = {};
+    uint32_t size = 0;
+    uint64_t input = 0; // Session-local ordinal only. No input data or wall clock.
+    bool validFrame(uint64_t expected, bool hevc) const;
+};
+static_assert(sizeof(Packet)==72 && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__);
+
+struct Timing {
+    uint64_t capture=0, received=0, decoded=0, submitted=0, input=0;
+};
+
+class Metrics {
+    using Samples = std::vector<double>;
+    struct Counts {
+        unsigned captured=0, encoded=0, sent=0, received=0, decoded=0, presented=0, skipped=0, coalesced=0;
+        uint64_t bytes=0;
+        bool newPresentation=false;
+        Samples delay, admission, encode, queue, mediaAck, decode, processing, assembly, present, gpu, age, transit;
+    } count;
+    struct Clock { uint64_t time; int64_t offset, roundtrip; };
+    std::deque<Clock> clocks;
+    // Only desktop viewers request a report. Authentication keeps the
+    // existing clock calibration cadence, with no diagnostic history.
+    std::atomic<bool> viewerSampling{false};
+    std::vector<std::pair<uint64_t,double>> roundtrips;
+    void recordRoundtrip(uint64_t time,int64_t microseconds);
+    std::deque<std::pair<uint64_t,double>> ages, inputAges;
+    std::deque<uint64_t> presentationTimes;
+    struct Mark { uint64_t id, time; };
+    std::deque<Mark> marks;
+    uint64_t lastRequest=0, ordinal=0;
+    std::mutex mutex;
+    const StreamFormat format;
+    int targetKbps;
+    uint64_t lastReport=nowUS(), lastPresent=0, total=0;
+    std::optional<int64_t> offset(uint64_t now);
+public:
+    explicit Metrics(StreamFormat format) : format(format),targetKbps(format.kbps) {}
+    void capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced=false);
+    void encode(const Frame& frame);
+    void sent(const Packet& packet, uint64_t t);
+    void acknowledged(uint64_t encodedUS,uint64_t ackUS);
+    void targetRate(int kbps);
+    void receive(const Packet& packet,uint64_t first,uint64_t last);
+    void decode(Timing t,uint64_t first);
+    void present(Timing t,uint64_t when);
+    void skip();
+    uint32_t beginInput();
+    void posted(uint32_t marker);
+    uint64_t afterInput(uint64_t sourceTime);
+    void sync(uint64_t a,uint64_t b,uint64_t c,uint64_t d);
+    unsigned heartbeatMs() const { return viewerSampling.load(std::memory_order_relaxed) ? 211 : 500; }
+    NSDictionary *report(bool host);
+};
+
+class Channel final {
+    int fd=-1;
+    std::mutex writeLock;
+    std::atomic<int> state{waiting};
+public:
+    const StreamFormat format;
+    Metrics stats;
+    explicit Channel(StreamFormat format) : format(format),stats(format) {}
+    Channel(const Channel&)=delete;
+    Channel& operator=(const Channel&)=delete;
+    ~Channel() { if (fd>=0) close(fd); }
+    int openPair();
+    bool alive() const { int value=state.load(); return value==running || value==waiting; }
+    int status() const { return state.load(); }
+    void ready() { int old=waiting; state.compare_exchange_strong(old,running); }
+    void stop(int reason=stopped);
+    bool read(void *data,size_t length);
+    bool header(Packet &packet);
+    bool send(Packet packet,const uint8_t *bytes=nullptr);
+};
+using Link=std::shared_ptr<Channel>;
+}

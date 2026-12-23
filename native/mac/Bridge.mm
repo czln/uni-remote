@@ -1,0 +1,148 @@
+#include "Endpoints.hpp"
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+
+// Koffi is only used for control-plane calls on Electron's main thread.
+// The endpoint owns one end of a socketpair. Node takes ownership of the
+// other end and pipes only encoded data into an authenticated TLS connection.
+namespace {
+struct Endpoint {
+    ur::Link link;
+    id<URSession> session;
+    bool host;
+};
+}
+#define UR_API extern "C" __attribute__((visibility("default")))
+
+UR_API uint32_t ur_version() {
+#if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
+    return 104;
+#elif defined(UR_SUNSHINE_WINDOW) && defined(UR_WINDOW_FIXTURE)
+    return 103;
+#elif defined(UR_FIXTURE)
+    return 101;
+#elif defined(UR_WINDOW_FIXTURE)
+    return 102;
+#else
+    return 1;
+#endif
+}
+
+#if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
+// ABI 104 sends continuous generated NV12 frames only. The receiving
+// endpoint is always in the separate ABI 101 fixture.
+static constexpr bool syntheticSender(uintptr_t view,uint32_t display,int w,int h,int fps,bool hevc) {
+    return !view && display==1 && hevc && (fps==60 || fps==120) &&
+        ((w==1920 && h==1080) || (w==2560 && (h==1440 || h==1600)) ||
+         (w==3024 && h==1964) || (w==3840 && h==2160));
+}
+static_assert(syntheticSender(0,1,1920,1080,60,true) && syntheticSender(0,1,2560,1440,120,true) &&
+              syntheticSender(0,1,2560,1600,120,true) && syntheticSender(0,1,3024,1964,60,true) &&
+              syntheticSender(0,1,3840,2160,60,true));
+static_assert(!syntheticSender(1,0,1920,1080,60,true) && !syntheticSender(0,2,1920,1080,60,true) &&
+              !syntheticSender(0,1,220,160,60,true) && !syntheticSender(0,1,2560,1600,30,true) &&
+              !syntheticSender(0,1,3840,2160,120,false));
+#endif
+
+static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd,bool authentication) {
+    @autoreleasepool {
+#if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
+        if (authentication || !syntheticSender(view,display,w,h,fps,hevc) ||
+            getenv("UR_SINGLE_FRAME") || getenv("UR_DROP_FIRST")) return nullptr;
+#endif
+        if (!fd || !NSThread.isMainThread || (view==0)==(display==0) ||
+            w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
+            (fps!=30 && fps!=60 && fps!=120) || kbps<500 || kbps>160000) return nullptr;
+        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc});
+        int handle=link->openPair();
+        if (handle<0) return nullptr;
+        id<URSession> session;
+        if (view) session=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)view];
+        else session=[[URHost alloc] initWithLink:link display:display authentication:authentication];
+        if (!session) { close(handle); return nullptr; }
+        *fd=handle;
+        return new Endpoint{link,session,display!=0};
+    }
+}
+UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd) {
+    return openEndpoint(view,display,w,h,fps,kbps,hevc,fd,false);
+}
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
+    return openEndpoint(0,display,w,h,30,40000,true,fd,true);
+}
+UR_API int ur_login_owner(Endpoint *endpoint) {
+    if (!endpoint || !endpoint->host || !NSThread.isMainThread) return 0;
+    return [(URHost *)endpoint->session loginOwnerPID];
+}
+#endif
+// Set once on the main thread, before dispatching capture work. The value
+// comes from the host's local display, never from video negotiation.
+UR_API void ur_source_hz(Endpoint *endpoint,double hz) {
+    if (endpoint && endpoint->host && NSThread.isMainThread)
+        [(URHost *)endpoint->session setSourceHz:hz];
+}
+UR_API void ur_start(Endpoint *endpoint) {
+    @autoreleasepool { [endpoint->session start]; }
+}
+UR_API int ur_status(Endpoint *endpoint) {
+    return endpoint->link->status();
+}
+UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {
+    @autoreleasepool {
+        auto stats=endpoint->link->stats.report(endpoint->host);
+        NSData *json=[NSJSONSerialization dataWithJSONObject:stats options:0 error:nil];
+        if (!json || capacity<=0 || json.length>(NSUInteger)capacity) return 0;
+        memcpy(out,json.bytes,json.length);
+        return (int)json.length;
+    }
+}
+// Apple's responsive multimedia class is intended for screen sharing.
+// Only touch our connected TCP media socket. Failure leaves the default QoS.
+UR_API bool ur_responsive_media(int fd) {
+    if (fd<0) return false;
+    tcp_connection_info info{};
+    socklen_t size=sizeof(info);
+    if (getsockopt(fd,IPPROTO_TCP,TCP_CONNECTION_INFO,&info,&size) || info.tcpi_state!=TCPS_ESTABLISHED)
+        return false;
+    int type=NET_SERVICE_TYPE_RV;
+    if (setsockopt(fd,SOL_SOCKET,SO_NET_SERVICE_TYPE,&type,sizeof(type))) return false;
+    size=sizeof(type);
+    int applied=-1;
+    return !getsockopt(fd,SOL_SOCKET,SO_NET_SERVICE_TYPE,&applied,&size) &&
+           applied==NET_SERVICE_TYPE_RV;
+}
+
+// Query only the connected media socket passed by the local main process.
+// These counters cover the life of that socket. They are not packet loss.
+UR_API bool ur_tcp(int socket,uint64_t *out) {
+    tcp_connection_info info{};
+    socklen_t size=sizeof(info);
+    if (socket<0 || !out || getsockopt(socket,IPPROTO_TCP,TCP_CONNECTION_INFO,&info,&size) ||
+        size<offsetof(tcp_connection_info,tcpi_txretransmitpackets)+sizeof(info.tcpi_txretransmitpackets)) return false;
+    out[0]=info.tcpi_txpackets;
+    out[1]=info.tcpi_txretransmitpackets;
+    out[2]=info.tcpi_txretransmitbytes;
+    out[3]=info.tcpi_snd_sbbytes;
+    return true;
+}
+UR_API void ur_layout(Endpoint *endpoint,double x,double y,double w,double h,double hx,double hy,double hw,double hh) {
+    if (!endpoint->host && NSThread.isMainThread) @autoreleasepool {
+        [(URViewer*)endpoint->session layout:NSMakeRect(x,y,w,h) exclude:NSMakeRect(hx,hy,hw,hh)];
+    }
+}
+UR_API uint32_t ur_input(Endpoint *endpoint,uint32_t marker) {
+    if (!endpoint->host) return endpoint->link->stats.beginInput();
+    endpoint->link->stats.posted(marker);
+    return 0;
+}
+UR_API void ur_sync(Endpoint *endpoint,bool enabled) {
+    if (!endpoint->host && NSThread.isMainThread) [(URViewer*)endpoint->session setDisplaySync:enabled];
+}
+UR_API void ur_close(Endpoint *endpoint) {
+    if (endpoint) @autoreleasepool {
+        [endpoint->session stop];
+        delete endpoint;
+    }
+}

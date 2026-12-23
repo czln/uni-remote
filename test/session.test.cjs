@@ -37,7 +37,7 @@ async function until(predicate, description) {
   }
 }
 
-async function setup(t) {
+async function setup(t,native) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uni-session-'));
   const nodes = [];
   t.after(async () => {
@@ -48,7 +48,7 @@ async function setup(t) {
 
   async function endpoint(name, platform, enabled) {
     const state = { enabled, session: null, error: '', devices: [] };
-    const pairing = await makePairing({ dir: path.join(dir, name), name, platform, timeoutMs: 4000 });
+    const pairing = await makePairing({ dir: path.join(dir, name), name, platform, timeoutMs: 4000, nativeVideo:!!native });
     const side = {
       state, pairing, phases: [], events: [], ends: [], preparations: 0, inputs: [], releases: 0,
       get id() { return state.session?.id; },
@@ -64,7 +64,7 @@ async function setup(t) {
       prepare: () => side.source(),
     };
     side.controller = new Controller({
-      pairing, state, isLocal,
+      pairing, state, isLocal, native,
       update() { side.phases.push(side.phase); },
       emit(type, body) { side.events.push({ type, body }); },
       onEnd(role) { side.ends.push(role); },
@@ -80,7 +80,7 @@ async function setup(t) {
     return side;
   }
   const viewer = await endpoint('控制电脑', 'darwin', false);
-  const host = await endpoint('共享电脑', 'win32', true);
+  const host = await endpoint('共享电脑', native?'darwin':'win32', true);
   return { viewer, host };
 }
 
@@ -395,10 +395,14 @@ test('hostStats forwards allowlisted samples while streaming, strips extras, and
     sendMbps: 18.25,
     encodeMs: 3.1,
     packetQueueMs: 0.4,
+    mediaAckMs: 5.125, mediaAckP95Ms: 8.75, targetKbps: 27500,
+    hostIntervalMs: 1001.25, hostSampleId: 1,
+    captureMs: null, captureDropped: null, captureQueueMs: null, captureCoalesced:null,
+    tcpPackets:null,tcpRetransmits:null,tcpRetransmitBytes:null,tcpBufferedBytes:null,
     powerEfficientEncoder: true,
     limitation: 'none',
   };
-  host.command('hostStats', { ...sample, secret: 'ignore', rtt: 99 });
+  host.command('hostStats', { ...sample, hostSampleId: 55, hostSampleAgeMs: 1, secret: 'ignore', rtt: 99, encodedUS:42, ackUS:100, seq:1 });
   await until(() => viewer.eventsOf('hostStats').length === 1, 'first hostStats');
   assert.deepEqual(viewer.eventsOf('hostStats')[0], { id: viewer.id, sample });
 
@@ -423,6 +427,10 @@ test('hostStats forwards allowlisted samples while streaming, strips extras, and
       sendMbps: null,
       encodeMs: null,
       packetQueueMs: null,
+      mediaAckMs: null, mediaAckP95Ms: null, targetKbps: null,
+      hostSampleId: 2, hostIntervalMs: null,
+      captureMs: null, captureDropped: null, captureQueueMs: null, captureCoalesced:null,
+    tcpPackets:null,tcpRetransmits:null,tcpRetransmitBytes:null,tcpBufferedBytes:null,
       powerEfficientEncoder: null,
       limitation: 'cpu',
     },
@@ -534,6 +542,9 @@ test('hostStats enforces role, state, session id, and malformed payload validati
     { captureFps: Infinity },
     { captureFps: 2000 },
     { sendMbps: 99999 },
+    { mediaAckMs: 30001 },
+    { mediaAckP95Ms: -1 },
+    { targetKbps: 500.5 },
     { encodeMs: -0.5 },
     { powerEfficientEncoder: 'true' },
     { limitation: 'thermal' },
@@ -581,4 +592,74 @@ test('viewer emits controlRtt on link latency events while ready, gating role an
     { id: viewer.id, ms: 7.5 },
   ]);
   assert.deepEqual(host.eventsOf('controlRtt'), []);
+});
+
+test('Mac native presentation gates input, ignores WebRTC controls and releases on revoke',async t=>{
+  const endpoints={};
+  const {viewer,host}=await setup(t,options=>{
+    const endpoint=endpoints[options.role]={...options,stops:0,layouts:0,
+      stop(){this.stops++;}, layout(){this.layouts++;}, sync(){}};
+    return endpoint;
+  });
+  host.prepare=()=>({...host.source(),display:{id:7,bounds:{width:1920,height:1080},scaleFactor:2,displayFrequency:60}});
+  await pair(viewer,host);
+  assert.deepEqual(endpoints,{});
+  approve(viewer,host,true);
+  await until(()=>endpoints.host && endpoints.viewer,'two pinned native endpoints');
+  const h=endpoints.host,v=endpoints.viewer;
+  assert.equal(h.format.width,3024);
+  assert.equal(h.format.height,1700);
+  assert.equal(h.format.fps,60);
+  assert.equal(h.format.codec,'H265');
+  assert.equal(h.displayId,7);
+  assert.deepEqual(h.format,v.format);
+  assert.equal(host.eventsOf('begin').length,0);
+  assert.equal(viewer.eventsOf('begin')[0].native,true);
+  viewer.command('watching');
+  viewer.command('input',key);
+  host.command('mediaReady');
+  host.command('signal',offer);
+  assert.equal(host.phase,'negotiating');
+  assert.equal(viewer.phase,'negotiating');
+  v.onReady();
+  await until(()=>host.controller.active.watching,'confirmed presentation');
+  assert.equal(host.phase,'negotiating');
+  h.onReady();
+  await until(()=>host.phase==='streaming','host has also sent media');
+  viewer.command('layout',[0,51,900,600,0,0,0,0]);
+  assert.equal(v.layouts,1);
+  viewer.command('input',key);
+  await until(()=>host.inputs.length===1,'authorized native input');
+  h.onSample({captureMs:3,encodeMs:4,captureFps:60});
+  v.onSample({presentFps:60,transport:'metal'});
+  await until(()=>viewer.eventsOf('hostStats').length,'host stats over control');
+  assert.equal(viewer.eventsOf('hostStats')[0].sample.captureMs,3);
+  assert.equal(viewer.eventsOf('nativeStats')[0].sample.presentFps,60);
+  const stale=viewer.id;
+  host.pairing.forget(viewer.pairing.id);
+  await until(()=>!viewer.phase && !host.phase,'revoked both native sessions');
+  viewer.controller.command(stale,'layout',[]);
+  v.onReady();
+  v.onSample({presentFps:119});
+  assert.equal(viewer.eventsOf('nativeStats').length,1);
+  assert.equal(v.layouts,1);
+  assert.equal(v.stops,1);
+  assert.equal(h.stops,1);
+  assert.equal(host.releases,1);
+});
+
+test('invalid native requests cannot bypass the negotiated format or exceed layout bounds',()=>{
+  const {resolveFormat,validateFormat,validLayout}=require('../src/main/native-video.cjs');
+  const target={width:3840,height:2160,fps:120};
+  const display={bounds:{width:1920,height:1080},scaleFactor:2,displayFrequency:120};
+  assert.equal(require('../src/main/session.cjs').quality(target,true).fps,120);
+  const format=resolveFormat(target,display);
+  assert.deepEqual(format,{...target,codec:'H265',kbps:100000});
+  for (const mod of [{width:0},{width:4000},{height:1079},{fps:240},{codec:'VP9'},{kbps:1e6}]) {
+    assert.throws(()=>validateFormat(target,{...format,...mod}));
+  }
+  assert.equal(validLayout([0,51,800,500,0,0,0,0]),true);
+  for (const bad of [[],null,[0,0,0,0,0,0,0,0],[0,51,800,500,-1,0,1,0],[0,51,800,500,NaN,0,0,0]]) {
+    assert.equal(validLayout(bad),false);
+  }
 });

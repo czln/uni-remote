@@ -7,6 +7,7 @@ const path = require('node:path');
 const tls = require('node:tls');
 const selfsigned = require('selfsigned');
 
+const {mediaTransport,VIDEO_ALPN} = require('./media-tls.cjs');
 const ALPN = 'uni-remote/1';
 const MAX_FRAME = 256 * 1024;
 const platformSupported = value => value === 'darwin' || value === 'win32';
@@ -28,7 +29,7 @@ function read(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;
-    throw error;
+    throw Error('设备身份或信任记录无法读取，请检查数据文件及访问权限。');
   }
 }
 
@@ -67,10 +68,17 @@ async function identity(dir) {
   return { cert, key, id: fingerprint(certificate) };
 }
 
-async function makePairing({ dir, name, platform = process.platform, timeoutMs = 60_000, heartbeatMs = 3000 }) {
+async function makePairing({ dir, name, platform = process.platform, timeoutMs = 60_000,
+  heartbeatMs = 3000, nativeVideo = false, independentDisplay = false, lockScreen = false }) {
   if (!label(name) || !platformSupported(platform)) throw new Error('本机名称或平台无效');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const { cert, key, id } = await identity(dir);
+  // Native key decoders and JSON parsers can include fragments of their
+  // input in error text. Never forward that text to a startup dialog.
+  let localIdentity;
+  try {localIdentity=await identity(dir);} catch {
+    throw Error('无法核实本机设备身份，请检查身份文件、系统时间和访问权限。');
+  }
+  const { cert, key, id }=localIdentity;
   const trustFile = path.join(dir, 'trusted.json');
   const saved = read(trustFile);
   const sessions = new Set();
@@ -103,10 +111,17 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     ALPNProtocols: [ALPN], rejectUnauthorized: false,
   };
 
-  function makeSession(socket, incoming, expectedId, onSession) {
+  const media = platform==='darwin' && nativeVideo ? mediaTransport(options,fingerprint) : null;
+
+  const offersDisplay = !!media && independentDisplay === true;
+  const offersLogin = !!media && lockScreen === true;
+
+  function makeSession(socket, incoming, expectedId, onSession, isLocked, lockedAtStart = false) {
     const session = new EventEmitter();
     let state = 'tls';
-    let peer = null, peerId;
+    let peer = null, peerId, negotiated=false, pinnedAtStart=false;
+    let display=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
+    let connected=incoming, connectionRefused=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -139,6 +154,22 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       return true;
     }
 
+    // A change of console mode invalidates the handshake. Never turn a
+    // pending desktop pairing into a lock-screen connection or vice versa.
+    function sameConsole() {
+      if (!incoming) return true;
+      try { return isLocked() === lockedAtStart; } catch { return false; }
+    }
+
+    function sendHello() {
+      if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
+      return write({ type: 'hello', name, platform, known: pinnedAtStart,
+        video:media ? VIDEO_ALPN : undefined,
+        ...(offersDisplay && {independentDisplay:true}),
+        ...(offersLogin && {lockScreen:true}),
+        ...(incoming && lockedAtStart && {loginRequired:true}) });
+    }
+
     function authorize() {
       state = 'ready';
       clearTimeout(timer);
@@ -161,11 +192,39 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
 
     function receive(msg) {
       if (!object(msg)) return stop('无效数据', false);
+      if (state !== 'ready' && !sameConsole()) return stop('系统状态已更改，请重新连接。',false);
+      // The pre-login service can describe itself only in its first host
+      // hello. Lock support, both existing pins and native mode are checked
+      // below before the flag becomes visible to any consumer.
+      if (Object.hasOwn(msg,'firstLogin') && (incoming || state!=='hello' || msg.type!=='hello' ||
+          msg.firstLogin!==true || msg.loginRequired!==true)) return stop('首次登录标记无效。',false);
+      if (msg.type==='message' && object(msg.payload) && Object.hasOwn(msg.payload,'firstLogin'))
+        return stop('首次登录标记无效。',false);
       if (msg.type === 'bye') return stop(state === 'ready' ? '对方结束了会话' : '对方拒绝或取消了配对', false);
       if (state === 'hello' && msg.type === 'hello' && label(msg.name) && platformSupported(msg.platform) &&
           typeof msg.known === 'boolean') {
+        negotiated=!!media && msg.platform==='darwin' && msg.video===VIDEO_ALPN;
+        display=negotiated && offersDisplay && msg.independentDisplay===true;
+        login=negotiated && offersLogin && msg.lockScreen===true;
+        const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
+        // Only the host can require login. A locked host waits for a matching
+        // pinned hello before publishing its name, state or a session object.
+        if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {
+          return stop('会话模式无效',false);
+        }
+        const requiresLogin=incoming ? lockedAtStart : msg.loginRequired===true;
+        if (requiresLogin && (!login || !remembered)) {
+          return stop('系统登录需要双方预先记住设备，并支持原生登录。',false);
+        }
+        trustedReconnect=remembered;
+        loginRequired=requiresLogin;
+        firstLogin=requiresLogin && !incoming && msg.firstLogin===true;
         peer = Object.freeze({ id: peerId, name: msg.name, platform: msg.platform });
-        if (msg.known && pins.has(peerId)) return authorize();
+        if (incoming && lockedAtStart) {
+          onSession(session,socket.remoteAddress);
+          if (state!=='hello' || !sendHello()) return;
+        }
+        if (trustedReconnect) return authorize();
         const context = Buffer.from(incoming ? peerId + id : id + peerId, 'hex');
         const bytes = socket.exportKeyingMaterial(4, 'EXPORTER-UniRemote-Pair-v1', context);
         const code = String(bytes.readUInt32BE() % 100_000_000).padStart(8, '0');
@@ -223,18 +282,44 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       } catch { return stop('无法验证对方设备证书', false); }
       if (peerId === id) return stop('不能连接本机身份', false);
       if (expectedId && expectedId !== peerId) return stop('设备身份已发生变化，请重新核对', false);
+      pinnedAtStart=pins.has(peerId);
+      if (!sameConsole()) return stop('系统状态已更改，请重新连接。',false);
+      if (incoming && lockedAtStart && !(offersLogin && pinnedAtStart)) return stop('无法接入',false);
       state = 'hello';
       socket.on('data', onData);
-      write({ type: 'hello', name, platform, known: pins.has(peerId) });
+      if (incoming && lockedAtStart) return;
+      if (incoming) onSession(session,socket.remoteAddress);
+      if (state==='hello') sendHello();
     }
 
     Object.defineProperties(session, {
+      nativeVideo: { get: () => negotiated },
+      independentDisplay: { get: () => display },
+      lockScreen: { get: () => login },
+      trustedReconnect: { get: () => trustedReconnect },
+      loginRequired: { get: () => loginRequired },
+      firstLogin: { get: () => firstLogin },
+      connectionRefused: { get: () => connectionRefused },
       peer: { get: () => peer },
       ready: { get: () => state === 'ready' },
       peerId: { get: () => peerId },
     });
+    media?.attach(session,socket,incoming);
+    if (incoming && media) {
+      // The control and media handshakes are separate. A console change
+      // between reservation and proof must not expose the previous mode.
+      const reserve=session.openVideo;
+      session.openVideo=use=>typeof use==='function' && sameConsole() && reserve(video=>{
+        if (!sameConsole()) {
+          video.destroy();
+          return stop('系统状态已更改，请重新连接。');
+        }
+        use(video);
+      });
+    }
     session.approve = (remember = false) => {
       if (state !== 'pair' || localConsent || typeof remember !== 'boolean') return false;
+      if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
       localConsent = { remember };
       if (!write({ type: 'approve', remember })) return false;
       finishPairing();
@@ -245,12 +330,23 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     sessions.add(session);
     timer = setTimeout(() => stop('连接或配对超时'), timeoutMs);
     socket.setNoDelay(true);
-    socket.on('error', () => stop('无法连接或安全连接已中断', false));
-    socket.once('close', () => stop('对方已断开连接', false));
-    if (incoming) {
-      onSession(session, socket.remoteAddress);
-      start();
-    } else socket.once('secureConnect', start);
+    if (!incoming) socket.once('connect',()=>{connected=true;});
+    function disconnected(reason) {
+      // A missing hello does not tell us whether the peer is locked. Offer
+      // local troubleshooting only after TLS, without signalling back.
+      const checkIdentity=!incoming && offersLogin && state==='hello';
+      stop(checkIdentity?'对方未回应。请核对当前主控身份，锁屏登录需双方都记住对方。':reason,false);
+    }
+    socket.on('error',error=>{
+      // Only a TCP refusal before even reaching TLS can indicate that the
+      // user's desktop agent has not started yet. Never trust a peer string.
+      if (state==='tls' && !connected && error?.code==='ECONNREFUSED' && error.syscall==='connect')
+        connectionRefused=true;
+      disconnected('无法连接或安全连接已中断');
+    });
+    socket.once('close', () => disconnected('对方已断开连接'));
+    if (incoming) start();
+    else socket.once('secureConnect', start);
     return session;
   }
 
@@ -265,11 +361,23 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       updatePin(peerId, null);
       return true;
     },
-    listen({ host, port, allowAddress, onSession }) {
+    listen({ host, port, allowAddress, onSession, isLocked = () => false }) {
       return new Promise((resolve, reject) => {
-        const server = tls.createServer({ ...options, requestCert: true, handshakeTimeout: Math.min(timeoutMs, 10_000) }, socket => {
+        const server = tls.createServer({ ...options, ALPNProtocols:media ? [ALPN,VIDEO_ALPN] : [ALPN], requestCert: true, handshakeTimeout: Math.min(timeoutMs, 10_000) }, socket => {
           if (!allowAddress(socket.remoteAddress)) return socket.destroy();
-          makeSession(socket, true, null, onSession);
+          let locked;
+          try { locked=isLocked(); } catch { return socket.destroy(); }
+          if (typeof locked!=='boolean') return socket.destroy();
+          if (locked) {
+            if (!offersLogin || socket.isSessionReused()) return socket.destroy();
+            let peerId;
+            try { peerId=fingerprint(socket.getPeerX509Certificate()); } catch { return socket.destroy(); }
+            if (!pins.has(peerId)) return socket.destroy();
+            if (socket.alpnProtocol===VIDEO_ALPN && ![...sessions].some(s =>
+              s.ready && s.loginRequired && s.peerId===peerId)) return socket.destroy();
+          }
+          if (media && socket.alpnProtocol===VIDEO_ALPN) return media.accept(socket);
+          makeSession(socket, true, null, onSession, isLocked, locked);
         });
         server.maxConnections = 8;
         // Drop disallowed sources before allocating a TLS session. Recheck at

@@ -1,7 +1,7 @@
 'use strict';
 
 // Only called in the main process for validated events from the active peer.
-function createMac(ffi) {
+function createMac(ffi,loginOwner) {
   const cg = ffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics');
   const cf = ffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation');
   const point = ffi.struct({ x: 'double', y: 'double' });
@@ -12,7 +12,10 @@ function createMac(ffi) {
     [pointer, 'uint32_t', 'uint32_t', 'int32_t', 'int32_t', 'int32_t']);
   const setFlags = cg.func('CGEventSetFlags', 'void', [pointer, 'uint64_t']);
   const setField = cg.func('CGEventSetIntegerValueField', 'void', [pointer, 'uint32_t', 'int64_t']);
-  const post = cg.func('CGEventPost', 'void', ['uint32_t', pointer]);
+  // Authentication events are addressed only to the native-verified Apple
+  // login process. Never fall back to a global event if it is unavailable.
+  const post = loginOwner ? cg.func('CGEventPostToPid', 'void', ['int32_t', pointer])
+    : cg.func('CGEventPost', 'void', ['uint32_t', pointer]);
   const release = cf.func('CFRelease', 'void', [pointer]);
 
   function emit(event, flags, field, value) {
@@ -20,7 +23,11 @@ function createMac(ffi) {
     try {
       setFlags(event, flags);
       if (field !== undefined) setField(event, field, value);
-      post(0, event); // kCGHIDEventTap
+      if (loginOwner) {
+        const pid=loginOwner();
+        if (!Number.isSafeInteger(pid) || pid<2 || pid>0x7fffffff) return;
+        post(pid,event);
+      } else post(0,event); // kCGHIDEventTap
     } finally {
       release(event);
     }

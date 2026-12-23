@@ -3,7 +3,7 @@
 // Embedded by build.cjs. No network access, storage, dynamic markup or external assets.
 (() => {
   const $ = id => document.getElementById(id);
-  const {schema, runs, session} = JSON.parse($('data').textContent);
+  const {schema, runs, session, samples, comparisons} = JSON.parse($('data').textContent);
   const element = (tag, content, className) => {
     const e = document.createElement(tag);
     if (content != null) e.textContent = content;
@@ -18,7 +18,7 @@
     (v > 1e7 ? v.toExponential(2) : digits[decimals].format(v)) + (unit ? ' ' + unit : '') : '—';
   const ms = v => format(v, 'ms');
   const metric = (label, key, unit = 'ms', decimals = 2) => [label, key, unit, decimals];
-  const duration = v => format(v / 1000, 's', 3);
+  const duration = v => format(finite(v) ? v / 1000 : null, 's', 3);
   const options = $('dataset');
   const scrub = $('sample');
   const native = new Map(runs.map(r => [r.run, r]));
@@ -31,12 +31,132 @@
     metric('媒体 RTT', 'rtt'), metric('控制 RTT', 'controlRtt')];
   const timing = [metric('采集回调至呈现', 'captureCallbackToPresentMs'), metric('源显示至呈现', 'sourceToPresentMs')];
   const ink = ['--blue', '--b2', '--b3', '--b4', '--b5', '--b6'];
-  function selectOption(key, name) {
+  function selectOption(key, name, parent = options) {
     const item = element('option', name);
     item.value = key;
-    options.append(item);
+    parent.append(item);
   }
-  for (const r of runs) selectOption(r.run, r.run + '　原生窗口 · ' +
+  const cases = Object.keys(samples);
+  const marker = () => /^(?:final|capture|sustain|retina|replay)/.test(options.value);
+  // Capture mode comes from the recorded experiment, never from the filename's
+  // target rate or measured FPS. A new round stays unclassified until verified.
+  const policies4K = {
+    '原间隔 0.95 / FPS': [1,2,3,6],
+    '取消间隔（仅测试）': [4,5,7],
+    '产品自适应': [8,9]
+  };
+  const policies1600 = {
+    '初版自适应 · 常规更新': [10,11],
+    '初版自适应 · 双倍更新压力': [12],
+    '原间隔 0.95 / FPS': [13],
+    '采集后节流 · 常规更新': [14],
+    '采集后节流 · 双倍更新压力': [15]
+  };
+  // Profiles describe received pixels. In particular, 1440p60 was scaled from
+  // the 4K primary and 1600p60 was rate-limited on the 120 Hz primary.
+  const tests4K = [
+    {ids:[16], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
+    {ids:[20], rate:'自适应', service:'响应式视频'},
+    {ids:[21], rate:'自适应', service:'默认等级'},
+    {ids:[22,25], rate:'固定', service:'响应式视频'},
+    {ids:[23,24], rate:'固定', service:'响应式视频', reference:true},
+    {ids:[34,37], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正'},
+    {ids:[35,36], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正', reference:true},
+    {ids:[42,43], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 显示回调更新'},
+    {ids:[48,49], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 旧版采样'},
+    {ids:[52,53], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'}
+  ];
+  const tests1600 = [
+    {ids:[17,18], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
+    {ids:[19], rate:'自适应', service:'默认等级', mode:'初测'},
+    {ids:[26,29], rate:'固定', service:'响应式视频'},
+    {ids:[27,28], rate:'固定', service:'响应式视频', reference:true},
+    {ids:[30,33], rate:'自适应', service:'响应式视频'},
+    {ids:[31,32], rate:'自适应', service:'默认等级'},
+    {ids:[38,41], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正'},
+    {ids:[39,40], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正', reference:true},
+    {ids:[44,45], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 显示回调更新'},
+    {ids:[46,47], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 双倍更新压力'},
+    {ids:[50,51], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'}
+  ];
+  function describe(key) {
+    const profile = key.split('-').at(-1);
+    const tall = profile.startsWith('1600p');
+    const size = profile === 'desktop' ? '普通桌面' :
+      profile.replace('1440p','1440p · ').replace('1600p','2560 × 1600 · ')
+        .replace('1964p','3024 × 1964 · ').replace('4k','4K · ') + ' FPS';
+    const capture = key.match(/^capture(\d+)-window-/);
+    const fixture = key.match(/^(?:final|retina)(\d+)-(motion|text)-/);
+    const retina = key.startsWith('retina');
+    const kind = fixture?.[2] === 'motion' ? '合成高动态' : '合成滚动文字';
+    const shortTarget = profile.replace('4k','4K').replace('p','p/');
+    if (key.startsWith('replay')) {
+      const [id, scenario, , variant] = key.split('-');
+      const controlled = scenario === 'controlled';
+      const reference = variant === 'sunshine';
+      const rate = variant === 'adaptive' ? '自适应' : '固定';
+      const label = '第 ' + id.slice(6) + ' 轮';
+      const group = '本机 TLS 回放 · ' + (controlled ? '受控时延' : '无额外排队') + '　' + size;
+      const candidate=variant==='adaptive' && controlled && ['3','4'].includes(id.slice(6));
+      const policy = (reference ? 'Sunshine' : 'Uni Remote') + ' · ' + rate + '码率目标'+
+        (candidate?' · 0.4.3':'');
+      const compact = shortTarget + ' · ' + label + ' · ' + (controlled ? '受控' : '常规') + ' · ' +
+        (reference ? 'Sunshine' : 'Uni') + ' ' + rate + (candidate?' 0.4.3':'');
+      return {group, policy, label, compact, controlled, reference, replay:true,
+        name:group + ' · ' + policy + ' · ' + label};
+    }
+    let title, round, policy, display, experiment, encoder;
+    if (capture) {
+      title = '独立屏 · 自有滚动窗口';
+      round = Number(capture[1]);
+      display = tall ? '独立 2560 × 1600 虚拟屏（120 Hz，可能为副屏）' : '独立 4K 主屏（60 Hz）';
+      if (tall || ['1440p60','4k60'].includes(profile)) {
+        policy = Object.entries(tall ? policies1600 : policies4K).find(([,ids]) => ids.includes(round))?.[0];
+        experiment = (tall ? tests1600 : tests4K).find(test => test.ids.includes(round));
+      }
+      if (experiment) {
+        if (tall) display = '独立 2560 × 1600 虚拟主屏（120 Hz，已核验）';
+        encoder = experiment.reference ? 'Sunshine' : 'Uni Remote';
+        policy = [experiment.mode, encoder, experiment.rate + '码率目标', experiment.service].filter(Boolean).join(' · ');
+      } else if (!policy && !tall) display = '显示模式未记录';
+    } else if (retina) {
+      title = '0.4.2 · MacBook 尺寸 · ' + kind;
+      round = Number(fixture[1]);
+      policy = '直接生成 NV12 帧';
+    } else if (fixture) {
+      const n = Number(fixture[1]);
+      title = (n < 5 ? '早期试跑 · ' : '0.4.0 · ') + kind;
+      round = n < 5 ? n : n - 4;
+      policy = '直接生成视频帧';
+    } else {
+      title = key.startsWith('real') ? '0.3.0 · 主屏与系统共享并行' : '合成持续测试 · ' + key.slice(8, -(profile.length + 1));
+    }
+    if (/^0\.4\.[23] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    const group = title + '　' + size;
+    const label = round ? '第 ' + round + ' 轮' : '';
+    const shortPolicy = experiment ? (experiment.reference ? 'Sunshine' : 'Uni') + ' ' + experiment.rate +
+      '／' + experiment.service.slice(0,2) + (experiment.mode === '初测' ? ' 初测' : '') : policy || '未记录';
+    const compact = retina ? shortTarget + ' · ' + label + ' · ' + kind :
+      capture ? shortTarget + ' · ' + label + ' · ' + shortPolicy : null;
+    return {group, label, policy, display, size, compact, experiment, encoder, name:group + (label ? '　·　' + label : '')};
+  }
+  const descriptions = new Map(cases.map(key => [key, describe(key)]));
+  // Keep the requested target and round at the start of each compact option.
+  // Native pickers often elide the tail on narrow displays.
+  const groups = new Map();
+  for (const [key, info] of descriptions) {
+    if (info.compact && cases.length > 12) {
+      if (!groups.has(info.group)) {
+        const group = element('optgroup');
+        group.label = info.group;
+        options.append(group);
+        groups.set(info.group, group);
+      }
+      selectOption(key, info.compact, groups.get(info.group));
+    } else selectOption(key, info.name);
+  }
+  options.style.minWidth = '0';
+  for (const r of runs) selectOption(r.run, r.run + '　旧原生实验 · ' +
     r.width + ' × ' + r.height + ' · 请求 ' + r.requestedFps + ' FPS');
   selectOption('session', '普通桌面 · 旧版被控端 · 10 次采样');
 
@@ -47,8 +167,95 @@
     stat.append(element('h3', label), number, element('small', extra));
     $('summary').append(stat);
   }
+  function steady(data, trim = 2) {
+    const measured = data.slice(trim);
+    const weighted = key => {
+      const valid = measured.filter(r => finite(r[key]) && r.intervalMs > 0);
+      const host = key==='captureFps' || key==='encodeFps' || key==='sendFps';
+      const interval = host && valid.some(r=>r.hostIntervalMs>0) ? 'hostIntervalMs' : 'intervalMs';
+      if (valid.some(r=>!(r[interval]>0))) return null;
+      const total = valid.reduce((s, r) => s + r[interval], 0);
+      return total ? valid.reduce((s, r) => s + r[key] * r[interval], 0) / total : null;
+    };
+    const valid = measured.filter(r => r.intervalMs > 0);
+    // Match lan-results.py for complete bundled runs. An imported CSV can
+    // start mid-session, so its first cumulative frame count is not a delta.
+    const from = data[trim - 1]?.frames;
+    const to = data.at(-1).frames;
+    const complete = trim > 0 && measured.length > 0 && valid.length === measured.length &&
+      finite(from) && measured.every((r, i) => finite(r.frames) && r.frames >= data[trim+i-1].frames);
+    const timed = complete ? valid : valid.filter(r => finite(r.presentFps));
+    const total = timed.reduce((s, r) => s + r.intervalMs, 0);
+    const fps = complete ? (to - from) * 1000 / total : weighted('presentFps');
+    const drops = measured.length && measured.every(r => finite(r.dropped))
+      ? measured.reduce((s, r) => s + r.dropped, 0) : null;
+    return {fps, total:total || null, capture:weighted('captureFps'), encode:weighted('encodeFps'), drops};
+  }
+  function median(values) {
+    const sorted = values.filter(finite).sort((a,b) => a-b);
+    if (!sorted.length) return null;
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid-1] + sorted[mid]) / 2;
+  }
+  function policyCell(policy) {
+    const cell = element('td', policy || '未记录');
+    cell.style.whiteSpace = 'normal';
+    cell.style.minWidth = '10em';
+    cell.style.maxWidth = '15em';
+    return cell;
+  }
+  function showRounds() {
+    const current = descriptions.get(options.value);
+    const entries = current?.label ? [...descriptions].filter(([,info]) => info.group === current.group) : [];
+    $('rounds').hidden = entries.length < 2;
+    $('round-body').replaceChildren();
+    $('round-medians').replaceChildren();
+    if ($('rounds').hidden) return;
+    $('round-title').textContent = '同档记录 · ' + current.group + '　共 ' + entries.length +
+      (current.replay ? ' 份记录' : ' 轮');
+    const byPolicy = new Map();
+    for (const [key, info] of entries) {
+      const tr = element('tr');
+      const cell = element('td');
+      const button = element('button', info.label);
+      button.setAttribute('aria-pressed', String(key === options.value));
+      button.setAttribute('aria-label', info.replay ? info.name : info.name + ' · ' + (info.policy || '未记录'));
+      button.onclick = () => {
+        options.value = key;
+        options.onchange();
+        options.focus();
+      };
+      cell.append(button);
+      tr.append(cell, policyCell(info.policy));
+      const stats = steady(samples[key]);
+      const last = samples[key].at(-1);
+      const values = [stats.capture, stats.encode, stats.fps, last.frameAgeMs, last.frameAgeP95Ms,
+        last.inputFrameMs, last.inputFrameP95Ms];
+      for (const n of values) tr.append(element('td', format(n)));
+      tr.append(element('td', format(stats.drops, '', 0)));
+      $('round-body').append(tr);
+      if (info.policy) {
+        if (!byPolicy.has(info.policy)) byPolicy.set(info.policy, []);
+        byPolicy.get(info.policy).push([...values, stats.drops]);
+      }
+    }
+    for (const [policy, sets] of byPolicy) {
+      if (sets.length < 2) continue;
+      const tr = element('tr');
+      tr.append(element('td', sets.length + ' 轮中位数'), policyCell(policy));
+      for (let col = 0; col < sets[0].length; col++) {
+        const values = sets.map(set => set[col]).filter(finite);
+        const cell = element('td', format(median(values)));
+        if (values.length && values.length < sets.length) cell.append(element('small', ' (' + values.length + ' 轮)'));
+        tr.append(cell);
+      }
+      $('round-medians').append(tr);
+    }
+  }
   function overview() {
     $('summary').replaceChildren();
+    $('source').textContent='';
+    showRounds();
     if (run) {
       $('status').textContent = 'M4 → M5 Pro　·　源屏 60 Hz　·　' + run.steadyFrames + ' 个稳态帧';
       summary('呈现速率', run.estimatedFps, 'FPS', '稳态 ' + format(run.sampleSeconds, 's', 3));
@@ -66,6 +273,58 @@
     const peaks = fresh.map(r => r.frameAgeP95Ms).filter(finite);
     const dropped = rows.map(r => r.dropped).filter(finite);
     $('status').textContent = rows.length + ' 次会话采样　·　' + duration(rows[0].elapsedMs) + ' – ' + duration(last.elapsedMs);
+    if (last.transport==='metal') {
+      const key=options.value;
+      const capture=key.startsWith('capture');
+      const trim=Object.hasOwn(samples,key) ? 2 : 0;
+      const {fps,total}=steady(rows,trim);
+      summary('平均呈现帧率',fps,'FPS',duration(total)+(trim?' · 略去前两次采样':' · 有效区间'));
+      summary('画面延迟 P50',last.frameAgeMs,'ms','P95  '+ms(last.frameAgeP95Ms)+' · 最近 10 秒');
+      summary(marker()?'标记至新帧 P50':'输入后首帧 P50',last.inputFrameMs,'ms','P95  '+ms(last.inputFrameP95Ms)+' · 最近 10 秒');
+      summary('视频 RTT',last.rtt,'ms','时钟误差估计  '+ms(last.clockBoundMs));
+      if (capture) {
+        const info = descriptions.get(key);
+        const exp = info.experiment;
+        let description = info.policy ? '采集策略为「' + info.policy + '」。' : '采集策略未记录。';
+        if (exp) {
+          const targets = rows.map(r => r.targetKbps).filter(v => finite(v) && v > 0);
+          const low = Math.min(...targets) / 1000, high = Math.max(...targets) / 1000;
+          const range = targets.length ? '（采样上限 ' + low + (low === high ? '' : '–' + high) + ' Mbps）' : '';
+          description = (exp.mode ? exp.mode + '，' : '') + info.encoder + ' 编码器，' + exp.rate +
+            '码率目标' + range + '，网络服务等级设为' + exp.service + '。' +
+            (exp.reference ? '仅替换编码器，其余链路使用 Uni Remote。' : '');
+        }
+        $('source').textContent='Mac mini ' + info.display + '，请求 ' + info.size + '。' + description +
+          'ScreenCaptureKit 只采集测试进程自己的合成滚动窗口。仅发送计时标记，未投递系统键鼠。完整桌面、解锁和登录后性能仍需单独验收。';
+      } else if (key.startsWith('replay')) {
+        const info = descriptions.get(key);
+        const timing = info.controlled
+          ? '视频通道双向各增加至少 2 ms。仅发送方向每 250 ms 暂停最后 65 ms，并在每个 12 秒周期的第 6040 至 6360 ms 暂停，重叠时段只计一次。'
+          : '视频通道不额外排队。';
+        $('source').textContent = info.name + '。M5 Pro 单机运行两端，经本机回环 TLS 传输，接收窗口为 920 × 650 点。' +
+          timing + (info.reference ? '仅将编码器替换为 Sunshine，其余链路使用 Uni Remote。' : '') +
+          '高动态 NV12 合成源跳过桌面采集，采集 FPS 表示合成供帧速率。仅发送计时标记，未投递系统键鼠。';
+      } else if (key.startsWith('retina')) {
+        $('source').textContent=descriptions.get(key).name + '。Mac mini 直接生成 NV12 帧，跳过桌面采集，采集 FPS 表示合成供帧速率。' +
+          'MacBook 的接收窗口为 920 × 650 点，未测物理显示器全屏呈现。仅发送计时标记，未投递系统键鼠。';
+      } else if (marker()) {
+        $('source').textContent='Mac mini 合成画面经应用的加密连接传至 MacBook。没有采集主屏，输入使用计时标记。';
+      } else if (key.startsWith('real')) {
+        $('source').textContent='历史主屏记录，系统「屏幕共享」也在运行，主屏为 60 Hz。测试未发送键鼠，独立运行及登录后性能仍需单独验收。';
+      } else {
+        $('source').textContent='按实际采样间隔加权，零帧区间计入均值。';
+      }
+      $('meaning').textContent='传输含编码后排队及组帧，解码至呈现含提交至呈现。TCP 重传为连接累计计数。缺测显示为「—」。' +
+        (rows.some(r=>r.hostSampleAgeMs!=null) ? '主机与主控分别计时，同一份主机统计最多使用一次。' :
+         '历史记录可能重复显示最近一次的主机采样，主机跳帧不宜逐行相加。');
+      if (rows.some(r=>finite(r.mediaAckMs) || finite(r.mediaAckP95Ms) || finite(r.targetKbps))) {
+        $('meaning').textContent+=' 帧确认由发送端计时，从编码完成到收到对端整帧确认，含 TLS 排队和对端等待。编码目标为采样时设置的上限。';
+      }
+      if (rows.some(r=>finite(r.rttSamples))) {
+        $('meaning').textContent+=' 视频 RTT 为最近一次心跳往返时间，已扣除对端处理时间。分布覆盖最近 10 秒，连续 2.5 秒无有效回复时清空。';
+      }
+      return;
+    }
     summary('有效帧率记录', valid.length, '条', '无新帧 ' + inactive + ' 次', 0);
     summary('有效延迟记录', fresh.length, '条', '来自画面时间戳', 0);
     summary('最高滚动 P95', peaks.length ? Math.max(...peaks) : null, 'ms', '各采样点中的最高值');
@@ -177,8 +436,44 @@
     group.append(element('h3', title), list);
     $('detail').append(group);
   }
+  // A healthy final ten-second window can hide an earlier stall. Point to
+  // the original interval. Never compute a session P95 from interval P95s.
+  const jumpTargets=new Map();
+  function jumps() {
+    const host=$('jump');
+    host.replaceChildren();jumpTargets.clear();
+    if (run || rows.length<2) return;
+    const start=Object.hasOwn(samples,options.value)?2:0;
+    function add(label,get,unit,minimum=false,positive=false) {
+      let value=null, index=-1;
+      for(let i=start;i<rows.length;i++) {
+        const v=get(rows[i],i);
+        if (!finite(v) || v<0 || (positive && v===0)) continue;
+        if (value==null || (minimum?v<value:v>value)) {value=v;index=i;}
+      }
+      if (index<0) return;
+      const button=element('button',label+' '+format(value,unit,unit==='包'?0:1));
+      button.title='跳到 '+duration(rows[index].elapsedMs)+' 的采样。'+
+        (minimum?'静态画面的低帧率不代表卡顿。':'分位数按当时的统计窗口读取。');
+      button.setAttribute('aria-controls','sample detail');
+      button.onclick=()=>{choose(index);scrub.focus();};
+      if (!jumpTargets.size) host.append(element('span','跳到'));
+      jumpTargets.set(button,index);
+      host.append(button);
+    }
+    add('最低呈现',r=>r.presentFps,'FPS',true);
+    add('最高画面 P95',r=>r.frameAgeP95Ms,'ms');
+    if(rows.some(r=>finite(r.rttMaxMs))) add('最高视频 RTT',r=>r.rttMaxMs,'ms');
+    else add('最高视频 RTT',r=>r.rtt,'ms');
+    add('最多重传',(r,i)=>{
+      const previous=rows[i-1]?.tcpRetransmits;
+      if (!finite(previous) || !finite(r.tcpRetransmits)) return null;
+      return r.tcpRetransmits-previous;
+    },'包',false,true);
+  }
   function choose(i) {
     selected = i;
+    for (const [button, index] of jumpTargets) button.setAttribute('aria-pressed',String(index===i));
     scrub.value = String(i);
     const row = rows[i];
     $('index').textContent = (run ? '稳态帧 ' : '采样 ') + (i + 1) + ' / ' + rows.length;
@@ -190,25 +485,45 @@
       showGroup('各段耗时', stages);
     } else {
       const size = row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
-      showGroup(size + '　·　' + (row.codec || '编码未知'), rates);
+      showGroup(size + '　·　' + (row.codec || '编码未知') + (row.transport==='metal' ? ' · Metal' : ''), rates);
       showGroup('画面与网络', [...ages, metric('丢包', 'loss', '%'), metric('丢帧', 'dropped', '帧', 0),
         metric('发出码率', 'sendMbps', 'Mbps'), metric('接收码率', 'mbps', 'Mbps')]);
       showGroup('阶段读数', [metric('编码', 'encodeMs'), metric('组帧', 'assemblyMs'), metric('抖动缓冲', 'bufferMs'),
         metric('解码', 'decodeMs'), metric('接收至解码', 'processingMs'), metric('距上帧', 'lastFrameAgoMs'),
         metric('统计间隔', 'intervalMs'), metric('延迟样本', 'ageSamples', '帧', 0)]);
+      if (row.hostSampleAgeMs!=null || row.hostSampleId!=null) showGroup('主机采样', [
+        metric('会话内序号','hostSampleId','',0), metric('主机统计间隔','hostIntervalMs'),
+        metric('收到后等待记录','hostSampleAgeMs')]);
+      if (row.transport==='metal') showGroup('原生计时',[
+        metric('视频 RTT P50','rttP50Ms'),metric('视频 RTT P95','rttP95Ms'),
+        metric('视频 RTT 最大值','rttMaxMs'),metric('RTT 样本','rttSamples','次',0),
+        metric('源帧至采集回调', 'captureMs'),metric('编码前排队','captureQueueMs'),metric('传输 P95','transitP95Ms'),metric('编码后排队', 'packetQueueMs'),
+        metric('帧确认均值','mediaAckMs'),metric('帧确认 P95','mediaAckP95Ms'),metric('编码目标上限','targetKbps','kbps',0),
+        metric('传输估算', 'transitMs'),metric('解码至呈现','presentWaitMs'),
+        metric('提交至呈现','renderMs'),metric('时钟误差估计','clockBoundMs'),
+        metric('源帧跳过','captureDropped','帧',0),metric('限速合并','captureCoalesced','帧',0),metric(marker()?'标记至新帧 P50':'输入后首帧 P50','inputFrameMs'),
+        metric(marker()?'标记至新帧 P95':'输入后首帧 P95','inputFrameP95Ms'),metric(marker()?'计时标记样本':'输入样本','inputSamples','次',0),
+        metric('帧间隔 P50','presentIntervalMs'),metric('帧间隔 P95','presentIntervalP95Ms'),
+        metric('最长连续帧间隔','presentIntervalMaxMs'),metric('间隔样本','presentIntervalSamples','次',0),
+        metric('TCP 累计发包','tcpPackets','包',0),metric('TCP 累计重传','tcpRetransmits','包',0),
+        metric('累计重传字节','tcpRetransmitBytes','B',0),metric('发送缓冲含在途','tcpBufferedBytes','B',0)]);
     }
     draw();
   }
 
   function load() {
     run = native.get(options.value);
-    rows = run ? run.frames : options.value === 'custom' ? imported : session;
+    rows = run ? run.frames : options.value === 'custom' ? imported : samples[options.value] || session;
     scrub.max = String(rows.length - 1);
     scrub.disabled = rows.length < 2;
     overview();
+    const hasInput = rows.some(r => finite(r.inputFrameMs) || finite(r.inputFrameP95Ms));
+    const input = marker() ? '标记' : '输入';
+    const delays = hasInput ? [...ages, metric(input + ' P50', 'inputFrameMs'), metric(input + ' P95', 'inputFrameP95Ms')] : ages;
     charts = run
       ? [panel('a', '画面延迟', 'ms', timing), panel('b', '分段耗时', 'ms', stages)]
-      : [panel('a', '各阶段帧率', 'FPS', rates), panel('b', '画面延迟与往返时间', 'ms', ages)];
+      : [panel('a', '各阶段帧率', 'FPS', rates), panel('b', hasInput ? '画面、' + input + '与往返时间' : '画面延迟与往返时间', 'ms', delays)];
+    jumps();
     choose(rows.length - 1);
   }
   for (const canvas of [$('a'), $('b')]) {
@@ -250,7 +565,41 @@
     }
   };
   options.onchange = () => { ++activeLoad; $('err').hidden = true; load(); };
-  options.value = 'D';
+  function compare() {
+    const filtered=comparisons.filter(c=>c.workload+'-'+c.codec===$('condition').value);
+    if (!filtered.length) {
+      $('compare-head').replaceChildren();
+      $('compare-body').replaceChildren();
+      $('compare-type').textContent='该条件还没有分项对照记录。';
+      return;
+    }
+    const enc=filtered[0].stage==='encode';
+    const ref=enc?'Sunshine':'Moonlight';
+    const names=['输入档位','Uni FPS',ref+' FPS','Uni P50',ref+' P50','Uni P95',ref+' P95'];
+    if (enc) names.push('Uni PSNR',ref+' PSNR');
+    names.push('分项判据');
+    const header=element('tr');
+    for (const n of names) header.append(element('th',n));
+    $('compare-head').replaceChildren(header);
+    $('compare-body').replaceChildren();
+    $('compare-type').textContent=(enc?'Mac mini M4 · 提交编码至压缩回调，单位 ms。PSNR 仅计算亮度，单位 dB。':
+      'MacBook M5 Pro · 递交已解码缓冲至 Metal 报告呈现，单位 ms。')+'每组 '+filtered[0].rounds+' 轮。';
+    for (const c of filtered) {
+      const tr=element('tr');
+      const shape=c.workload.startsWith('retina-')?(c.width===3024?'3024 × 1964':'2560 × 1600'):(c.width===3840?'4K':'1440p');
+      tr.append(element('td',shape+' · '+c.target));
+      const keys=['uniFps','refFps','uniP50','refP50','uniP95','refP95'];
+      if (enc) keys.push('uniPsnr','refPsnr');
+      for (const k of keys) tr.append(element('td',format(c[k])));
+      const ok=c.verdict==='pass';
+      tr.append(element('td',ok?'通过':c.verdict,ok?'good':'issue'));
+      $('compare-body').append(tr);
+    }
+  }
+  $('condition').onchange=compare;
+  compare();
+  options.value = ['capture52-window-4k60','capture48-window-4k60','final5-motion-4k60']
+    .find(key=>cases.includes(key)) || cases[0] || 'D';
   load();
   new ResizeObserver(draw).observe($('a'));
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);

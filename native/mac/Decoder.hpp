@@ -1,0 +1,46 @@
+#pragma once
+#include "Channel.hpp"
+
+namespace ur {
+using Image=std::shared_ptr<__CVBuffer>;
+using Display=std::function<void(Image,Timing,uint64_t)>;
+
+// Wait for one completion, never drain the entire decoder to admit a frame.
+// The short polling interval lets a closed session wake a blocked reader.
+class DecodeSlots {
+    dispatch_semaphore_t slots=dispatch_semaphore_create(3);
+public:
+    bool acquire(const Channel& channel) {
+        const auto limit=nowUS()+2000000;
+        while (channel.alive() && nowUS()<limit) {
+            if (!dispatch_semaphore_wait(slots,dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC))) {
+                if (channel.alive()) return true;
+                release();
+                return false;
+            }
+        }
+        return false;
+    }
+    void release() { dispatch_semaphore_signal(slots); }
+};
+
+// Entire receiver loop lives on one worker. Frame pointers never cross IPC.
+class Decoder final {
+    Link link;
+    Display display;
+    VTDecompressionSessionRef session=nullptr;
+    CMVideoFormatDescriptionRef desc=nullptr;
+    DecodeSlots capacity;
+    bool configure(const Packet &p);
+    bool readFrame(const Packet &p,uint64_t first);
+    bool accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_t bytes);
+    void reset();
+public:
+    Decoder(Link link,Display display) : link(link),display(std::move(display)) {}
+    ~Decoder() { reset(); }
+    Decoder(const Decoder&)=delete;
+    Decoder& operator=(const Decoder&)=delete;
+    void run();
+};
+bool validSample(const uint8_t *data,size_t size,bool hevc,bool key);
+}

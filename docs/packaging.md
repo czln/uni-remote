@@ -17,8 +17,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.2.0-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。适用于 Apple 芯片和 macOS 13 或更新版本。 |
-| `dist/Uni-Remote-0.2.0-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-0.4.3-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-0.4.3-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,11 +41,24 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.2.0-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.3-Windows-x64.zip
 ```
 
 ## 验证范围
 
-macOS 包使用 `local.uniremote.desktop` 作为标识符。打包时按嵌套顺序进行 ad hoc 本地签名，并从成品 ZIP 解压验证签名，在其中的 Electron 运行时加载 Koffi 和 selfsigned。脚本不使用个人开发者证书，也不向 Apple 提交公证。接收方可能遇到系统安全提示。重新构建后，系统可能要求重新确认本地网络、录屏和辅助功能权限。
+macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名，并解压最终 ZIP 校验代码签名、arm64 架构、Koffi、selfsigned 与原生视频组件。两种开发构建均不向 Apple 提交公证，接收方可能遇到系统安全提示。
+
+### 如何避免升级后权限失效
+
+常规构建使用 ad hoc 临时签名。Apple 说明[这种签名的身份条件只适用于特定版本](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。即使沿用原路径和应用标识，重新打包后的代码哈希仍可能改变。一次从 0.1.0 升到 0.3.0 的实测中，系统设置里录屏开关保持开启，升级后的进程重新检查录屏和辅助功能均未获授权。
+
+在持有有效开发身份并获授权的构建机上，用 `npm run package -- --mac --sign-development`。该选项要求恰好一个有效 Apple Development 签名身份，仅在本机钥匙串使用签名能力，不导出私钥。签名不可用时构建失败，避免误发临时签名包。同一开发身份及标识的后续版本可维持一致的指定要求。首次切换签名方式、换证或改用 Developer ID 分发时仍可能需要重新授权。
+
+1. 退出旧版，将验证过的新版替换到原来位置。只运行这一份。不要清空用户数据目录，设备配对与系统隐私授权相互独立。
+2. 若系统里开关已开，应用仍显示未获授权，先确认正在运行的副本及版本，在系统设置的录屏和辅助功能中只移除 Uni Remote 的旧条目，再添加当前应用。按系统提示授权并退出重开。也可由用户明确选择[针对指定应用的系统授权重置](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos)。重置会撤销已有选择，应用不会自动执行。
+3. 排查时可运行 `"$HOME/Applications/Uni Remote.app/Contents/MacOS/Uni Remote" --diagnose`。诊断返回版本、分辨率、权限、登录项、预检结果和模块加载情况，不发起配对或采集。在已锁定且录屏授权有效时，另加 `--diagnose-session` 会核对系统窗口的所有者与覆盖状态，仅返回布尔结果。
+
+4. 主应用安装包不含开机登录服务。[首次登录组件](../scripts/mac-first-login/README.md)有独立的编译、签名、目标账户核对和离线解包检查。该测试包使用本机开发签名的可执行文件，安装容器本身未签名且未公证。未获机主批准前不安装、不注册、不启动。
+5. [登录窗口预检包](../scripts/mac-prelogin/README.md)仅供获准的系统能力测试。应用安装及正常升级均不安装该包，也不会自动注册登录项。
 
 Windows 保留官方运行时二进制文件，仅为主程序改名，文件资源管理器中的图标可能仍为 Electron 图标。打包脚本核对可执行文件与原生模块的 x64 架构、压缩包完整性和关键文件。项目未加 Windows 发布者签名。上述检查不能替代在 Windows 设备上实际启动和双向操控，也不能验证真实帧率和关屏表现。

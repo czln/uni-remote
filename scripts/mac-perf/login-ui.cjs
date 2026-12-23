@@ -1,0 +1,296 @@
+'use strict';
+// Offline renderer-only regression. The IPC sink observes the synthetic UI's
+// commands and never connects, captures the desktop or forwards any input.
+const {app,ipcMain}=require('electron');
+const {buildWindow,page}=require('../../src/main/app.cjs');
+const {setTimeout:wait}=require('node:timers/promises');
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const fs=require('node:fs');
+
+for (const stream of [process.stdout,process.stderr]) stream.on('error',()=>app.exit(1));
+const work=path.resolve(__dirname,'../../work');
+const profile=app.getPath('userData');
+if (path.dirname(profile)!==work || !/^loop-[A-Za-z0-9]+$/.test(path.basename(profile))) {
+  app.exit(64);
+} else {
+  app.setActivationPolicy?.('accessory');
+  setTimeout(()=>app.exit(124),24000);
+  app.whenReady().then(run).then(()=>app.exit(0),error=>{
+    console.error(error.stack);
+    app.exit(1);
+  });
+}
+
+async function until(test,label) {
+  for (let i=0;i<100;i++) {
+    if (await test()) return;
+    await wait(25);
+  }
+  throw Error('UI timeout '+label);
+}
+
+async function run() {
+  const win=buildWindow({show:false, partition:'login-ui-test'});
+  win.setSize(860,640);
+  const wc=win.webContents;
+  const peer={id:'a'.repeat(64),name:'测试 Mac mini',platform:'darwin'};
+  const host='192.0.2.2',port=49762;
+  const home={name:'测试 MacBook',platform:'darwin',nativeVideo:true,enabled:false,
+    addresses:['192.0.2.1'],devices:[{...peer,host,port}],port,permissions:{input:false,screen:false},
+    trusted:[peer],error:'',session:null};
+  const login={id:'locked',role:'viewer',phase:'login',authentication:true,host,
+    peer:{...peer,name:'未经本机确认的别名'}};
+  const settings={width:3840,height:2160,fps:120,virtual:true};
+  const signIn={width:1920,height:1080,fps:30};
+  const sample={width:3840,height:2160,fps:119,presentFps:118,transport:'metal',
+    frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118};
+  const calls=[];
+  let initial=0,quality,exported,unexpected=false;
+  wc.session.webRequest.onBeforeRequest((request,done)=>{
+    const blocked=!request.url.startsWith('file:') && !request.url.startsWith('data:');
+    if (blocked) unexpected=true;
+    done({cancel:blocked});
+  });
+  function sink(event,action,payload,id) {
+    if (event.sender!==wc || event.senderFrame!==wc.mainFrame) return;
+    if (action==='initial') {initial++;return;}
+    if (action==='input' && payload?.type!=='reset') unexpected=true;
+    if (action==='connect') quality=payload.quality;
+    if (action==='exportStats') exported=payload;
+    if (['firstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
+    calls.push({action,id});
+  }
+  ipcMain.on('uni:cmd',sink);
+  const count=(action,id)=>calls.filter(c=>c.action===action && (!id || c.id===id)).length;
+  const emit=(type,payload)=>wc.send('uni:event',type,payload);
+  const js=body=>wc.executeJavaScript('(()=>{const $=id=>document.getElementById(id);'+body+'})()');
+  const verify=async(expression,label)=>assert.equal(await js('return !!('+expression+');'),true,label);
+  // The no-op initial command is an IPC barrier on the same channel as
+  // button commands. In particular, don't race negative assertions.
+  async function flush() {
+    const before=initial;
+    await js('window.uni.command("initial");');
+    await until(()=>initial>before,'renderer IPC');
+  }
+  async function state(session,overrides={}) {
+    emit('state',{...home,session,...overrides});
+    await flush();
+  }
+  async function snapshot(name) {
+    await wc.executeJavaScript('document.fonts.ready.then(()=>true)');
+    await wait(100);
+    const image=await wc.capturePage();
+    assert(!image.isEmpty());
+    const dir=path.join(work,'bench');
+    fs.mkdirSync(dir,{recursive:true});
+    fs.writeFileSync(path.join(dir,name+'.png'),image.resize({width:860}).toPNG());
+  }
+  async function fits(ids) {
+    const failures=await js('return '+JSON.stringify(ids)+'.filter(id=>{'+
+      'const el=$(id),r=el.getBoundingClientRect();'+
+      'return !r.width || !r.height || r.left<-.5 || r.top<-.5 || r.right>innerWidth+.5 || r.bottom>innerHeight+.5;});');
+    assert.deepEqual(failures,[],'Clipped controls '+failures.join(', '));
+    await verify('document.documentElement.scrollWidth<=innerWidth && document.documentElement.scrollHeight<=innerHeight','Viewport overflow');
+  }
+  async function safeFocus() {
+    await verify('document.activeElement===$("phase") && !$("cancel").disabled && $("cancel").tabIndex===0'+
+      ' && $("cancel").getClientRects().length>0','Non-action focus and keyboard-accessible cancel');
+    // Only dispatch synthetic DOM events in this offline page. Held keys must
+    // not click an action even if focus is moved to that action using Tab.
+    await verify('["Enter","Space","NumpadEnter"].every(code=>!$("cancel").dispatchEvent('+
+      'new KeyboardEvent("keydown",{code,repeat:true,bubbles:true,cancelable:true})))','Suppress repeated button activation');
+  }
+  async function heldKeys(id) {
+    const before=count('input',id);
+    await js('for(const code of ["Enter","Space"]) for(const type of ["keydown","keyup"])'+
+      '$("remote-video").dispatchEvent(new KeyboardEvent(type,{code,repeat:type==="keydown",bubbles:true,cancelable:true}));');
+    await flush();
+    assert.equal(count('input',id),before,'Held key crossed a session boundary');
+  }
+  async function remaining(id,deadline) {
+    const text=await js('return $("'+id+'").hidden ? "" : $("'+id+'").textContent;');
+    const match=/^登录剩余 (\d{2}):(\d{2})$/.exec(text);
+    assert(match,'Expected a visible login timer');
+    const seconds=Number(match[1])*60+Number(match[2]);
+    assert(seconds>0 && seconds<=120 && Math.abs(seconds-Math.ceil((deadline-Date.now())/1000))<=1,
+      'Timer must use the original deadline');
+    return text;
+  }
+  try {
+    await win.loadFile(page);
+    await until(()=>initial>0,'initial state');
+    await state(null);
+    await verify('$("display-original").checked && !$("display-mode-row").hidden','Physical default');
+    await js('$("resolution").value="3840x2160";$("resolution").dispatchEvent(new Event("change"));'+
+      '$("fps").value="120";$("display-virtual").click();$("devices").querySelector("button").click();');
+    await flush();
+    assert.deepEqual(quality,settings);
+    await fits(['allow','permit-input','manage','host','connect','devices','resolution','fps','display-mode-row','display-mode-hint']);
+    await snapshot('ui-main');
+    const approved={screen:true,input:true};
+    await state(null,{enabled:true,permissions:approved,canPost:false});
+    await verify('!$("permit-input").disabled && $("permit-input").textContent.includes("待核对")'+
+      ' && !$("permission-tip").hidden && $("permission-tip").textContent.includes("键鼠投递")','Separate posting status');
+    await state(null,{enabled:true,permissions:approved,canPost:true});
+    await verify('$("permit-input").disabled && $("permission-tip").hidden','Posting status updated');
+    const loginItem={enabled:false,available:true,message:''};
+    await state(null,{loginItem});
+    await js('$("manage").click();$("login-item").click();');
+    await flush();
+    assert.equal(count('loginItem'),0);
+    await verify('$("trust").open && !$("login-item-row").hidden && $("startup-probe").hidden','Startup controls');
+    await snapshot('ui-startup');
+    await state(null,{loginItem,preLogin:{status:'current',available:true,console:true,loginDone:false,
+      screen:false,accessibility:true,canPost:false,display:true}});
+    await verify('!$("startup-probe").hidden && $("startup-probe").textContent.includes("录屏、输入投递")','Unavailable prelogin capabilities');
+    await state(null,{loginItem,preLogin:{status:'stale'}});
+    await verify('$("startup-probe").textContent.includes("过期")','Old probe result');
+    await verify('$("first-login-row").hidden','First login is hidden without a verified component or prior grant');
+    const firstLogin={eligible:true,installed:true,enabledPeer:null,message:''};
+    const winPeer={...peer,platform:'win32',id:'b'.repeat(64)};
+    const badPeer={...peer,id:'C'.repeat(64)};
+    await state(null,{loginItem,firstLogin:{...firstLogin,installed:false}});
+    await verify('$("first-login-row").hidden','Missing component');
+    await state(null,{loginItem,firstLogin,platform:'win32'});
+    await verify('$("first-login-row").hidden','Mac-only setting');
+    await state(null,{loginItem,firstLogin,trusted:[badPeer,winPeer]});
+    await verify('$("first-login-peer").disabled && $("first-login-grant").disabled','No eligible trusted Mac');
+    const trusted=[winPeer,peer,badPeer];
+    await state(null,{loginItem,firstLogin,trusted});
+    await verify('!$("first-login-row").hidden && !$("first-permissions").disabled && !$("first-login-peer").disabled'+
+      ' && $("first-login-peer").options.length===2 && !$("first-login-peer").value && $("first-login-grant").disabled'+
+      ' && !$("first-login-row").querySelector("input,textarea")','No preselection or local credentials');
+    await js('$("first-login-peer").value="a".repeat(64);$("first-login-peer").dispatchEvent(new Event("change"));');
+    await state(null,{loginItem,firstLogin,trusted});
+    await verify('!$("first-login-grant").disabled && $("first-login-peer").value==="a".repeat(64)','Stable Mac selection');
+    await js('$("first-login-grant").click();$("first-permissions").click();');
+    await flush();
+    assert.equal(count('firstLogin')+count('firstPermissions'),0,'No privileged IPC from scripted clicks');
+    await state(null,{loginItem,firstLogin,trusted:[winPeer]});
+    await verify('$("first-login-grant").disabled && !$("first-login-peer").value','Revocation clears a stale choice');
+    const restricted={...firstLogin,eligible:false,message:'请先允许组件使用屏幕录制。'};
+    await state(null,{loginItem,firstLogin:restricted});
+    await verify('$("first-login-peer").disabled && $("first-login-grant").disabled && !$("first-permissions").disabled'+
+      ' && $("first-login-state").textContent.includes("屏幕录制")','Eligibility and manual system permissions');
+    await state(null,{loginItem:{...loginItem,enabled:true},firstLogin});
+    await fits(['trust-close','login-item','first-login-row','first-login-peer','first-login-grant','first-permissions']);
+    await snapshot('ui-first-startup');
+    const prior={...restricted,enabledPeer:peer.id,installed:false};
+    await state(null,{firstLogin:prior});
+    await verify('!$("first-login-row").hidden && $("first-login-choice").hidden && $("first-login-grant").hidden'+
+      ' && $("first-permissions").hidden && !$("first-login-revoke").disabled && !$("first-login-revoke").hidden'+
+      ' && $("first-login-name").textContent.includes("测试 Mac mini")','Prior authorization can still be revoked');
+    await js('$("first-login-revoke").click();');
+    await flush();
+    assert.equal(count('firstLogin'),0,'No scripted revoke');
+    await state(null,{firstLogin:prior,trusted:[]});
+    await verify('!$("first-login-revoke").disabled && $("first-login-name").textContent.includes("不在信任列表")',
+      'Unknown former device can still be removed');
+    await state({...login,id:'first',firstLogin:true,loginDeadlineMs:Date.now()+120000},{loginItem,firstLogin:prior});
+    await verify('!$("trust").open && $("first-login-revoke").disabled && $("phase").textContent==="Mac 等待首次登录"'+
+      ' && $("instruction").textContent.includes("Apple 系统登录窗口") && $("instruction").textContent.includes("停止")'+
+      ' && !$("open-login").hidden && !$("login-timer").hidden','Explicit first-login confirmation');
+    await fits(['session','cancel','open-login','login-timer']);
+    await snapshot('ui-first-login');
+    await state(null);
+    await js('$("manage").click();');
+    await verify('$("first-login-row").hidden && !$("first-login-name").textContent','Removed stale first-login state');
+    await js('$("trust-close").click();');
+
+    await state({...login,id:'unknown'},{trusted:[]});
+    await verify('$("open-login").hidden && $("open-login").disabled && $("stage").hidden','Untrusted login disabled');
+    await js('$("open-login").click();');
+    await flush();
+    assert(count('stop','unknown')>0);
+    assert.equal(count('openLogin'),0);
+    await state({...login,id:'no-time'});
+    await safeFocus();
+    await verify('!$("login-timer").hidden && $("login-timer").textContent.includes("暂不可用")','Missing login time');
+    await js('$("cancel").focus();$("cancel").click()');
+    await flush();
+    assert.equal(count('stop','no-time'),1);
+    await state({...login,id:'expired',loginDeadlineMs:Date.now()-1000});
+    await verify('$("login-timer").textContent.includes("超时") && $("open-login").disabled','Expired login');
+
+    login.loginDeadlineMs=Date.now()+120000;
+    await state(login);
+    await safeFocus();
+    await verify('$("phase").textContent==="Mac 已锁定" && !$("open-login").hidden && !$("open-login").disabled && $("approve").hidden && $("verify").hidden'+
+      ' && $("peer-name").textContent==="测试 Mac mini" && !$("session").querySelector("input[type=password]")','Trusted confirmation');
+    await fits(['session','cancel','open-login','login-timer']);
+    const startTime=await remaining('login-timer',login.loginDeadlineMs);
+    await snapshot('ui-login');
+    await until(()=>js('return $("login-timer").textContent!=='+JSON.stringify(startTime)+';'),'countdown refresh');
+    await js('$("open-login").click();$("open-login").click();');
+    await flush();
+    assert.equal(count('openLogin',login.id),1);
+    assert.equal(count('approve'),0);
+    await state({...login,phase:'negotiating'});
+    await safeFocus();
+    emit('begin',{id:login.id,role:'viewer',authentication:true,native:true,settings:signIn});
+    await state({...login,phase:'streaming',video:signIn});
+    await verify('!$("stage").hidden && !$("viewer-login").hidden && $("session-metrics").hidden'+
+      ' && $("perf-toggle").disabled && $("perf-toggle").hidden && $("remote-video").dataset.nativeWidth==="1920"','Login surface only');
+    await fits(['viewer-login','stream-timer','fullscreen','end','remote-video']);
+    await remaining('stream-timer',login.loginDeadlineMs);
+    await verify('$("login-timer").hidden && document.activeElement===$("remote-video")'+
+      ' && getComputedStyle($("remote-video")).cursor!=="none"','Login uses local cursor and video focus');
+    await heldKeys(login.id);
+    await state({...login,phase:'streaming',video:signIn,loginDeadlineMs:null});
+    await verify('$("stream-timer").textContent.includes("暂不可用")','Missing time clears old value');
+    await state({...login,phase:'streaming',video:signIn});
+    await remaining('stream-timer',login.loginDeadlineMs);
+    assert(count('layout',login.id)>0);
+    emit('nativeStats',{id:login.id,sample});
+    await js('$("perf-toggle").click();$("perf-export").click();'+
+      'window.dispatchEvent(new KeyboardEvent("keydown",{code:"KeyS",ctrlKey:true,shiftKey:true,cancelable:true}));');
+    await flush();
+    await verify('$("perf-hud").hidden && $("size-stat").textContent==="—"','Login diagnostics blocked');
+    assert.equal(count('exportStats'),0);
+    assert.equal(count('stop',login.id),0);
+
+    await state({...login,phase:'handoff'});
+    await safeFocus();
+    await verify('$("stream-timer").hidden && $("login-timer").hidden && !$("remote-video").dataset.nativeWidth','Login layout released');
+    await verify('$("stage").hidden && !$("overlay").hidden && $("open-login").hidden && $("phase").textContent.includes("确认系统")','Handoff');
+    const pending=calls.length;
+    await js('window.dispatchEvent(new Event("resize"));window.dispatchEvent(new Event("blur"));');
+    await flush();
+    assert(!calls.slice(pending).some(c=>c.action==='layout' || c.action==='input'));
+
+    const desktop={id:'resumed',role:'viewer',phase:'negotiating',host,peer};
+    await state(null);
+    await state({...desktop,phase:'connecting'});
+    await safeFocus();
+    await state(desktop);
+    await safeFocus();
+    emit('begin',{id:desktop.id,role:'viewer',native:true,settings});
+    await state({...desktop,phase:'streaming',video:settings});
+    await heldKeys(desktop.id);
+    await verify('document.activeElement===$("remote-video") && $("stream-timer").hidden && $("login-timer").hidden','Resumed desktop focus');
+    assert.equal(count('stop',desktop.id),0);
+    emit('nativeStats',{id:login.id,sample:{...sample,frames:999}});
+    emit('nativeStats',{id:desktop.id,sample});
+    await until(()=>js('return $("size-stat").textContent==="3840 × 2160";'),'ordinary metrics');
+    await verify('$("viewer-login").hidden && !$("viewer-virtual").hidden && !$("session-metrics").hidden && !$("perf-toggle").disabled','Restored toolbar');
+    await fits(['viewer-virtual','session-metrics','perf-toggle','fullscreen','end']);
+    await js('$("perf-toggle").click();');
+    await verify('!$("perf-hud").hidden','Restored HUD');
+    await js('$("perf-export").click();');
+    await flush();
+    assert.equal(count('exportStats',desktop.id),1);
+    assert.equal(exported.length,1);
+    assert.equal(exported[0].frames,sample.frames);
+    await js('$("end").click();');
+    await flush();
+    assert.equal(count('stop',desktop.id),1);
+    await state(null);
+    await verify('$("stage").hidden && $("perf-hud").hidden && !$("remote-video").dataset.nativeWidth','Release');
+    assert.equal(unexpected,false,'Unexpected network, input or privileged operation');
+    console.log('PASS: offline login confirmation, handoff, independent display and dashboard recovery');
+  } finally {
+    ipcMain.off('uni:cmd',sink);
+    win.destroy();
+  }
+}

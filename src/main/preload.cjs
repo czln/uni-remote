@@ -7,6 +7,13 @@ contextBridge.exposeInMainWorld('uni',{
     ipcRenderer.send('uni:cmd','initial');
   },
   command(action,payload,id) {
+    if (action==='loginItem' || action==='firstLogin' || action==='firstPermissions') {
+      if (id!==undefined || !document.hasFocus() || !navigator.userActivation?.isActive) return;
+      if (action==='loginItem' && typeof payload!=='boolean') return;
+      if (action==='firstPermissions' && payload!==undefined) return;
+      if (action==='firstLogin' && payload!==null &&
+          (typeof payload!=='string' || !/^[0-9a-f]{64}$/.test(payload))) return;
+    }
     ipcRenderer.send('uni:cmd',action,payload,id);
   }
 });

@@ -50,6 +50,12 @@ section,aside {background:var(--paper); border-radius:14px; border:1px solid var
 .mark {display:inline-block; width:17px; border-top:2px solid var(--ink)}
 .plot {display:block; width:100%; height:157px; touch-action:pan-y; cursor:crosshair}
 .graph + .graph {margin-top:18px}
+#jump {display:flex; flex-wrap:wrap; gap:7px; margin-top:15px; align-items:center}
+#jump:empty {display:none}
+#jump span {color:var(--muted); font-size:12px}
+#jump button {padding:6px 10px; font-size:12px; font-variant-numeric:tabular-nums}
+#jump button[aria-pressed=true] {background:var(--wash); border-color:var(--blue); color:var(--blue)}
+@media (max-width:640px) { #jump button {min-height:38px} }
 #sample {width:100%; accent-color:var(--blue); margin:12px 0 0; cursor:ew-resize}
 #time {color:var(--blue); font-size:17px; font-weight:600}
 dl {margin:0}
@@ -65,6 +71,30 @@ details {color:var(--muted); font-size:13px; line-height:1.8}
 summary {cursor:pointer; font-weight:550}
 details p {max-width:86ch; margin-top:8px}
 footer {margin-top:20px}
+.panels {align-items:start}
+aside {max-height:650px; overflow:auto; scrollbar-gutter:stable}
+#compare {margin:18px 0 14px}
+#compare>p {margin-top:10px; max-width:90ch}
+#compare .row {gap:14px}
+.scroll-table {overflow-x:auto; margin-top:18px}
+table {border-collapse:collapse; white-space:nowrap; width:100%; font-size:13px}
+th,td {text-align:right; padding:11px 12px; border-top:1px solid var(--border)}
+th {color:var(--muted); font-weight:500}
+th:first-child,td:first-child {text-align:left; padding-left:3px}
+#compare td:nth-child(2n+2),#rounds td:nth-child(5) {color:var(--blue); font-weight:620}
+td.good {color:var(--b2)}
+td.issue {color:var(--b3)}
+#source {margin-top:10px; font-size:13px}
+#source:empty {display:none}
+#rounds {background:var(--paper); border:1px solid var(--border); border-radius:14px; padding:12px 20px; color:var(--text)}
+#rounds button {padding:4px 8px; line-height:1.5}
+#rounds button[aria-pressed=true] {background:var(--wash); border-color:transparent; color:var(--blue); font-weight:620}
+#rounds .scroll-table {margin-top:10px}
+#rounds th,#rounds td {padding:8px}
+#rounds th:nth-child(2),#rounds td:nth-child(2) {text-align:left}
+#rounds tfoot {background:var(--wash); font-weight:550}
+#rounds p {max-width:none}
+@media (max-width:840px) {aside {max-height:none}}
 @media (max-width:840px) {
   main {padding:20px}
   .panels {grid-template-columns:minmax(0,1fr)}
@@ -74,7 +104,7 @@ footer {margin-top:20px}
 @media (max-width:640px) {
   main {padding:14px}
   #summary {grid-template-columns:repeat(2,minmax(0,1fr))}
-  .stat,section,aside {padding:13px}
+  .stat,section,aside,#rounds {padding:13px}
   .series {padding:9px 1px}
   .legend {gap:2px 14px}
   select {font-size:16px}
@@ -110,6 +140,7 @@ footer {margin-top:20px}
   <span id="status"></span>
 </div>
 <div id="summary"></div>
+<p id="source" class="note" aria-live="polite"></p>
 <div class="panels">
   <section aria-label="时序分析">
     <div class="graph">
@@ -122,6 +153,7 @@ footer {margin-top:20px}
       <div class="legend" id="b-legend"></div>
       <canvas id="b" class="plot" role="img" aria-labelledby="b-title"></canvas>
     </div>
+    <div id="jump" role="group" aria-label="跳到区间读数"></div>
     <input id="sample" type="range" min="0" max="0" value="0" aria-label="选择时间点">
     <div class="row"><small>拖动时间轴或点击曲线查看同一时刻的读数</small><small>点图例可切换曲线</small></div>
   </section>
@@ -131,11 +163,47 @@ footer {margin-top:20px}
     <p class="note" id="meaning"></p>
   </aside>
 </div>
+<details id="rounds" hidden>
+  <summary id="round-title"></summary>
+  <div class="scroll-table">
+    <table aria-label="同一来源及请求档位的各轮实测值">
+      <thead><tr>
+        <th>选择轮次</th><th>采集策略</th><th>采集 FPS</th><th>编码 FPS</th><th>呈现 FPS</th>
+        <th>画面 P50</th><th>画面 P95</th><th>标记 P50</th><th>标记 P95</th><th>接收端丢帧</th>
+      </tr></thead>
+      <tbody id="round-body"></tbody>
+      <tfoot id="round-medians"></tfoot>
+    </table>
+  </div>
+  <p class="note">帧率与接收端丢帧略去前两次采样。呈现帧率按帧数增量除以实测时长计算，采集与编码按可用区间加权。延迟单位为 ms，取末次采样中最近 10 秒的有效帧。各轮测试条件可能不同，结果逐轮列出。点选轮次可查看时序。</p>
+  <p class="note">同一档位相同策略至少有两轮时，按列计算各轮结果的中位数。缺测不参与计算，有效轮数减少时另行标注。P50 和 P95 各自取多轮中位数，未合并原始帧。策略未记录的轮次仅列出原值。</p>
+</details>
+<section id="compare">
+  <div class="row">
+    <h2>开源实现对照</h2>
+    <select id="condition" aria-label="选择对照项目">
+      <option value="retina-motion-hevc">编码 · MacBook 尺寸高动态 HEVC</option>
+      <option value="retina-text-hevc">编码 · MacBook 尺寸滚动文字 HEVC</option>
+      <option value="motion-hevc">编码 · 高动态 HEVC</option>
+      <option value="text-hevc">编码 · 滚动文字 HEVC</option>
+      <option value="motion-h264">编码 · 高动态 H.264</option>
+      <option value="text-h264">编码 · 滚动文字 H.264</option>
+      <option value="1280x720-NV12">呈现 · 1280 × 720</option>
+      <option value="2304x1296-NV12">呈现 · 2304 × 1296</option>
+      <option value="1280x720-sync-NV12">呈现 · 垂直同步</option>
+    </select>
+  </div>
+  <p id="compare-type" class="note"></p>
+  <div class="scroll-table"><table aria-label="各档位帧率和延迟对照"><thead id="compare-head"></thead><tbody id="compare-body"></tbody></table></div>
+  <p class="note">分项按多轮中位数对照。帧率达到参照的 95%，P50 和 P95 额外延迟均不超过四分之一帧，编码亮度 PSNR 降幅不超过 1 dB，码率增幅不超过 10% 时，记为通过。通过不代表跑满目标帧率。整套产品的端到端耗时仍需单独实测。</p>
+</section>
 <details>
   <summary>各项数据如何解读</summary>
-  <p>原生对照仅采集测试程序自己的窗口，用 SSH 传输，在 384 × 216 点窗口中由 Metal 呈现。时间轴以首个稳态呈现帧为起点。去掉首秒后计算呈现速率和分位数。源屏为 60 Hz，120 FPS 是请求上限。波形只含已呈现帧，未呈现的帧统计在整轮计数中。</p>
-  <p>会话的解码与呈现来自 WebRTC 和浏览器统计。画面延迟表示采集至预计显示的估计值，P50 和 P95 使用最近 10 秒内的有效帧。统计间隔比预期更长时，可结合单个采样间隔与实际时间轴判断。帧率为零表示该段没有新帧，缺测显示为「—」。</p>
-  <p>所有画面时间都不含实际键鼠投递和面板发光过程。跨机时钟有估计误差。不同起止点的数值、重叠阶段以及各阶段分位数不能相加。静态会话的低帧率无法说明动态内容的性能。</p>
+  <p>旧版原生实验仅采集测试程序自己的窗口，用 SSH 传输，在 384 × 216 点窗口中由 Metal 呈现。时间轴以首个稳态呈现帧为起点。去掉首秒后计算呈现速率和分位数。源屏为 60 Hz，120 FPS 是请求上限。波形只含已呈现帧，未呈现的帧统计在整轮计数中。</p>
+  <p>原生会话按 Metal 回报的呈现时间计数，画面延迟从主机采集回调算起，经过两端时钟校准。兼容会话采用 WebRTC 和浏览器统计，估算采集到预计显示的时间。P50 和 P95 使用最近 10 秒内的有效帧。两者均未计入键鼠投递。统计间隔比预期更长时，可结合单个采样间隔与实际时间轴判断。帧率为零表示该段没有新帧，缺测显示为「—」。</p>
+  <p>「输入后首帧」从发送操作计时，直到被控端投递操作后进入采集回调的新帧首次呈现，无法证明视觉变化由该输入触发。「标记至新帧」采用相同计时方式，合成视频及自有窗口只发送计时标记，不投递系统键鼠。所有时间均不含物理面板发光测量。</p>
+  <p>普通原生会话即使没有新画面也会继续测量视频 RTT。当前值取最近一次有效心跳，P50、P95、最大值和样本量取近 10 秒。帧确认从编码完成到主机收到该帧确认，包含传输及解码前的等待。目标码率是主机编码预算，收发码率是实际测量值。TCP 重传次数不能直接换算为丢包率。</p>
+  <p>原生会话的画面延迟不含源帧至采集回调的时间。传输估算从编码完成到接收端收齐该帧，包含排队和组帧。传输 P95 使用当前采样区间，画面、标记和输入 P95 使用最近 10 秒。跨机时钟有估计误差，重叠阶段和各阶段分位数不能相加。静态会话的低帧率无法说明动态内容的性能。</p>
 </details>
 <footer><span>Uni Remote · 本机诊断</span><span>不联网，不保存导入的样本</span></footer>
 </main>

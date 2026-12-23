@@ -1,3 +1,5 @@
+import {pressureHint} from './pressure.mjs';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_HISTORY = 60;
 const PLOT_LEFT = 32;
@@ -19,7 +21,14 @@ const NUMERIC_KEYS = [
   'receiveFps', 'presentFps', 'mbps', 'sendMbps', 'rtt', 'controlRtt', 'loss',
   'dropped', 'freezes', 'jitterMs', 'bufferMs', 'decodeMs', 'encodeMs',
   'processingMs', 'assemblyMs', 'packetQueueMs', 'frameAgeMs', 'frameAgeP95Ms',
-  'presentWaitMs', 'lastFrameAgoMs', 'frames', 'jitterTargetMs'
+  'presentWaitMs', 'lastFrameAgoMs', 'frames', 'jitterTargetMs',
+  'captureMs','captureDropped','transitMs','renderMs','clockBoundMs','inputFrameMs','inputFrameP95Ms','inputSamples','captureQueueMs','transitP95Ms',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'captureCoalesced',
+  'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples',
+  'mediaAckMs','mediaAckP95Ms','targetKbps',
+  'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
+  'hostIntervalMs','hostSampleAgeMs','hostSampleId',
 ];
 
 function num(value) {
@@ -138,6 +147,7 @@ function normalizeSample(raw, prev) {
   for (const key of NUMERIC_KEYS) {
     sample[key] = num(raw[key]);
   }
+  sample.metal=raw.transport==='metal';
   sample.codec = cleanText(raw.codec, 24);
   sample.powerEfficientEncoder = typeof raw.powerEfficientEncoder === 'boolean' ? raw.powerEfficientEncoder : null;
   sample.powerEfficientDecoder = typeof raw.powerEfficientDecoder === 'boolean'
@@ -328,7 +338,7 @@ function isToggleShortcut(event) {
   );
 }
 
-export function createPerformancePanel({video, onExport, onResetInput} = {}) {
+export function createPerformancePanel({video, onExport, onResetInput, onSync} = {}) {
   const stage = document.getElementById('stage');
   const toggleBtn = document.getElementById('perf-toggle');
   const videoEl = video || document.getElementById('remote-video');
@@ -375,7 +385,13 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     closeBtn.setAttribute('aria-label', '隐藏性能面板');
     closeBtn.append(icon('close'));
 
-    actions.append(exportBtn, closeBtn);
+    const syncBtn=el('button','perf-btn','垂直同步');
+    syncBtn.type='button';
+    syncBtn.id='perf-vsync';
+    syncBtn.hidden=true;
+    syncBtn.title='仅本次会话生效。开启可减少画面撕裂，可能增加显示延迟。';
+    syncBtn.setAttribute('aria-pressed','false');
+    actions.append(syncBtn,exportBtn,closeBtn);
     head.append(titleGroup, actions);
 
     // 2. Meta strip
@@ -415,12 +431,12 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       const sub = el('span', 'perf-kpi-sub is-missing', '—');
       card.append(lbl, valWrap, sub);
       kpis.append(card);
-      return {card, val, sub};
+      return {card, val, sub, lbl};
     }
 
     const kpiFps = makeKpi('解码帧率', 'FPS', '解码帧率 (fps) 与提交合成帧率 (presentFps)');
     const kpiAge = makeKpi('延迟估算 P50', 'ms', '近 10 秒从采集到预计显示的有效时间估算，中位数与 P95。未计入输入投递');
-    const kpiRtt = makeKpi('WebRTC RTT', 'ms', 'WebRTC 媒体通道当前往返时间与控制信道 TLS RTT，不代表鼠标到屏幕延迟');
+    const kpiRtt = makeKpi('视频 RTT', 'ms', '上方为视频通道往返时间，下方为控制通道往返时间');
     const kpiLoss = makeKpi('丢包率', '', '网络丢包率与抖动');
 
     // 4. Live Trend Charts
@@ -448,7 +464,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       areaClass: 'perf-area-age',
       series: [
         {key: 'frameAgeP95Ms', label: 'P95', swatchClass: 'perf-swatch-p95', lineClass: 'perf-line-p95', dotClass: 'perf-dot-p95', title: '估算帧龄 P95'},
-        {key: 'rtt', label: 'RTT', swatchClass: 'perf-swatch-rtt', lineClass: 'perf-line-rtt', dotClass: 'perf-dot-rtt', title: 'WebRTC 当前 RTT'},
+        {key: 'rtt', label: 'RTT', swatchClass: 'perf-swatch-rtt', lineClass: 'perf-line-rtt', dotClass: 'perf-dot-rtt', title: '视频通道当前 RTT'},
         {key: 'frameAgeMs', label: 'P50', swatchClass: 'perf-swatch-age', lineClass: 'perf-line-age', dotClass: 'perf-dot-age', title: '估算帧龄中位数 (P50)'}
       ]
     });
@@ -473,7 +489,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       ['sendFps', '发送', '网络发送帧率'],
       ['receiveFps', '接收', '网络接收帧率'],
       ['fps', '解码', '解码输出帧率'],
-      ['presentFps', '呈现', '提交画面合成的帧率']
+      ['presentFps', '呈现', 'Metal 为实际呈现帧率，兼容通道为提交合成的帧率']
     ];
     for (const [key, label, desc] of stageDefs) {
       const cell = el('div', 'perf-stage-cell');
@@ -482,7 +498,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       const val = el('span', 'perf-cell-val is-missing', '—');
       cell.append(lbl, val);
       pipeGrid.append(cell);
-      stageCells[key] = {cell, val};
+      stageCells[key] = {cell, val, desc};
     }
     pipeSection.append(pipeHead, pipeGrid);
 
@@ -493,14 +509,31 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     const delayGrid = el('div', 'perf-delays');
     const delayCells = {};
     const delayDefs = [
+      ['captureMs','采集耗时','系统屏幕帧时间至收到采集回调'],
+      ['captureQueueMs','编码前排队','采集回调到提交硬件编码的等待时间'],
       ['encodeMs', '编码耗时', '发送端单帧编码耗时'],
       ['packetQueueMs', '发包排队', '发送端封包排队耗时'],
+      ['rttP50Ms','RTT P50','近 10 秒视频通道心跳往返耗时的中位数，扣除对端回复前的等待'],
+      ['rttP95Ms','RTT P95','近 10 秒视频心跳往返耗时的第 95 百分位，静态桌面仍可采样'],
+      ['rttMaxMs','RTT 最大值','近 10 秒视频心跳中最慢一次往返耗时，包含媒体连接中的排队'],
+      ['rttSamples','RTT 样本','近 10 秒有效视频心跳数。连续 2.5 秒没有有效回复后清空'],
+      ['mediaAckMs','帧确认均值','发送端从编码完成至收到对端收齐整帧后返回的确认。本期均值，含 TLS 排队和接收端等待'],
+      ['mediaAckP95Ms','帧确认 P95','本期帧确认耗时的第 95 百分位。发送端单机计时，含排队、整帧传输和对端等待'],
+      ['targetKbps','编码目标','当前硬件编码器的目标码率上限。收发实测码率显示在下方，短时间内可能高于目标'],
       ['assemblyMs', '组帧耗时', '接收端网络分片组帧耗时'],
       ['bufferMs', '抖动缓冲', '抖动缓冲延迟与目标缓冲'],
       ['decodeMs', '解码耗时', '接收端单帧解码耗时'],
       ['processingMs', '接收至解码', '首包到达至解码完成，包含抖动缓冲与解码耗时'],
-      ['presentWaitMs', '呈现等待', '提交合成至预计显示的等待时间'],
-      ['jitterMs', '网络抖动', '接收端网络抖动']
+      ['presentWaitMs', '呈现等待', 'Metal 为解码完成到实际呈现，兼容通道为提交合成到预计显示'],
+      ['jitterMs', '网络抖动', '接收端网络抖动'],
+      ['transitP95Ms','传输 P95','本次采样中从编码完成到对端收齐的时间估算第 95 百分位'],
+      ['transitMs','传输估算','编码完成到对端收齐这一帧，包含发送排队和接收组帧'],
+      ['renderMs','提交至呈现','提交 Metal 命令后到系统回报呈现的时间，包含在呈现等待内'],
+      ['presentIntervalMs','帧间隔 P50','近 10 秒内，相邻两帧实际呈现间隔的中位数'],
+      ['presentIntervalP95Ms','帧间隔 P95','近 10 秒内，相邻两帧实际呈现间隔的第 95 百分位'],
+      ['presentIntervalMaxMs','最长帧间隔','只统计连续画面。间隔超过 500 ms 会重新开始统计'],
+      ['presentIntervalSamples','间隔样本','本机 Metal 记录的最近连续区间，最多 10 秒。静止画面无新间隔'],
+      ['clockBoundMs','时钟误差估计','最近 6 秒最低往返时间的一半，未考虑系统时钟漂移']
     ];
     for (const [key, label, desc] of delayDefs) {
       const cell = el('div', 'perf-delay-cell');
@@ -528,7 +561,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       const sub = el('span', 'perf-cell-sub is-missing', '—');
       cell.append(lbl, val, sub);
       healthGrid.append(cell);
-      return {cell, val, sub};
+      return {cell, val, sub, lbl};
     }
     const healthDropped = makeHealthCell('丢帧 (增量)', '本采样周期丢帧增量及按实际时间折算速率');
     const healthFreezes = makeHealthCell('长间隔 (增量)', 'WebRTC 的 freezeCount 增量。静止桌面因不持续出帧也可能计入');
@@ -538,7 +571,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, healthGrid);
 
     Object.assign(refs, {
-      target, statusPill, statusText, exportBtn, exportLabel, closeBtn,
+      target, statusPill, statusText, syncBtn, exportBtn, exportLabel, closeBtn,
       resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
@@ -689,6 +722,7 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       (s.fps === 0 && (s.presentFps == null || s.presentFps === 0))
     );
 
+    const hint=s.metal ? pressureHint(history) : '';
     // Status pill
     if (waitingFirstFrame) {
       refs.statusText.textContent = '等待统计';
@@ -696,6 +730,9 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     } else if (s.loss >= 2) {
       refs.statusText.textContent = '丢包偏高';
       setTone(refs.statusPill, s.loss >= 5 ? 'bad' : 'warn');
+    } else if (hint) {
+      refs.statusText.textContent = '性能波动';
+      setTone(refs.statusPill, 'warn');
     } else if (isIdle && (s.sendFps >= 5 || s.receiveFps >= 5)) {
       refs.statusText.textContent = '画面未更新';
       setTone(refs.statusPill, 'warn');
@@ -725,16 +762,20 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     setText(refs.codecChip, s.codec ? s.codec : '编码 —', !s.codec);
     setText(
       refs.hwChip,
-      s.powerEfficientEncoder === true ? '高效编码' : s.powerEfficientEncoder === false ? '普通编码' : '编码能效 —',
+      s.metal && s.powerEfficientEncoder ? '硬件编码' : s.powerEfficientEncoder === true ? '高效编码' : s.powerEfficientEncoder === false ? '普通编码' : '编码能效 —',
       s.powerEfficientEncoder == null
     );
     setText(
       refs.decEffChip,
-      s.powerEfficientDecoder === true ? '节能解码'
+      s.metal && s.powerEfficientDecoder ? '硬件解码' : s.powerEfficientDecoder === true ? '节能解码'
         : s.powerEfficientDecoder === false ? '标准解码' : '解码 —',
       s.powerEfficientDecoder == null
     );
-    if (s.limitation) {
+    if (s.metal) {
+      setText(refs.limitChip,'Metal',false);
+      setTone(refs.limitChip,'ok');
+      refs.limitChip.title='硬件编码与解码，Metal 实际呈现。TLS 不提供底层丢包率。';
+    } else if (s.limitation) {
       const info = LIMITATION_INFO[s.limitation];
       setText(refs.limitChip, info.text, false);
       setTone(refs.limitChip, info.tone);
@@ -755,7 +796,8 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     );
     setTone(refs.kpiFps.card, '');
 
-    refs.kpiAge.card.title='近 10 秒采集至预计显示的时差，未计入输入投递。有效数据 ' +
+    refs.kpiAge.card.title=(s.metal ? '近 10 秒采集回调至实际呈现，跨机时钟校准后估算。' : '近 10 秒采集至预计显示。') +
+      '未计入输入投递。有效数据 ' +
       (s.ageSamples == null ? '暂缺' : s.ageSamples + ' 帧');
     setText(refs.kpiAge.val, fmtMs(s.frameAgeMs), s.frameAgeMs == null);
     setText(refs.kpiAge.sub, 'P95 ' + fmtMsUnit(s.frameAgeP95Ms), s.frameAgeP95Ms == null);
@@ -772,8 +814,14 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
     );
 
-    setText(refs.kpiLoss.val, fmtLoss(s.loss), s.loss == null);
-    setText(refs.kpiLoss.sub, '抖动 ' + fmtMsUnit(s.jitterMs), s.jitterMs == null);
+    if (s.metal) {
+      setText(refs.kpiLoss.val,fmtMs(s.inputFrameMs),s.inputFrameMs==null);
+      setText(refs.kpiLoss.sub,s.inputFrameMs==null?'暂无有效输入':'P95 '+fmtMsUnit(s.inputFrameP95Ms),s.inputFrameMs==null);
+      refs.kpiLoss.card.title='从发送输入到呈现对方投递后收到采集回调的新帧。帧可能已在排队，不能证明操作生效。近 10 秒有效样本 '+(s.inputSamples??0)+' 个。';
+    } else {
+      setText(refs.kpiLoss.val,fmtLoss(s.loss),s.loss==null);
+      setText(refs.kpiLoss.sub,'抖动 '+fmtMsUnit(s.jitterMs),s.jitterMs==null);
+    }
     setTone(
       refs.kpiLoss.card,
       s.loss != null && s.loss >= 3 ? 'bad' : s.loss != null && s.loss >= 1 ? 'warn' : ''
@@ -804,14 +852,17 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       }
     }
     refs.chartWindow.textContent = `最近 ${history.length} 次${spanLabel}`;
-    if (isIdle) {
+    if (hint && !waitingFirstFrame) {
+      refs.chartNote.textContent=hint;
+      setTone(refs.chartNote,'warn');
+    } else if (isIdle) {
       refs.chartNote.textContent = '当前没有新画面';
       setTone(refs.chartNote, 'idle');
     } else if (waitingFirstFrame) {
       refs.chartNote.textContent = '等待画面统计';
       setTone(refs.chartNote, 'idle');
     } else {
-      refs.chartNote.textContent = '延迟为采集到预计显示';
+      refs.chartNote.textContent=s.metal?'采集回调至实际呈现 · 估算':'延迟为采集到预计显示';
       setTone(refs.chartNote, '');
     }
 
@@ -820,9 +871,16 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     let prevStageVal = null;
     for (const key of stageOrder) {
       const val = s[key];
-      const {cell, val: valNode} = refs.stageCells[key];
+      const {cell, val: valNode, desc} = refs.stageCells[key];
+      if (key==='captureFps' || key==='encodeFps' || key==='sendFps') {
+        cell.title=s.hostSampleAgeMs==null ? desc+'。本次没有新的主机统计。' :
+          desc+'。主机采样间隔 '+fmtMsUnit(s.hostIntervalMs)+'，主控收到后 '+fmtMsUnit(s.hostSampleAgeMs)+' 记入本行。';
+      }
       setText(valNode, fmtFps(val), val == null);
-      const dropWarn = !isIdle && val != null && prevStageVal != null && prevStageVal >= 15 && val < prevStageVal * 0.82;
+      // A 120 Hz source may intentionally feed a negotiated 60 FPS stream.
+      const baseline = key==='encodeFps' && prevStageVal!=null && streamFps>0
+        ? Math.min(streamFps,prevStageVal) : prevStageVal;
+      const dropWarn = !isIdle && val != null && baseline != null && baseline >= 15 && val < baseline * 0.82;
       setTone(cell, dropWarn ? 'warn' : '');
       if (val != null) prevStageVal = val;
     }
@@ -830,6 +888,12 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
     // Stage Delays
     for (const [key, {cell, val, sub}] of Object.entries(refs.delayCells)) {
       const v = s[key];
+      if (key==='presentIntervalSamples' || key==='rttSamples' || key==='targetKbps') {
+        const value=key==='targetKbps' && v!=null ? fmtMbps(v/1000)+' Mbps' : fmtCount(v);
+        setText(val,value,v==null);
+        setTone(cell,'');
+        continue;
+      }
       setText(val, fmtMsUnit(v), v == null);
       setTone(cell, v != null && v >= 40 ? 'warn' : '');
       if (sub && key === 'bufferMs') {
@@ -861,6 +925,15 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       setText(refs.healthFreezes.sub, '—', true);
     }
     setTone(refs.healthFreezes.cell, s.freezes > 0 && s.fps >= 5 ? 'warn' : '');
+    if (s.metal) {
+      setText(refs.healthFreezes.val,fmtCount(s.captureDropped),s.captureDropped==null);
+      const paced=s.captureCoalesced>0?'合并 '+fmtCount(s.captureCoalesced)+' · ':'';
+      setText(refs.healthFreezes.sub,paced+'重传 '+fmtCount(s.tcpRetransmits),!paced && s.tcpRetransmits==null);
+      refs.healthFreezes.cell.title='上行为采集端本期跳过的源帧数。另有 '+fmtCount(s.captureCoalesced)+' 帧因目标帧率被主动合并。视频连接累计发送 '+
+        fmtCount(s.tcpPackets)+' 包，重传 '+fmtCount(s.tcpRetransmits)+' 包（'+fmtCount(s.tcpRetransmitBytes)+
+        ' 字节）。发送缓冲含在途 '+fmtCount(s.tcpBufferedBytes)+' 字节。重传次数不能直接换算为丢包率。';
+      setTone(refs.healthFreezes.cell,s.captureDropped>0?'warn':'');
+    }
 
     const recvText = s.mbps == null ? '—' : fmtMbps(s.mbps) + ' Mbps';
     const sendText = s.sendMbps == null ? '—' : fmtMbps(s.sendMbps) + ' Mbps';
@@ -985,6 +1058,14 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
       });
     }
 
+    refs.syncBtn.addEventListener('click',event=>{
+      event.stopPropagation();
+      const enabled=refs.syncBtn.getAttribute('aria-pressed')!=='true';
+      refs.syncBtn.setAttribute('aria-pressed',String(enabled));
+      onResetInput?.();
+      onSync?.(enabled);
+      restoreVideoFocus();
+    });
     refs.exportBtn.addEventListener('click', event => {
       event.stopPropagation();
       handleExport();
@@ -1003,8 +1084,37 @@ export function createPerformancePanel({video, onExport, onResetInput} = {}) {
   syncVisibility();
   renderEmpty();
 
-  function setTarget({width,height,fps}) {
+  let requestedFps,streamFps;
+  function setTarget({width,height,fps},metal=false) {
+    requestedFps=streamFps=fps;
+    refs.kpiRtt.lbl.textContent=metal?'当前视频 RTT':'视频 RTT';
+    refs.kpiRtt.card.title=metal?'最近一次视频心跳往返耗时。下方为控制通道 RTT，阶段明细另列整帧确认耗时。'
+      :'上方为视频通道往返时间，下方为控制通道往返时间';
+    refs.kpiLoss.lbl.textContent=metal?'输入后首帧 · ms':'丢包率';
+    refs.kpiLoss.card.title=metal?'等待输入和对应时间之后的新帧':'网络丢包率与抖动';
+    refs.hwChip.title=metal?'VideoToolbox 硬件编码':'发送端报告的编码器能效，不保证硬件加速';
+    refs.decEffChip.title=metal?'VideoToolbox 硬件解码':'接收端解码器能效状态';
+    refs.syncBtn.hidden=!metal;
+    refs.syncBtn.setAttribute('aria-pressed','false');
+    refs.limitChip.title='质量受限原因';
+    refs.sessionMeta.title=metal?'已运行时长 · 累计实际呈现帧数':'已运行时长 · 累计解码帧数';
+    for (const key of ['captureMs','transitMs','renderMs','clockBoundMs','captureQueueMs','transitP95Ms',
+      'mediaAckMs','mediaAckP95Ms','targetKbps',
+      'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
+      'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples']) refs.delayCells[key].cell.hidden=!metal;
+    for (const key of ['bufferMs','jitterMs']) refs.delayCells[key].cell.hidden=metal;
+    refs.healthFreezes.lbl.textContent=metal?'源帧跳过':'长间隔 (增量)';
+    refs.healthFreezes.cell.title=metal?'被新画面替换或由编码器跳过的源帧数':'WebRTC 的 freezeCount 增量';
+    refs.kpiFps.card.title=metal?'解码帧率与 Metal 实际呈现帧率':'解码帧率与提交合成帧率';
     refs.target.textContent = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
   }
-  return {push, reset, toggle, hide, setTarget, setExporting};
+  function setFormat({width,height,fps}) {
+    streamFps=fps;
+    refs.target.textContent='协商 '+width+' × '+height+' · '+fps+' FPS'+
+      (requestedFps>fps?'（请求 '+requestedFps+'）':'');
+    refs.target.title=requestedFps>fps
+      ? '主屏刷新率限制了协商帧率。下方显示各阶段的实际速率。'
+      : '协商值为视频流上限，实际速率由桌面变化、硬件和网络决定。';
+  }
+  return {push, reset, toggle, hide, setTarget, setFormat, setExporting};
 }

@@ -1,0 +1,14 @@
+#pragma once
+#import <Foundation/Foundation.h>
+
+enum class URComponent { agent, broker };
+
+// Each helper checks itself at startup. On both ends of every new connection,
+// call URRestrictConnection exactly once, before resume/activate. A false
+// result requires dropping the connection without using any remote object.
+bool URVerifySelf(URComponent role);
+bool URConsentUIAllowed(void);
+bool URRestrictConnection(NSXPCConnection *connection,URComponent peer);
+
+// For the signed desktop UI. Component presence is not enrollment or consent.
+extern "C" __attribute__((visibility("default"))) bool URInstalledPair(void);

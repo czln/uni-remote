@@ -5,25 +5,37 @@ import {createPerformancePanel} from './performance.mjs';
 import {createHistory} from './history.mjs';
 
 const {command,listen}=window.uni;
-let session,media,history;
+let session,media,history,loginRequest;
 const ui=createUI({
   connect:(host,port,quality)=>command('connect',{host,port,quality}),
   forget:id=>command('forget',id),
   setEnabled:enabled=>command('allow',enabled),
+  setLoginItem:enabled=>command('loginItem',enabled),
+  firstLogin:id=>{if (!session) command('firstLogin',id);},
+  firstPermissions:()=>{if (!session) command('firstPermissions');},
   approve:remember=>command('approve',remember,session?.id),
+  openLogin:id=>{
+    if (session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
+    loginRequest=id;
+    command('openLogin',null,id);
+  },
   stop:()=>command('stop',null,session?.id),
   fullscreen:()=>command('fullscreen'),
   refresh:()=>command('refresh'),
   permission:kind=>command('permission',kind)
 });
-const reset=attachInput(ui.video,data=>{
-  if(session?.role==='viewer' && session.phase==='streaming') command('input',data,session.id);
-});
 const watching=()=>session?.role==='viewer' && session.phase==='streaming';
+const diagnostics=()=>watching() && !session.authentication;
+const reset=attachInput(ui.video,data=>{
+  if (watching() && (!session.authentication || (loginRequest===session.id && media))) {
+    command('input',data,session.id);
+  }
+},{isLogin:()=>session?.authentication===true});
 const panel=createPerformancePanel({
-  video:ui.video, onResetInput:reset,
+  video:ui.video, onResetInput:()=>{if (diagnostics()) reset();},
+  onSync:enabled=>{if (diagnostics()) command('displaySync',enabled,session.id);},
   onExport() {
-    if(!watching()) return;
+    if(!diagnostics()) return;
     const rows=history?.snapshot();
     if(!rows?.length) return ui.notify('等待第一批采样后即可导出。');
     command('exportStats',rows,session.id);
@@ -34,41 +46,97 @@ window.addEventListener('keydown',e=>{
   if (!watching() || e.code!=='KeyS' || !e.shiftKey || e.altKey || !(e.ctrlKey || e.metaKey)) return;
   e.preventDefault();
   e.stopImmediatePropagation();
-  if(!e.repeat) panel.toggle();
+  if(!e.repeat && diagnostics()) panel.toggle();
 },true);
 
+function nativeView(id) {
+  const video=ui.video;
+  const panel=document.getElementById('perf-hud');
+  // DOM coordinates and AppKit points share the same origin after applying
+  // the page zoom. Keep the native content out of the toolbar and HUD.
+  function layout() {
+    if (!watching() || id!==session.id || !session.video) return;
+    const {width,height}=session.video;
+    video.dataset.nativeWidth=String(width);
+    video.dataset.nativeHeight=String(height);
+    const r=video.getBoundingClientRect();
+    const p=panel.getBoundingClientRect();
+    command('layout',[r.x,r.y,r.width,r.height,p.x,p.y,p.width,p.height],id);
+  }
+  const observer=new ResizeObserver(layout);
+  observer.observe(video);
+  observer.observe(panel);
+  window.addEventListener('resize',layout);
+  return {layout,stop(){
+    observer.disconnect();
+    window.removeEventListener('resize',layout);
+    delete video.dataset.nativeWidth;
+    delete video.dataset.nativeHeight;
+  }};
+}
+function sampleRow(id,sample) {
+  if(!history || session?.id!==id || session.authentication) return;
+  const row=history.push(sample);
+  ui.stats(row);
+  panel.push(row);
+}
 function clearSession() {
   media?.stop();media=undefined;
   history?.clear();history=undefined;
   panel.reset();
   reset();
+  loginRequest=undefined;
+  ui.stats();
 }
 listen((type,payload)=>{
   if(type==='state') {
-    if(session?.id!==payload.session?.id) {
+    const next=payload.session;
+    const handoff=next?.authentication && next.phase==='handoff' && session?.phase!=='handoff';
+    if(handoff || session?.id!==next?.id || !!session?.authentication!==!!next?.authentication) {
       clearSession();
     }
-    session=payload.session;
+    session=next;
+    if (session?.role==='viewer' && session.authentication &&
+        (!session.peer?.id || !payload.trusted?.some(peer=>peer.id===session.peer.id))) {
+      loginRequest=undefined;
+      command('stop',null,session.id);
+    }
     ui.render(payload);
+    if (diagnostics() && session.video) panel.setFormat(session.video);
+    media?.layout?.();
     return;
   }
   if(!session || session.id!==payload.id) return;
+  // Login has a separate native-only stream. No WebRTC fallback, session
+  // metrics, history, export callbacks or diagnostics are active on it.
+  if(session.authentication || (type==='begin' && payload.authentication)) {
+    if (type!=='begin') return;
+    if (session.authentication!==true || payload.authentication!==true || payload.native!==true ||
+        session.role!=='viewer' || payload.role!=='viewer' || loginRequest!==session.id || media) {
+      command('stop',null,session.id);
+      return;
+    }
+    try {
+      media=nativeView(session.id);
+      media.layout();
+    } catch {
+      command('failure','无法显示系统登录窗口，请重新连接。',session.id);
+    }
+    return;
+  }
   if(type==='begin') {
     try {
       if(payload.role==='viewer') {
         history=createHistory();
-        panel.setTarget(payload.settings);
+        panel.setTarget(payload.settings,payload.native===true);
       }
-      media=startMedia(payload,ui.video,command,sample=>{
-        if(!history || session?.id!==payload.id) return;
-        const row=history.push(sample);
-        ui.stats(row);
-        panel.push(row);
-      });
+      media=payload.native ? nativeView(payload.id)
+        : startMedia(payload,ui.video,command,sample=>sampleRow(payload.id,{...sample,transport:'webrtc'}));
     }
     catch { command('failure','无法创建本地视频连接，请重启。',session.id); }
   }
-  if(type==='signal') media?.signal(payload.signal);
+  if(type==='nativeStats' && session.video) sampleRow(payload.id,payload.sample);
+  if(type==='signal') media?.signal?.(payload.signal);
   if(type==='controlRtt') history?.ping(payload.ms);
   if(type==='hostStats') history?.host(payload.sample);
   if(type==='exportResult') {
