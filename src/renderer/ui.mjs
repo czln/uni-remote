@@ -156,10 +156,11 @@ export function createUI(actions) {
     }
   }
 
-  function stats({width, height, fps, mbps, rtt, loss} = {}) {
+  function stats({width, height, fps, mbps, rtt, loss, frameAgeMs} = {}) {
     const format = (v, decimals = 0) => Number.isFinite(v) ? v.toFixed(decimals) : '—';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
     $('fps-stat').textContent = format(fps) + ' FPS';
+    $('age-stat').textContent = Number.isFinite(frameAgeMs) ? '延迟 ≈ ' + format(frameAgeMs) + ' ms' : '延迟 —';
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
     $('rtt-stat').textContent = 'RTT ' + format(rtt) + ' ms';
     $('loss-stat').textContent = '丢包 ' + format(loss, 1) + '%';
@@ -230,7 +231,11 @@ export function createUI(actions) {
     state = next;
     renderHome(next);
     renderSession(next.session);
-    if (next.error && next.error !== previousError) notify(next.error);
+    if (next.error && next.error !== previousError) {
+      const hint=next.error==='无法连接或安全连接已中断' ?
+        '。请确认对方已解锁、保持清醒且已开启「允许被控」。':'';
+      notify(next.error+hint);
+    }
     if (previousError && !next.error) notify('');
   }
 

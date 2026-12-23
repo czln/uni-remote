@@ -7,6 +7,7 @@
   <title>Uni Remote</title>
   <link rel="icon" href="./icon.svg">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./performance.css">
   <script type="module" src="./app.mjs"></script>
 </head>
 <body>
@@ -29,6 +30,8 @@
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6"/></symbol>
     <symbol id="i-end" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19h14"/></symbol>
   </svg>
 
   <div id="home" class="layout">
@@ -128,14 +131,17 @@
       <div class="metrics" aria-label="实际接收统计">
         <span id="size-stat" title="实际分辨率"></span>
         <span id="fps-stat" title="解码帧率"></span>
+        <span id="age-stat" title="采集到预计显示的延迟估算 · 近 10 秒中位数"></span>
         <span id="rate-stat" title="接收码率"></span>
         <span id="rtt-stat" title="网络往返时间"></span>
         <span id="loss-stat" title="丢包率"></span>
       </div>
+      <button type="button" id="perf-toggle" class="perf-toggle" aria-pressed="false" aria-controls="perf-hud" title="显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)"><svg class="icon"><use href="#i-activity"/></svg><span>性能</span></button>
       <button type="button" id="fullscreen" class="square" title="切换全屏" aria-label="切换全屏"><svg class="icon"><use href="#i-expand"/></svg></button>
       <button type="button" id="end" class="danger"><svg class="icon"><use href="#i-end"/></svg>断开</button>
     </header>
     <video id="remote-video" tabindex="0" aria-label="远程桌面，点按以输入" autoplay muted playsinline disablepictureinpicture></video>
+    <section id="perf-hud" class="perf-hud" aria-label="性能调试面板" hidden></section>
   </section>
 
   <section id="overlay" hidden>

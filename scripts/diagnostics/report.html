@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Uni Remote · 性能记录</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg:#f3f6fa; --paper:white; --text:#192b44; --muted:#52677e; --border:#dce4ed; --blue:#215cd9;
+  --b2:#007765; --b3:#b74819; --b4:#7553bd; --b5:#a64887; --b6:#587528; --wash:#eaf1ff;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --bg:#101720; --paper:#192331; --text:#ecf3ff; --muted:#adbed0; --border:#324155; --blue:#8bb7ff;
+    --b2:#54d8bd; --b3:#ffad76; --b4:#baa4ff; --b5:#ff99ce; --b6:#cae27b; --wash:#253c60;
+  }
+}
+* {box-sizing:border-box}
+body {margin:0; font:14px/1.55 system-ui,"PingFang SC",sans-serif; font-variant-numeric:tabular-nums; color:var(--text); background:var(--bg)}
+main {width:min(1180px,100%); margin:auto; padding:26px 32px 38px}
+header,.row,.pick,.case,.legend,footer,.series {display:flex; align-items:center; flex-wrap:wrap; gap:10px}
+header,.row,.pick,footer {justify-content:space-between}
+header {padding-bottom:20px; border-bottom:1px solid var(--border)}
+h1,h2,h3,p {margin:0}
+h1 {font-size:18px; font-weight:620}
+h2 {font-size:16px; font-weight:600}
+h3 {font-size:13px; font-weight:550; color:var(--muted)}
+small,.note,footer {font-size:12px; color:var(--muted)}
+button,select {font:inherit; color:inherit; border:1px solid var(--border); border-radius:9px; background:var(--paper); padding:9px 13px; max-width:100%; cursor:pointer}
+button:hover,select:hover {border-color:var(--blue)}
+button:focus-visible,select:focus-visible,input:focus-visible {outline:2px solid var(--blue); outline-offset:3px}
+button:disabled {opacity:.55; cursor:default}
+#load {background:var(--wash); border-color:transparent; color:var(--blue); font-weight:580}
+#load:hover {border-color:var(--blue)}
+#err {color:var(--b3); padding-top:10px}
+.pick {margin:19px 0 16px}
+#status {font-size:13px; color:var(--muted)}
+#summary {display:grid; grid-template-columns:repeat(4,1fr); gap:1px; border-radius:14px; overflow:hidden; background:var(--border); border:1px solid var(--border)}
+.stat {background:var(--paper); padding:16px 20px; min-width:0}
+.stat strong {display:block; font-size:clamp(22px,2.7vw,32px); font-weight:610; letter-spacing:-.03em; margin:2px 0; overflow-wrap:anywhere}
+.stat:first-child strong {color:var(--blue)}
+.stat strong small {font-weight:450; letter-spacing:0; margin-left:5px; font-size:14px}
+.panels {display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:16px; margin:16px 0}
+section,aside {background:var(--paper); border-radius:14px; border:1px solid var(--border); padding:20px; min-width:0}
+.legend {gap:5px 12px; margin:6px 0 3px}
+.series {gap:6px; padding:3px 1px; font-size:12px; color:var(--muted); border:0; background:none}
+.series[aria-pressed=false] {text-decoration:line-through; opacity:.68}
+.mark {display:inline-block; width:17px; border-top:2px solid var(--ink)}
+.plot {display:block; width:100%; height:157px; touch-action:pan-y; cursor:crosshair}
+.graph + .graph {margin-top:18px}
+#sample {width:100%; accent-color:var(--blue); margin:12px 0 0; cursor:ew-resize}
+#time {color:var(--blue); font-size:17px; font-weight:600}
+dl {margin:0}
+dt,dd {margin:0}
+dd {font-weight:550; overflow-wrap:anywhere; text-align:right}
+dl div {display:flex; justify-content:space-between; gap:8px; margin:6px 0; font-size:13px}
+dt {color:var(--muted)}
+.group {margin-top:14px; padding-top:12px; border-top:1px solid var(--border)}
+.group h3 {font-size:12px; margin-bottom:8px}
+aside>.row {margin-bottom:8px}
+aside .note {margin-top:10px}
+details {color:var(--muted); font-size:13px; line-height:1.8}
+summary {cursor:pointer; font-weight:550}
+details p {max-width:86ch; margin-top:8px}
+footer {margin-top:20px}
+@media (max-width:840px) {
+  main {padding:20px}
+  .panels {grid-template-columns:minmax(0,1fr)}
+  aside dl {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 26px}
+  .stat {padding:13px}
+}
+@media (max-width:640px) {
+  main {padding:14px}
+  #summary {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat,section,aside {padding:13px}
+  .series {padding:9px 1px}
+  .legend {gap:2px 14px}
+  select {font-size:16px}
+  aside dl {display:block}
+  .pick {margin-top:13px}
+  header {padding-bottom:13px}
+  header .note {display:none}
+  select {width:100%}
+  .plot {height:140px}
+  #load {font-size:13px}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="case">
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="none">
+      <rect x="1" y="1" width="30" height="30" rx="9" fill="var(--blue)"/>
+      <path d="M7 16h5l3-8 4 16 2-8h4" stroke="var(--paper)" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h1>Uni Remote</h1><span class="note">性能记录</span>
+  </div>
+  <div class="case">
+    <span class="note">仅在本机读取</span>
+    <input hidden id="file" type="file" accept=".csv,text/csv">
+    <button id="load">打开会话 CSV</button>
+  </div>
+</header>
+<p id="err" role="alert" hidden></p>
+<div class="pick">
+  <select id="dataset" aria-label="选择测量记录"></select>
+  <span id="status"></span>
+</div>
+<div id="summary"></div>
+<div class="panels">
+  <section aria-label="时序分析">
+    <div class="graph">
+      <div class="row"><h2 id="a-title"></h2><small id="a-unit"></small></div>
+      <div class="legend" id="a-legend"></div>
+      <canvas id="a" class="plot" role="img" aria-labelledby="a-title"></canvas>
+    </div>
+    <div class="graph">
+      <div class="row"><h2 id="b-title"></h2><small id="b-unit"></small></div>
+      <div class="legend" id="b-legend"></div>
+      <canvas id="b" class="plot" role="img" aria-labelledby="b-title"></canvas>
+    </div>
+    <input id="sample" type="range" min="0" max="0" value="0" aria-label="选择时间点">
+    <div class="row"><small>拖动时间轴或点击曲线查看同一时刻的读数</small><small>点图例可切换曲线</small></div>
+  </section>
+  <aside>
+    <div class="row"><h2 id="index"></h2><output id="time" for="sample"></output></div>
+    <div id="detail"></div>
+    <p class="note" id="meaning"></p>
+  </aside>
+</div>
+<details>
+  <summary>各项数据如何解读</summary>
+  <p>原生对照仅采集测试程序自己的窗口，用 SSH 传输，在 384 × 216 点窗口中由 Metal 呈现。时间轴以首个稳态呈现帧为起点。去掉首秒后计算呈现速率和分位数。源屏为 60 Hz，120 FPS 是请求上限。波形只含已呈现帧，未呈现的帧统计在整轮计数中。</p>
+  <p>会话的解码与呈现来自 WebRTC 和浏览器统计。画面延迟表示采集至预计显示的估计值，P50 和 P95 使用最近 10 秒内的有效帧。统计间隔比预期更长时，可结合单个采样间隔与实际时间轴判断。帧率为零表示该段没有新帧，缺测显示为「—」。</p>
+  <p>所有画面时间都不含实际键鼠投递和面板发光过程。跨机时钟有估计误差。不同起止点的数值、重叠阶段以及各阶段分位数不能相加。静态会话的低帧率无法说明动态内容的性能。</p>
+</details>
+<footer><span>Uni Remote · 本机诊断</span><span>不联网，不保存导入的样本</span></footer>
+</main>
+<script id="data" type="application/json"><!--DATA--></script>
+<script>
+/*PARSE*/
+/*VIEW*/
+</script>
+</body>
+</html>

@@ -1,0 +1,1010 @@
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MAX_HISTORY = 60;
+const PLOT_LEFT = 32;
+const PLOT_RIGHT = 384;
+const PLOT_TOP = 6;
+const PLOT_HEIGHT = 30;
+const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
+const IDLE_MS_THRESHOLD = 1000;
+
+const LIMITATION_INFO = {
+  none: {text: '未受限', tone: 'ok'},
+  cpu: {text: 'CPU 受限', tone: 'warn'},
+  bandwidth: {text: '带宽受限', tone: 'warn'},
+  other: {text: '其他受限', tone: 'warn'}
+};
+
+const NUMERIC_KEYS = [
+  'elapsedMs', 'intervalMs', 'ageSamples', 'width', 'height', 'fps', 'captureFps', 'encodeFps', 'sendFps',
+  'receiveFps', 'presentFps', 'mbps', 'sendMbps', 'rtt', 'controlRtt', 'loss',
+  'dropped', 'freezes', 'jitterMs', 'bufferMs', 'decodeMs', 'encodeMs',
+  'processingMs', 'assemblyMs', 'packetQueueMs', 'frameAgeMs', 'frameAgeP95Ms',
+  'presentWaitMs', 'lastFrameAgoMs', 'frames', 'jitterTargetMs'
+];
+
+function num(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function cleanText(value, maxLen = 24) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, maxLen);
+  return cleaned || null;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      node.setAttribute(key, String(val));
+    }
+  }
+  return node;
+}
+
+function icon(name) {
+  const svg = svgEl('svg', {'class': 'icon', 'aria-hidden': 'true'});
+  svg.append(svgEl('use', {href: '#i-' + name}));
+  return svg;
+}
+
+function fmtFps(v) {
+  return v == null ? '—' : v.toFixed(1);
+}
+
+function fmtMs(v) {
+  if (v == null) return '—';
+  return Math.abs(v) >= 100 ? String(Math.round(v)) : v.toFixed(1);
+}
+
+function fmtMsUnit(v) {
+  return v == null ? '—' : fmtMs(v) + ' ms';
+}
+
+function fmtMbps(v) {
+  return v == null ? '—' : v.toFixed(1);
+}
+
+function fmtLoss(v) {
+  if (v == null) return '—';
+  const decimals = v > 0 && v < 0.1 ? 2 : 1;
+  return v.toFixed(decimals) + '%';
+}
+
+function fmtAgo(v) {
+  if (v == null) return '—';
+  return v >= 1000 ? (v / 1000).toFixed(1) + ' s' : Math.round(v) + ' ms';
+}
+
+function fmtElapsed(ms) {
+  if (ms == null || ms < 0) return '—';
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function fmtCount(v) {
+  return v == null ? '—' : Math.round(v).toLocaleString('en-US');
+}
+
+function fmtRate(perSec) {
+  if (perSec == null) return '';
+  return (perSec >= 10 ? perSec.toFixed(0) : perSec.toFixed(1)) + '/s';
+}
+
+function niceFpsCeiling(maxVal) {
+  if (maxVal == null || maxVal <= 30) return 30;
+  const presets = [60, 90, 120, 150, 180, 240];
+  for (const p of presets) {
+    if (maxVal <= p) return p;
+  }
+  return Math.ceil(maxVal / 30) * 30;
+}
+
+function niceMsCeiling(maxVal) {
+  if (maxVal == null || maxVal <= 20) return 20;
+  const presets = [30, 40, 60, 80, 100, 150, 200, 300, 500, 1000];
+  for (const p of presets) {
+    if (maxVal <= p) return p;
+  }
+  const exp = Math.pow(10, Math.floor(Math.log10(maxVal)));
+  const scaled = maxVal / exp;
+  const step = scaled <= 1.5 ? 1.5 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : 10;
+  return Math.ceil(step * exp);
+}
+
+function setText(node, text, missing = false) {
+  node.textContent = text;
+  node.classList.toggle('is-missing', missing);
+}
+
+function setTone(node, tone) {
+  if (tone) node.dataset.tone = tone;
+  else delete node.dataset.tone;
+}
+
+function normalizeSample(raw, prev) {
+  const sample = {};
+  for (const key of NUMERIC_KEYS) {
+    sample[key] = num(raw[key]);
+  }
+  sample.codec = cleanText(raw.codec, 24);
+  sample.powerEfficientEncoder = typeof raw.powerEfficientEncoder === 'boolean' ? raw.powerEfficientEncoder : null;
+  sample.powerEfficientDecoder = typeof raw.powerEfficientDecoder === 'boolean'
+    ? raw.powerEfficientDecoder : null;
+  sample.limitation = Object.prototype.hasOwnProperty.call(LIMITATION_INFO, raw.limitation)
+    ? raw.limitation : null;
+
+  const now = performance.now();
+  sample._at = now;
+
+  let dtMs = null;
+  if (prev) {
+    if (sample.elapsedMs != null && prev.elapsedMs != null && sample.elapsedMs > prev.elapsedMs) {
+      dtMs = sample.elapsedMs - prev.elapsedMs;
+    } else if (prev._at != null && now > prev._at) {
+      dtMs = now - prev._at;
+    }
+  }
+  sample._dtMs = dtMs;
+  sample._droppedPerSec = sample.dropped != null && dtMs > 0
+    ? sample.dropped / (dtMs / 1000) : null;
+  sample._freezesPerSec = sample.freezes != null && dtMs > 0
+    ? sample.freezes / (dtMs / 1000) : null;
+  sample._framesUnchanged = Boolean(prev && sample.frames > 0 && sample.frames === prev.frames && dtMs >= 800);
+  return sample;
+}
+
+function computeXPositions(history) {
+  const len = history.length;
+  if (len === 0) return [];
+  if (len === 1) return [PLOT_RIGHT];
+
+  let monotonicElapsed = true;
+  for (let i = 0; i < len; i++) {
+    if (history[i].elapsedMs == null) {
+      monotonicElapsed = false;
+      break;
+    }
+    if (i > 0 && history[i].elapsedMs <= history[i - 1].elapsedMs) {
+      monotonicElapsed = false;
+      break;
+    }
+  }
+
+  if (monotonicElapsed) {
+    const first = history[0].elapsedMs;
+    const last = history[len - 1].elapsedMs;
+    const span = last - first;
+    if (span > 0) {
+      const avgStep = span / (len - 1);
+      const windowSpan = Math.max(span, avgStep * 4);
+      return history.map(s => PLOT_RIGHT - ((last - s.elapsedMs) / windowSpan) * PLOT_WIDTH);
+    }
+  }
+
+  const denom = MAX_HISTORY - 1;
+  return history.map((_, i) => PLOT_RIGHT - ((len - 1 - i) / denom) * PLOT_WIDTH);
+}
+
+function buildSeriesGeometry(xs, history, key, yMax) {
+  const baseY = PLOT_TOP + PLOT_HEIGHT;
+  const yOf = v => {
+    const clamped = Math.max(0, Math.min(yMax, v));
+    return baseY - (clamped / yMax) * PLOT_HEIGHT;
+  };
+
+  let linePath = '';
+  let areaPath = '';
+  const isolated = [];
+  let segment = [];
+  let latest = null;
+
+  function flush() {
+    if (segment.length === 1) {
+      isolated.push(segment[0]);
+    } else if (segment.length > 1) {
+      linePath += `M${segment[0].x.toFixed(1)},${segment[0].y.toFixed(1)}`;
+      for (let i = 1; i < segment.length; i++) {
+        linePath += `L${segment[i].x.toFixed(1)},${segment[i].y.toFixed(1)}`;
+      }
+      areaPath += `M${segment[0].x.toFixed(1)},${baseY.toFixed(1)}`;
+      for (let i = 0; i < segment.length; i++) {
+        areaPath += `L${segment[i].x.toFixed(1)},${segment[i].y.toFixed(1)}`;
+      }
+      const tail = segment[segment.length - 1];
+      areaPath += `L${tail.x.toFixed(1)},${baseY.toFixed(1)}Z`;
+    }
+    segment = [];
+  }
+
+  for (let i = 0; i < history.length; i++) {
+    const v = history[i][key];
+    if (v == null) {
+      flush();
+    } else {
+      const pt = {x: xs[i], y: yOf(v)};
+      segment.push(pt);
+      latest = pt;
+    }
+  }
+  flush();
+
+  return {linePath, areaPath, isolated, latest};
+}
+
+function createTrendChart({title, ariaLabel, gradId, stopTopClass, stopBotClass, areaClass, series}) {
+  const wrap = el('div', 'perf-chart-block');
+  const head = el('div', 'perf-chart-head');
+  const titleNode = el('span', 'perf-chart-title', title);
+  const legend = el('div', 'perf-legend');
+  const legendVals = {};
+
+  for (const item of series) {
+    const chip = el('span', 'perf-legend-item');
+    if (item.title) chip.title = item.title;
+    const sw = el('span', 'perf-swatch ' + item.swatchClass);
+    const val = el('span', '', item.label + ' —');
+    chip.append(sw, val);
+    legend.append(chip);
+    legendVals[item.key] = val;
+  }
+  head.append(titleNode, legend);
+
+  const svg = svgEl('svg', {
+    'class': 'perf-svg',
+    viewBox: '0 0 390 42', preserveAspectRatio:'none',
+    role: 'img',
+    'aria-label': ariaLabel
+  });
+
+  const defs = svgEl('defs');
+  const grad = svgEl('linearGradient', {id: gradId, x1: '0', y1: '0', x2: '0', y2: '1'});
+  grad.append(
+    svgEl('stop', {offset: '0%', 'class': stopTopClass}),
+    svgEl('stop', {offset: '100%', 'class': stopBotClass})
+  );
+  defs.append(grad);
+  svg.append(defs);
+
+  const yTop = PLOT_TOP;
+  const yMid = PLOT_TOP + PLOT_HEIGHT / 2;
+  const yBot = PLOT_TOP + PLOT_HEIGHT;
+  for (const y of [yTop, yMid, yBot]) {
+    svg.append(svgEl('line', {
+      'class': 'perf-grid',
+      x1: PLOT_LEFT,
+      y1: y,
+      x2: PLOT_RIGHT,
+      y2: y
+    }));
+  }
+
+  const axisTop = svgEl('text', {'class': 'perf-axis-label', x: 2, y: yTop + 3});
+  const axisMid = svgEl('text', {'class': 'perf-axis-label', x: 2, y: yMid + 3});
+  const axisBot = svgEl('text', {'class': 'perf-axis-label', x: 2, y: yBot + 3});
+  axisBot.textContent = '0';
+  svg.append(axisTop, axisMid, axisBot);
+
+  const areaPath = svgEl('path', {'class': areaClass});
+  svg.append(areaPath);
+
+  const linePaths = {};
+  for (const item of series) {
+    const p = svgEl('path', {'class': 'perf-line ' + item.lineClass});
+    svg.append(p);
+    linePaths[item.key] = p;
+  }
+
+  const dotsGroup = svgEl('g');
+  svg.append(dotsGroup);
+
+  const emptyText = svgEl('text', {
+    'class': 'perf-chart-empty',
+    x: PLOT_LEFT + PLOT_WIDTH / 2,
+    y: yMid + 4
+  });
+  svg.append(emptyText);
+
+  wrap.append(head, svg);
+  return {wrap, svg, axisTop, axisMid, axisBot, areaPath, linePaths, dotsGroup, emptyText, legendVals, series};
+}
+
+function isToggleShortcut(event) {
+  return Boolean(
+    (event.ctrlKey || event.metaKey) &&
+    event.shiftKey &&
+    (event.code === 'KeyS' || String(event.key || '').toLowerCase() === 's')
+  );
+}
+
+export function createPerformancePanel({video, onExport, onResetInput} = {}) {
+  const stage = document.getElementById('stage');
+  const toggleBtn = document.getElementById('perf-toggle');
+  const videoEl = video || document.getElementById('remote-video');
+  let hud = document.getElementById('perf-hud');
+  if (!hud && stage) {
+    hud = el('section', 'perf-hud');
+    hud.id = 'perf-hud';
+    hud.setAttribute('aria-label', '性能调试面板');
+    hud.hidden = true;
+    stage.append(hud);
+  }
+
+  const history = [];
+  let open = false;
+
+  // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
+  const refs = {};
+
+  function buildHud() {
+    if (!hud) return;
+
+    // 1. Header
+    const head = el('div', 'perf-head');
+    const titleGroup = el('div', 'perf-title-group');
+    const title = el('span', 'perf-title', '性能调试');
+    const statusPill = el('span', 'perf-status');
+    const statusDot = el('span', 'perf-status-dot');
+    const statusText = el('span', '', '等待统计');
+    statusPill.append(statusDot, statusText);
+    titleGroup.append(title, statusPill);
+
+    const actions = el('div', 'perf-actions');
+    const exportBtn = el('button', 'perf-btn');
+    exportBtn.type = 'button';
+    exportBtn.id = 'perf-export';
+    exportBtn.title = '导出本次最近 1,800 条采样 (CSV)';
+    const exportLabel = el('span', '', '导出 CSV');
+    exportBtn.append(icon('download'), exportLabel);
+
+    const closeBtn = el('button', 'perf-close');
+    closeBtn.type = 'button';
+    closeBtn.id = 'perf-close';
+    closeBtn.title = '隐藏性能面板';
+    closeBtn.setAttribute('aria-label', '隐藏性能面板');
+    closeBtn.append(icon('close'));
+
+    actions.append(exportBtn, closeBtn);
+    head.append(titleGroup, actions);
+
+    // 2. Meta strip
+    const meta = el('div', 'perf-meta');
+    const resChip = el('span', 'perf-chip perf-chip-strong', '—');
+    resChip.title = '当前视频分辨率';
+    const codecChip = el('span', 'perf-chip', '编码 —');
+    codecChip.title = '视频编码格式';
+    const hwChip = el('span', 'perf-chip', '编码能效 —');
+    hwChip.title = '发送端报告的编码器能效，不保证硬件加速';
+    const decEffChip = el('span', 'perf-chip', '解码 —');
+    decEffChip.title = '接收端解码器能效状态';
+    const limitChip = el('span', 'perf-chip', '限流 —');
+    limitChip.title = '质量受限原因';
+    const sessionMeta = el('span', 'perf-meta-right', '— · — 帧');
+    sessionMeta.title = '已运行时长 · 累计解码帧数';
+    meta.append(
+      resChip, el('span', 'perf-chip-sep', '·'),
+      codecChip, el('span', 'perf-chip-sep', '·'),
+      hwChip, el('span', 'perf-chip-sep', '·'),
+      decEffChip, el('span', 'perf-chip-sep', '·'),
+      limitChip,
+      sessionMeta
+    );
+
+    // 3. Hero KPIs
+    const kpis = el('div', 'perf-kpis');
+    function makeKpi(labelText, unitText, titleText) {
+      const card = el('div', 'perf-kpi');
+      if (titleText) card.title = titleText;
+      const lbl = el('span', 'perf-kpi-label', labelText);
+      const valWrap = el('div', 'perf-kpi-val');
+      const val = el('span', 'is-missing', '—');
+      const unit = unitText ? el('span', 'perf-kpi-unit', unitText) : null;
+      valWrap.append(val);
+      if (unit) valWrap.append(unit);
+      const sub = el('span', 'perf-kpi-sub is-missing', '—');
+      card.append(lbl, valWrap, sub);
+      kpis.append(card);
+      return {card, val, sub};
+    }
+
+    const kpiFps = makeKpi('解码帧率', 'FPS', '解码帧率 (fps) 与提交合成帧率 (presentFps)');
+    const kpiAge = makeKpi('延迟估算 P50', 'ms', '近 10 秒从采集到预计显示的有效时间估算，中位数与 P95。未计入输入投递');
+    const kpiRtt = makeKpi('WebRTC RTT', 'ms', 'WebRTC 媒体通道当前往返时间与控制信道 TLS RTT，不代表鼠标到屏幕延迟');
+    const kpiLoss = makeKpi('丢包率', '', '网络丢包率与抖动');
+
+    // 4. Live Trend Charts
+    const chartsWrap = el('div', 'perf-charts');
+    const fpsChart = createTrendChart({
+      title: '帧率 · FPS',
+      ariaLabel: '最近 60 样本帧率变化趋势',
+      gradId: 'perf-grad-fps',
+      stopTopClass: 'perf-stop-fps-top',
+      stopBotClass: 'perf-stop-fps-bot',
+      areaClass: 'perf-area-fps',
+      series: [
+        {key: 'captureFps', label: '采集', swatchClass: 'perf-swatch-capture', lineClass: 'perf-line-capture', dotClass: 'perf-dot-capture', title: '采集帧率'},
+        {key: 'presentFps', label: '呈现', swatchClass: 'perf-swatch-present', lineClass: 'perf-line-present', dotClass: 'perf-dot-present', title: '呈现帧率'},
+        {key: 'fps', label: '解码', swatchClass: 'perf-swatch-fps', lineClass: 'perf-line-fps', dotClass: 'perf-dot-fps', title: '解码帧率'}
+      ]
+    });
+
+    const latencyChart = createTrendChart({
+      title: '延迟 · ms',
+      ariaLabel: '最近 60 个采样点的预估画面延迟与 RTT 变化趋势',
+      gradId: 'perf-grad-age',
+      stopTopClass: 'perf-stop-age-top',
+      stopBotClass: 'perf-stop-age-bot',
+      areaClass: 'perf-area-age',
+      series: [
+        {key: 'frameAgeP95Ms', label: 'P95', swatchClass: 'perf-swatch-p95', lineClass: 'perf-line-p95', dotClass: 'perf-dot-p95', title: '估算帧龄 P95'},
+        {key: 'rtt', label: 'RTT', swatchClass: 'perf-swatch-rtt', lineClass: 'perf-line-rtt', dotClass: 'perf-dot-rtt', title: 'WebRTC 当前 RTT'},
+        {key: 'frameAgeMs', label: 'P50', swatchClass: 'perf-swatch-age', lineClass: 'perf-line-age', dotClass: 'perf-dot-age', title: '估算帧龄中位数 (P50)'}
+      ]
+    });
+
+    const chartFoot = el('div', 'perf-chart-foot');
+    const chartWindow = el('span', '', '近 0/60 样本');
+    const chartNote = el('span', 'perf-chart-foot-note', '估算采集到显示 · 近 10 秒');
+    chartFoot.append(chartWindow, chartNote);
+    chartsWrap.append(fpsChart.wrap, latencyChart.wrap, chartFoot);
+
+    // 5. Distinct Stage FPS Pipeline
+    const pipeSection = el('div');
+    const pipeHead = el('div', 'perf-section-head');
+    const target = el('span', '', '— 表示未提供数据');
+    target.title='这是本次请求的上限。各阶段的读数来自实测。';
+    pipeHead.append(el('span', 'perf-section-title', '各阶段帧率 · FPS'), target);
+    const pipeGrid = el('div', 'perf-pipeline');
+    const stageCells = {};
+    const stageDefs = [
+      ['captureFps', '采集', '屏幕采集帧率'],
+      ['encodeFps', '编码', '编码输出帧率'],
+      ['sendFps', '发送', '网络发送帧率'],
+      ['receiveFps', '接收', '网络接收帧率'],
+      ['fps', '解码', '解码输出帧率'],
+      ['presentFps', '呈现', '提交画面合成的帧率']
+    ];
+    for (const [key, label, desc] of stageDefs) {
+      const cell = el('div', 'perf-stage-cell');
+      cell.title = desc;
+      const lbl = el('span', 'perf-cell-label', label);
+      const val = el('span', 'perf-cell-val is-missing', '—');
+      cell.append(lbl, val);
+      pipeGrid.append(cell);
+      stageCells[key] = {cell, val};
+    }
+    pipeSection.append(pipeHead, pipeGrid);
+
+    // 6. Stage Delays Breakdown
+    const delaySection = el('div');
+    const delayHead = el('div', 'perf-section-head');
+    delayHead.append(el('span', 'perf-section-title', '阶段耗时与缓冲'), el('span', '', '接收至解码含缓冲与解码'));
+    const delayGrid = el('div', 'perf-delays');
+    const delayCells = {};
+    const delayDefs = [
+      ['encodeMs', '编码耗时', '发送端单帧编码耗时'],
+      ['packetQueueMs', '发包排队', '发送端封包排队耗时'],
+      ['assemblyMs', '组帧耗时', '接收端网络分片组帧耗时'],
+      ['bufferMs', '抖动缓冲', '抖动缓冲延迟与目标缓冲'],
+      ['decodeMs', '解码耗时', '接收端单帧解码耗时'],
+      ['processingMs', '接收至解码', '首包到达至解码完成，包含抖动缓冲与解码耗时'],
+      ['presentWaitMs', '呈现等待', '提交合成至预计显示的等待时间'],
+      ['jitterMs', '网络抖动', '接收端网络抖动']
+    ];
+    for (const [key, label, desc] of delayDefs) {
+      const cell = el('div', 'perf-delay-cell');
+      cell.title = desc;
+      const lbl = el('span', 'perf-cell-label', label);
+      const val = el('span', 'perf-cell-val is-missing', '—');
+      cell.append(lbl, val);
+      let sub = null;
+      if (key === 'bufferMs') {
+        sub = el('span', 'perf-cell-sub is-missing', '目标 —');
+        cell.append(sub);
+      }
+      delayGrid.append(cell);
+      delayCells[key] = {cell, val, sub};
+    }
+    delaySection.append(delayHead, delayGrid);
+
+    // 7. Health, Bitrate & Idle Footer
+    const healthGrid = el('div', 'perf-health');
+    function makeHealthCell(label, desc) {
+      const cell = el('div', 'perf-health-cell');
+      cell.title = desc;
+      const lbl = el('span', 'perf-cell-label', label);
+      const val = el('span', 'perf-cell-val is-missing', '—');
+      const sub = el('span', 'perf-cell-sub is-missing', '—');
+      cell.append(lbl, val, sub);
+      healthGrid.append(cell);
+      return {cell, val, sub};
+    }
+    const healthDropped = makeHealthCell('丢帧 (增量)', '本采样周期丢帧增量及按实际时间折算速率');
+    const healthFreezes = makeHealthCell('长间隔 (增量)', 'WebRTC 的 freezeCount 增量。静止桌面因不持续出帧也可能计入');
+    const healthRate = makeHealthCell('收 / 发码率', '当前接收码率与发送码率 (Mbps)');
+    const healthIdle = makeHealthCell('距上一帧', '距离最近一帧到达的时间，用于识别静止/无新帧');
+
+    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, healthGrid);
+
+    Object.assign(refs, {
+      target, statusPill, statusText, exportBtn, exportLabel, closeBtn,
+      resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
+      kpiFps, kpiAge, kpiRtt, kpiLoss,
+      fpsChart, latencyChart, chartWindow, chartNote,
+      stageCells, delayCells,
+      healthDropped, healthFreezes, healthRate, healthIdle
+    });
+  }
+
+  function restoreVideoFocus() {
+    if (!videoEl || typeof videoEl.focus !== 'function') return;
+    if (videoEl.closest('[hidden]')) return;
+    videoEl.focus({preventScroll: true});
+  }
+
+  function setExporting(pending) {
+    refs.exportBtn.disabled=pending;
+    refs.exportLabel.textContent=pending ? '导出中…' : '导出 CSV';
+  }
+  function handleExport() {
+    if (refs.exportBtn.disabled) return;
+    onResetInput?.();
+    setExporting(onExport?.() === true);
+    restoreVideoFocus();
+  }
+
+  function renderChart(chart, xs, yMax, emptyLabel, formatLegend, areaKey) {
+    let hasAny = false;
+    const latestSample = history.length ? history[history.length - 1] : null;
+    chart.dotsGroup.replaceChildren();
+
+    for (const item of chart.series) {
+      const latestVal = latestSample ? latestSample[item.key] : null;
+      chart.legendVals[item.key].textContent = item.label + ' ' + formatLegend(latestVal);
+      chart.legendVals[item.key].classList.toggle('is-missing', latestVal == null);
+
+      const geom = buildSeriesGeometry(xs, history, item.key, yMax);
+      chart.linePaths[item.key].setAttribute('d', geom.linePath);
+      if (item.key === areaKey) {
+        chart.areaPath.setAttribute('d', geom.areaPath);
+      }
+      if (geom.linePath || geom.isolated.length > 0) hasAny = true;
+
+      for (const pt of geom.isolated) {
+        chart.dotsGroup.append(svgEl('circle', {
+          'class': item.dotClass,
+          cx: pt.x.toFixed(1),
+          cy: pt.y.toFixed(1),
+          r: '2.1'
+        }));
+      }
+      if (geom.latest) {
+        chart.dotsGroup.append(svgEl('circle', {
+          'class': item.dotClass,
+          cx: geom.latest.x.toFixed(1),
+          cy: geom.latest.y.toFixed(1),
+          r: '2.2'
+        }));
+      }
+    }
+
+    if (hasAny) {
+      chart.axisTop.textContent = String(yMax);
+      chart.axisMid.textContent = String(Math.round(yMax / 2));
+      chart.emptyText.textContent = '';
+    } else {
+      chart.axisTop.textContent = '—';
+      chart.axisMid.textContent = '';
+      chart.emptyText.textContent = emptyLabel;
+    }
+  }
+
+  function computeWindowDeltas(key) {
+    let total = 0;
+    let count = 0;
+    let totalDtMs = 0;
+    for (const s of history) {
+      if (s[key] != null) {
+        total += s[key];
+        count++;
+        if (s._dtMs != null && s._dtMs > 0) totalDtMs += s._dtMs;
+      }
+    }
+    if (count === 0) return {total: null, perSec: null};
+    return {
+      total,
+      perSec: totalDtMs > 0 ? total / (totalDtMs / 1000) : null
+    };
+  }
+
+  function renderEmpty() {
+    if (!hud || !refs.statusText) return;
+    refs.statusText.textContent = '等待统计';
+    setTone(refs.statusPill, '');
+
+    setText(refs.resChip, '—', true);
+    setText(refs.codecChip, '编码 —', true);
+    setText(refs.hwChip, '编码能效 —', true);
+    setText(refs.decEffChip, '解码 —', true);
+    setText(refs.limitChip, '限流 —', true);
+    setTone(refs.limitChip, '');
+    setText(refs.sessionMeta, '— · — 帧', true);
+
+    for (const kpi of [refs.kpiFps, refs.kpiAge, refs.kpiRtt, refs.kpiLoss]) {
+      setTone(kpi.card, '');
+      setText(kpi.val, '—', true);
+      setText(kpi.sub, '—', true);
+    }
+
+    renderChart(refs.fpsChart, [], 60, '等待帧率采样', fmtFps, 'fps');
+    renderChart(refs.latencyChart, [], 40, '等待延迟采样', fmtMsUnit, 'frameAgeMs');
+    refs.chartWindow.textContent = '近 0/' + MAX_HISTORY + ' 样本';
+    refs.chartNote.textContent = '延迟为采集到预计显示';
+    setTone(refs.chartNote, '');
+
+    for (const {cell, val} of Object.values(refs.stageCells)) {
+      setTone(cell, '');
+      setText(val, '—', true);
+    }
+    for (const {cell, val, sub} of Object.values(refs.delayCells)) {
+      setTone(cell, '');
+      setText(val, '—', true);
+      if (sub) setText(sub, '目标 —', true);
+    }
+    for (const item of [refs.healthDropped, refs.healthFreezes, refs.healthRate, refs.healthIdle]) {
+      setTone(item.cell, '');
+      setText(item.val, '—', true);
+      setText(item.sub, '—', true);
+    }
+  }
+
+  function render() {
+    if (!hud || !open) return;
+    if (history.length === 0) {
+      renderEmpty();
+      return;
+    }
+
+    const s = history[history.length - 1];
+    const hasResolution = s.width != null && s.width > 0 && s.height != null && s.height > 0;
+    const waitingFirstFrame = (
+      (s.frames === 0 || (s.frames == null && !hasResolution)) &&
+      (s.fps == null || s.fps === 0) &&
+      (s.presentFps == null || s.presentFps === 0)
+    );
+    const isIdle = !waitingFirstFrame && (
+      (s.lastFrameAgoMs != null && s.lastFrameAgoMs >= IDLE_MS_THRESHOLD) ||
+      s._framesUnchanged ||
+      (s.fps === 0 && (s.presentFps == null || s.presentFps === 0))
+    );
+
+    // Status pill
+    if (waitingFirstFrame) {
+      refs.statusText.textContent = '等待统计';
+      setTone(refs.statusPill, 'idle');
+    } else if (s.loss >= 2) {
+      refs.statusText.textContent = '丢包偏高';
+      setTone(refs.statusPill, s.loss >= 5 ? 'bad' : 'warn');
+    } else if (isIdle && (s.sendFps >= 5 || s.receiveFps >= 5)) {
+      refs.statusText.textContent = '画面未更新';
+      setTone(refs.statusPill, 'warn');
+    } else if (isIdle) {
+      refs.statusText.textContent = '无新帧';
+      setTone(refs.statusPill, 'idle');
+    } else if (s.fps != null && s.fps > 0 && s.fps < 5) {
+      refs.statusText.textContent = '低频更新';
+      setTone(refs.statusPill, 'idle');
+    } else if (s.freezes > 0) {
+      refs.statusText.textContent = '长间隔 +' + Math.round(s.freezes);
+      setTone(refs.statusPill, 'warn');
+    } else if (s.limitation && s.limitation !== 'none') {
+      refs.statusText.textContent = LIMITATION_INFO[s.limitation].text;
+      setTone(refs.statusPill, 'warn');
+    } else {
+      refs.statusText.textContent = '实时监控';
+      setTone(refs.statusPill, 'ok');
+    }
+
+    // Meta strip
+    setText(
+      refs.resChip,
+      hasResolution ? `${Math.round(s.width)} × ${Math.round(s.height)}` : '—',
+      !hasResolution
+    );
+    setText(refs.codecChip, s.codec ? s.codec : '编码 —', !s.codec);
+    setText(
+      refs.hwChip,
+      s.powerEfficientEncoder === true ? '高效编码' : s.powerEfficientEncoder === false ? '普通编码' : '编码能效 —',
+      s.powerEfficientEncoder == null
+    );
+    setText(
+      refs.decEffChip,
+      s.powerEfficientDecoder === true ? '节能解码'
+        : s.powerEfficientDecoder === false ? '标准解码' : '解码 —',
+      s.powerEfficientDecoder == null
+    );
+    if (s.limitation) {
+      const info = LIMITATION_INFO[s.limitation];
+      setText(refs.limitChip, info.text, false);
+      setTone(refs.limitChip, info.tone);
+    } else {
+      setText(refs.limitChip, '限流 —', true);
+      setTone(refs.limitChip, '');
+    }
+    const elapsedText = fmtElapsed(s.elapsedMs);
+    const framesText = s.frames != null ? fmtCount(s.frames) + ' 帧' : '— 帧';
+    setText(refs.sessionMeta, `${elapsedText} · ${framesText}`, s.elapsedMs == null && s.frames == null);
+
+    // Hero KPIs
+    setText(refs.kpiFps.val, fmtFps(s.fps), s.fps == null);
+    setText(
+      refs.kpiFps.sub,
+      '呈现 ' + (s.presentFps == null ? '—' : fmtFps(s.presentFps) + ' FPS'),
+      s.presentFps == null
+    );
+    setTone(refs.kpiFps.card, '');
+
+    refs.kpiAge.card.title='近 10 秒采集至预计显示的时差，未计入输入投递。有效数据 ' +
+      (s.ageSamples == null ? '暂缺' : s.ageSamples + ' 帧');
+    setText(refs.kpiAge.val, fmtMs(s.frameAgeMs), s.frameAgeMs == null);
+    setText(refs.kpiAge.sub, 'P95 ' + fmtMsUnit(s.frameAgeP95Ms), s.frameAgeP95Ms == null);
+    setTone(
+      refs.kpiAge.card,
+      s.frameAgeP95Ms != null && s.frameAgeP95Ms >= 100 ? 'bad'
+        : s.frameAgeMs != null && s.frameAgeMs >= 50 ? 'warn' : ''
+    );
+
+    setText(refs.kpiRtt.val, fmtMs(s.rtt), s.rtt == null);
+    setText(refs.kpiRtt.sub, '控制 ' + fmtMsUnit(s.controlRtt), s.controlRtt == null);
+    setTone(
+      refs.kpiRtt.card,
+      s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
+    );
+
+    setText(refs.kpiLoss.val, fmtLoss(s.loss), s.loss == null);
+    setText(refs.kpiLoss.sub, '抖动 ' + fmtMsUnit(s.jitterMs), s.jitterMs == null);
+    setTone(
+      refs.kpiLoss.card,
+      s.loss != null && s.loss >= 3 ? 'bad' : s.loss != null && s.loss >= 1 ? 'warn' : ''
+    );
+
+    // Trend Charts
+    const xs = computeXPositions(history);
+    let maxFps = null;
+    let maxMs = null;
+    for (const item of history) {
+      for (const k of ['captureFps', 'presentFps', 'fps']) {
+        if (item[k] != null && (maxFps == null || item[k] > maxFps)) maxFps = item[k];
+      }
+      for (const k of ['frameAgeMs', 'frameAgeP95Ms', 'rtt']) {
+        if (item[k] != null && (maxMs == null || item[k] > maxMs)) maxMs = item[k];
+      }
+    }
+
+    renderChart(refs.fpsChart, xs, niceFpsCeiling(maxFps), '暂无有效帧率采样', fmtFps, 'fps');
+    renderChart(refs.latencyChart, xs, niceMsCeiling(maxMs), '暂无有效延迟采样', fmtMsUnit, 'frameAgeMs');
+
+    let spanLabel = '';
+    if (history.length >= 2) {
+      const firstElapsed = history[0].elapsedMs;
+      const lastElapsed = s.elapsedMs;
+      if (firstElapsed != null && lastElapsed != null && lastElapsed > firstElapsed) {
+        spanLabel = ' · ' + ((lastElapsed - firstElapsed) / 1000).toFixed(1) + ' s';
+      }
+    }
+    refs.chartWindow.textContent = `最近 ${history.length} 次${spanLabel}`;
+    if (isIdle) {
+      refs.chartNote.textContent = '当前没有新画面';
+      setTone(refs.chartNote, 'idle');
+    } else if (waitingFirstFrame) {
+      refs.chartNote.textContent = '等待画面统计';
+      setTone(refs.chartNote, 'idle');
+    } else {
+      refs.chartNote.textContent = '延迟为采集到预计显示';
+      setTone(refs.chartNote, '');
+    }
+
+    // Distinct Stage FPS Pipeline
+    const stageOrder = ['captureFps', 'encodeFps', 'sendFps', 'receiveFps', 'fps', 'presentFps'];
+    let prevStageVal = null;
+    for (const key of stageOrder) {
+      const val = s[key];
+      const {cell, val: valNode} = refs.stageCells[key];
+      setText(valNode, fmtFps(val), val == null);
+      const dropWarn = !isIdle && val != null && prevStageVal != null && prevStageVal >= 15 && val < prevStageVal * 0.82;
+      setTone(cell, dropWarn ? 'warn' : '');
+      if (val != null) prevStageVal = val;
+    }
+
+    // Stage Delays
+    for (const [key, {cell, val, sub}] of Object.entries(refs.delayCells)) {
+      const v = s[key];
+      setText(val, fmtMsUnit(v), v == null);
+      setTone(cell, v != null && v >= 40 ? 'warn' : '');
+      if (sub && key === 'bufferMs') {
+        setText(sub, '目标 ' + fmtMsUnit(s.jitterTargetMs), s.jitterTargetMs == null);
+      }
+    }
+
+    // Health, Bitrate & Idle
+    const dropWin = computeWindowDeltas('dropped');
+    setText(refs.healthDropped.val, fmtCount(s.dropped), s.dropped == null);
+    if (s.dropped != null && s.dropped > 0 && s._droppedPerSec != null) {
+      setText(refs.healthDropped.sub, fmtRate(s._droppedPerSec), false);
+    } else if (dropWin.total != null) {
+      const winRate = dropWin.perSec != null && dropWin.total > 0 ? ' · ' + fmtRate(dropWin.perSec) : '';
+      setText(refs.healthDropped.sub, '窗口 ' + Math.round(dropWin.total) + winRate, false);
+    } else {
+      setText(refs.healthDropped.sub, '—', true);
+    }
+    setTone(refs.healthDropped.cell, s.dropped != null && s.dropped > 0 ? 'warn' : '');
+
+    const freezeWin = computeWindowDeltas('freezes');
+    setText(refs.healthFreezes.val, fmtCount(s.freezes), s.freezes == null);
+    if (s.freezes != null && s.freezes > 0 && s._freezesPerSec != null) {
+      setText(refs.healthFreezes.sub, fmtRate(s._freezesPerSec), false);
+    } else if (freezeWin.total != null) {
+      const winRate = freezeWin.perSec != null && freezeWin.total > 0 ? ' · ' + fmtRate(freezeWin.perSec) : '';
+      setText(refs.healthFreezes.sub, '窗口 ' + Math.round(freezeWin.total) + winRate, false);
+    } else {
+      setText(refs.healthFreezes.sub, '—', true);
+    }
+    setTone(refs.healthFreezes.cell, s.freezes > 0 && s.fps >= 5 ? 'warn' : '');
+
+    const recvText = s.mbps == null ? '—' : fmtMbps(s.mbps) + ' Mbps';
+    const sendText = s.sendMbps == null ? '—' : fmtMbps(s.sendMbps) + ' Mbps';
+    setText(refs.healthRate.val, recvText, s.mbps == null);
+    setText(refs.healthRate.sub, '发 ' + sendText, s.sendMbps == null);
+    setTone(refs.healthRate.cell, '');
+
+    setText(refs.healthIdle.val, fmtAgo(s.lastFrameAgoMs), s.lastFrameAgoMs == null);
+    if (waitingFirstFrame) {
+      setText(refs.healthIdle.sub, '等待统计', false);
+      setTone(refs.healthIdle.cell, 'idle');
+    } else if (isIdle) {
+      setText(refs.healthIdle.sub, '无新帧', false);
+      setTone(refs.healthIdle.cell, 'idle');
+    } else if (s.lastFrameAgoMs != null) {
+      setText(refs.healthIdle.sub, '有新画面', false);
+      setTone(refs.healthIdle.cell, '');
+    } else {
+      setText(refs.healthIdle.sub, '—', true);
+      setTone(refs.healthIdle.cell, '');
+    }
+  }
+
+  function syncVisibility() {
+    if (hud) hud.hidden = !open;
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-pressed', String(open));
+      toggleBtn.classList.toggle('active', open);
+    }
+  }
+
+  function toggle(force) {
+    const next = typeof force === 'boolean' ? force : !open;
+    open = next;
+    onResetInput?.();
+    syncVisibility();
+    if (open) render();
+    restoreVideoFocus();
+    return open;
+  }
+
+  function hide() {
+    const focusInside = Boolean(
+      document.activeElement &&
+      (document.activeElement === toggleBtn || hud?.contains(document.activeElement))
+    );
+    open = false;
+    syncVisibility();
+    if (focusInside) restoreVideoFocus();
+  }
+
+  function reset() {
+    history.length = 0;
+    refs.target.textContent='— 表示未提供数据';
+    setExporting(false);
+    hide();
+    renderEmpty();
+  }
+
+  function push(sample) {
+    if (!sample || typeof sample !== 'object') return;
+    const prev = history.length ? history[history.length - 1] : null;
+    history.push(normalizeSample(sample, prev));
+    if (history.length > MAX_HISTORY) history.shift();
+    if (open) render();
+  }
+
+  function bindEvents() {
+    if (toggleBtn) {
+      toggleBtn.addEventListener('mousedown', event => {
+        event.preventDefault();
+        event.stopPropagation();
+      });
+      toggleBtn.addEventListener('pointerdown', event => {
+        event.stopPropagation();
+      });
+      toggleBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        toggle();
+      });
+    }
+
+    if (!hud) return;
+
+    const blockEvents = [
+      'pointermove', 'pointerup', 'mouseup', 'mousemove',
+      'click', 'dblclick', 'wheel', 'touchstart', 'touchmove', 'touchend'
+    ];
+    for (const type of blockEvents) {
+      hud.addEventListener(type, event => {
+        event.stopPropagation();
+      });
+    }
+
+    hud.addEventListener('pointerdown', event => {
+      event.stopPropagation();
+      onResetInput?.();
+    });
+
+    hud.addEventListener('mousedown', event => {
+      if (event.target.closest('button')) event.preventDefault();
+      event.stopPropagation();
+    });
+
+    hud.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      hud.addEventListener(type, event => {
+        if (isToggleShortcut(event)) return;
+        if (type === 'keydown' && event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          onResetInput?.();
+          hide();
+          restoreVideoFocus();
+          return;
+        }
+        event.stopPropagation();
+      });
+    }
+
+    refs.exportBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      handleExport();
+    });
+
+    refs.closeBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      onResetInput?.();
+      hide();
+      restoreVideoFocus();
+    });
+  }
+
+  buildHud();
+  bindEvents();
+  syncVisibility();
+  renderEmpty();
+
+  function setTarget({width,height,fps}) {
+    refs.target.textContent = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
+  }
+  return {push, reset, toggle, hide, setTarget, setExporting};
+}

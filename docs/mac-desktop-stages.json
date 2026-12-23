@@ -1,0 +1,102 @@
+[
+  {
+    "width": 2560,
+    "stage": "light",
+    "fps": {
+      "OnFrameCaptured": 57.2,
+      "Encode": 57.2,
+      "BitstreamBufferReady": 57.2,
+      "Encoded": 57.2
+    },
+    "decoded": 56.67,
+    "presented": 58.64,
+    "copy": 2.52,
+    "encoding": 14.77,
+    "captureToReceive": 19.5,
+    "receivedToComposited": 2.1,
+    "present": 11.7,
+    "captureToExpected": 33.95,
+    "stampToExpected": 89.24,
+    "stampToCap": 48.29,
+    "stamps": 28,
+    "drop": 0,
+    "loss": 0,
+    "packet": 1556,
+    "rtt": 71.0
+  },
+  {
+    "width": 2560,
+    "stage": "heavy",
+    "fps": {
+      "OnFrameCaptured": 56.6,
+      "Encode": 56.5,
+      "BitstreamBufferReady": 56.5,
+      "Encoded": 53.6
+    },
+    "decoded": 43.64,
+    "presented": 43.63,
+    "copy": 2.42,
+    "encoding": 14.74,
+    "captureToReceive": 20.6,
+    "receivedToComposited": 2.2,
+    "present": 12.0,
+    "captureToExpected": 37.1,
+    "stampToExpected": 81.09,
+    "stampToCap": 46.29,
+    "stamps": 55,
+    "drop": 61,
+    "loss": 0,
+    "packet": 5099,
+    "rtt": 21.5
+  },
+  {
+    "width": 3840,
+    "stage": "light",
+    "fps": {
+      "OnFrameCaptured": 57.5,
+      "Encode": 57.5,
+      "BitstreamBufferReady": 52.9,
+      "Encoded": 52.9
+    },
+    "decoded": 52.69,
+    "presented": 53.28,
+    "copy": 2.64,
+    "encoding": 167.63,
+    "captureToReceive": 155.4,
+    "receivedToComposited": 2.8,
+    "present": 12.6,
+    "captureToExpected": 169.6,
+    "stampToExpected": 240.61,
+    "stampToCap": 48.26,
+    "stamps": 28,
+    "drop": 0,
+    "loss": 0,
+    "packet": 1357,
+    "rtt": 8.0
+  },
+  {
+    "width": 3840,
+    "stage": "heavy",
+    "fps": {
+      "OnFrameCaptured": 57.3,
+      "Encode": 57.3,
+      "BitstreamBufferReady": 58.3,
+      "Encoded": 39.9
+    },
+    "decoded": 41.53,
+    "presented": 41.38,
+    "copy": 2.48,
+    "encoding": 24.37,
+    "captureToReceive": 54.5,
+    "receivedToComposited": 3.1,
+    "present": 12.7,
+    "captureToExpected": 70.55,
+    "stampToExpected": 126.86,
+    "stampToCap": 49.26,
+    "stamps": 55,
+    "drop": 0,
+    "loss": 0,
+    "packet": 4525,
+    "rtt": 8.0
+  }
+]

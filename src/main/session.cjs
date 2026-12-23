@@ -2,6 +2,7 @@
 
 const {randomUUID} = require('node:crypto');
 const {allowed,privateIP,PORT} = require('./discovery.cjs');
+const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
 const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160]];
 function quality(q) {
   if (!q || !SIZES.some(([w,h]) => w === q.width && h === q.height) ||
@@ -41,8 +42,8 @@ function releaseOnClose(input, resetFailed) {
 // Capture and native input are capabilities of the current, authenticated host session only.
 // A renderer message must carry the local, unguessable session id even after a reconnect.
 class Controller {
-  constructor({pairing, state, update, emit, prepare, onEnd, onPair, isLocal = allowed}) {
-    Object.assign(this,{pairing, state, update, emit, prepare, onEnd, onPair, isLocal});
+  constructor({pairing, state, update, emit, prepare, onEnd, onPair, isLocal = allowed, now = () => performance.now()}) {
+    Object.assign(this,{pairing, state, update, emit, prepare, onEnd, onPair, isLocal, now});
   }
   connect(host,port,q) {
     if (this.active) throw Error('已有连接，请先断开');
@@ -92,9 +93,14 @@ class Controller {
           :'等待视频超时，请检查被控端主屏、系统授权与网络。');
       },25000);
       if (role==='viewer') {
-        link.send({type:'start',settings});
+        link.send({type:'start',settings,stats:true});
         this.emit('begin',{id,role,settings});
       } else this.onPair(role);
+    });
+    link.on('latency',raw=>{
+      if (this.active!==current || !link.ready || role!=='viewer') return;
+      const ms=sanitizeControlRtt(raw);
+      if (ms!==null) this.emit('controlRtt',{id,ms});
     });
     link.on('message',msg=>{
       if (this.active!==current || !link.ready) return;
@@ -109,6 +115,7 @@ class Controller {
       }
       if (role==='host' && msg.type==='start' && !current.starting) {
         current.starting=true;
+        current.statsRequested=msg.stats===true;
         Promise.resolve().then(async()=>{
           const settings=quality(msg.settings);
           if (this.active!==current) return;
@@ -153,6 +160,16 @@ class Controller {
         } catch (err) { fail(err); }
         return;
       }
+      if (role==='viewer' && msg.type==='hostStats') {
+        if (view.phase!=='streaming') return;
+        const sample=sanitizeHostStats(msg.sample);
+        if (!sample) return;
+        const t=this.now();
+        if (current.lastHostStats!=null && t-current.lastHostStats<HOST_STATS_INTERVAL_MS) return;
+        current.lastHostStats=t;
+        this.emit('hostStats',{id,sample});
+        return;
+      }
       link.close('会话消息无效');
     });
     this.update();
@@ -171,6 +188,14 @@ class Controller {
         clearTimeout(c.timeout);
         view.phase='streaming'; this.update();
       }
+    }
+    if (view.role==='host' && action==='hostStats' && view.phase==='streaming' && c.statsRequested && this.state.enabled) {
+      const sample=sanitizeHostStats(payload);
+      if (!sample) return;
+      const t=this.now();
+      if (c.lastHostStatsSent!=null && t-c.lastHostStatsSent<HOST_STATS_INTERVAL_MS) return;
+      c.lastHostStatsSent=t;
+      link.send({type:'hostStats',sample});
     }
     if (action==='signal' && validSignal(payload,view.role==='host'?'offer':'answer')) {
       if (payload.type==='offer') c.offered=true;

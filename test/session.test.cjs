@@ -377,3 +377,208 @@ test('disconnect retries releases once and reports persistent failures without i
   }
   assert.deepEqual(host.ends, ['host', 'host']);
 });
+
+test('hostStats forwards allowlisted samples while streaming, strips extras, and rate-limits both ends', async t => {
+  const { viewer, host } = await setup(t);
+  let clock = 10000;
+  host.controller.now = () => clock;
+  viewer.controller.now = () => clock;
+
+  await pair(viewer, host);
+  approve(viewer, host);
+  await negotiate(viewer, host);
+
+  const sample = {
+    captureFps: 60,
+    encodeFps: 59.5,
+    sendFps: 59.5,
+    sendMbps: 18.25,
+    encodeMs: 3.1,
+    packetQueueMs: 0.4,
+    powerEfficientEncoder: true,
+    limitation: 'none',
+  };
+  host.command('hostStats', { ...sample, secret: 'ignore', rtt: 99 });
+  await until(() => viewer.eventsOf('hostStats').length === 1, 'first hostStats');
+  assert.deepEqual(viewer.eventsOf('hostStats')[0], { id: viewer.id, sample });
+
+  // Rate-limited on host command and also on viewer receive if pushed directly over link.
+  clock += 100;
+  host.command('hostStats', { ...sample, captureFps: 30 });
+  host.controller.active.link.send({ type: 'hostStats', sample: { ...sample, captureFps: 30 } });
+  host.command('signal', ice);
+  await until(() => viewer.eventsOf('signal').filter(s => s.signal.type === 'ice').length === 2, 'barrier ICE');
+  assert.equal(viewer.eventsOf('hostStats').length, 1);
+
+  // Accepted once interval elapses.
+  clock += 1000;
+  host.command('hostStats', { captureFps: 120, limitation: 'cpu' });
+  await until(() => viewer.eventsOf('hostStats').length === 2, 'second hostStats');
+  assert.deepEqual(viewer.eventsOf('hostStats')[1], {
+    id: viewer.id,
+    sample: {
+      captureFps: 120,
+      encodeFps: null,
+      sendFps: null,
+      sendMbps: null,
+      encodeMs: null,
+      packetQueueMs: null,
+      powerEfficientEncoder: null,
+      limitation: 'cpu',
+    },
+  });
+});
+
+test('hostStats stays silent for old viewers that do not request stats, and old hosts ignore stats:true', async t => {
+  const { viewer, host } = await setup(t);
+
+  // Old viewer connects directly without stats:true in its start message.
+  const oldViewer = viewer.pairing.dial({ host: address, port: host.port });
+  t.after(() => oldViewer.close());
+  const received = [];
+  oldViewer.on('pair', () => oldViewer.approve(false));
+  oldViewer.on('message', msg => received.push(msg));
+  const readyPromise = once(oldViewer, 'ready');
+  await until(() => host.phase === 'pairing', 'host pairing with old viewer');
+  host.command('approve', false);
+  await readyPromise;
+
+  assert.equal(oldViewer.send({ type: 'start', settings: quality }), true);
+  await until(() => host.eventsOf('begin').some(e => e.id === host.id), 'host begin for old viewer');
+  host.command('signal', offer);
+  await until(() => received.some(m => m.type === 'signal' && m.signal.type === 'offer'), 'old viewer offer');
+  assert.equal(oldViewer.send({ type: 'signal', signal: answer }), true);
+  await until(() => host.eventsOf('signal').some(e => e.signal.type === 'answer'), 'host answer');
+  host.command('mediaReady');
+  assert.equal(oldViewer.send({ type: 'watching' }), true);
+  await until(() => host.phase === 'streaming', 'host streaming to old viewer');
+
+  host.command('hostStats', { captureFps: 60, powerEfficientEncoder: true, limitation: 'none' });
+  assert.equal(oldViewer.send({ type: 'input', event: key }), true);
+  await until(() => host.inputs.length === 1, 'barrier input from old viewer');
+  assert.equal(received.some(m => m.type === 'hostStats'), false);
+  assert.equal(host.phase, 'streaming');
+
+  oldViewer.close();
+  await until(() => !host.controller.active, 'old viewer closed');
+
+  // Updated viewer sends stats:true in start; an old host that ignores extra start keys still works.
+  let startMsg = null;
+  const oldHostListener = await host.pairing.listen({
+    host: address,
+    port: 0,
+    allowAddress: isLocal,
+    onSession(session) {
+      session.on('pair', () => session.approve(false));
+      session.on('message', msg => {
+        if (msg.type === 'start') {
+          startMsg = msg;
+          session.send({ type: 'signal', signal: offer });
+        }
+      });
+      t.after(() => session.close());
+    },
+  });
+  t.after(() => new Promise(resolve => oldHostListener.close(resolve)));
+
+  viewer.controller.connect(address, oldHostListener.address().port, quality);
+  await until(() => viewer.phase === 'pairing', 'viewer pairing with old host');
+  viewer.command('approve', false);
+  await until(() => startMsg !== null && viewer.eventsOf('signal').some(s => s.signal.type === 'offer'), 'old host offer');
+  assert.deepEqual(startMsg, { type: 'start', settings: quality, stats: true });
+  viewer.command('signal', answer);
+  viewer.command('watching');
+  assert.equal(viewer.phase, 'streaming');
+  assert.deepEqual(viewer.eventsOf('hostStats'), []);
+});
+
+test('hostStats enforces role, state, session id, and malformed payload validation', async t => {
+  const { viewer, host } = await setup(t);
+  let clock = 20000;
+  host.controller.now = () => clock;
+  viewer.controller.now = () => clock;
+
+  await pair(viewer, host);
+  // Pre-ready command is ignored.
+  host.command('hostStats', { captureFps: 60 });
+  approve(viewer, host);
+  await begin(viewer, host);
+
+  // Negotiating phase: host command and raw link message are both ignored without closing session.
+  host.command('hostStats', { captureFps: 60 });
+  host.controller.active.link.send({ type: 'hostStats', sample: { captureFps: 60 } });
+  host.command('signal', offer);
+  host.command('signal', ice);
+  await until(() => viewer.eventsOf('signal').some(e => e.signal.type === 'ice'), 'negotiating barrier');
+  assert.deepEqual(viewer.eventsOf('hostStats'), []);
+
+  viewer.command('signal', answer);
+  await until(() => host.eventsOf('signal').some(e => e.signal.type === 'answer'), 'answer');
+  host.command('mediaReady');
+  viewer.command('watching');
+  await until(() => viewer.phase === 'streaming' && host.phase === 'streaming', 'streaming');
+
+  // Stale ID and viewer-side hostStats command are ignored.
+  host.controller.command('wrong-id', 'hostStats', { captureFps: 60 });
+  viewer.command('hostStats', { captureFps: 60 });
+
+  // Malformed payloads via both command and raw TLS link are dropped without killing the session.
+  const malformed = [
+    null,
+    'bad',
+    [],
+    {},
+    { unknown: 1 },
+    { captureFps: -1 },
+    { captureFps: NaN },
+    { captureFps: Infinity },
+    { captureFps: 2000 },
+    { sendMbps: 99999 },
+    { encodeMs: -0.5 },
+    { powerEfficientEncoder: 'true' },
+    { limitation: 'thermal' },
+  ];
+  for (const bad of malformed) {
+    clock += 1000;
+    host.command('hostStats', bad);
+    host.controller.active.link.send({ type: 'hostStats', sample: bad });
+  }
+  // Valid sample after malformed ones still succeeds.
+  clock += 1000;
+  host.command('hostStats', { captureFps: 60, powerEfficientEncoder: false, limitation: 'bandwidth' });
+  await until(() => viewer.eventsOf('hostStats').length === 1, 'valid sample after malformed');
+  assert.equal(viewer.eventsOf('hostStats')[0].sample.captureFps, 60);
+  assert.equal(viewer.eventsOf('hostStats')[0].sample.powerEfficientEncoder, false);
+  assert.equal(viewer.eventsOf('hostStats')[0].sample.limitation, 'bandwidth');
+
+  // Viewer sending hostStats to host is rejected as an invalid session message.
+  viewer.controller.active.link.send({ type: 'hostStats', sample: { captureFps: 60 } });
+  await ended(viewer, host);
+  assert.deepEqual(host.eventsOf('hostStats'), []);
+});
+
+test('viewer emits controlRtt on link latency events while ready, gating role and malformed values', async t => {
+  const { viewer, host } = await setup(t);
+  await pair(viewer, host);
+
+  // Before link.ready, latency events must not emit.
+  viewer.controller.active.link.emit('latency', 3.5);
+  assert.deepEqual(viewer.eventsOf('controlRtt'), []);
+
+  approve(viewer, host);
+  await negotiate(viewer, host);
+
+  viewer.controller.active.link.emit('latency', 4.25);
+  viewer.controller.active.link.emit('latency', { ms: 7.5 });
+  for (const bad of [-1, NaN, Infinity, 70000, '4', null, undefined, {}]) {
+    viewer.controller.active.link.emit('latency', bad);
+  }
+  // Host must never emit controlRtt.
+  host.controller.active.link.emit('latency', 2.5);
+
+  assert.deepEqual(viewer.eventsOf('controlRtt'), [
+    { id: viewer.id, ms: 4.25 },
+    { id: viewer.id, ms: 7.5 },
+  ]);
+  assert.deepEqual(host.eventsOf('controlRtt'), []);
+});

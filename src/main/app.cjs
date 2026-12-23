@@ -8,6 +8,7 @@ const os=require('node:os');
 const {makePairing}=require('./pairing.cjs');
 const {discover,allowed,interfaces,PORT}=require('./discovery.cjs');
 const {Controller}=require('./session.cjs');
+const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
 
 // A desktop responds to user input. Prefer the latest decoded frame over
@@ -203,6 +204,11 @@ async function boot() {
     }
     checkEnvironment();
   }
+  const exportStats=createExporter({
+    getSession:()=>disposed ? null : state.session,
+    pick:options=>dialog.showSaveDialog(win,options),
+    notify:(id,message)=>emit('exportResult',{id,message})
+  });
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) return;
     try {
@@ -210,6 +216,7 @@ async function boot() {
         case 'initial': return update();
         case 'refresh': checkEnvironment();lan?.refresh();state.error='';return update();
         case 'stop': if(state.session?.id===id) controller.stop(); return;
+        case 'exportStats': void exportStats(id,payload); return;
         case 'fullscreen': if(state.session?.role==='viewer') win.setFullScreen(!win.isFullScreen());return;
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {

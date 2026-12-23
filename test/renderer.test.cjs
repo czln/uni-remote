@@ -19,11 +19,11 @@ test('scaled desktop uses only visible video and releases dragged buttons at edg
   assert.equal(mapPoint(rect,0,0,12,9),null);
 });
 test('stats calculate real intervals, do not present requested rate as measured rate',async()=>{
-  const {sampleStats}=await import('../src/renderer/media.mjs');
+  const {receiverStats}=await import('../src/renderer/telemetry.mjs');
   const prev={timestamp:10,framesDecoded:5,packetsReceived:2,packetsLost:1,bytesReceived:0};
-  const now={type:'inbound-rtp',kind:'video',timestamp:2010,framesDecoded:95,packetsReceived:200,packetsLost:3,bytesReceived:1000000};
+  const now={id:'video',type:'inbound-rtp',kind:'video',timestamp:2010,framesDecoded:95,packetsReceived:200,packetsLost:3,bytesReceived:1000000};
   const report=new Map([['video',now],['pair',{type:'candidate-pair',nominated:true,state:'succeeded',currentRoundTripTime:.012}]]);
-  const {metrics}=sampleStats(report,prev);
+  const metrics=receiverStats(report,new Map([['video',{...prev,id:'video',type:'inbound-rtp',kind:'video'}]]));
   assert.equal(metrics.fps,45);assert.equal(metrics.loss,1);
   assert.equal(metrics.rtt,12);assert.equal(metrics.mbps,4);
 });

@@ -8,12 +8,22 @@ const {Controller}=require('../src/main/session.cjs');
 const {makePairing}=require('../src/main/pairing.cjs');
 const address='127.0.0.1';
 const events=[];
+// This harness also runs under scripts/lan-video.cjs over a terminal pipe.
+// If a collector exits, never print errors back to a broken stream or let
+// Electron turn the next console event into another modal dialog.
+for (const output of [process.stdout, process.stderr]) {
+  output.on('error',error=>{
+    if (error.code==='EPIPE') return app.exit(1);
+    throw error;
+  });
+}
 app.setActivationPolicy?.('accessory');
 async function until(fn,label) {
   for(let i=0;i<150;i++) {if(await fn()) return; await pause(75);}
   throw Error('超时 '+label);
 }
 async function node(name,peerIP=address) {
+  const exports=[];
   const win=buildWindow({show:false,partition:'test-'+name});
   const wc=win.webContents;
   wc.on('console-message',e=>console.log(name,e.message));
@@ -43,6 +53,11 @@ async function node(name,peerIP=address) {
     if(action==='initial') update();
     else if(action==='connect') controller.connect(payload.host,payload.port,payload.quality);
     else if(action==='stop') controller.stop();
+    else if(action==='exportStats' && state.session?.id===id && state.session.role==='viewer'
+      && state.session.phase==='streaming') {
+      exports.push(payload);
+      emit('exportResult',{id,message:''});
+    }
     else controller.command(id,action,payload);
   });
   const js=source=>wc.executeJavaScript(source);
@@ -54,7 +69,7 @@ async function node(name,peerIP=address) {
   };
   await win.loadFile(page);
   await until(()=>js('document.querySelector("#allow").disabled===false'),'页面');
-  return {pairing,state,js,controller,snap,win};
+  return {pairing,state,js,controller,snap,win,exports};
 }
 async function run(){
   const viewer=await node('笔记本');
@@ -90,6 +105,36 @@ async function run(){
   assert.equal(size,'1280 × 720');
   console.log(await viewer.js('document.querySelector(".metrics").innerText'));
   await viewer.snap('stream');
+  const perf=await viewer.js(`(()=>{
+    const panel=document.getElementById('perf-hud');
+    if(!panel.hidden) return false;
+    document.getElementById('perf-toggle').click();
+    return !panel.hidden && document.activeElement.id==='remote-video';
+  })()`);
+  assert.equal(perf,true,'打开本地性能面板应保留远程输入焦点');
+  // Wait at least one incoming metrics report and a control ping. The host
+  // and viewer start their sampling timers independently.
+  await until(()=>viewer.js('!document.querySelectorAll(".perf-stage-cell .perf-cell-val")[1].classList.contains("is-missing")'),'收到主机编码统计');
+  await pause(3100);
+  await viewer.snap('performance');
+  await viewer.js('document.querySelector("#perf-export").click()');
+  await until(()=>viewer.exports.length===1,'导出性能历史');
+  await until(()=>viewer.js('!document.querySelector("#perf-export").disabled'),'取消导出后按钮可用');
+  const rows=viewer.exports[0];
+  assert.ok(rows.length>=3);
+  assert.equal(rows[0].fps,null,'不能用首帧产生虚假速率');
+  assert.equal(rows[0].presentFps,null);
+  assert.ok(rows.some(s=>s.intervalMs>=750));
+  assert.ok(rows.some(s=>s.encodeFps>0 && s.fps>0 && s.receiveFps>0),'各段有帧率');
+  assert.ok(rows.some(s=>Number.isFinite(s.controlRtt)),'控制通道的独立 RTT');
+  assert.ok(rows.every(s=>s.width===1280 || s.width==null),'仅显示实际尺寸');
+  assert.ok(!require('../src/main/report.cjs').serializeCsv(rows).includes('127.0.0.1'));
+  await viewer.js(`document.getElementById('remote-video').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyS',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}))`);
+  assert.ok(await viewer.js('document.getElementById("perf-hud").hidden'));
+  assert.ok(!events.some(e=>e.code==='KeyS'),'快捷键留在本地');
+  await viewer.js('document.getElementById("perf-toggle").click()');
+  assert.ok(await viewer.js('!document.getElementById("perf-hud").hidden'));
+  await viewer.js('document.getElementById("perf-close").click()');
   await host.snap('sharing');
   assert.notEqual(await host.js('document.activeElement.id'),'cancel');
   const rect=await viewer.js('document.getElementById("remote-video").getBoundingClientRect().toJSON()');
@@ -141,6 +186,12 @@ async function run(){
   await connect();
   await until(()=>host.state.session?.phase==='streaming' && viewer.state.session?.phase==='streaming','可信重连');
   assert.equal(host.controller.active.captureGranted,true);
+  assert.equal(await viewer.js('document.querySelector("#perf-hud").hidden'),true);
+  await viewer.js('document.querySelector("#perf-toggle").click()');
+  await until(()=>viewer.js('document.querySelector("#size-stat").textContent!=="—"'),'新会话首批采样');
+  await viewer.js('document.querySelector("#perf-export").click()');
+  await until(()=>viewer.exports.length===2,'重连后独立历史');
+  assert.ok(viewer.exports[1].every(row=>row.elapsedMs<3000),'重连不混入之前的历史');
   await host.js('document.querySelector("#cancel").click()');
   await until(()=>!host.state.session&&!viewer.state.session,'被控端停止');
   server.close();

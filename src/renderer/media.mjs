@@ -1,3 +1,5 @@
+import {createPresentationSampler, senderStats, receiverStats} from './telemetry.mjs';
+
 // Chromium starts bandwidth discovery conservatively. Give the sender a LAN
 // estimate for its first high-resolution keyframe, not a bitrate floor.
 export function lanAnswer(sdp,{width,height,fps}) {
@@ -6,23 +8,6 @@ export function lanAnswer(sdp,{width,height,fps}) {
   return sdp.replace(/^a=fmtp:(\d+) [^\r\n]+/gm,(line,id)=>
     payloads.has(id) && !line.includes('x-google-start-bitrate') ? line+';x-google-start-bitrate='+kbps : line);
 }
-export function sampleStats(report,previous) {
-  const entries=[...report.values()];
-  const rx=entries.find(t=>t.type==='inbound-rtp' && t.kind==='video');
-  if (!rx) return;
-  const transport=entries.find(t=>t.type==='transport');
-  const pair=report.get(transport?.selectedCandidatePairId) ||
-    entries.find(t=>t.type==='candidate-pair' && t.nominated && t.state==='succeeded');
-  const dt=previous?(rx.timestamp-previous.timestamp)/1000:0;
-  const delta=k=>Math.max(0,rx[k]-previous?.[k]);
-  const received=delta('packetsReceived'), lost=delta('packetsLost');
-  return {raw:rx,metrics:{width:rx.frameWidth,height:rx.frameHeight,
-    fps:dt>0 ? delta('framesDecoded')/dt : rx.framesPerSecond,
-    mbps:dt>0 ? delta('bytesReceived')*8/1e6/dt : null,
-    loss:lost+received ? 100*lost/(lost+received):null,
-    rtt:Number.isFinite(pair?.currentRoundTripTime)?pair.currentRoundTripTime*1000:null}};
-}
-
 // Electron resolves a native screen ID selected by the main process. Never ask for a camera.
 export async function captureDesktop({settings:q,sourceId}) {
   if (!sourceId?.startsWith('screen:')) throw Error('找不到主屏，请检查显示器和系统录屏授权。');
@@ -34,7 +19,9 @@ export async function captureDesktop({settings:q,sourceId}) {
 export function startMedia({id,role,settings,sourceId}, video, send, stats, capture=captureDesktop) {
   const pc=new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
   const host=role==='host';
-  let stream,closed=false, timer,previous, pending=[], started=false;
+  const presentation=host ? null : createPresentationSampler(video);
+  let stream, closed=false, timer, previous, pending=[], started=false, sampling=false;
+  const isInbound=r=>r.type==='inbound-rtp' && r.kind==='video';
   const tell=(action,data)=>{ if (!closed) send(action,data,id); };
   function fail(error) {
     if (closed) return;
@@ -48,13 +35,61 @@ export function startMedia({id,role,settings,sourceId}, video, send, stats, capt
     if(closed) return;
     closed=true;
     clearInterval(timer);
+    if(!host) video.removeEventListener('loadeddata',onFrame);
+    presentation?.stop();
+    previous=undefined;
     stream?.getTracks().forEach(t=>t.stop());
     pc.close();
     if(!host && video.srcObject===stream) video.srcObject=null;
   }
+  function onFrame() {
+    if (closed || host || started || video.srcObject!==stream || !video.videoWidth || video.readyState<2) return;
+    started=true;
+    previous=undefined;
+    tell('watching');
+    clearInterval(timer);
+    timer=setInterval(measure,1000);
+    if (!sampling) void measure();
+  }
+  async function measure() {
+    if (closed || sampling) return;
+    sampling=true;
+    try {
+      const report=await pc.getStats();
+      if(closed) return;
+      if(host) {
+        const data=senderStats(report,previous);
+        if (data) tell('hostStats',data);
+      } else {
+        // A minimized element can decode frames without presentation callbacks.
+        // First-frame readiness must never depend on the performance overlay.
+        if(!started && [...report.values()].some(r=>isInbound(r) && r.framesDecoded>0) && video.videoWidth>0) {
+          started=true;
+          previous=undefined;
+          tell('watching');
+          clearInterval(timer);
+          timer=setInterval(measure,1000);
+        }
+        if(started) {
+          const sample={...receiverStats(report,previous),...presentation.sample()};
+          // Never extrapolate the initial keyframe and a partial interval to 1 s.
+          if(!previous) sample.presentFps=null;
+          stats(sample);
+        }
+      }
+      previous=report;
+    } catch {
+      // A temporary failure to read counters must not tear down a healthy stream.
+      previous=undefined;
+      if(!closed && !host && started) stats({});
+    } finally {sampling=false;}
+  }
   pc.onconnectionstatechange=()=>{
     if (['failed','disconnected'].includes(pc.connectionState)) fail(Error('媒体链路断开'));
-    else if(host && pc.connectionState==='connected') tell('mediaReady');
+    else if(host && pc.connectionState==='connected' && !closed) {
+      tell('mediaReady');
+      if(!timer) {void measure();timer=setInterval(measure,1000);}
+    }
   };
   pc.onicecandidate=({candidate})=>{
     if(candidate && candidate.type==='host') tell('signal',{type:'ice',candidate:candidate.toJSON()});
@@ -69,22 +104,11 @@ export function startMedia({id,role,settings,sourceId}, video, send, stats, capt
       try { receiver.playoutDelayHint=0; } catch { /* Optional WebRTC extension. */ }
     }
     track.onended=()=>fail(Error('共享已停止'));
+    video.addEventListener('loadeddata',onFrame);
     video.srcObject=stream;
-    // A hidden video may never receive a "presented" callback; watch decoded data.
+    presentation.start();
+    timer=setInterval(measure,150);
     video.play().catch(fail);
-    async function measure() {
-      if(closed) return;
-      const sample=sampleStats(await pc.getStats(),previous);
-      if(!sample || closed) return;
-      previous=sample.raw;
-      if(!started && sample.raw.framesDecoded>0 && video.videoWidth>0) {
-        started=true;
-        tell('watching');
-        clearInterval(timer); timer=setInterval(()=>measure().catch(fail),1000);
-      }
-      if(started) stats(sample.metrics);
-    }
-    timer=setInterval(()=>measure().catch(fail),150);
   };
   async function local(desc) {
     await pc.setLocalDescription(desc);
