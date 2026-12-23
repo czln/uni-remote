@@ -1,0 +1,140 @@
+'use strict';
+
+const { createMac, createWindows } = require('./input-native.cjs');
+
+// DOM KeyboardEvent.code => macOS virtual key, Windows Set 1 scan code (E0 for
+// extended keys), optional CGEvent modifier mask. Never accept raw OS codes.
+const keys = new Map();
+function row(names, mac, win, mask = 0) {
+  names.split(' ').forEach((name, i) => keys.set(name, { mac: mac[i], win: win[i], mask }));
+}
+row('Escape', [53], [1]);
+row('F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12',
+  [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111],
+  [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88]);
+row('Backquote Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace',
+  [50, 18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24, 51],
+  [41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+row('Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Backslash',
+  [48, 12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30, 42],
+  [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43]);
+row('KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote Enter',
+  [0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, 36],
+  [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 28]);
+row('IntlBackslash KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash Space',
+  [10, 6, 7, 8, 9, 11, 45, 46, 43, 47, 44, 49],
+  [86, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57]);
+row('ShiftLeft ShiftRight', [56, 60], [42, 54], 1 << 17);
+row('ControlLeft ControlRight', [59, 62], [29, 0xe01d], 1 << 18);
+row('AltLeft AltRight', [58, 61], [56, 0xe038], 1 << 19);
+row('MetaLeft MetaRight', [55, 54], [0xe05b, 0xe05c], 1 << 20);
+row('ArrowLeft ArrowRight ArrowDown ArrowUp Home End PageUp PageDown Delete Insert',
+  [123, 124, 125, 126, 115, 119, 116, 121, 117, 114],
+  [0xe04b, 0xe04d, 0xe050, 0xe048, 0xe047, 0xe04f, 0xe049, 0xe051, 0xe053, 0xe052]);
+row('Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Numpad9',
+  [82, 83, 84, 85, 86, 87, 88, 89, 91, 92], [82, 79, 80, 81, 75, 76, 77, 71, 72, 73]);
+row('NumpadDecimal NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter',
+  [65, 75, 67, 78, 69, 76], [83, 0xe035, 55, 74, 78, 0xe01c]);
+
+const shapes = new Map([
+  ['key', ['code', 'down']], ['reset', []], ['move', ['x', 'y']],
+  ['button', ['x', 'y', 'button', 'down']], ['wheel', ['x', 'y', 'dx', 'dy']]
+]);
+const unit = n => Number.isFinite(n) && n >= 0 && n <= 1;
+const delta = n => Number.isFinite(n) && Math.abs(n) <= 10000;
+function valid(event) {
+  if (!event || typeof event !== 'object' || Array.isArray(event) || !Object.hasOwn(event, 'type')) return false;
+  const fields = shapes.get(event.type);
+  if (!fields || Object.keys(event).length !== fields.length + 1 ||
+      !fields.every(k => Object.hasOwn(event, k))) return false;
+  if (event.type === 'reset') return true;
+  if (event.type === 'key') return keys.has(event.code) && typeof event.down === 'boolean';
+  if (!unit(event.x) || !unit(event.y)) return false;
+  if (event.type === 'button') return [0, 1, 2].includes(event.button) && typeof event.down === 'boolean';
+  return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
+}
+
+function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi') } = {}) {
+  const native = platform === 'darwin' ? createMac(ffi) : platform === 'win32' ? createWindows(ffi) : null;
+  if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
+  const held = new Set();
+  const buttons = new Set();
+  let point;
+  let dx = 0, dy = 0;
+
+  function modifiers(except) {
+    let bits = 0;
+    for (const key of held) if (key !== except) bits |= key.mask;
+    return bits;
+  }
+
+  function setKey(key, down) {
+    const repeat = held.has(key);
+    if (!repeat && !down) return;
+    if (repeat && down && key.mask) return;
+    native.key(key, down, down ? modifiers() | key.mask : modifiers(key), down && repeat);
+    if (down) held.add(key);
+    else held.delete(key);
+  }
+
+  function setButton(button, down) {
+    if (buttons.has(button) === down) return;
+    native.button(button, down, point, modifiers());
+    if (down) buttons.add(button);
+    else buttons.delete(button);
+  }
+
+  function releaseAll() {
+    // Use the last known target even if a monitor was just removed. Try all
+    // releases on disconnect regardless of any single native failure.
+    let ok = true;
+    for (const button of [...buttons]) {
+      try { setButton(button, false); } catch { ok = false; }
+    }
+    for (const key of [...held].reverse()) {
+      try { setKey(key, false); } catch { ok = false; }
+    }
+    // Successful releases already removed themselves. Keep only failed ones,
+    // including the last mouse position, for the bounded disconnect retry.
+    if (!buttons.size) point = undefined;
+    dx = dy = 0;
+    native.reset();
+    return ok;
+  }
+
+  function handle(event) {
+    if (!valid(event)) return false;
+    if (event.type === 'reset') return releaseAll();
+    // A hot-plug may change the primary monitor between environment checks.
+    // Only reset/release is still safe before a new capture is negotiated.
+    const display = screen.getPrimaryDisplay();
+    if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
+      throw new Error('主显示器不可用，请重新连接显示器后重试');
+    }
+    if (displayId !== undefined && display.id !== displayId) {
+      throw new Error('主显示器已更换，已停止控制。请确认主屏后重新连接。');
+    }
+    if (event.type === 'key') {
+      setKey(keys.get(event.code), event.down);
+      return true;
+    }
+    point = native.position(event, display.bounds);
+    if (event.type === 'button') {
+      setButton(event.button, event.down);
+    } else {
+      native.move(point, buttons.values().next().value, modifiers());
+      if (event.type === 'wheel') {
+        dx += event.dx;
+        dy += event.dy;
+        const x = Math.trunc(dx), y = Math.trunc(dy);
+        if (x || y) native.wheel(x, y, modifiers());
+        dx -= x;
+        dy -= y;
+      }
+    }
+    return true;
+  }
+  return { handle, releaseAll };
+}
+
+module.exports = { createInput };

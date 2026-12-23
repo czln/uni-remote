@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Uni Remote</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <svg id="symbols" aria-hidden="true" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-display" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></symbol>
+    <symbol id="i-mac" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="15" rx="2"/><path d="M3 14h18m-9 4v3m-4 0h8"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3 5l18-3v20L3 19zm8-1v16M3 12h18"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.8"/><circle cx="5" cy="18" r="2.8"/><circle cx="19" cy="18" r="2.8"/><path d="M12 8v3M5 15v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="i-north" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-3 8-8 11-5-3-8-6-8-11V5Z"/><path d="m8.5 11.5 2.5 2.6 4.5-5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8.2 8.2 0 0 0-14-5L3 9m1 4a8.2 8.2 0 0 0 14 5l3-3M3 4v5h5m13 11v-5h-5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6"/></symbol>
+    <symbol id="i-end" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
+  </svg>
+
+  <div id="home" class="layout">
+    <aside>
+      <header class="brand"><img src="./icon.svg" alt="" width="35" height="35">Uni Remote</header>
+      <div class="section-label">这台电脑</div>
+      <section class="local">
+        <div class="local-head">
+          <div class="device-icon"><svg class="icon"><use id="local-os" href="#i-display"/></svg></div>
+          <div class="flexible"><h2 id="local-name" class="truncate">正在读取…</h2><p id="local-platform"></p></div>
+        </div>
+        <div id="addresses"></div>
+      </section>
+      <div class="access">
+        <div class="row">
+          <h2 id="access-label">允许被控</h2>
+          <button type="button" id="allow" role="switch" aria-checked="false" aria-labelledby="access-label" disabled></button>
+        </div>
+        <p id="access-hint">关闭时仍可连接其他电脑。</p>
+      </div>
+      <section id="permissions" hidden>
+        <h3 class="section-label">被控权限</h3>
+        <button id="permit-screen" type="button" class="permission">
+          <svg class="icon"><use href="#i-display"/></svg>屏幕录制
+          <span class="grant"><span></span><svg class="icon"><use/></svg></span>
+        </button>
+        <button id="permit-input" type="button" class="permission">
+          <svg class="icon"><use href="#i-keyboard"/></svg>辅助功能
+          <span class="grant"><span></span><svg class="icon"><use/></svg></span>
+        </button>
+      </section>
+      <button id="manage" type="button" class="manage">
+        <svg class="icon"><use href="#i-shield"/></svg>信任管理
+        <span id="trust-count">0</span>
+        <svg class="icon"><use href="#i-chevron"/></svg>
+      </button>
+    </aside>
+
+    <main>
+      <header class="row">
+        <h1>远程连接</h1>
+        <span class="status" id="lan"><span class="dot"></span><span id="lan-status">检查局域网</span></span>
+      </header>
+      <form class="manual" id="manual">
+        <label class="endpoint">
+          <svg class="icon"><use href="#i-network"/></svg>
+          <input id="host" aria-label="目标电脑局域网 IP 地址" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口" required>
+        </label>
+        <button class="primary" id="connect" type="submit">连接<svg class="icon"><use href="#i-right"/></svg></button>
+      </form>
+      <div class="row list-heading">
+        <h2>附近的设备 <span id="device-count">0</span></h2>
+        <button type="button" id="refresh"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+      </div>
+      <div id="devices" hidden></div>
+      <div id="empty">
+        <img src="./devices.svg" width="310" height="141" alt="">
+        <h2 id="empty-title">正在寻找附近的设备</h2>
+        <p id="empty-desc">在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。</p>
+      </div>
+      <footer class="quality">
+        <h3><svg class="icon"><use href="#i-sliders"/></svg>连接偏好</h3>
+        <label>分辨率
+          <span class="select">
+            <select id="resolution" aria-label="目标分辨率">
+              <option value="1920x1080">1920 × 1080</option>
+              <option value="2560x1600" selected>2560 × 1600</option>
+              <option value="3024x1964">3024 × 1964</option>
+              <option value="3840x2160">3840 × 2160 · 最高 60 FPS</option>
+            </select>
+            <svg class="icon"><use href="#i-down"/></svg>
+          </span>
+        </label>
+        <label>帧率
+          <span class="select">
+            <select id="fps" aria-label="目标帧率">
+              <option value="30">30 FPS</option>
+              <option value="60" selected>60 FPS</option>
+              <option id="fps-120" value="120">120 FPS · 实验</option>
+            </select>
+            <svg class="icon"><use href="#i-down"/></svg>
+          </span>
+        </label>
+      </footer>
+    </main>
+  </div>
+
+  <dialog id="trust" aria-labelledby="trust-title">
+    <div class="row"><h2 id="trust-title">信任管理</h2><button type="button" id="trust-close" class="square" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <p>双方都记住对方且允许被控时，可以免确认重连。撤销后需要重新配对。</p>
+    <div id="trusted"></div>
+  </dialog>
+
+  <section id="stage" aria-label="远程桌面" hidden>
+    <header class="bar">
+      <div class="peer"><span class="dot"></span><strong class="truncate" id="viewer-name"></strong></div>
+      <div class="metrics" aria-label="实际接收统计">
+        <span id="size-stat" title="实际分辨率"></span>
+        <span id="fps-stat" title="解码帧率"></span>
+        <span id="rate-stat" title="接收码率"></span>
+        <span id="rtt-stat" title="网络往返时间"></span>
+        <span id="loss-stat" title="丢包率"></span>
+      </div>
+      <button type="button" id="fullscreen" class="square" title="切换全屏" aria-label="切换全屏"><svg class="icon"><use href="#i-expand"/></svg></button>
+      <button type="button" id="end" class="danger"><svg class="icon"><use href="#i-end"/></svg>断开</button>
+    </header>
+    <video id="remote-video" tabindex="0" aria-label="远程桌面，点按以输入" autoplay muted playsinline disablepictureinpicture></video>
+  </section>
+
+  <section id="overlay" hidden>
+    <div id="session" role="dialog" aria-modal="true" aria-labelledby="phase">
+      <div class="session-icon"><svg class="icon"><use id="phase-icon" href="#i-shield"/></svg></div>
+      <h2 id="phase" tabindex="-1"></h2>
+      <strong id="peer-name" class="truncate"></strong>
+      <small id="peer-ip"></small>
+      <p id="instruction"></p>
+      <div id="verify" hidden>
+        <output id="code"></output>
+        <label><input type="checkbox" id="remember">记住此设备，双方勾选后可免确认重连</label>
+      </div>
+      <div class="session-actions">
+        <button type="button" id="cancel" class="secondary">取消</button>
+        <button type="button" id="approve" class="primary" hidden>核对一致，继续</button>
+      </div>
+    </div>
+  </section>
+  <div id="toast" role="status" hidden>
+    <span id="notice"></span>
+    <button type="button" id="dismiss" class="square" aria-label="关闭提示"><svg class="icon"><use href="#i-close"/></svg></button>
+  </div>
+</body>
+</html>
