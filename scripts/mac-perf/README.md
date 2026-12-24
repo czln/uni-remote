@@ -285,6 +285,83 @@ python3 -B scripts/mac-perf/audit_intervals.py docs/mac-sessions > work/mac-stal
 
 这项核查只接受有已知目标的连续动态测试，不用于静止桌面或任意导入文件。从第三次采样开始，按累计呈现帧的差和接收端区间时长计算每段帧率。低于目标 95% 的区间计入低速时长。输出区分传输或视频 RTT 的 P95 超过两个目标帧周期、编码或呈现等待均值超过一个帧周期、相邻行累计重传增加的出现次数和可观测次数。某个区间可有多项同时出现。RTT 使用最近 10 秒数据，时间窗会重叠。区间统计不能替代逐帧时序，不能独自证明因果。
 
+## 0.4.4 复查
+
+### 静态帧恢复和输入计时
+
+`npm run test:mac` 对发送器和接收器分别注入一次丢弃，覆盖第一张和最后一张图像。接收端明确报告没有解码图像且 250 ms 内无更新时，下一次既有心跳仅对普通桌面发出一次恢复请求。被控端要确认序号对应最后一个未被取代的源，并在原采集后 1.25 秒内重新核对会话、主屏与权限。每个实际源最多补一次关键帧，补发间隔至少 500 ms。普通成功解码和会话结束都会释放保留的源。它不会为静态图像周期性补帧。丢弃回调没有抵达、补发再次丢弃、权限失效或超时均可能导致无法恢复。
+
+```sh
+bash scripts/mac-perf/still/check.sh --sanitize
+node --test test/still-recovery.test.cjs test/history.test.cjs test/input-coverage-ui.test.cjs
+```
+
+旧版心跳保持兼容。登录窗口接收端不启用恢复扩展，首次登录组件的反向协议检查不接收扩展字段。所有故障开关只在测试库编译。性能导出的 `inputMatched10s`、`inputSuperseded10s`、`inputExpired10s` 按处理完成时刻滚动统计，`inputPending` 是当前数目。旧记录没有这四项，当前查看器会保留缺测。
+
+### 工作区大窗口
+
+重编 0.4.4 测试库和固定提交的对照编码器，更新前文临时目录中的两套发送端代码。使用前文的 `measure_window` 函数。两组均用系统显示回调、原生 Metal、固定编码目标及响应式视频服务等级，每档 24 秒。每个档位核对实际主屏和测试窗口尺寸，再测对应的一组。脚本只读取自己的窗口，不会安装系统组件。
+
+```sh
+export UR_SECONDS=24 UR_CONSTANT_TARGET=1 UR_DEFAULT_SERVICE=0
+export UR_WINDOW_INTERVAL=auto UR_WINDOW_DISPLAY_LINK=1 UR_WINDOW_OVERSAMPLE=0
+export UR_OWN_WINDOW=1 UR_MOTION=0 UR_REQUIRE_PRIMARY=1 UR_VIEW_SIZE=workspace
+# 已核实 3840 × 2160、60 Hz 主屏
+measure_window 54 0 0 0
+measure_window 55 1 0 0
+measure_window 56 1 1 0
+measure_window 57 0 1 0
+# 已核实 2560 × 1600、120 Hz 主屏
+measure_window 58 0 0 1
+measure_window 59 1 0 1
+measure_window 60 1 1 1
+measure_window 61 0 1 1
+python3 -B scripts/mac-perf/lan-results.py work/bench work/large-results capture{54..61}-window
+python3 -B scripts/mac-perf/window_pairs.py --workspace work/large-results/mac-lan.csv
+unset UR_VIEW_SIZE
+```
+
+`drawableWidth`、`drawableHeight` 从实际已呈现的 Metal 纹理取得。不从屏幕分辨率或输入推算。程序验证稳态纹理尺寸一致，并拒绝把不同实际输出尺寸混合成一对。做合成负载的主屏模式对照时，使用上面两机合成源的 0.4.4 版本，设置 `UR_VIEW_SIZE=workspace UR_CONSTANT_TARGET=1 UR_OWN_WINDOW=0 UR_MOTION=1 UR_RETINA=1 UR_SECONDS=18`。第 3、6 组保持 4K60 主屏，第 4、5 组复用 1600p120 主屏。第 5、6 组倒序。内置的独立显示器检查工具仅供受控实验，不能用于替代登录或关闭系统保护。
+
+### 大窗口渲染与主屏控制组
+
+沿用「接收端 M5 Pro 呈现」所列的固定提交和依赖。渲染测试窗口使用 1280 × 800 和 1280 × 831 点，要求 2 倍缩放。M5 Pro 构建机上的 SDL 与 FFmpeg 依赖只用于本机，未随应用分发。测试时核对真实纹理，遮挡或尺寸变化会停止该组，保留 `summary.partial`。
+
+```sh
+python3 -B -m unittest discover -s scripts/mac-perf/render -p 'test_*.py'
+bash scripts/mac-perf/render/build.sh work/ref/moonlight work/render
+(
+  cd work/render
+  python3 -B ../../scripts/mac-perf/render/run.py native-size --retina --rounds 4 --seconds 6
+)
+python3 -B scripts/mac-perf/assess.py work work/results --retina-present
+```
+
+在途帧的独立实验基于 0.4.3，未改变正式程序的在途限制。随 0.4.4 数据包的 `credits/` 目录包含条件表、逐帧相对时间和仅用于 0.4.3 隔离实验副本的测试补丁。按 `credits/README.md` 复算 32 组输出。
+
+### 同步核对独立回显
+
+仅限获准的 Mac 窗口采集实验。给前述 `measure_window` 增加 `UR_WINDOW_PATH_METRICS=1` 时，测试程序在临时身份完成配对和首帧后向同一台私网测试主机发出每约 110 ms 一次的标准 ICMP 回显。每档最多 45 秒。记录仅含本轮序号、相对收到时刻和耗时。退出后停止，不随正式程序分发。第 62、65 轮为 4K60 主屏，第 63、64 轮为 1600p120 主屏。四轮均使用自适应码率、显示回调、工作区大小的接收窗口、每档 38 秒，后两轮为倒序。
+
+在汇总目录放置 `mac-sessions/<组名>-<档位>.csv` 与 `mac-echo/<组名>-<档位>.csv` 两组文件，后者来自各实验的 `echo/` 子目录。用 `python3 -B scripts/mac-perf/echo_windows.py docs` 对齐稳态每秒窗口。以接收端通知界面开始会话的时刻为起点，相邻两个统计时刻分别扣除 80 ms 的诊断回调延后，按回显抵达时间归组。进程调度、时钟误差、差异化调度和边界都有影响。可使用 `--offset -50`、`--offset 50` 复核区间移动后结论是否变化。ICMP 能够独立反映画面停顿时同一路径上其他报文的耗时，单个高值不能证明具体设备或服务故障。
+
+[第 15 节](../../docs/mac-comparison.md)给出各次会话的对齐结果。回显原始表只含相对抵达时刻、序号和耗时。下列复算不需要网络，64 和 66 ms 是对照周期。慢回复按超过 20 ms 统计，组内不足 20 条时不汇总相位宽度。时间戳与 RTT 之差只用于估算对应的发出时刻。以下文件使用从小到大排序、向上取整的 P95。
+
+```sh
+python3 -B scripts/mac-perf/echo_windows.py docs > work/echo-windows.csv
+python3 -B scripts/mac-perf/echo_phase.py docs > work/echo-phase.csv
+cmp work/echo-windows.csv docs/mac-echo-windows.csv
+cmp work/echo-phase.csv docs/mac-echo-phase.csv
+```
+
+可选的本机信号采样仅使用 CoreWLAN 已连接接口的 RSSI、噪声和发送链路速率。无扫描，不记录无线网络名称或设备地址。指定已知的本机无线接口和 1–240 次采样，每秒一次，无值留空。第 15 节使用 213 次信号采样。无远端视频流的基线使用经授权的同一台 Mac mini，每约 110 ms 一次，解析时只保留回显序号与耗时。
+
+```sh
+xcrun clang -fobjc-arc -O2 -framework Foundation -framework CoreWLAN \
+  scripts/mac-perf/LinkStatus.m -o work/bench/LinkStatus
+work/bench/LinkStatus "$WIFI_INTERFACE" 213 > work/wifi.csv
+```
+
 ## 0.2.0 独立诊断程序（历史数据复现）
 
 这是独立的诊断程序，用于确定 Mac 上各段的能力上限。日常会话不依赖这个程序。测试应用不注册监听端口，不模拟键鼠，不读取其他应用的窗口。原生时序写入标准错误，编码数据只通过私有管道进入 SSH，不保存图像或视频文件。

@@ -1,6 +1,6 @@
 #pragma once
 // Test-only interfaces for the GUI, resource reader and overlay manager.
-// The benchmark renders a 16:9 NV12 video without HDR, metadata or overlays.
+// The benchmark renders NV12 video without HDR, metadata or overlays.
 #import <AppKit/AppKit.h>
 #include <SDL.h>
 #include <array>

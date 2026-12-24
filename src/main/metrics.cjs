@@ -42,6 +42,8 @@ const METRIC_KEYS = Object.freeze([
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
+  'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
+  'drawableWidth','drawableHeight',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -65,6 +67,11 @@ const LIMITATIONS = Object.freeze(['none', 'cpu', 'bandwidth', 'other']);
 const HOST_STATS_INTERVAL_MS = 500;
 const CONTROL_RTT_MAX_MS = 60000;
 const MAX_INPUT_KEYS = 64;
+
+// These counters belong to the viewer. A peer cannot supply or override them.
+const INPUT_COUNT_LIMITS = Object.freeze({
+  inputMatched10s:128, inputSuperseded10s:128, inputExpired10s:128, inputPending:32
+});
 
 const HOST_STATS_BOUNDS = Object.freeze({
   captureFps: [0, 1000],
@@ -151,6 +158,10 @@ function sanitizeControlRtt(raw) {
   return finiteInRange(ms, 0, CONTROL_RTT_MAX_MS);
 }
 
+function validDrawableAxis(size,source) {
+  return Number.isInteger(size) && size>=1 && size<=8192 && Number.isSafeInteger(source) && size<=source;
+}
+
 function sanitizeMetrics(input) {
   if (!isPlainObject(input)) return null;
   // Keep a small allowance for discarded renderer-only keys as the fixed
@@ -172,6 +183,10 @@ function sanitizeMetrics(input) {
     } else if (key === 'limitation') {
       if (typeof value !== 'string' || !LIMITATIONS.includes(value)) return null;
       out[key] = value;
+    } else if (hasOwn.call(INPUT_COUNT_LIMITS,key)) {
+      const n=finiteInRange(value,0,INPUT_COUNT_LIMITS[key]);
+      if (!Number.isInteger(n)) return null;
+      out[key]=n;
     } else if (key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
                key==='targetKbps' || key==='hostIntervalMs' || key==='hostSampleId') {
       const num=hostNumber(key,value);
@@ -184,6 +199,10 @@ function sanitizeMetrics(input) {
       if (num === null || (key==='rttSamples' && !Number.isInteger(num))) return null;
       out[key] = num;
     }
+  }
+  if (out.drawableWidth!=null || out.drawableHeight!=null) {
+    // Compare the already sanitized snapshot, never read a getter twice.
+    if (!validDrawableAxis(out.drawableWidth,out.width) || !validDrawableAxis(out.drawableHeight,out.height)) return null;
   }
   return out;
 }

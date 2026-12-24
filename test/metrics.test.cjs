@@ -30,6 +30,8 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
+  'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
+  'drawableWidth','drawableHeight',
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -216,6 +218,38 @@ test('media heartbeat distribution is viewer-only, bounded, and independent of h
     for (const value of [...bad,-1,NaN,Infinity,{},'1','=99'])
       assert.equal(sanitizeMetrics({[key]:value}),null);
   }
+});
+
+test('input timing counts are bounded viewer observations, never accepted from the host', () => {
+  const counters={inputMatched10s:128,inputSuperseded10s:128,inputExpired10s:128,inputPending:32};
+  assert.equal(sanitizeHostStats(counters),null);
+  assert.deepEqual(sanitizeHostStats({...counters,sendFps:60}),sanitizeHostStats({sendFps:60}));
+  const row=sanitizeMetrics(counters);
+  for (const [key,max] of Object.entries(counters)) {
+    assert.equal(row[key],max);
+    assert.equal(sanitizeMetrics({[key]:0})[key],0);
+    assert.equal(sanitizeMetrics({[key]:null})[key],null);
+    for (const value of [max+1,0.1,-1,NaN,Infinity,true,'3',{},'=2']) {
+      assert.equal(sanitizeMetrics({[key]:value}),null);
+    }
+  }
+});
+
+test('the viewer alone supplies drawable dimensions in pairs bounded by source pixels', () => {
+  const shape={width:2560,height:1600,drawableWidth:2001,drawableHeight:1400};
+  const sample=sanitizeMetrics(shape);
+  assert.equal(sample.drawableWidth,2001);
+  assert.equal(sample.drawableHeight,1400);
+  assert.equal(sanitizeHostStats(shape),null);
+  assert.deepEqual(sanitizeHostStats({...shape,sendFps:60}),sanitizeHostStats({sendFps:60}));
+  assert.equal(sanitizeMetrics({drawableWidth:null,drawableHeight:null}).drawableWidth,null);
+  for (const key of ['drawableWidth','drawableHeight']) {
+    for (const val of [0,1.5,-1,null,undefined,NaN,Infinity,'4',true]) {
+      assert.equal(sanitizeMetrics({...shape,[key]:val}),null);
+    }
+  }
+  for (const changes of [{width:null},{height:undefined},{height:1599.5},{width:2000},{height:1399}])
+    assert.equal(sanitizeMetrics({...shape,...changes}),null);
 });
 
 test('sanitizeControlRtt validates finite non-negative milliseconds', () => {

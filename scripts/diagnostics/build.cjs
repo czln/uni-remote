@@ -29,10 +29,12 @@ function comparisons() {
   const [header, ...lines] = doc('mac-components.csv').trim().split(/\r?\n/);
   const [extraHeader, ...extra] = doc('mac-retina-components.csv').trim().split(/\r?\n/);
   if (header!==extraHeader || extra.length!==8) throw Error('Incomplete display-size comparison');
-  lines.push(...extra);
+  const [renderHeader,...render] = doc('mac-retina-presentation.csv').trim().split(/\r?\n/);
+  if (header!==renderHeader || render.length!==4) throw Error('Incomplete Metal presentation comparison');
+  lines.push(...extra,...render);
   const keys = header.split(',');
   const labels = {
-    stage: /^(encode|present)$/, workload:/^(text|motion|retina-motion|retina-text|1280x720|2304x1296|1280x720-sync)$/,
+    stage: /^(encode|present)$/, workload:/^(text|motion|retina-motion|retina-text|retina-presentation|1280x720|2304x1296|1280x720-sync)$/,
     reference:/^(moonlight|sunshine)$/, codec:/^(h264|hevc|NV12)$/, verdict:/^[a-z0-9+]+$/
   };
   if (keys.some(k=>!/^[a-z][a-z0-9]*$/i.test(k))) throw Error('Invalid component columns');
@@ -74,6 +76,39 @@ function sampleArchive(files, readCsv) {
   return samples;
 }
 
+// Only bind the separate developer test to its exact steady sample intervals.
+// Keep these fields out of the regular application's data and import schema.
+function attachEchoes(raw,samples) {
+  const [header,...lines]=raw.trim().split(/\r?\n/);
+  if (header!=='group,profile,startMs,endMs,presentFps,transitP95Ms,echoSamples,echoOver20Ms,echoMaxMs')
+    throw Error('Unknown timing table');
+  const expected=new Map(Object.keys(samples)
+    .filter(k=>/^capture(?:(?:62|65)-window-(?:1440p60|4k60)|(?:63|64)-window-1600p(?:60|120))$/.test(k))
+    .map(k=>[k,2]));
+  const results=[];
+  for(const line of lines) {
+    const [group,profile,...v]=line.split(',');
+    const key=group+'-'+profile;
+    const i=expected.get(key);
+    if (!i || i>=samples[key].length || v.length!==7 ||
+        v.some(c=>c!=='' && (!/^\d{1,9}(?:\.\d{1,18})?$/.test(c) || !Number.isFinite(+c))))
+      throw Error('Unexpected timing row');
+    const [start,end,fps,transit,count,slow,max]=v.map(c=>c===''?null:Number(c));
+    const prev=samples[key][i-1], current=samples[key][i];
+    if (start!==prev.elapsedMs-80 || end!==current.elapsedMs-80 || start>=end ||
+        fps==null || !Number.isFinite(current.presentFps) || Math.abs(fps-current.presentFps)>.00051 ||
+        transit!==current.transitP95Ms || !Number.isInteger(count) || count>450 ||
+        (count===0 ? (slow!=null || max!=null) :
+          (!Number.isInteger(slow) || slow>count || max==null || max>5000 || (slow>0)!==(max>20))))
+      throw Error('Inconsistent echo or frame timing');
+    results.push([current,{echoSamples:count,echoOver20Ms:slow,echoMaxMs:max}]);
+    expected.set(key,i+1);
+  }
+  if (!results.length || [...expected].some(([key,i])=>i!==samples[key].length))
+    throw Error('Missing echo intervals');
+  for (const [sample,observed] of results) Object.assign(sample,observed);
+}
+
 function build() {
   const runs = table('mac-native.csv');
   const frames = table('mac-native-frames.csv');
@@ -84,6 +119,7 @@ function build() {
       f.elapsedMs == null || (i && f.elapsedMs < run.frames[i-1].elapsedMs))) throw Error(run.run);
   }
   const samples = sampleArchive(readdirSync(path.join(root,'docs/mac-sessions')), file=>doc('mac-sessions/'+file));
+  attachEchoes(doc('mac-echo-windows.csv'),samples);
   const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons()}).replaceAll('<', '\\u003c');
   return read('report.html')
     .replace('<!--DATA-->', () => json)
@@ -97,4 +133,4 @@ if (require.main === module) {
   writeFileSync(file, build());
   console.log(file);
 }
-module.exports = {build, sampleArchive};
+module.exports = {build, sampleArchive, attachEchoes};

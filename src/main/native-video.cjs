@@ -47,7 +47,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify;
+  let classify,enableStillRecovery;
+  try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
     try {classify=lib.func('bool ur_responsive_media(int)');} catch {}
   }
@@ -55,7 +56,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const input=lib.func('uint32_t ur_input(void *, uint32_t)');
   const sync=lib.func('void ur_sync(void *, bool)');
   const close=lib.func('void ur_close(void *)');
-  return ({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication=false})=>{
+  return ({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication})=>{
     const viewer=role==='viewer';
     const view=viewer ? win.getNativeWindowHandle().readBigUInt64LE() : 0n;
     const {width,height,kbps,fps,codec}=format;
@@ -107,6 +108,9 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       socket.pipe(pipe).pipe(socket);
       if (!viewer && !authentication && Number.isFinite(sourceHz) && sourceHz>0)
         lib.func('void ur_source_hz(void *, double)')(pointer,sourceHz);
+      // This also guards the pre-login and ordinary lock-screen viewers.
+      // Their relay permits only the original, zero-padded ping and ACK.
+      if (viewer && authentication===false) enableStillRecovery?.(pointer);
       start(pointer);
       poll=setInterval(()=>check(),20);
       const buffer=Buffer.alloc(4096),counters=Buffer.alloc(32);

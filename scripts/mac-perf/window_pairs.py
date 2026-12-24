@@ -29,9 +29,11 @@ def metric(value):
     return number
 
 
-def compare_csv(stream, *, revised=False):
-    # Same ABBA sequence, repeated with matched-cadence phase recovery.
-    shift = 12 if revised else 0
+def compare_csv(stream, *, revised=False, workspace=False):
+    # Identical ABBA schedules, different revisions and output viewport.
+    if revised and workspace:
+        raise ValueError("select one test generation")
+    shift = 32 if workspace else 12 if revised else 0
     reader = csv.DictReader(stream, strict=True)
     fields = reader.fieldnames or []
     if fields:
@@ -41,12 +43,22 @@ def compare_csv(stream, *, revised=False):
     selected = {(f"capture{n}-window", profile): (str(w), str(h))
                 for profile, (w, h, start) in PROFILES.items() for n in range(start+shift, start+shift+4)}
     samples = {}
+    textures = {}
+    if workspace and any(fields.count(k)!=1 for k in ("drawableWidth","drawableHeight")):
+        raise ValueError("missing drawable dimensions")
     for row in reader:
         key = row["group"], row["profile"]
         if key not in selected:
             continue
         if key in samples or None in row or (row["width"], row["height"]) != selected[key]:
             raise ValueError("ambiguous measurement")
+        if workspace:
+            axes = row["drawableWidth"], row["drawableHeight"]
+            if not all(v and v.isascii() and v.isdecimal() and 0<int(v)<=int(upper)
+                       for v, upper in zip(axes,selected[key])):
+                raise ValueError("invalid drawable dimensions")
+            if textures.setdefault(row["profile"], axes)!=axes:
+                raise ValueError("incomparable Metal output")
         values = {name: metric(row[name]) for name in METRICS}
         if values["below95TimePct"] > 100 or any(not values[k].is_integer() for k in ("tcpRetransmits","viewerDropped")):
             raise ValueError("invalid percentage or counter")
@@ -74,14 +86,15 @@ def compare_csv(stream, *, revised=False):
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     revised = args[:1] == ["--revised"]
-    if revised:
+    workspace = args[:1] == ["--workspace"]
+    if revised or workspace:
         args = args[1:]
     if len(args) != 1 or args[0].startswith("-"):
-        print("usage: python3 window_pairs.py [--revised] metrics.csv", file=sys.stderr)
+        print("usage: python3 window_pairs.py [--revised|--workspace] metrics.csv", file=sys.stderr)
         return 2
     try:
         with open(args[0], encoding="utf-8-sig", newline="") as handle:
-            output = compare_csv(handle, revised=revised)
+            output = compare_csv(handle, revised=revised, workspace=workspace)
     except (OSError, ValueError, csv.Error):
         print("error: invalid or incomplete window comparison", file=sys.stderr)
         return 1

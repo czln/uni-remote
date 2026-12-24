@@ -45,6 +45,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 @end
 @implementation URViewer {
     ur::Link _link;
+    std::shared_ptr<ur::StillFeedback> _still;
     __weak NSView *_parent;
     URMetalSurface *_surface;
     CAMetalLayer *_layer;
@@ -127,6 +128,8 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     [CATransaction commit];
 }
 
+- (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
+
 - (void)start {
 #ifdef UR_RENDER_COMPARE
     return; // The renderer-only harness already supplies decoded buffers.
@@ -136,9 +139,11 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     _pulse=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,global);
     __weak dispatch_source_t weakPulse=_pulse;
     __block unsigned period=link->stats.heartbeatMs();
-    dispatch_source_set_timer(_pulse,DISPATCH_TIME_NOW,period*NSEC_PER_MSEC,5*NSEC_PER_MSEC);
+    auto still=_still;
+    const auto first=still ? dispatch_time(DISPATCH_TIME_NOW,period*NSEC_PER_MSEC) : DISPATCH_TIME_NOW;
+    dispatch_source_set_timer(_pulse,first,period*NSEC_PER_MSEC,5*NSEC_PER_MSEC);
     dispatch_source_set_event_handler(_pulse,^{
-        if (!link->send({.kind=ur::ping})) return;
+        if (!link->send(still ? still->heartbeat(ur::nowUS()) : ur::Packet{.kind=ur::ping})) return;
         // Keep a single heartbeat timer. Desktop reports request a period
         // that drifts relative to 1 s sampling and common Wi-Fi scan cycles.
         const auto next=link->stats.heartbeatMs();
@@ -152,10 +157,13 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     dispatch_resume(_pulse);
     __weak URViewer *weakSelf=self;
     dispatch_async(global,^{
+        // Move the desktop timer's initial pulse here so it always precedes
+        // the first video ACK on the same socket, including a static screen.
+        if (still && !link->send(still->heartbeat(ur::nowUS()))) return;
         ur::Decoder decoder(link,[weakSelf](ur::Image image,ur::Timing stamp,uint64_t index) {
             URViewer *viewer=weakSelf;
             if (viewer) [viewer publish:std::move(image) stamp:stamp seq:index];
-        });
+        },still);
         decoder.run();
     });
 }
@@ -225,7 +233,12 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     };
     id<MTLCommandBuffer> cb=[_commands commandBuffer];
     auto pass=[MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture=drawable.texture;
+    // A resized CAMetalLayer can still have older drawables in flight.
+    // Report the output texture only when this exact drawable is presented.
+    id<MTLTexture> output=drawable.texture;
+    pass.colorAttachments[0].texture=output;
+    stamp.drawableWidth=uint32_t(output.width);
+    stamp.drawableHeight=uint32_t(output.height);
     pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];

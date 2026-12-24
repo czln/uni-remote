@@ -7,11 +7,14 @@ bool VTBaseRenderer::checkDecoderCapabilities(id<MTLDevice> device,PDECODER_PARA
 void VTBaseRenderer::setHdrMode(bool enabled) {}
 
 extern "C" void displayed(uint64_t index,double time);
+extern "C" void observeTexture(uint32_t width,uint32_t height);
 namespace {
 class Probe final : public VTMetalRenderer {
 public:
     Probe() : VTMetalRenderer(true) {}
     void renderFrameIntoDrawable(AVFrame *frame,id<CAMetalDrawable> drawable) override {
+        id<MTLTexture> texture=drawable.texture;
+        observeTexture(uint32_t(texture.width),uint32_t(texture.height));
         const auto index=frame->pts;
         [drawable addPresentedHandler:^(id<MTLDrawable> item) {displayed(index,item.presentedTime);}];
         VTMetalRenderer::renderFrameIntoDrawable(frame,drawable);

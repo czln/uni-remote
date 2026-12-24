@@ -13,18 +13,20 @@ TIMES = ("captureMs", "captureQueueMs", "encodeMs", "transitMs", "decodeMs", "pr
 FEEDBACK = ("mediaAckMs", "mediaAckP95Ms", "targetKbps")
 RTT_WINDOW = ("rttP50Ms", "rttP95Ms", "rttMaxMs", "rttSamples")
 HOST_TIMING = ("hostIntervalMs", "hostSampleAgeMs", "hostSampleId")
+INPUT_COUNTS = {"inputMatched10s": 128, "inputSuperseded10s": 128, "inputExpired10s": 128, "inputPending": 32}
+DRAWABLE_SIZE = ("drawableWidth", "drawableHeight")
 TCP_COUNTS = ("tcpPackets", "tcpRetransmits", "tcpRetransmitBytes")
 LAST = ("width", "height", "frameAgeMs", "frameAgeP95Ms", "ageSamples", "clockBoundMs",
         "inputFrameMs", "inputFrameP95Ms", "inputSamples") + TCP_COUNTS
 REQUIRED = set(RATES + TIMES + LAST) | {"elapsedMs", "intervalMs", "frames", "transport", "dropped"}
 ENUMS = {"transport": {"metal"}, "codec": {"", "H265"}, "limitation": {""},
          "powerEfficientEncoder": {"", "true", "false"}, "powerEfficientDecoder": {"", "true", "false"}}
-ALLOWED = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING) | {
+ALLOWED = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAWABLE_SIZE) | set(INPUT_COUNTS) | {
     "presentFps", "sendMbps", "loss", "freezes", "jitterMs", "bufferMs", "processingMs", "assemblyMs",
     "packetQueueMs", "lastFrameAgoMs", "jitterTargetMs", "captureDropped", "renderMs", "transitP95Ms",
     "tcpBufferedBytes", "captureCoalesced", "presentIntervalMs", "presentIntervalP95Ms", "presentIntervalMaxMs", "presentIntervalSamples",
 }
-COUNTS = {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId",
+COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?")
 PROFILES = {"1440p60", "1440p120", "4k60", "4k120"}
@@ -49,7 +51,11 @@ def checked_rows(raw, *, replay=False):
     if not required <= set(names) <= ALLOWED or len(names) != len(set(names)):
         raise ValueError("Missing, unknown or duplicate metric columns")
     tail = FEEDBACK
-    if set(names).intersection(HOST_TIMING):
+    if set(names).intersection(DRAWABLE_SIZE):
+        tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) + DRAWABLE_SIZE
+    elif set(names).intersection(INPUT_COUNTS):
+        tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS)
+    elif set(names).intersection(HOST_TIMING):
         tail += RTT_WINDOW + HOST_TIMING
     elif set(names).intersection(RTT_WINDOW):
         tail += RTT_WINDOW
@@ -75,6 +81,8 @@ def checked_rows(raw, *, replay=False):
                 raise ValueError("Invalid media acknowledgement duration")
             elif key in RTT_WINDOW and float(value) > (64 if key == "rttSamples" else 8000):
                 raise ValueError("Invalid RTT sample")
+            elif key in INPUT_COUNTS and int(value) > INPUT_COUNTS[key]:
+                raise ValueError("Invalid input counter")
             elif key == "hostIntervalMs" and not 1 <= float(value) <= 60000:
                 raise ValueError("Invalid host interval")
             elif key == "hostSampleAgeMs" and float(value) > 2500:
@@ -84,6 +92,10 @@ def checked_rows(raw, *, replay=False):
                 if not last_host_id < sample_id <= 2**53 - 1:
                     raise ValueError("Invalid or repeated host sample ID")
                 last_host_id = sample_id
+        if any(row.get(k) for k in DRAWABLE_SIZE):
+            for key, source in zip(DRAWABLE_SIZE, ("width", "height")):
+                if not row[key] or not row[source] or not 1 <= int(row[key]) <= min(8192, int(row[source])):
+                    raise ValueError("Invalid drawable size")
         end, frames = float(row["elapsedMs"]), int(row["frames"])
         if end <= previous or frames < total or float(row["intervalMs"]) <= 0:
             raise ValueError("Session discontinuity")
@@ -235,6 +247,16 @@ def gather(root, groups, out):
             raw = (root/group/(profile+".csv")).read_text()
             metrics = stats(raw, target_fps=target_for(group, profile, details),
                             expected_size=sizes.get(profile), replay=bool(geometry))
+            # Large window comparisons must use the actual Metal texture,
+            # not just the encoded input. Keep historical rows blank.
+            if group.startswith(("capture", "retina")):
+                draw = re.findall(r"^Metal drawable " + re.escape(profile) + r" (\d+)x(\d+)$", logfile, re.M)
+                if draw:
+                    stable = list(csv.DictReader(raw.splitlines()))[2:]
+                    actual = {(r.get("drawableWidth"), r.get("drawableHeight")) for r in stable}
+                    if len(draw) != 1 or actual != {draw[0]}:
+                        raise ValueError("Inconsistent Metal output dimensions")
+                    metrics["drawableWidth"], metrics["drawableHeight"] = draw[0]
             row = dict(group=group, profile=profile, firstMs=int(ms), **metrics)
             verified.append((profile, raw, row))
         # Export only after every profile in the group passed validation.

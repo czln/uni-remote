@@ -15,11 +15,14 @@ const lib=path.resolve(__dirname,'../../work/bench/Fixture.dylib');
 const seconds=Number(process.env.UR_SECONDS||5);
 const count=Number(process.env.UR_REPEAT||1);
 const still=process.env.UR_SINGLE_FRAME==='1';
+const close=code=>app.exit(code);
+const dropDecode=process.env.UR_DROP_DECODE;
+if (dropDecode!==undefined && (!['first','last'].includes(dropDecode) ||
+    process.env.UR_SINGLE_FRAME || process.env.UR_DROP_FIRST || seconds<4)) close(64);
 const width=Number(process.env.UR_WIDTH||2560);
 const height=({1920:1080,2560:1440,3024:1700,3840:2160})[width];
 const fps=Number(process.env.UR_FPS||60);
 const format={width,height,fps,kbps:width===3840?(fps>60?100000:60000):(fps>60?60000:40000),codec:'H265'};
-const close=code=>app.exit(code);
 if (!process.argv.some(arg=>arg.startsWith('--user-data-dir=') && arg.includes('loop-')) ||
     !height || ![30,60,120].includes(fps) ||
     !(count>=1 && count<=12 && seconds>=2 && seconds<=40)) close(64);
@@ -40,14 +43,15 @@ async function run(win,n) {
   const endpoints=[];
   let done=false;
   const fail=error=>{if (!done) { console.error(error.message); close(1); }};
-  const samples=[];
+  const samples=[],hostSamples=[];
   function start(link,role) {
     link.once('close',reason=>fail(Error(reason)));
     assert(link.openVideo(socket=>{
       try {
-        endpoints.push(media({socket,role,format,displayId:1,onReady:()=>console.log('ready',role),
+        endpoints.push(media({socket,role,format,displayId:1,authentication:false,onReady:()=>console.log('ready',role),
           onSample:sample=>{
             if (role==='viewer') samples.push(sample);
+            else hostSamples.push(sample);
             console.log(JSON.stringify({n,role,...sample}));
           },onError:fail}));
       } catch(e) { fail(e); }
@@ -67,6 +71,17 @@ async function run(win,n) {
   await new Promise(r=>server.close(r));
   assert(samples.some(x=>x.presentFps>0 && x.frameAgeMs>0 && x.width===width && x.height===height),
     'missing presentation or calibrated timing');
+  if (dropDecode) {
+    const expected=dropDecode==='first'?1:2;
+    const sum=(items,key)=>items.reduce((total,row)=>total+Math.round(row[key]),0);
+    assert.equal(sum(samples,'dropped'),1,'exactly one simulated decoder drop');
+    assert.equal(sum(hostSamples,'captureFps'),expected,'no synthetic replacement captures');
+    assert.equal(sum(hostSamples,'encodeFps'),expected+1,'exactly one extra compressed sync sample');
+    assert.equal(samples.at(-1).frames,expected,'the missed static frame must be presented');
+    assert.equal(samples.at(-1).presentFps,0);
+    assert.equal(samples.at(-1).frameAgeMs,null);
+    console.log('Static decoder recovery passed',dropDecode);
+  }
   if (still) {
     assert.equal(samples.at(-1).frames,1,'single static frame must be shown exactly once');
     assert.equal(samples.at(-1).presentFps,0);

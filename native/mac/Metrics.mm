@@ -77,12 +77,7 @@ void Metrics::skip() {
 // an application reacted, and the image could already have been queued.
 uint32_t Metrics::beginInput() {
     std::lock_guard lock(mutex);
-    const uint64_t t=nowUS();
-    if (t<lastRequest+100000) return 0;
-    lastRequest=t;
-    marks.push_back({++ordinal,t});
-    if (marks.size()>32) marks.pop_front();
-    return uint32_t(ordinal);
+    return inputHistory.begin(nowUS());
 }
 void Metrics::posted(uint32_t marker) {
     std::lock_guard lock(mutex);
@@ -102,6 +97,10 @@ void Metrics::present(Timing t,uint64_t when) {
     // Metal completion callbacks may arrive out of order. Count one interval
     // per distinct pair of presentation times, independent of the host clock.
     if (when>lastPresent) {
+        const bool measured=t.drawableWidth && t.drawableHeight &&
+            t.drawableWidth<=uint32_t(format.width) && t.drawableHeight<=uint32_t(format.height);
+        lastWidth=measured ? t.drawableWidth : 0;
+        lastHeight=measured ? t.drawableHeight : 0;
         count.newPresentation=true;
         presentationTimes.push_back(when);
     } else if (when && when<lastPresent && lastPresent-when<=presentationWindowUS) {
@@ -112,16 +111,7 @@ void Metrics::present(Timing t,uint64_t when) {
     lastPresent=std::max(lastPresent,when);
     total++;
     count.presented++;
-    if (t.input && t.input<=ordinal) {
-        while (!marks.empty() && marks.front().id<=t.input) {
-            auto point=marks.front();
-            marks.pop_front();
-            if (point.id==t.input && when>=point.time && when-point.time<2000000) {
-                inputAges.emplace_back(when,(when-point.time)/1000.0);
-                if (inputAges.size()>128) inputAges.pop_front();
-            }
-        }
-    }
+    inputHistory.presented(t.input,when);
     duration(count.present,t.decoded,when);
     duration(count.gpu,t.submitted,when);
     if (auto diff=offset(when)) {
@@ -216,12 +206,8 @@ NSDictionary *Metrics::report(bool host) {
     }
     std::sort(c.transit.begin(),c.transit.end());
     std::sort(c.age.begin(),c.age.end());
-    Samples input;
-    while (!inputAges.empty() && inputAges.front().first+10000000<now) inputAges.pop_front();
-    if (c.presented && !inputAges.empty() && inputAges.back().first+1500000>=now) {
-        for (auto &point:inputAges) input.push_back(point.second);
-        std::sort(input.begin(),input.end());
-    }
+    const auto markers=inputHistory.report(now,c.presented>0);
+    const auto& input=markers.delays;
     Samples intervals;
     const uint64_t cutoff=now>presentationWindowUS ? now-presentationWindowUS : 0;
     while (!presentationTimes.empty() && presentationTimes.front()<cutoff) presentationTimes.pop_front();
@@ -235,6 +221,8 @@ NSDictionary *Metrics::report(bool host) {
         std::sort(intervals.begin(),intervals.end());
     }
     return @{@"intervalMs":@(seconds*1000),@"width":@(format.width),@"height":@(format.height),
+             @"drawableWidth":lastWidth ? @(lastWidth) : NSNull.null,
+             @"drawableHeight":lastHeight ? @(lastHeight) : NSNull.null,
              @"codec":format.hevc?@"H265":@"H264",@"transport":@"metal",
              @"receiveFps":@(c.received/seconds),@"fps":@(c.decoded/seconds),
              @"presentFps":@(c.presented/seconds),@"mbps":@(mbps),@"frames":@(total),
@@ -244,7 +232,9 @@ NSDictionary *Metrics::report(bool host) {
              @"rttP50Ms":percentile(heartbeats,.50),@"rttP95Ms":percentile(heartbeats,.95),
              @"rttMaxMs":percentile(heartbeats,1.),@"rttSamples":@(heartbeats.size()),
              @"inputFrameMs":percentile(input,.50),@"inputFrameP95Ms":percentile(input,.95),
-             @"inputSamples":@(input.size()),
+             @"inputSamples":@(input.size()),@"inputMatched10s":@(markers.matched),
+             @"inputSuperseded10s":@(markers.superseded),@"inputExpired10s":@(markers.expired),
+             @"inputPending":@(markers.pending),
              @"ageSamples":@(c.age.size()),@"dropped":@(c.skipped),
              @"lastFrameAgoMs":lastPresent && now>=lastPresent ? @((now-lastPresent)/1000.0) : NSNull.null,
              @"frameAgeMs":percentile(c.age,.50),@"frameAgeP95Ms":percentile(c.age,.95),

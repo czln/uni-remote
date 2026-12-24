@@ -5,6 +5,10 @@
 #include "CaptureRate.hpp"
 #include "ConfirmClock.hpp"
 #include "AdaptiveRate.hpp"
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_SUNSHINE_WINDOW)
+#define UR_DESKTOP_RECOVERY_HOST
+#include "StillFrame.hpp"
+#endif
 #ifdef UR_FIXTURE
 #include "Pattern.hpp"
 #endif
@@ -35,6 +39,12 @@ uint64_t displayUS(uint64_t ticks) {
     ur::CapturePacer _pacer;
     ur::ConfirmClock _confirm;
     ur::AdaptiveRate _rate;
+#ifdef UR_DESKTOP_RECOVERY_HOST
+    ur::StillSource _still;
+    ur::Packet _deferredPulse;
+    bool _leaseArmed;
+    std::atomic<uint64_t> _refreshAttempt;
+#endif
     bool _adaptive;
     bool _waitForFrameTime, _pendingWake;
     uint64_t _displayTime,_arrival,_sourceID;
@@ -112,14 +122,21 @@ uint64_t displayUS(uint64_t ticks) {
         const auto format=self->_link->format;
         self->_fixture=std::make_unique<URPattern>(format.width,format.height);
         self->_timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self->_queue);
-        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,0),NSEC_PER_SEC/format.fps,0);
-        const bool still=getenv("UR_SINGLE_FRAME")!=nullptr;
+        uint64_t interval=NSEC_PER_SEC/format.fps;
+        unsigned limit=getenv("UR_SINGLE_FRAME") ? 1 : 0;
+#ifndef UR_SUNSHINE_WINDOW
+        if (const char *fault=getenv("UR_DROP_DECODE")) {
+            if (!strcmp(fault,"first")) limit=1;
+            if (!strcmp(fault,"last")) { limit=2; interval=600*NSEC_PER_MSEC; }
+        }
+#endif
+        dispatch_source_set_timer(self->_timer,dispatch_time(DISPATCH_TIME_NOW,0),interval,0);
         dispatch_source_set_event_handler(self->_timer,^{
             URHost *host=weakSelf;
             if (host && host->_link->alive()) {
                 auto image=host->_fixture->frame((int)host->_sourceID+1);
                 [host capture:image.get() time:ur::nowUS()];
-                if (still) dispatch_source_cancel(host->_timer);
+                if (limit && host->_sourceID>=limit) dispatch_source_cancel(host->_timer);
             }
         });
         dispatch_resume(self->_timer);
@@ -284,11 +301,84 @@ uint64_t displayUS(uint64_t ticks) {
         if (result==ur::CaptureSlot::Drop::exhausted) _link->stop(ur::noEncoder);
     }
 }
+#ifdef UR_DESKTOP_RECOVERY_HOST
+// One weak timer per active stream, never one block or one retained image
+// per frame. A newer capture replaces the same slot and its original deadline.
+- (void)armStillLease {
+    if (_leaseArmed || !_latest.get() || _latest.pending()) return;
+    const auto remaining=ur::StillSource::remaining(_arrival,ur::nowUS());
+    if (!remaining || !_link->alive()) { _latest.complete(_latest.index()); return; }
+    _leaseArmed=true;
+    __weak URHost *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,remaining*1000),_queue,^{
+        URHost *host=weakSelf;
+        if (!host) return;
+        host->_leaseArmed=false;
+        [host armStillLease];
+    });
+}
+
+- (BOOL)mayRefresh {
+    if (_authentication || !_link->alive() || ![self allowed]) return NO;
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+    // The last changed image may precede a permission or console transition.
+    // These preflights must never prompt. Repeat immediately before writing.
+    if (!CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) {
+        _link->stop(ur::noCapture);
+        return NO;
+    }
+#endif
+    return _link->alive() && [self allowed];
+}
+
+- (void)handleStillHeartbeat:(const ur::Packet&)pulse {
+    if (_authentication || !_link->alive()) return;
+    const auto index=_latest.get() && !_latest.pending() ? _latest.index() : 0;
+    const auto now=ur::nowUS();
+    const auto action=_still.heartbeat(pulse,_encoded.load(),_acked.load(),index,_arrival,now);
+    if (action==ur::StillSource::Action::release) { _latest.complete(index); return; }
+    if (action==ur::StillSource::Action::defer) {
+        // Keep one validated header, never the source, on this queue. A
+        // newer request shares the deadline. The callback must go through
+        // all matching, expiry and authorization checks again.
+        const bool scheduled=_deferredPulse.encoded!=0;
+        _deferredPulse=pulse;
+        if (scheduled) return;
+        __weak URHost *weakSelf=self;
+        const auto delay=(_still.cooldown(now)+1000)*1000;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),_queue,^{
+            URHost *host=weakSelf;
+            if (!host) return;
+            const auto request=host->_deferredPulse;
+            host->_deferredPulse={};
+            if (request.encoded) [host handleStillHeartbeat:request];
+        });
+        return;
+    }
+    if (action!=ur::StillSource::Action::retry || !_encoder) return;
+    // One nonblocking submission. Move the only reference out of the slot
+    // even on failure, with no warm-cache lease for another decoder retry.
+    auto image=_latest.takeForRefresh(index);
+    if (!image || ![self mayRefresh] || !ur::StillSource::remaining(_arrival,ur::nowUS())) return;
+    _refreshAttempt=_latest.index();
+    _encoder->sync();
+    if (!_encoder->encode(image.get(),_latest.index(),_displayTime,_arrival,0)) {
+        _link->stats.skip();
+        if (_encoder->failed()) _link->stop(ur::noEncoder);
+    }
+}
+#endif
+
 - (void)pump {
     if (!_encoder || !_link->alive()) return;
     if (_encoder->failed()) { _link->stop(ur::noEncoder); return; }
-    // Pump also runs on ACKs and pings, so an idle stream releases the
-    // retained buffer without a per-frame dispatch from the encode callback.
+    // Legacy and authentication sessions release the source as soon as the
+    // encoder completes. An opted-in desktop retains just the newest slot.
+#ifdef UR_DESKTOP_RECOVERY_HOST
+    if (_still.active()) {
+        if (!_leaseArmed) [self armStillLease];
+    } else
+#endif
     _latest.complete(_lastOutput.load());
     if (!_latest.pending()) return;
     const uint64_t tick=ur::nowUS();
@@ -311,6 +401,9 @@ uint64_t displayUS(uint64_t ticks) {
     if (_encoder->encode(_latest.get(),_latest.index(),_displayTime,_arrival,_arrival+1000000/_link->format.fps)) {
         _latest.accept();
         _pacer.accepted(tick);
+#ifdef UR_DESKTOP_RECOVERY_HOST
+        if (_still.active() && !_leaseArmed) [self armStillLease];
+#endif
     } else if (!_retry) {
         _retry=true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_MSEC),_queue,^{
@@ -335,9 +428,19 @@ uint64_t displayUS(uint64_t ticks) {
     p.submit=data->submit; p.encoded=data->encoded;
     memcpy(p.sets,data->sets,sizeof p.sets);
     p.size=(uint32_t)data->bytes.size();
-    if (!_authentication) _confirm.remember(p.seq,p.encoded,p.size);
+    if (!_authentication) _confirm.remember(p.seq,p.encoded,p.size,data->index);
+#ifdef UR_DESKTOP_RECOVERY_HOST
+    const bool refresh=_refreshAttempt.load()==data->index;
+#endif
     dispatch_async(_writer,^{
         if (![self allowed]) return;
+#ifdef UR_DESKTOP_RECOVERY_HOST
+        if (refresh) {
+            if (![self mayRefresh]) return;
+            if (!p.sets[0]) { link->stop(ur::noEncoder); return; }
+            if (!ur::StillSource::remaining(p.capture,ur::nowUS())) { link->stop(ur::stalled); return; }
+        }
+#endif
         if (link->send(p,data->bytes.data())) {
             link->stats.sent(p,ur::nowUS());
             link->ready();
@@ -362,6 +465,9 @@ uint64_t displayUS(uint64_t ticks) {
             _acked=p.seq;
             if (stamp) _link->stats.acknowledged(stamp->encoded,now);
             dispatch_async(_queue,^{
+#ifdef UR_DESKTOP_RECOVERY_HOST
+                if (stamp) self->_still.ack(stamp->seq,stamp->source);
+#endif
                 if (stamp && self->_adaptive && self->_encoder && self->_link->alive()) {
                     const int next=self->_rate.ack(now,now-stamp->encoded,stamp->bytes);
                     if (next) {
@@ -373,7 +479,12 @@ uint64_t displayUS(uint64_t ticks) {
             });
         } else if (p.kind==ur::ping) {
             // Surface asynchronous encoder failures even on a static screen.
-            dispatch_async(_queue,^{ [self pump]; });
+            dispatch_async(_queue,^{
+#ifdef UR_DESKTOP_RECOVERY_HOST
+                [self handleStillHeartbeat:p];
+#endif
+                [self pump];
+            });
             ur::Packet reply{.kind=ur::pong,.seq=p.seq,.display=now};
             auto link=_link;
             dispatch_async(_writer,^{ link->send(reply); });
@@ -394,6 +505,9 @@ uint64_t displayUS(uint64_t ticks) {
             [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
             [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
         }
+#endif
+#ifdef UR_DESKTOP_RECOVERY_HOST
+        self->_deferredPulse={};
 #endif
         self->_latest={};
         self->_encoder.reset();

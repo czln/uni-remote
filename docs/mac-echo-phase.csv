@@ -1,0 +1,9 @@
+group,profile,replies,rttP50Ms,rttP95Ms,rttMaxMs,over20Ms,slow65WidthMs,slow64WidthMs,slow66WidthMs,fast65WidthMs,estimatedSendSlow65WidthMs
+capture62-window,1440p60,329,4.669,6.787,18.554,0,,,,57.188,
+capture62-window,4k60,329,4.596,6.296,19.674,0,,,,57.591,
+capture63-window,1600p120,329,4.676,53.815,303.782,31,4.671,50.681,50.801,57.029,46.125
+capture63-window,1600p60,328,5.2245,66.439,77.101,71,3.597,52.39,56.006,55.843,53.045
+capture64-window,1600p120,329,4.711,60.243,75.229,36,4.426,49.554,55.477,56.224,51.576
+capture64-window,1600p60,329,4.712,20.48,198.386,17,,,,56.582,
+capture65-window,1440p60,329,4.628,6.127,7.637,0,,,,57.14,
+capture65-window,4k60,329,4.586,6.429,8.158,0,,,,56.218,

@@ -47,6 +47,15 @@ public:
     void complete(uint64_t index) {
         if (submitted && attempt==index) image.reset();
     }
+#ifndef UR_SYSTEM_LOGIN_ONLY
+    // A successful wire ACK maps this exact submitted source. Move, do not
+    // copy, its one remaining reference. A second request cannot reuse it.
+    std::shared_ptr<__CVBuffer> takeForRefresh(uint64_t index) {
+        if (!submitted || !image || attempt!=index) return {};
+        ++attempt;
+        return std::move(image);
+    }
+#endif
     Drop drop(uint64_t index) {
         if (!submitted || !image || attempt!=index) return Drop::superseded;
         if (retries>=2) {

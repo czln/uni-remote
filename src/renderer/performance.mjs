@@ -29,6 +29,8 @@ const NUMERIC_KEYS = [
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
+  'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
+  'drawableWidth','drawableHeight',
 ];
 
 function num(value) {
@@ -104,6 +106,27 @@ function fmtElapsed(ms) {
 
 function fmtCount(v) {
   return v == null ? '—' : Math.round(v).toLocaleString('en-US');
+}
+
+function showInputTiming(kpi,s) {
+  const missed=s.inputSuperseded10s>0 || s.inputExpired10s>0;
+  const counts=[s.inputMatched10s,s.inputSuperseded10s,s.inputExpired10s,s.inputPending];
+  const haveCounts=counts.some(n=>n!=null);
+  const pending=s.inputPending>0;
+  const missing=s.inputFrameMs==null;
+  const p95='P95 '+(missed?fmtMs(s.inputFrameP95Ms):fmtMsUnit(s.inputFrameP95Ms));
+  // Keep the P95 on partial samples. The label already carries the unit.
+  const sub=missed ? (missing?'计时样本缺失':'缺样 '+p95)
+    : missing ? (pending?'等待新帧':'暂无近期样本') : p95;
+  setText(kpi.val,fmtMs(s.inputFrameMs),missing);
+  setText(kpi.sub,sub,missing && !missed);
+  setTone(kpi.card,missed?'warn':'');
+  kpi.card.title='从发送输入计时，直到呈现对端投递后收到采集回调的新帧。画面可能已在排队。'+
+    (s.inputSamples==null?'':'本次 P50 和 P95 统计有 '+fmtCount(s.inputSamples)+' 个有效样本。')+
+    (haveCounts ? '\n每 100 ms 最多记录一个计时标记。按处理结束时刻统计近 10 秒，匹配 '+
+      fmtCount(s.inputMatched10s)+' 个，被新标记取代 '+fmtCount(s.inputSuperseded10s)+' 个，'+
+      '等待满 2 秒过期 '+fmtCount(s.inputExpired10s)+' 个。当前等待 '+fmtCount(s.inputPending)+' 个。' : '')+
+    '\n计时样本无法判断操作是否生效。';
 }
 
 function fmtRate(perSec) {
@@ -397,7 +420,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     // 2. Meta strip
     const meta = el('div', 'perf-meta');
     const resChip = el('span', 'perf-chip perf-chip-strong', '—');
-    resChip.title = '当前视频分辨率';
+    resChip.title = '接收到的视频画面尺寸，单位为像素。';
     const codecChip = el('span', 'perf-chip', '编码 —');
     codecChip.title = '视频编码格式';
     const hwChip = el('span', 'perf-chip', '编码能效 —');
@@ -759,6 +782,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       hasResolution ? `${Math.round(s.width)} × ${Math.round(s.height)}` : '—',
       !hasResolution
     );
+    renderTarget(s);
     setText(refs.codecChip, s.codec ? s.codec : '编码 —', !s.codec);
     setText(
       refs.hwChip,
@@ -815,17 +839,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     );
 
     if (s.metal) {
-      setText(refs.kpiLoss.val,fmtMs(s.inputFrameMs),s.inputFrameMs==null);
-      setText(refs.kpiLoss.sub,s.inputFrameMs==null?'暂无有效输入':'P95 '+fmtMsUnit(s.inputFrameP95Ms),s.inputFrameMs==null);
-      refs.kpiLoss.card.title='从发送输入到呈现对方投递后收到采集回调的新帧。帧可能已在排队，不能证明操作生效。近 10 秒有效样本 '+(s.inputSamples??0)+' 个。';
+      showInputTiming(refs.kpiLoss,s);
     } else {
       setText(refs.kpiLoss.val,fmtLoss(s.loss),s.loss==null);
       setText(refs.kpiLoss.sub,'抖动 '+fmtMsUnit(s.jitterMs),s.jitterMs==null);
+      setTone(refs.kpiLoss.card,s.loss>=3?'bad':s.loss>=1?'warn':'');
     }
-    setTone(
-      refs.kpiLoss.card,
-      s.loss != null && s.loss >= 3 ? 'bad' : s.loss != null && s.loss >= 1 ? 'warn' : ''
-    );
 
     // Trend Charts
     const xs = computeXPositions(history);
@@ -987,7 +1006,10 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
   function reset() {
     history.length = 0;
+    refs.kpiLoss.card.title='';
+    requestedFps=streamFps=negotiated=undefined;
     refs.target.textContent='— 表示未提供数据';
+    refs.target.title='';
     setExporting(false);
     hide();
     renderEmpty();
@@ -1084,8 +1106,26 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   syncVisibility();
   renderEmpty();
 
-  let requestedFps,streamFps;
+  let requestedFps,streamFps,negotiated;
+  function renderTarget(sample) {
+    if (!negotiated && !sample?.metal) return;
+    const limit=requestedFps>streamFps ? '（请求 '+requestedFps+'）' : '';
+    const format=negotiated ? '协商 '+negotiated.width+' × '+negotiated.height+' · '+streamFps+' FPS'+limit : '';
+    const note=limit ? '主屏刷新率限制了协商帧率。' : '';
+    if (sample?.metal) {
+      const pixels=(w,h)=>w>0 && h>0 && Number.isInteger(w) && Number.isInteger(h) ? w+'×'+h : '—';
+      const receive=pixels(sample.width,sample.height);
+      const shown=pixels(sample.drawableWidth,sample.drawableHeight);
+      refs.target.textContent=(negotiated?'协商 '+streamFps+' FPS · ':'')+'接收 '+receive+' · 呈现 '+shown;
+      refs.target.title=(format?format+'。':'')+note+'接收为视频画面尺寸，呈现为 Metal 上次实际显示的纹理尺寸，均以像素计。'+
+        '窗口缩放可能改变呈现尺寸，无法由此推断物理屏幕分辨率。';
+    } else {
+      refs.target.textContent=format;
+      refs.target.title=note+'协商值为视频流上限，实际速率由桌面变化、硬件和网络决定。';
+    }
+  }
   function setTarget({width,height,fps},metal=false) {
+    negotiated=undefined;
     requestedFps=streamFps=fps;
     refs.kpiRtt.lbl.textContent=metal?'当前视频 RTT':'视频 RTT';
     refs.kpiRtt.card.title=metal?'最近一次视频心跳往返耗时。下方为控制通道 RTT，阶段明细另列整帧确认耗时。'
@@ -1107,14 +1147,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     refs.healthFreezes.cell.title=metal?'被新画面替换或由编码器跳过的源帧数':'WebRTC 的 freezeCount 增量';
     refs.kpiFps.card.title=metal?'解码帧率与 Metal 实际呈现帧率':'解码帧率与提交合成帧率';
     refs.target.textContent = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
+    refs.target.title='这是本次请求的上限。各阶段的读数来自实测。';
   }
   function setFormat({width,height,fps}) {
     streamFps=fps;
-    refs.target.textContent='协商 '+width+' × '+height+' · '+fps+' FPS'+
-      (requestedFps>fps?'（请求 '+requestedFps+'）':'');
-    refs.target.title=requestedFps>fps
-      ? '主屏刷新率限制了协商帧率。下方显示各阶段的实际速率。'
-      : '协商值为视频流上限，实际速率由桌面变化、硬件和网络决定。';
+    negotiated={width,height};
+    renderTarget(history.at(-1));
   }
   return {push, reset, toggle, hide, setTarget, setFormat, setExporting};
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include "Channel.hpp"
+#include "StillFrame.hpp"
 
 namespace ur {
 using Image=std::shared_ptr<__CVBuffer>;
@@ -28,6 +28,7 @@ public:
 class Decoder final {
     Link link;
     Display display;
+    std::shared_ptr<StillFeedback> still;
     VTDecompressionSessionRef session=nullptr;
     CMVideoFormatDescriptionRef desc=nullptr;
     DecodeSlots capacity;
@@ -36,7 +37,8 @@ class Decoder final {
     bool accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_t bytes);
     void reset();
 public:
-    Decoder(Link link,Display display) : link(link),display(std::move(display)) {}
+    Decoder(Link link,Display display,std::shared_ptr<StillFeedback> still={})
+        : link(link),display(std::move(display)),still(std::move(still)) {}
     ~Decoder() { reset(); }
     Decoder(const Decoder&)=delete;
     Decoder& operator=(const Decoder&)=delete;

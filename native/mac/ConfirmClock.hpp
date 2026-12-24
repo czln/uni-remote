@@ -9,10 +9,10 @@ namespace ur {
 // sender-local timestamp and byte count, never a pixel, key or network ID.
 class ConfirmClock {
 public:
-    struct Entry { uint64_t seq,encoded; uint32_t bytes; };
-    void remember(uint64_t seq,uint64_t encoded,uint32_t bytes) {
+    struct Entry { uint64_t seq,encoded; uint32_t bytes; uint64_t source; };
+    void remember(uint64_t seq,uint64_t encoded,uint32_t bytes,uint64_t source=0) {
         std::lock_guard lock(mutex);
-        window[seq%window.size()]={seq,encoded,bytes};
+        window[seq%window.size()]={seq,encoded,bytes,source};
     }
     std::optional<Entry> take(uint64_t seq,uint64_t now) {
         std::lock_guard lock(mutex);

@@ -46,7 +46,9 @@ int main(int argc,char **argv) {
         printf("virtual API available=%d\n",available);
         if (argc==1) return !available;
 #ifdef UR_DISPLAY_EXISTING_ONLY
-        if (argc!=3 || strcmp(argv[1],"--borrow-high-refresh") || !isolated()) return 64;
+        if (argc!=3 || !isolated()) return 64;
+        const bool keep4K=strcmp(argv[1],"--keep-current-4k")==0;
+        if (!keep4K && strcmp(argv[1],"--borrow-high-refresh")) return 64;
         const int seconds=atoi(argv[2]);
         if (seconds<1 || seconds>150) return 64;
         alarm(unsigned(seconds)+15);
@@ -58,7 +60,11 @@ int main(int argc,char **argv) {
         uint32_t count=0;
         if (CGGetOnlineDisplayList(64,existing,&count)) return 1;
 #ifdef UR_DISPLAY_EXISTING_ONLY
-        void *screen=ur_display_open(2560,1600,60);
+        void *screen=keep4K ? ur_display_open(3840,2160,60) : ur_display_open(2560,1600,60);
+        if (keep4K && screen && ur_display_id(screen)!=before) {
+            ur_display_retire(screen);
+            return 2;
+        }
 #else
         void *screen=ur_display_open(atoi(argv[2]),atoi(argv[3]),atoi(argv[4]));
 #endif
@@ -77,7 +83,7 @@ int main(int argc,char **argv) {
         describe("selected",display);
         bool valid=ur_display_valid(screen);
 #ifdef UR_DISPLAY_EXISTING_ONLY
-        if (!reused || ur_display_hz(screen)!=120) valid=false;
+        if (!reused || ur_display_hz(screen)!=(keep4K?60:120)) valid=false;
 #endif
         const auto deadline=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+uint64_t(seconds)*1000000000ULL;
         while (valid && clock_gettime_nsec_np(CLOCK_UPTIME_RAW)<deadline) {

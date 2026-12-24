@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {readFileSync} = require('node:fs');
 const {runInNewContext} = require('node:vm');
-const {build, sampleArchive} = require('../scripts/diagnostics/build.cjs');
+const {build, sampleArchive, attachEchoes} = require('../scripts/diagnostics/build.cjs');
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
@@ -47,6 +47,46 @@ test('pre-interval host snapshots retain their RTT measurements without inventin
     assert.equal(row.hostSampleId, null);
   }
   assert.deepEqual(parse(schema.serializeCsv(legacy)), legacy);
+});
+
+test('0.4.3 host intervals retain their sequence checks and leave later input counts unknown',()=>{
+  const original=readFileSync(path.resolve(__dirname,'../docs/mac-sessions/capture52-window-4k60.csv'),'utf8');
+  const rows=parse(original);
+  assert(rows.length>1 && rows.some(r=>r.hostSampleId!=null && r.hostIntervalMs>0));
+  for (const r of rows) {
+    for (const key of ['inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending']) {
+      assert.equal(r[key],null);
+    }
+  }
+  assert.deepEqual(parse(schema.serializeCsv(rows)),rows);
+  const lines=original.trimEnd().split(/\r?\n/);
+  const first=lines[1].split(',').at(-1);
+  assert(first);
+  lines[2]=lines[2].replace(/,[^,]*$/,','+first);
+  assert.throws(()=>parse(lines.join('\n')));
+});
+
+test('drawable dimensions are per sample, and old profiles never imply a display size',()=>{
+  const legacy=readFileSync(path.resolve(__dirname,'../docs/mac-sessions/capture52-window-4k60.csv'),'utf8');
+  assert(parse(legacy).every(r=>r.drawableWidth===null && r.drawableHeight===null));
+  const base={width:3840,height:2160,transport:'metal'};
+  const encoded=schema.serializeCsv([
+    {...base,elapsedMs:1000,drawableWidth:1280,drawableHeight:720},
+    {...base,elapsedMs:2000},
+    {...base,elapsedMs:3000,drawableWidth:3840,drawableHeight:2160},
+  ]);
+  const rows=parse(encoded);
+  assert.deepEqual(rows.map(r=>[r.drawableWidth,r.drawableHeight]),[[1280,720],[null,null],[3840,2160]]);
+  assert.equal(schema.serializeCsv(rows),encoded);
+  assert.throws(()=>parse(encoded.replace('drawableWidth,drawableHeight','drawableHeight,drawableWidth')));
+});
+
+test('incomplete input timing leaves only the unavailable counters blank',()=>{
+  const encoded=schema.serializeCsv([{elapsedMs:2000,hostSampleId:42,inputMatched10s:0,inputExpired10s:3}]);
+  const [row]=parse(encoded);
+  assert.deepEqual([row.inputMatched10s,row.inputSuperseded10s,row.inputExpired10s,row.inputPending],
+    [0,null,3,null]);
+  assert.throws(()=>parse(encoded.replace('inputMatched10s,inputSuperseded10s','inputSuperseded10s,inputMatched10s')));
 });
 
 test('host timing columns preserve sparse observations and reject duplicate reports without accepting strings or reordered fields', () => {
@@ -613,4 +653,104 @@ test('MacBook-size component comparisons are kept distinct from 16 by 9 HEVC',()
     dom.condition.value=kind+'-hevc';dom.condition.onchange();
     assert.equal(dom['compare-body'].children.at(-1).children[0].textContent,'4K · 120');
   }
+});
+
+test('new workspace-sized runs keep their own ABBA comparison and actual Metal size',()=>{
+  const samples={};
+  for (const i of [34,37,52,53,54,55,56,57]) {
+    const rows=parse(fixtureRows());
+    if (i>=54) Object.assign(rows.at(-1),{drawableWidth:2582,drawableHeight:1453});
+    samples['capture'+i+'-window-4k60']=rows;
+  }
+  const ui=loadReport(samples);
+  assert.equal(ui.dataset.value,'capture54-window-4k60');
+  assert.equal(ui['round-body'].children.length,4);
+  assert.equal(ui['round-medians'].children.length,2);
+  assert.match(ui.source.textContent,/0\.4\.4.*2582 × 1453/);
+  ui.dataset.value='capture55-window-4k60';ui.dataset.onchange();
+  assert.match(ui.source.textContent,/Sunshine/);
+  ui.dataset.value='capture52-window-4k60';ui.dataset.onchange();
+  assert.equal(ui['round-body'].children.length,2);
+  assert.doesNotMatch(ui.source.textContent,/2582/);
+});
+
+test('synthetic display checks compare both refresh modes while preserving the earlier baseline',()=>{
+  const samples={};
+  for (let i=1;i<=6;i++) {
+    const rows=parse(fixtureRows()).map(r=>({...r,width:2560,height:1600}));
+    if (i>=3) Object.assign(rows.at(-1),{drawableWidth:2560,drawableHeight:1600});
+    samples['retina'+i+'-motion-1600p120']=rows;
+  }
+  const ui=loadReport(samples);
+  ui.dataset.value='retina3-motion-1600p120';ui.dataset.onchange();
+  assert.match(ui.source.textContent,/0\.4\.4.*4K · 60 Hz 主屏.*2560 × 1600 像素/);
+  assert.equal(ui['round-body'].children.length,4);
+  assert.equal(ui['round-medians'].children.length,2);
+  ui.dataset.value='retina5-motion-1600p120';ui.dataset.onchange();
+  assert.match(ui.source.textContent,/120 Hz 主屏/);
+  ui.dataset.value='retina2-motion-1600p120';ui.dataset.onchange();
+  assert.match(ui.source.textContent,/920 × 650/);
+  assert.equal(ui['round-body'].children.length,2);
+});
+
+test('large Metal presentation comparisons show both input and actual drawable sizes',()=>{
+  const dom=loadReport({'capture54-window-4k60':parse(fixtureRows())});
+  dom.condition.value='retina-presentation-NV12';dom.condition.onchange();
+  assert.deepEqual(dom['compare-body'].children.map(r=>r.children[0].textContent),
+    ['2560 × 1600 · 60','2560 × 1600 · 120','3024 × 1964 · 60','3024 × 1964 · 120']);
+  assert.match(dom['compare-type'].textContent,/2560 × 1662/);
+  const header=dom['compare-head'].children[0].children.map(c=>c.textContent).join(' ');
+  assert.match(header,/Moonlight/);
+  assert.doesNotMatch(header,/Sunshine/);
+});
+
+test('echo reference accepts only corresponding rows and distinguishes missing data from zero slow replies',()=>{
+  const key='capture62-window-4k60',data={ [key]:[
+    {elapsedMs:1000},{elapsedMs:2000},
+    {elapsedMs:3000,presentFps:59.98723,transitP95Ms:7},
+    {elapsedMs:4000,presentFps:56.12341,transitP95Ms:null}
+  ]};
+  const head='group,profile,startMs,endMs,presentFps,transitP95Ms,echoSamples,echoOver20Ms,echoMaxMs';
+  const good='capture62-window,4k60,1920,2920,59.987,7,8,0,6.7';
+  const empty='capture62-window,4k60,2920,3920,56.123,,0,,';
+  for(const text of [good,empty,empty+'\n'+good,good+'\n'+good,good+'\n'+empty+'\n'+empty,
+    good+'\n'+empty.replace('0,,','0,0,0'),good+'\n'+empty.replace('2920','2921'),
+    good+'\n'+empty.replace('56.123','56.124'),good+'\n'+empty.replace(',,0,,',',7,0,,'),
+    good+'\n'+empty.replace('62','63'),good.replace('8,0','8,1')+'\n'+empty,
+    good.replace('6.7','20.1')+'\n'+empty,good.replace('6.7','NaN')+'\n'+empty,
+    good.replace('8,0,6.7','8,9,25')+'\n'+empty,good.replace('8,0,6.7','451,0,2')+'\n'+empty]) {
+    assert.throws(()=>attachEchoes(head+'\n'+text,data));
+    assert.equal(data[key][2].echoSamples,undefined);
+  }
+  attachEchoes([head,good,empty].join('\n'),data);
+  assert.deepEqual(data[key].map(r=>r.echoOver20Ms),[undefined,undefined,0,null]);
+  assert.deepEqual(data[key].map(r=>r.echoMaxMs),[undefined,undefined,6.7,null]);
+});
+
+test('the independent echo experiment is kept separate and allows locating a coincident stall',()=>{
+  const html=build();
+  const {samples}=JSON.parse(html.match(/<script id="data" type="application\/json">(.*?)<\/script>/s)[1]);
+  const echo=Object.values(samples).filter(rows=>rows.some(r=>r.echoSamples!=null));
+  assert.equal(echo.length,8);
+  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288);
+  const selected={};
+  for(const k of ['capture58-window-1600p120','capture61-window-1600p120','capture63-window-1600p120',
+    'capture64-window-1600p120','capture62-window-4k60','capture65-window-4k60']) selected[k]=samples[k];
+  const ui=loadReport(selected,320);
+  const change=value=>{ui.dataset.value=value;ui.dataset.onchange();};
+  change('capture63-window-1600p120');
+  assert.match(ui.source.textContent,/自适应.*独立回显.*低于目标 95% 的有 14 个，其中 14 个/);
+  assert.equal(ui['round-body'].children.length,2);
+  const jump=()=>ui.jump.children.find(b=>b.textContent.startsWith('最高独立回显'));
+  assert.match(jump().textContent,/303\.8 ms/);
+  jump().onclick();
+  const entries=()=>Object.fromEntries(ui.detail.children.flatMap(group=>
+    group.children[1].children.map(line=>line.children.map(el=>el.textContent))));
+  assert.equal(entries()['最长往返'],'303.78 ms');
+  change('capture62-window-4k60');
+  assert.match(ui.source.textContent,/低于目标 95% 的有 0 个/);
+  change('capture58-window-1600p120');
+  assert.equal(entries()['最长往返'],undefined);
+  assert.equal(jump(),undefined);
+  assert.doesNotMatch(ui.source.textContent,/独立回显/);
 });

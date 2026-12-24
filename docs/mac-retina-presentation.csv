@@ -1,0 +1,5 @@
+stage,workload,width,target,codec,rounds,reference,targetKbps,uniFps,uniP50,uniP95,uniSchedule50,uniSchedule95,uniMbps,uniPsnr,uniSkipped,refFps,refP50,refP95,refSchedule50,refSchedule95,refMbps,refPsnr,refSkipped,fpsRatio,deltaP50,deltaP95,verdict
+present,retina-presentation,2560,60,NV12,4,moonlight,,59.997,8.0065,14.3725,9.595,15.8265,,,0,59.998,7.973,14.8235,9.5265,16.284,,,0,0.99998,0.0335,-0.451,pass
+present,retina-presentation,2560,120,NV12,4,moonlight,,120.0,7.101,14.136,8.49,15.528,,,0,117.4,7.859,13.762,8.9665,15.012,,,49,1.02215,-0.758,0.374,pass
+present,retina-presentation,3024,60,NV12,4,moonlight,,60.0,7.954,14.238,9.293,15.7125,,,0,60.0,8.1745,14.143,9.9305,15.787,,,0,1.0,-0.2205,0.095,pass
+present,retina-presentation,3024,120,NV12,4,moonlight,,120.0,7.467,14.404,8.7855,15.564,,,0,117.8975,7.356,13.709,8.4265,14.8455,,,45,1.01783,0.111,0.695,pass

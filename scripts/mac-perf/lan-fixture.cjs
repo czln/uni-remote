@@ -64,5 +64,7 @@ if (retina!==/^retina[1-9][0-9]*$/.test(run)) throw Error('Label desktop-size ge
 const profiles=retina?[['1600p60',2560,60,1600],['1600p120',2560,120,1600],
   ['1964p60',3024,60,1964],['1964p120',3024,120,1964]]:high?[['1600p60',2560,60,1600],['1600p120',2560,120,1600]]:ownWindow?[['1440p60',2560,60],['4k60',3840,60]]:[['1440p60',2560,60],['1440p120',2560,120],['4k60',3840,60],['4k120',3840,120]];
 if (process.env.UR_REVERSE==='1') profiles.reverse();
-launch({host,connect,profiles,seconds:Number(process.env.UR_SECONDS||12),
+const observePath=process.env.UR_WINDOW_PATH_METRICS==='1';
+if (observePath && (!ownWindow || !main)) throw Error('Independent RTT checks require the primary test window');
+launch({host,connect,profiles,observePath,seconds:Number(process.env.UR_SECONDS||12),
   folder:path.resolve(__dirname,'../../work/bench',run+(ownWindow?'-window':motion?'-motion':'-text'))});

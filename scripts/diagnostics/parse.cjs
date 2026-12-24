@@ -7,6 +7,11 @@ function parseSession(text, schema) {
     throw Error('请选择不超过 2 MB 的会话 CSV。');
   }
   const {CSV_COLUMNS, APPROVED_CODECS, APPROVED_LIMITATIONS, MAX_ROWS} = schema;
+  const inputCounts = {inputMatched10s:128, inputSuperseded10s:128, inputExpired10s:128, inputPending:32};
+  const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
+    Number.isSafeInteger(source) && size <= source;
+  const v8 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('inputPending')+1);
+  const v7 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('hostSampleId')+1);
   const v6 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('rttSamples')+1);
   const v5 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('targetKbps')+1);
   const v4 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('presentIntervalSamples')+1);
@@ -18,6 +23,8 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v8.join(',') ? v8
+    : header === v7.join(',') ? v7
     : header === v6.join(',') ? v6
     : header === v5.join(',') ? v5
     : header === v4.join(',') ? v4
@@ -55,6 +62,7 @@ function parseSession(text, schema) {
         if (key === 'captureCoalesced' && (!Number.isInteger(number) || number > 65535)) fail();
         if ((key === 'mediaAckMs' || key === 'mediaAckP95Ms') && number > 30000) fail();
         if (key === 'targetKbps' && (!Number.isInteger(number) || number < 500 || number > 160000)) fail();
+        if (Object.hasOwn(inputCounts,key) && (!Number.isInteger(number) || number > inputCounts[key])) fail();
         if (key === 'rttSamples' && (!Number.isInteger(number) || number > 64)) fail();
         if (key.startsWith('rtt') && key.endsWith('Ms') && number > 8000) fail();
         if (key === 'hostIntervalMs' && (number < 1 || number > 60000)) fail();
@@ -66,6 +74,9 @@ function parseSession(text, schema) {
       }
     }
     if (row.elapsedMs == null || row.elapsedMs < previous) fail();
+    if (row.drawableWidth != null || row.drawableHeight != null) {
+      if (!validAxis(row.drawableWidth,row.width) || !validAxis(row.drawableHeight,row.height)) fail();
+    }
     if (row.hostSampleId != null) {
       if (row.hostSampleId <= lastHostId) fail();
       lastHostId = row.hostSampleId;

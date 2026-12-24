@@ -11,6 +11,7 @@ struct Endpoint {
     ur::Link link;
     id<URSession> session;
     bool host;
+    bool started=false;
 };
 }
 #define UR_API extern "C" __attribute__((visibility("default")))
@@ -83,7 +84,14 @@ UR_API void ur_source_hz(Endpoint *endpoint,double hz) {
     if (endpoint && endpoint->host && NSThread.isMainThread)
         [(URHost *)endpoint->session setSourceHz:hz];
 }
+// Optional additive ABI. A login viewer also uses ur_open, so the JS
+// caller must explicitly opt a desktop viewer in before starting any work.
+UR_API void ur_enable_still_recovery(Endpoint *endpoint) {
+    if (endpoint && !endpoint->host && NSThread.isMainThread && !endpoint->started)
+        [(URViewer *)endpoint->session enableStillRecovery];
+}
 UR_API void ur_start(Endpoint *endpoint) {
+    endpoint->started=true;
     @autoreleasepool { [endpoint->session start]; }
 }
 UR_API int ur_status(Endpoint *endpoint) {

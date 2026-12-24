@@ -22,15 +22,18 @@
   const options = $('dataset');
   const scrub = $('sample');
   const native = new Map(runs.map(r => [r.run, r]));
-  let imported = null, run, rows, selected, charts, activeLoad = 0;
+  let imported = null, run, rows, selected, charts, hasCoverage, activeLoad = 0;
   const stages = [metric('编码', 'encodeMs'), metric('中转', 'relayMs'),
     metric('解码', 'decodeMs'), metric('解码至呈现', 'renderMs')];
   const rates = [['采集', 'captureFps'], ['编码', 'encodeFps'], ['发送', 'sendFps'],
     ['接收', 'receiveFps'], ['解码', 'fps'], ['呈现', 'presentFps']].map(([n, k]) => metric(n, k, 'FPS', 1));
   const ages = [metric('画面 P50', 'frameAgeMs'), metric('画面 P95', 'frameAgeP95Ms'),
     metric('媒体 RTT', 'rtt'), metric('控制 RTT', 'controlRtt')];
+  const coverage = [metric('近 10 秒匹配','inputMatched10s','次',0),
+    metric('近 10 秒被取代','inputSuperseded10s','次',0), metric('近 10 秒过期','inputExpired10s','次',0),
+    metric('当前等待','inputPending','个',0)];
   const timing = [metric('采集回调至呈现', 'captureCallbackToPresentMs'), metric('源显示至呈现', 'sourceToPresentMs')];
-  const ink = ['--blue', '--b2', '--b3', '--b4', '--b5', '--b6'];
+  const ink = ['--blue', '--b2', '--b3', '--b4', '--b5', '--b6', '--b7'];
   function selectOption(key, name, parent = options) {
     const item = element('option', name);
     item.value = key;
@@ -64,7 +67,10 @@
     {ids:[35,36], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正', reference:true},
     {ids:[42,43], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 显示回调更新'},
     {ids:[48,49], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 旧版采样'},
-    {ids:[52,53], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'}
+    {ids:[52,53], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'},
+    {ids:[54,57], rate:'固定', service:'响应式视频', mode:'0.4.4 · 工作区大窗口'},
+    {ids:[55,56], rate:'固定', service:'响应式视频', mode:'0.4.4 · 工作区大窗口',reference:true},
+    {ids:[62,65], rate:'自适应', service:'响应式视频', mode:'0.4.4 · 大窗口及独立回显',echo:true}
   ];
   const tests1600 = [
     {ids:[17,18], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
@@ -77,7 +83,10 @@
     {ids:[39,40], rate:'固定', service:'响应式视频', mode:'0.4.2 · 节奏校正', reference:true},
     {ids:[44,45], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 显示回调更新'},
     {ids:[46,47], rate:'自适应', service:'响应式视频', mode:'0.4.2 · 双倍更新压力'},
-    {ids:[50,51], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'}
+    {ids:[50,51], rate:'自适应', service:'响应式视频', mode:'0.4.3 · 独立采样计时'},
+    {ids:[58,61], rate:'固定', service:'响应式视频', mode:'0.4.4 · 工作区大窗口'},
+    {ids:[59,60], rate:'固定', service:'响应式视频', mode:'0.4.4 · 工作区大窗口',reference:true},
+    {ids:[63,64], rate:'自适应', service:'响应式视频', mode:'0.4.4 · 大窗口及独立回显',echo:true}
   ];
   function describe(key) {
     const profile = key.split('-').at(-1);
@@ -120,9 +129,11 @@
         policy = [experiment.mode, encoder, experiment.rate + '码率目标', experiment.service].filter(Boolean).join(' · ');
       } else if (!policy && !tall) display = '显示模式未记录';
     } else if (retina) {
-      title = '0.4.2 · MacBook 尺寸 · ' + kind;
       round = Number(fixture[1]);
-      policy = '直接生成 NV12 帧';
+      const trial=fixture[2]==='motion' && [3,4,5,6].includes(round);
+      title = (trial ? '0.4.4 · 合成输入与主屏模式 · ' : '0.4.2 · MacBook 尺寸 · ') + kind;
+      if (trial) display = [3,6].includes(round) ? '4K · 60 Hz 主屏' : '2560 × 1600 · 120 Hz 主屏';
+      policy = display ? display+' · 固定码率目标' : '直接生成 NV12 帧';
     } else if (fixture) {
       const n = Number(fixture[1]);
       title = (n < 5 ? '早期试跑 · ' : '0.4.0 · ') + kind;
@@ -131,12 +142,13 @@
     } else {
       title = key.startsWith('real') ? '0.3.0 · 主屏与系统共享并行' : '合成持续测试 · ' + key.slice(8, -(profile.length + 1));
     }
-    if (/^0\.4\.[23] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    if (/^0\.4\.[234] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    if (experiment?.echo) title+=' · 同步回显';
     const group = title + '　' + size;
     const label = round ? '第 ' + round + ' 轮' : '';
     const shortPolicy = experiment ? (experiment.reference ? 'Sunshine' : 'Uni') + ' ' + experiment.rate +
       '／' + experiment.service.slice(0,2) + (experiment.mode === '初测' ? ' 初测' : '') : policy || '未记录';
-    const compact = retina ? shortTarget + ' · ' + label + ' · ' + kind :
+    const compact = retina ? shortTarget + ' · ' + label + ' · ' + (display || kind) :
       capture ? shortTarget + ' · ' + label + ' · ' + shortPolicy : null;
     return {group, label, policy, display, size, compact, experiment, encoder, name:group + (label ? '　·　' + label : '')};
   }
@@ -294,6 +306,17 @@
             '码率目标' + range + '，网络服务等级设为' + exp.service + '。' +
             (exp.reference ? '仅替换编码器，其余链路使用 Uni Remote。' : '');
         }
+        if (last.drawableWidth && last.drawableHeight) {
+          description+='末帧由 Metal 按 '+last.drawableWidth+' × '+last.drawableHeight+' 像素绘制，显示器仍可能缩放。';
+        }
+        if (exp?.echo) {
+          const windows=rows.slice(trim).filter(r=>r.echoSamples>0);
+          const low=windows.filter(r=>finite(r.presentFps) && r.presentFps<.95*(key.endsWith('120')?120:60));
+          const slow=low.filter(r=>r.echoOver20Ms>0);
+          description+='独立回显只用于本轮实验，按收到回复的时刻近似对齐。';
+          if (windows.length) description+='有效区间 '+windows.length+' 个，呈现低于目标 95% 的有 '+low.length+
+            ' 个，其中 '+slow.length+' 个同时出现回显超过 20 ms。';
+        }
         $('source').textContent='Mac mini ' + info.display + '，请求 ' + info.size + '。' + description +
           'ScreenCaptureKit 只采集测试进程自己的合成滚动窗口。仅发送计时标记，未投递系统键鼠。完整桌面、解锁和登录后性能仍需单独验收。';
       } else if (key.startsWith('replay')) {
@@ -305,8 +328,12 @@
           timing + (info.reference ? '仅将编码器替换为 Sunshine，其余链路使用 Uni Remote。' : '') +
           '高动态 NV12 合成源跳过桌面采集，采集 FPS 表示合成供帧速率。仅发送计时标记，未投递系统键鼠。';
       } else if (key.startsWith('retina')) {
-        $('source').textContent=descriptions.get(key).name + '。Mac mini 直接生成 NV12 帧，跳过桌面采集，采集 FPS 表示合成供帧速率。' +
-          'MacBook 的接收窗口为 920 × 650 点，未测物理显示器全屏呈现。仅发送计时标记，未投递系统键鼠。';
+        const info=descriptions.get(key);
+        const output = info.display ? info.display+'，接收窗口为当前工作区，末帧由 Metal 按 '+
+          (last.drawableWidth && last.drawableHeight ? last.drawableWidth+' × '+last.drawableHeight+' 像素' : '未知尺寸')+'绘制。' :
+          'MacBook 的接收窗口为 920 × 650 点，未测物理显示器全屏呈现。';
+        $('source').textContent=info.name + '。Mac mini 直接生成 NV12 帧，跳过桌面采集，采集 FPS 表示合成供帧速率。' +
+          output + '仅发送计时标记，未投递系统键鼠。';
       } else if (marker()) {
         $('source').textContent='Mac mini 合成画面经应用的加密连接传至 MacBook。没有采集主屏，输入使用计时标记。';
       } else if (key.startsWith('real')) {
@@ -322,6 +349,13 @@
       }
       if (rows.some(r=>finite(r.rttSamples))) {
         $('meaning').textContent+=' 视频 RTT 为最近一次心跳往返时间，已扣除对端处理时间。分布覆盖最近 10 秒，连续 2.5 秒无有效回复时清空。';
+      }
+      if (hasCoverage) {
+        $('meaning').textContent+=' 每 100 ms 最多记录一个计时标记。近 10 秒按标记匹配、被新标记取代或等待 2 秒过期的时刻统计。'+
+          '当前等待单独列出。延迟只采用有效匹配样本，缺样无法说明操作是否生效。';
+      }
+      if (rows.some(r=>r.drawableWidth>0 && r.drawableHeight>0)) {
+        $('meaning').textContent+=' 呈现尺寸取上次实际显示的 Metal 纹理，受窗口缩放影响，无法据此判断物理屏幕的分辨率。';
       }
       return;
     }
@@ -430,11 +464,16 @@
     const list = element('dl');
     for (const [name, key, unit, digits] of fields) {
       const line = element('div');
-      line.append(element('dt', name), element('dd', format(rows[selected][key], unit, digits)));
+      const value=Array.isArray(key) ? pixelSize(rows[selected][key[0]],rows[selected][key[1]]) :
+        format(rows[selected][key], unit, digits);
+      line.append(element('dt', name), element('dd', value));
       list.append(line);
     }
     group.append(element('h3', title), list);
     $('detail').append(group);
+  }
+  function pixelSize(w,h) {
+    return w>0 && h>0 && Number.isInteger(w) && Number.isInteger(h) ? w+' × '+h+' px' : '—';
   }
   // A healthy final ten-second window can hide an earlier stall. Point to
   // the original interval. Never compute a session P95 from interval P95s.
@@ -465,6 +504,7 @@
     add('最高画面 P95',r=>r.frameAgeP95Ms,'ms');
     if(rows.some(r=>finite(r.rttMaxMs))) add('最高视频 RTT',r=>r.rttMaxMs,'ms');
     else add('最高视频 RTT',r=>r.rtt,'ms');
+    add('最高独立回显',r=>r.echoMaxMs,'ms');
     add('最多重传',(r,i)=>{
       const previous=rows[i-1]?.tcpRetransmits;
       if (!finite(previous) || !finite(r.tcpRetransmits)) return null;
@@ -484,16 +524,23 @@
       showGroup('画面时间', [...timing, metric('相邻帧间隔', 'presentIntervalMs')]);
       showGroup('各段耗时', stages);
     } else {
-      const size = row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
-      showGroup(size + '　·　' + (row.codec || '编码未知') + (row.transport==='metal' ? ' · Metal' : ''), rates);
+      const metal=row.transport==='metal';
+      const prefix = metal ? '各阶段帧率' : row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
+      showGroup(prefix + '　·　' + (row.codec || '编码未知') + (metal ? ' · Metal' : ''), rates);
+      if (metal) showGroup('画面尺寸',[
+        ['接收视频',['width','height']],['呈现纹理',['drawableWidth','drawableHeight']]]);
       showGroup('画面与网络', [...ages, metric('丢包', 'loss', '%'), metric('丢帧', 'dropped', '帧', 0),
         metric('发出码率', 'sendMbps', 'Mbps'), metric('接收码率', 'mbps', 'Mbps')]);
       showGroup('阶段读数', [metric('编码', 'encodeMs'), metric('组帧', 'assemblyMs'), metric('抖动缓冲', 'bufferMs'),
         metric('解码', 'decodeMs'), metric('接收至解码', 'processingMs'), metric('距上帧', 'lastFrameAgoMs'),
         metric('统计间隔', 'intervalMs'), metric('延迟样本', 'ageSamples', '帧', 0)]);
+      if (row.echoSamples!=null) showGroup('独立回显 · 本区间',[
+        metric('收到回复','echoSamples','次',0), metric('超过 20 ms','echoOver20Ms','次',0),
+        metric('最长往返','echoMaxMs')]);
       if (row.hostSampleAgeMs!=null || row.hostSampleId!=null) showGroup('主机采样', [
         metric('会话内序号','hostSampleId','',0), metric('主机统计间隔','hostIntervalMs'),
         metric('收到后等待记录','hostSampleAgeMs')]);
+      if (hasCoverage) showGroup('计时标记',coverage);
       if (row.transport==='metal') showGroup('原生计时',[
         metric('视频 RTT P50','rttP50Ms'),metric('视频 RTT P95','rttP95Ms'),
         metric('视频 RTT 最大值','rttMaxMs'),metric('RTT 样本','rttSamples','次',0),
@@ -514,12 +561,14 @@
   function load() {
     run = native.get(options.value);
     rows = run ? run.frames : options.value === 'custom' ? imported : samples[options.value] || session;
+    hasCoverage = !run && rows.some(r=>r.transport==='metal' && coverage.some(([,key])=>finite(r[key])));
     scrub.max = String(rows.length - 1);
     scrub.disabled = rows.length < 2;
     overview();
     const hasInput = rows.some(r => finite(r.inputFrameMs) || finite(r.inputFrameP95Ms));
     const input = marker() ? '标记' : '输入';
-    const delays = hasInput ? [...ages, metric(input + ' P50', 'inputFrameMs'), metric(input + ' P95', 'inputFrameP95Ms')] : ages;
+    const delays = hasInput ? [...ages, metric(input + ' P50', 'inputFrameMs'), metric(input + ' P95', 'inputFrameP95Ms')] : [...ages];
+    if (rows.some(r=>finite(r.echoMaxMs))) delays.push(metric('独立回显最大值','echoMaxMs'));
     charts = run
       ? [panel('a', '画面延迟', 'ms', timing), panel('b', '分段耗时', 'ms', stages)]
       : [panel('a', '各阶段帧率', 'FPS', rates), panel('b', hasInput ? '画面、' + input + '与往返时间' : '画面延迟与往返时间', 'ms', delays)];
@@ -584,6 +633,8 @@
     $('compare-body').replaceChildren();
     $('compare-type').textContent=(enc?'Mac mini M4 · 提交编码至压缩回调，单位 ms。PSNR 仅计算亮度，单位 dB。':
       'MacBook M5 Pro · 递交已解码缓冲至 Metal 报告呈现，单位 ms。')+'每组 '+filtered[0].rounds+' 轮。';
+    if (filtered[0].workload==='retina-presentation')
+      $('compare-type').textContent+='输入 2560 × 1600 原尺寸绘制，3024 × 1964 绘制为 2560 × 1662。已核对两套渲染器的实际纹理。';
     for (const c of filtered) {
       const tr=element('tr');
       const shape=c.workload.startsWith('retina-')?(c.width===3024?'3024 × 1964':'2560 × 1600'):(c.width===3840?'4K':'1440p');
@@ -598,7 +649,7 @@
   }
   $('condition').onchange=compare;
   compare();
-  options.value = ['capture52-window-4k60','capture48-window-4k60','final5-motion-4k60']
+  options.value = ['capture54-window-4k60','capture52-window-4k60','capture48-window-4k60','final5-motion-4k60']
     .find(key=>cases.includes(key)) || cases[0] || 'D';
   load();
   new ResizeObserver(draw).observe($('a'));

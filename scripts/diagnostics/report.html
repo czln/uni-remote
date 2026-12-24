@@ -9,12 +9,12 @@
 :root {
   color-scheme: light dark;
   --bg:#f3f6fa; --paper:white; --text:#192b44; --muted:#52677e; --border:#dce4ed; --blue:#215cd9;
-  --b2:#007765; --b3:#b74819; --b4:#7553bd; --b5:#a64887; --b6:#587528; --wash:#eaf1ff;
+  --b2:#007765; --b3:#b74819; --b4:#7553bd; --b5:#a64887; --b6:#587528; --b7:#bd2640; --wash:#eaf1ff;
 }
 @media (prefers-color-scheme:dark) {
   :root {
     --bg:#101720; --paper:#192331; --text:#ecf3ff; --muted:#adbed0; --border:#324155; --blue:#8bb7ff;
-    --b2:#54d8bd; --b3:#ffad76; --b4:#baa4ff; --b5:#ff99ce; --b6:#cae27b; --wash:#253c60;
+    --b2:#54d8bd; --b3:#ffad76; --b4:#baa4ff; --b5:#ff99ce; --b6:#cae27b; --b7:#ff788d; --wash:#253c60;
   }
 }
 * {box-sizing:border-box}
@@ -188,6 +188,7 @@ td.issue {color:var(--b3)}
       <option value="text-hevc">编码 · 滚动文字 HEVC</option>
       <option value="motion-h264">编码 · 高动态 H.264</option>
       <option value="text-h264">编码 · 滚动文字 H.264</option>
+      <option value="retina-presentation-NV12">呈现 · MacBook 尺寸大窗口</option>
       <option value="1280x720-NV12">呈现 · 1280 × 720</option>
       <option value="2304x1296-NV12">呈现 · 2304 × 1296</option>
       <option value="1280x720-sync-NV12">呈现 · 垂直同步</option>

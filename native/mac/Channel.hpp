@@ -1,6 +1,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include "Encoder.hpp"
+#include "InputHistory.hpp"
 #include <array>
 #include <deque>
 #include <memory>
@@ -30,6 +31,7 @@ static_assert(sizeof(Packet)==72 && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__);
 
 struct Timing {
     uint64_t capture=0, received=0, decoded=0, submitted=0, input=0;
+    uint32_t drawableWidth=0, drawableHeight=0;
 };
 
 class Metrics {
@@ -47,14 +49,15 @@ class Metrics {
     std::atomic<bool> viewerSampling{false};
     std::vector<std::pair<uint64_t,double>> roundtrips;
     void recordRoundtrip(uint64_t time,int64_t microseconds);
-    std::deque<std::pair<uint64_t,double>> ages, inputAges;
+    std::deque<std::pair<uint64_t,double>> ages;
+    InputHistory inputHistory;
     std::deque<uint64_t> presentationTimes;
     struct Mark { uint64_t id, time; };
     std::deque<Mark> marks;
-    uint64_t lastRequest=0, ordinal=0;
     std::mutex mutex;
     const StreamFormat format;
     int targetKbps;
+    uint32_t lastWidth=0, lastHeight=0;
     uint64_t lastReport=nowUS(), lastPresent=0, total=0;
     std::optional<int64_t> offset(uint64_t now);
 public:

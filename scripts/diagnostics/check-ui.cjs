@@ -56,7 +56,11 @@ async function test(){
         $("condition").value=option.value;$("condition").onchange();
         if (!$("compare-body").childElementCount) throw Error("No comparison");
       }
-      select.value="capture22-window-4k60";select.onchange();
+      select.value="capture63-window-1600p120";select.onchange();
+      const closest=[...$("jump").children].find(e=>e.textContent.startsWith('最高独立回显'));
+      if (!closest) throw Error('Missing echo jump target');
+      closest.click();
+      if (!$("detail").textContent.includes('303.78 ms')) throw Error('Wrong independent RTT');
       return count;`);
     assert(count>30);
     for (const width of [1280,860,390,320]) {
@@ -74,7 +78,9 @@ async function test(){
       }
     }
     const csv=serializeCsv([{elapsedMs:1001,intervalMs:1000,width:3840,height:2160,transport:'metal',
-      fps:59,presentFps:58,hostSampleId:17,hostSampleAgeMs:20.125,hostIntervalMs:1003.75,rtt:7.5,rttP50Ms:5,rttP95Ms:23.45,rttMaxMs:27,rttSamples:4}]);
+      drawableWidth:1500,drawableHeight:844,
+      fps:59,presentFps:58,hostSampleId:17,hostSampleAgeMs:20.125,hostIntervalMs:1003.75,rtt:7.5,rttP50Ms:5,rttP95Ms:23.45,rttMaxMs:27,rttSamples:4,
+      inputMatched10s:17,inputSuperseded10s:2,inputExpired10s:0,inputPending:1}]);
     async function importTest(data) {
       return js(`const transfer=new DataTransfer();
         transfer.items.add(new File([${JSON.stringify(data)}],"test.csv",{type:"text/csv"}));
@@ -84,7 +90,10 @@ async function test(){
     const good=await importTest(csv);
     assert.equal(good[0],'custom');assert(good[1]);assert.match(good[2],/23\.45/);
     assert.match(good[2],/主机采样/);
+    assert.match(good[2],/接收视频3840 × 2160 px呈现纹理1500 × 844 px/);
     assert.match(good[2],/1003\.75|1,003\.75/);
+    assert.match(good[2],/计时标记近 10 秒匹配17 次近 10 秒被取代2 次近 10 秒过期0 次当前等待1 个/);
+    assert(await js('return document.documentElement.scrollWidth<=innerWidth+1'));
     const bad=await importTest('invalid,extra\n1,2');
     assert(!bad[1]);assert.equal(bad[2],good[2]);
     assert.equal(blocked,0);

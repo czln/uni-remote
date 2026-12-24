@@ -65,4 +65,4 @@ fi
 codesign --force --sign - --timestamp=none "$exe"
 codesign --verify --strict "$exe"
 mv -f "$exe" "$out/LocalWindow"
-echo "Ready: $out/LocalWindow 4k60|1600p120 [1..50] (UR_WINDOW_DISPLAY_LINK supported=$link)"
+echo "Ready: $out/LocalWindow 4k60|1600p60|1600p120 [1..50] (UR_WINDOW_DISPLAY_LINK supported=$link)"

@@ -1,5 +1,6 @@
 #include "Decoder.hpp"
 #include "CaptureRate.hpp"
+#include "ConfirmClock.hpp"
 #include <cassert>
 #include <thread>
 
@@ -74,6 +75,17 @@ static void checkCaptureSlot() {
     source.replace(image);
     assert(source.drop(stale)==CaptureSlot::Drop::superseded);
     assert(source.pending());
+    // A stale or unsent source can never be borrowed for a decoder refresh.
+    assert(!source.takeForRefresh(stale));
+    assert(!source.takeForRefresh(source.index()));
+    source.accept();
+    auto latest=source.index();
+    auto retained=source.takeForRefresh(latest);
+    assert(retained.get()==image && source.index()==latest+1 && !source.get());
+    assert(!source.takeForRefresh(latest) && !source.takeForRefresh(latest+1));
+    assert(source.drop(latest+1)==CaptureSlot::Drop::superseded);
+    retained.reset();
+    source.replace(image);
     CVPixelBufferRelease(image);
     for (int i=0;i<2;i++) {
         source.accept();
@@ -83,6 +95,107 @@ static void checkCaptureSlot() {
     source.accept();
     assert(source.drop(source.index())==CaptureSlot::Drop::exhausted);
     assert(!source.get() && !source.pending());
+}
+
+static void checkStillFeedback() {
+    StillFeedback sink;
+    auto pulse=sink.heartbeat(1);
+    assert(pulse.kind==ping && pulse.display==stillTag && !pulse.seq &&
+           !pulse.submit && !pulse.encoded && !pulse.input && !pulse.size);
+    sink.received(1);
+    sink.finished(1,false,100);
+    assert(!sink.heartbeat(90).encoded);
+    assert(!sink.heartbeat(100+stillQuietUS-1).encoded);
+    pulse=sink.heartbeat(100+stillQuietUS);
+    assert(pulse.encoded==1 && !pulse.submit);
+    assert(!sink.heartbeat(100+2*stillQuietUS).encoded);
+    sink.received(2);
+    sink.finished(2,false,800000);
+    sink.received(3); // A complete newer frame cancels the old drop.
+    assert(!sink.heartbeat(1200000).encoded);
+    sink.finished(1,true,1300000);
+    assert(!sink.heartbeat(1300000).submit);
+    sink.finished(3,true,1400000);
+    sink.finished(2,false,1500000);
+    pulse=sink.heartbeat(1800000);
+    assert(pulse.submit==3 && !pulse.encoded);
+    assert(!sink.heartbeat(1900000).submit);
+    // Simultaneous heartbeat and decoder completion must signal once.
+    for (uint64_t seq=4;seq<40;++seq) {
+        sink.received(seq);
+        std::thread callback([&]{sink.finished(seq,false,400000);});
+        auto a=sink.heartbeat(800000);
+        callback.join();
+        auto b=sink.heartbeat(810000);
+        assert((a.encoded==seq) != (b.encoded==seq));
+    }
+}
+
+static void checkStillSource() {
+    using Action=StillSource::Action;
+    const Packet legacy{.kind=ping,.seq=9};
+    const Packet hello{.kind=ping,.seq=10,.display=stillTag};
+    const Packet missed{.kind=ping,.seq=11,.display=stillTag,.encoded=7};
+    const Packet decoded{.kind=ping,.seq=12,.display=stillTag,.submit=7};
+    StillSource old;
+    assert(old.heartbeat(legacy,0,0,0,0,0)==Action::ignore);
+    old.ack(7,56);
+    old.heartbeat(hello,7,7,56,1000,500000);
+    assert(!old.active() && old.heartbeat(missed,7,7,56,1000,500000)==Action::ignore);
+    assert(StillSource::remaining(1000,999)==0 && !StillSource::remaining(0,900));
+    assert(StillSource::remaining(1000,1000)==stillLeaseUS);
+    assert(StillSource::remaining(1000,1000+stillLeaseUS-1)==1);
+    assert(!StillSource::remaining(1000,1000+stillLeaseUS));
+    ConfirmClock clock;
+    clock.remember(7,1000,100,56);
+    auto acked=clock.take(7,1010);
+    assert(acked && acked->seq==7 && acked->source==56);
+    StillSource base;
+    base.heartbeat(hello,0,0,0,0,0);
+    assert(base.active());
+    base.ack(acked->seq,acked->source);
+    base.ack(6,48); // reordered or duplicate ACK must not change mapping
+    assert(base.heartbeat(missed,8,7,56,1000,300000)==Action::ignore);
+    assert(base.heartbeat(missed,7,6,56,1000,300000)==Action::ignore);
+    assert(base.heartbeat(missed,7,7,57,1000,300000)==Action::ignore);
+    assert(base.heartbeat(missed,7,7,0,1000,300000)==Action::ignore);
+    assert(base.heartbeat(missed,7,7,56,1000,1000+stillQuietUS-1)==Action::ignore);
+    auto release=base;
+    assert(release.heartbeat(decoded,7,7,56,1000,1001)==Action::release);
+    auto expired=base;
+    assert(expired.heartbeat(missed,7,7,56,1000,1000+stillLeaseUS)==Action::release);
+    for (int i=0;i<10;i++) {
+        auto p=missed;
+        switch (i) {
+            case 0: p.kind=ack; break;
+            case 1: p.magic=0; break;
+            case 2: p.seq=0; break;
+            case 3: p.display=0; break;
+            case 4: p.input=4; break;
+            case 5: p.capture=3; break;
+            case 6: p.submit=7; break;
+            case 7: p.size=1; break;
+            case 8: p.sets[2]=4; break;
+            case 9: p.encoded=5; break;
+        }
+        assert(base.heartbeat(p,7,7,56,1000,400000)==Action::ignore);
+    }
+    assert(base.heartbeat(missed,7,7,56,1000,400000)==Action::retry);
+    assert(base.heartbeat(missed,7,7,56,1000,1100000)==Action::ignore);
+    auto later=missed;
+    later.encoded=8;
+    base.ack(8,59);
+    // Two different dropped sources, two normal 211 ms pulses apart.
+    assert(base.heartbeat(later,8,8,59,450000,822000)==Action::defer);
+    assert(base.cooldown(822000)==78000 && base.cooldown(900000)==0);
+    assert(base.heartbeat(later,8,8,59,450000,899999)==Action::defer);
+    auto replaced=base;
+    replaced.ack(9,60);
+    assert(replaced.heartbeat(later,9,9,60,850000,900000)==Action::ignore);
+    auto timeout=base;
+    assert(timeout.heartbeat(later,8,8,59,450000,450000+stillLeaseUS)==Action::release);
+    assert(base.heartbeat(later,8,8,59,450000,900000)==Action::retry);
+    assert(base.heartbeat(later,8,8,59,450000,1500000)==Action::ignore);
 }
 
 static void checkDecodeSlots() {
@@ -169,8 +282,70 @@ static void checkMetrics() {
     viewer.present({t,t,t,t,id},t+200);
     auto result=viewer.report(false);
     assert([result[@"inputSamples"] unsignedIntValue]==1);
+    assert([result[@"inputMatched10s"] isEqual:@1] && [result[@"inputPending"] isEqual:@0]);
+    assert([result[@"inputSuperseded10s"] isEqual:@0] && [result[@"inputExpired10s"] isEqual:@0]);
     assert([result[@"inputFrameMs"] doubleValue]>1);
     assert(viewer.report(false)[@"inputFrameMs"]==NSNull.null);
+}
+
+static void checkOutputSize() {
+    Metrics viewer(format);
+    assert(viewer.report(false)[@"drawableWidth"]==NSNull.null);
+    const auto t=nowUS();
+    viewer.present({.drawableWidth=1280,.drawableHeight=720},t);
+    viewer.present({.drawableWidth=640,.drawableHeight=360},t-100);
+    auto report=viewer.report(false);
+    assert([report[@"drawableWidth"] isEqual:@1280] && [report[@"drawableHeight"] isEqual:@720]);
+    assert([report[@"width"] intValue]==format.width && [report[@"height"] intValue]==format.height);
+    assert([viewer.report(false)[@"drawableWidth"] isEqual:@1280]);
+    viewer.present({.drawableWidth=2560,.drawableHeight=1440},t+100);
+    report=viewer.report(false);
+    assert([report[@"drawableWidth"] isEqual:@2560] && [report[@"drawableHeight"] isEqual:@1440]);
+    viewer.present({.drawableWidth=2561,.drawableHeight=1440},t+200);
+    report=viewer.report(false);
+    assert(report[@"drawableWidth"]==NSNull.null && report[@"drawableHeight"]==NSNull.null);
+    viewer.present({.drawableWidth=1280},t+300);
+    assert(viewer.report(false)[@"drawableWidth"]==NSNull.null);
+    assert(!viewer.report(true)[@"drawableWidth"]);
+}
+
+static void checkInputHistory() {
+    InputHistory h;
+    constexpr uint64_t start=1'000'000;
+    assert(!h.begin(0));
+    const auto first=h.begin(start);
+    assert(first==1 && !h.begin(start+99'999));
+    const auto second=h.begin(start+100'000);
+    assert(second==2);
+    h.presented(3,start+110'000); // No matching local input ID.
+    h.presented(2,start+90'000); // Earlier than the marker itself.
+    assert(h.report(start+110'000,true).pending==2);
+    h.presented(second,start+125'000);
+    h.presented(second,start+130'000);
+    h.presented(first,start+124'000);
+    auto row=h.report(start+140'000,true);
+    assert(row.matched==1 && row.superseded==1 && !row.expired && !row.pending);
+    assert(row.delays.size()==1 && row.delays[0]==25);
+    assert(h.report(start+140'000,false).delays.empty());
+    assert(h.report(start+1'625'001,true).delays.empty());
+    assert(h.begin(start+1'700'000)==3);
+    assert(h.report(start+3'699'999,true).pending==1);
+    h.presented(3,start+3'700'000);
+    row=h.report(start+3'700'000,true);
+    assert(row.matched==1 && row.superseded==1 && row.expired==1 && !row.pending);
+    assert(h.report(start+10'125'000,false).matched==1);
+    row=h.report(start+10'125'001,false);
+    assert(!row.matched && !row.superseded && row.expired==1);
+    assert(!h.report(start+13'700'001,false).expired);
+
+    // Long idle and dense input both have finite memory. Expiration is at
+    // the actual two-second deadline, not when the next report is requested.
+    InputHistory stream;
+    for (int i=0;i<2000;i++) assert(stream.begin(start+uint64_t(i)*100'000)==unsigned(i+1));
+    row=stream.report(start+200'000'000,false);
+    assert(row.expired==101 && row.pending==19 && !row.superseded && !row.matched);
+    row=stream.report(start+400'000'000,false);
+    assert(!row.expired && !row.pending);
 }
 
 static void checkMediaAcknowledgements() {
@@ -374,6 +549,20 @@ static void checkTransport() {
     assert(link->status()==running);
     assert(link->send({.kind=ack,.seq=1}));
     assert(read(fd,&b,sizeof b)==sizeof b && b.kind==ack && b.seq==1);
+    // Existing auth/legacy heartbeat is byte-for-byte zero outside seq.
+    assert(link->send({.kind=ping}));
+    assert(read(fd,&b,sizeof b)==sizeof b && b.seq);
+    const Packet legacy{.kind=ping,.seq=b.seq};
+    assert(memcmp(&b,&legacy,sizeof b)==0);
+    // The old desktop header parser accepts the extended ping and uses
+    // only its clock field for a proper pong. No parameter or body bytes.
+    StillFeedback sink;
+    sink.received(1);
+    sink.finished(1,false,100);
+    assert(link->send(sink.heartbeat(400000)));
+    assert(read(fd,&b,sizeof b)==sizeof b && b.seq && b.encoded==1);
+    assert(write(fd,&b,sizeof b)==sizeof b && link->header(a));
+    assert(a.kind==ping && a.seq==b.seq && !a.size && !a.input);
     std::thread reader([&] {Packet p;assert(!link->header(p));});
     link->stop();
     reader.join();
@@ -386,9 +575,13 @@ int main() {
     @autoreleasepool {
         checkCadence();
         checkCaptureSlot();
+        checkStillFeedback();
+        checkStillSource();
         checkDecodeSlots();
         checkHeaders();
         checkMetrics();
+        checkInputHistory();
+        checkOutputSize();
         checkMediaAcknowledgements();
         checkMediaRoundtrips();
         checkPresentIntervals();

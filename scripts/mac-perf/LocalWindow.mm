@@ -11,11 +11,14 @@
 #include <thread>
 
 namespace {
-struct Profile { int width,height,fps; };
-constexpr Profile fourK{3840,2160,60}, high{2560,1600,120};
+struct Profile { int width,height,hz,fps,kbps; };
+// Keep source refresh separate from the negotiated encoder rate.
+constexpr Profile fourK{3840,2160,60,60,60000}, high{2560,1600,120,120,60000},
+                  half{2560,1600,120,60,40000};
 bool options(std::string_view mode,std::string_view length,Profile& p,int& seconds) {
     if (mode=="4k60") p=fourK;
     else if (mode=="1600p120") p=high;
+    else if (mode=="1600p60") p=half;
     else return false;
     const auto end=length.data()+length.size();
     auto result=std::from_chars(length.data(),end,seconds);
@@ -25,7 +28,7 @@ bool matches(Profile p,const double (&info)[7]) {
     const auto [w,h,pw,ph,scale,hz,primary]=info;
     return w==p.width && h==p.height && primary==1 && pw>=1 && ph>=1 &&
            trunc(pw)==pw && trunc(ph)==ph && scale>=1 && pw*scale==w && ph*scale==h &&
-           ur::displayPacesCapture(p.fps,hz,false);
+           ur::displayPacesCapture(p.hz,hz,false);
 }
 
 // Reuse the native receiver's exact frame header checks. Discard data in
@@ -75,6 +78,9 @@ int main() {
         assert(options("1600p120","50",p,seconds) && seconds==50 && matches(p,{2560,1600,2560,1600,1,119.88,1}));
         assert(!matches(p,{2560,1600,2560,1600,1,120,0}) && !matches(p,{2560,1600,2560,1600,1,60,1}));
         assert(!matches(p,{2560,1600,1280,800,1,120,1}) && !matches(p,{3840,2160,1920,1080,2,120,1}));
+        assert(options("1600p60","10",p,seconds) && p.fps==60 && p.hz==120 && p.kbps==40000);
+        assert(matches(p,{2560,1600,1280,800,2,119.88,1}));
+        assert(!matches(p,{2560,1600,1280,800,2,60,1}) && !matches(p,{2560,1600,1280,800,2,120,0}));
         assert(!options("4k120","10",p,seconds));
         for (auto length:{"","0","-1","51","1.5","11x","99999999999"}) assert(!options("4k60",length,p,seconds));
         ur::Packet good{.kind=ur::video,.seq=1,.display=1,.capture=2,.submit=3,.encoded=4,.sets={3,3,3},.size=130001};
@@ -121,8 +127,6 @@ int main() {
 #include <sys/stat.h>
 
 namespace {
-constexpr int kbps=60000; // Both profiles in src/main/native-video.cjs.
-
 // The fixture was originally built with the production install name.
 // Resolve only the two byte-pinned sibling fixtures, with no rpath lookup.
 void *fixture(const char *name,const char *expected) {
@@ -206,7 +210,7 @@ struct Session {
         if (api.ur_test_window_close) api.ur_test_window_close();
     }
     bool connectLocal(uint32_t window,Profile p,double hz) {
-        host=api.ur_open(0,window,p.width,p.height,p.fps,kbps,true,&fd);
+        host=api.ur_open(0,window,p.width,p.height,p.fps,p.kbps,true,&fd);
         sockaddr_storage peer{};
         socklen_t size=sizeof peer;
         int yes=1;
@@ -287,7 +291,7 @@ int run(Profile p,int seconds) {
     if ((link && (fast || !UR_HAS_DISPLAY_LINK)) || (interval && strcmp(interval,"0")) ||
         getenv("UR_REFERENCE_ENCODER")) return fail("unsupported timing or encoder override");
     if (setenv("UR_REQUIRE_PRIMARY","1",1) ||
-        (p.fps==120 ? setenv("UR_WINDOW_120","1",1) : unsetenv("UR_WINDOW_120"))) return fail("profile");
+        (p.hz==120 ? setenv("UR_WINDOW_120","1",1) : unsetenv("UR_WINDOW_120"))) return fail("profile");
     Session session;
     auto& a=session.api;
     if (!a.load()) return fail("fixture hash, owner, mode or ABI mismatch");
@@ -323,7 +327,7 @@ int run(Profile p,int seconds) {
                 auto stats=session.sample(batch);
                 auto current=a.ur_test_window_updates();
                 if (!stats || current<updates || ![stats[@"powerEfficientEncoder"] boolValue] ||
-                    (fixed && [stats[@"targetKbps"] intValue]!=kbps)) return fail("invalid counters");
+                    (fixed && [stats[@"targetKbps"] intValue]!=p.kbps)) return fail("invalid counters");
                 if (previous) {
                     const auto elapsed=now-previous,delta=current-updates;
                     const bool active=delta && batch.count && [stats[@"captureFps"] doubleValue]>0 &&
@@ -364,7 +368,7 @@ int main(int argc,char **argv) {
     Profile p{};
     int seconds=0;
     if ((argc!=2 && argc!=3) || !options(argv[1],argc==3?argv[2]:"10",p,seconds)) {
-        fputs("usage: LocalWindow 4k60|1600p120 [seconds 1..50]\n",stderr);
+        fputs("usage: LocalWindow 4k60|1600p60|1600p120 [seconds 1..50]\n",stderr);
         return 64;
     }
     @autoreleasepool {return run(p,seconds);}

@@ -51,7 +51,9 @@ def assess(data, stage, workload, rounds):
     fields = (["fps", "p50_ms", "p95_ms", "scheduled_p50", "scheduled_p95", "mbps", "psnr_db"]
               if encoder else ["fps", "p50", "p95", "scheduled50", "scheduled95"])
     retina = encoder and workload in ("retina-motion", "retina-text")
-    heights = {2560:1600,3024:1964} if retina else {2560:1440,3840:2160}
+    large = not encoder and workload=="retina-presentation"
+    heights = {2560:1600,3024:1964} if (retina or large) else {2560:1440,3840:2160}
+    drawables = {}
     codecs = ("hevc",) if retina else (("hevc", "h264") if encoder else ("NV12",))
     matrix = set(product(heights, (60, 120), codecs))
     sets, sample_counts = {}, {}
@@ -68,6 +70,12 @@ def assess(data, stage, workload, rounds):
                 raise ValueError("Encoder run failed or source count inconsistent")
         else:
             samples = count(r, "shown") + count(r, "missed")
+            if large:
+                output = (count(r,"drawableWidth"), count(r,"drawableHeight"))
+                if (count(r,"height")!=heights[width] or output[0]!=2560 or
+                        abs(output[1]-heights[width]*output[0]/width)>1.5 or
+                        output!=drawables.setdefault(width,output)):
+                    raise ValueError("Mismatched Metal drawable geometry")
             if r.get("mode") != ("sync" if workload.split("-")[-1] == "sync" else "direct"):
                 raise ValueError("Unexpected presentation mode")
         if not samples or samples != sample_counts.setdefault(group, samples):
@@ -115,7 +123,7 @@ def assess(data, stage, workload, rounds):
         yield result
 
 
-def main(root, out, retina=False):
+def main(root, out, retina=False, retina_present=False):
     out.mkdir(parents=True, exist_ok=True)
     summary = []
     pairs = [
@@ -128,10 +136,14 @@ def main(root, out, retina=False):
     if retina:
         pairs = [("encode", "bench/retina-"+source, "retina-"+source, 4)
                  for source in ("motion", "text")]
+    result = "mac-retina-components.csv" if retina else "mac-components.csv"
+    if retina_present:
+        pairs = [("present","render/native-size","retina-presentation",4)]
+        result = "mac-retina-presentation.csv"
     for group, path, label, rounds in pairs:
         rows = read(root/path/"summary.csv")
         summary.extend(assess(rows, group, label, rounds))
-    write(out/("mac-retina-components.csv" if retina else "mac-components.csv"), summary)
+    write(out/result, summary)
     issues = [r for r in summary if r["verdict"] != "pass"]
     print(len(summary)-len(issues), "of", len(summary), "groups meet component targets")
     for r in issues:
@@ -144,6 +156,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("work", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--retina", action="store_true")
+    family=parser.add_mutually_exclusive_group()
+    family.add_argument("--retina", action="store_true")
+    family.add_argument("--retina-present", action="store_true")
     config = parser.parse_args()
-    main(config.work, config.out, config.retina)
+    main(config.work, config.out, config.retina, config.retina_present)

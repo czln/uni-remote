@@ -17,8 +17,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.4.3-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
-| `dist/Uni-Remote-0.4.3-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-0.4.4-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-0.4.4-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,7 +41,7 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.3-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.4-Windows-x64.zip
 ```
 
 ## 验证范围

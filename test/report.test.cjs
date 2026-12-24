@@ -54,6 +54,8 @@ const EXPECTED_COLUMNS = [
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
+  'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
+  'drawableWidth','drawableHeight',
 ];
 
 function makeFullRow(overrides = {}) {
@@ -99,6 +101,8 @@ function makeFullRow(overrides = {}) {
     mediaAckMs:8.125,mediaAckP95Ms:12.75,targetKbps:28500,
     rttP50Ms:4.123,rttP95Ms:22.03,rttMaxMs:115.005,rttSamples:48,
     hostIntervalMs:1000.375,hostSampleAgeMs:8.5,hostSampleId:1,
+    inputMatched10s:9,inputSuperseded10s:2,inputExpired10s:0,inputPending:1,
+    drawableWidth:1280,drawableHeight:720,
     ...overrides,
   };
 }
@@ -169,6 +173,8 @@ test('serializes full typed diagnostic rows accurately', () => {
     '8.125','12.75','28500',
     '4.123','22.03','115.005','48',
     '1000.375','8.5','1',
+    '9','2','0','1',
+    '1280','720',
   ];
   assert.deepEqual(cells, expectedValues);
 });
@@ -193,7 +199,17 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostIntervalMs,1000.375);
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
-  const v6=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('rttSamples')+1));
+  const v8=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('inputPending')+1));
+  const [withInputCounts]=parseSession(v8.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(withInputCounts.inputMatched10s,9);
+  assert.equal(withInputCounts.inputExpired10s,0);
+  assert.equal(withInputCounts.drawableWidth,null);
+  assert.equal(withInputCounts.drawableHeight,null);
+  const v7=v8.map(cells=>cells.slice(0,-4));
+  const [withHostTime]=parseSession(v7.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(withHostTime.hostSampleId,1);
+  for (const key of EXPECTED_COLUMNS.slice(v7[0].length)) assert.equal(withHostTime[key],null);
+  const v6=v7.map(cells=>cells.slice(0,-3));
   const [withHeartbeat]=parseSession(v6.map(cells=>cells.join(',')).join('\n'),schema);
   assert.equal(withHeartbeat.rttSamples,48);
   for (const key of EXPECTED_COLUMNS.slice(v6[0].length)) assert.equal(withHeartbeat[key],null);
@@ -219,7 +235,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }
@@ -232,6 +248,9 @@ test('export and import reject impossible continuous presentation and media feed
       key==='hostIntervalMs' ? [0,0.99,60000.01,-1] :
       key==='hostSampleId' ? [0,1.5,Number.MAX_SAFE_INTEGER+1,-1] :
       key==='hostSampleAgeMs' ? [2500.01,-1] :
+      key.startsWith('drawable') ? [0,-1,1.5,8193,2161] :
+      key==='inputPending' ? [33,0.5,-1] :
+      key.startsWith('input') ? [129,0.5,-1] :
       key==='rttSamples' ? [65,0.5,-1] :
       key.startsWith('rtt') ? [8000.001,-1] :
       key==='targetKbps' ? [499,160001,500.5,-1] :
@@ -246,8 +265,23 @@ test('export and import reject impossible continuous presentation and media feed
   const row=makeFullRow({presentIntervalMaxMs:500,presentIntervalSamples:2048,
     mediaAckMs:0,mediaAckP95Ms:30000,targetKbps:160000,
     rttP50Ms:0,rttP95Ms:50,rttMaxMs:8000,rttSamples:64,
-    hostIntervalMs:60000,hostSampleAgeMs:2500,hostSampleId:Number.MAX_SAFE_INTEGER});
+    hostIntervalMs:60000,hostSampleAgeMs:2500,hostSampleId:Number.MAX_SAFE_INTEGER,
+    inputMatched10s:128,inputSuperseded10s:128,inputExpired10s:128,inputPending:32});
   assert.deepEqual(parseSession(serializeCsv([row]),schema),[row]);
+});
+
+test('export and import require both drawable axes and matching source bounds',()=>{
+  const row=makeFullRow({width:8193,height:8193,drawableWidth:1,drawableHeight:8192});
+  const csv=serializeCsv([row]);
+  assert.deepEqual(parseSession(csv,schema),[row]);
+  const [header,raw]=splitCsvLines(csv);
+  for (const [key,value] of [['width',null],['height',null],['drawableWidth',null],['drawableHeight',null],
+    ['height',8191],['height',8192.1],['width',0],['drawableWidth',8193],['drawableHeight',8193]]) {
+    assert.throws(()=>serializeCsv([{...row,[key]:value}]),TypeError);
+    const cells=raw.split(',');
+    cells[EXPECTED_COLUMNS.indexOf(key)]=value??'';
+    assert.throws(()=>parseSession(header+'\n'+cells.join(','),schema));
+  }
 });
 
 test('accepts all approved codec and limitation enum values', () => {

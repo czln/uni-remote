@@ -15,6 +15,7 @@
 
 @interface URViewer : NSObject<URSession>
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
+- (void)enableStillRecovery;
 - (void)setDisplaySync:(BOOL)enabled;
 - (void)layout:(NSRect)rect exclude:(NSRect)hole;
 @end

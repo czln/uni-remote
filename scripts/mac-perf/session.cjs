@@ -19,13 +19,19 @@ async function until(test,label) {
   throw Error('Timeout '+label);
 }
 async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profiles,seconds=6,folder,
-                    fixture=host==='127.0.0.1',inspect=false,ready=()=>{},step=()=>{}}) {
+                    fixture=host==='127.0.0.1',observePath=false,inspect=false,ready=()=>{},step=()=>{}}) {
   const dir=app.getPath('userData');
   if (!dir.includes('loop-') || seconds<3 || seconds>45 || profiles.length>8) throw Error('Test guard');
   fs.mkdirSync(folder,{recursive:true});
   const win=buildWindow({show:false,partition:'native-testing'});
   const area=screen.getPrimaryDisplay().workArea;
-  win.setBounds({width:920,height:650,x:area.x+area.width-934,y:area.y+area.height-664});
+  const large=process.env.UR_VIEW_SIZE==='workspace';
+  if (large) {
+    // Maximize the available video area without entering a new full-screen
+    // Space or changing any screen mode. This is a bounded test window only.
+    if (area.width<860 || area.height<640) throw Error('Workspace too small for the viewer');
+    win.setBounds(area);
+  } else win.setBounds({width:920,height:650,x:area.x+area.width-934,y:area.y+area.height-664});
   win.setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true,skipTransformProcessType:true});
   win.setAlwaysOnTop(true,'floating');
   const wc=win.webContents;
@@ -39,14 +45,18 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
   const state={platform:'darwin',nativeVideo:true,name:'接收测试',addresses:[],port:49762,enabled:false,
     devices:[{host,id:remote.id,port:remote.port,name:'画面发生器',platform:'darwin'}],
     permissions:{input:false,screen:false},trusted:[],session:null,error:''};
-  let ended=false,rows,probe;
+  let ended=false,rows,probe,observation,epoch;
   const visibility=[];
   function markVisible(event) {
     if (!win.isDestroyed()) visibility.push({ms:Math.round(performance.now()),event,
       visible:win.isVisible(),minimized:win.isMinimized(),idle:powerMonitor.getSystemIdleState(20)});
   }
   for (const event of ['show','hide','minimize','restore']) win.on(event,()=>markVisible(event));
-  const emit=(type,val)=>wc.send('uni:event',type,val);
+  const emit=(type,val)=>{
+    if (type==='begin' && observePath && val.role==='viewer' && val.native===true && !val.authentication)
+      epoch=new Date();
+    wc.send('uni:event',type,val);
+  };
   const update=()=>emit('state',state);
   const controller=new Controller({pairing,state,native,emit,update,isLocal:ip=>ip===host,
     onEnd(){},onPair(){},prepare(){throw Error('test viewer only');}});
@@ -71,6 +81,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
     win.moveTop();
     for (const [name,width,fps,pixelHeight] of profiles) {
       rows=null;
+      epoch=null;
       const setting={width,height:width===3840?2160:width===3024?1964:1600,fps};
       const start=performance.now();
       win.moveTop();
@@ -86,6 +97,10 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
       await until(()=>js('!!document.querySelector("#remote-video").dataset.nativeWidth'),'active native layout');
       await ready({controller,state,win,js,name,ms});
       const id=state.session.id;
+      if (observePath) {
+        assert(!fixture && epoch && state.session.video && state.session.peer.id===remote.id);
+        observation=require('./window-rtt.cjs').observe(host,epoch,seconds);
+      }
       probe=setInterval(()=>controller.command(id,'input',{type:'probe'}),193);
       if (inspect) await click('#perf-toggle');
       for (let i=0;i<seconds;i++) {
@@ -103,6 +118,13 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
           await click('#perf-close');
         }
       }
+      if (observation) {
+        const data=await observation.finish();
+        observation=null;
+        fs.mkdirSync(path.join(folder,'echo'),{recursive:true});
+        fs.writeFileSync(path.join(folder,'echo',name+'.csv'),data,{flag:'wx'});
+        console.log('Independent echoes',name,data.trim().split('\n').length-1);
+      }
       await wait(320);
       await click('#perf-toggle');
       await until(()=>js('!document.querySelector("#perf-export").disabled'),'samples');
@@ -110,9 +132,19 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
       await until(()=>rows,'export');
       assert(rows.some(r=>r.transport==='metal' && r.presentFps>0 && r.captureFps>0 && r.frameAgeMs>0));
       assert(rows.every(r=>r.width===width && r.height===(pixelHeight??(width===3840?2160:1440))));
+      if (large || inspect) {
+        const stable=rows.slice(2);
+        assert(stable.length && stable.every(r=>r.drawableWidth>0 && r.drawableWidth<=r.width &&
+          r.drawableHeight>0 && r.drawableHeight<=r.height));
+        const sizes=new Set(stable.map(r=>r.drawableWidth+'x'+r.drawableHeight));
+        console.log('Metal drawable',name,[...sizes].join(','));
+        if (large) assert.equal(sizes.size,1,'output size changed mid-trial');
+      }
       if (inspect) {
         const hostRows=rows.filter(r=>r.captureFps!=null);
         assert(hostRows.length>1);
+        assert(rows.every(r=>r.inputMatched10s>=r.inputSamples && r.inputPending>=0 &&
+          [r.inputMatched10s,r.inputSuperseded10s,r.inputExpired10s,r.inputPending].every(Number.isInteger)));
         assert(hostRows.every((r,i)=>r.hostIntervalMs>=1 && r.hostIntervalMs<=60000 &&
           r.hostSampleAgeMs>=0 && r.hostSampleAgeMs<=2500 && Number.isSafeInteger(r.hostSampleId) &&
           (!i || r.hostSampleId>hostRows[i-1].hostSampleId)));
@@ -131,6 +163,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
     }
   } finally {
     fs.writeFileSync(path.join(folder,'visibility.json'),JSON.stringify(visibility));
+    observation?.stop();
     clearInterval(probe);
     ended=true;
     controller.stop();

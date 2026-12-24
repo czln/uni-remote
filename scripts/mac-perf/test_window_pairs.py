@@ -169,6 +169,24 @@ class WindowPairsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             window_pairs.compare_csv(io.StringIO(_render_csv(revised)))
 
+    def test_workspace_runs_never_mix_with_prior_viewports(self):
+        workspace = _base_rows()
+        for row in workspace:
+            row["group"] = "capture" + str(32 + int(row["group"][7:-7])) + "-window"
+            row.update(drawableWidth=row["width"], drawableHeight=row["height"])
+        columns = BASE_HEADER + ["drawableWidth", "drawableHeight"]
+        data = _render_csv(_base_rows() + workspace,columns)
+        self.assertEqual(window_pairs.compare_csv(io.StringIO(data), workspace=True),
+                         window_pairs.compare_csv(io.StringIO(data)))
+        workspace[-1]["drawableWidth"] = "1120"
+        with self.assertRaises(ValueError):
+            window_pairs.compare_csv(io.StringIO(_render_csv(workspace,columns)),workspace=True)
+        for args in (dict(revised=True,workspace=True),dict(revised=True)):
+            with self.assertRaises(ValueError):
+                window_pairs.compare_csv(io.StringIO(data), **args)
+        with self.assertRaises(ValueError):
+            window_pairs.compare_csv(io.StringIO(_render_csv(_base_rows())), workspace=True)
+
     def test_utf8_bom_header_accepted(self) -> None:
         csv_text = "\ufeff" + _render_csv(_base_rows())
         output = window_pairs.compare_csv(io.StringIO(csv_text))

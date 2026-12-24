@@ -74,6 +74,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
     if (CMBlockBufferGetDataPointer(block,0,NULL,NULL,&data) || !link->read(data,bytes)) return false;
     const auto arrival=nowUS();
     if (!validSample((uint8_t*)data,bytes,link->format.hevc,p.sets[0]!=0)) return false;
+    if (still) still->received(p.seq);
     link->stats.receive(p,first,arrival);
     CMSampleBufferRef sample=nullptr;
     CMSampleTimingInfo time={kCMTimeInvalid,CMTimeMake((int64_t)p.seq,link->format.fps),kCMTimeInvalid};
@@ -91,6 +92,12 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
         return false;
     }
     const uint64_t captured=p.capture, seq=p.seq, marker=p.input;
+#if defined(UR_FIXTURE) && !defined(UR_SUNSHINE_WINDOW)
+    // Simulate the callback only after VT actually consumed the input.
+    // The fixture produces one or two distinct source frames respectively.
+    const char *fault=seq<=2 ? getenv("UR_DROP_DECODE") : nullptr;
+    const bool injected=fault && ((seq==1 && !strcmp(fault,"first")) || (seq==2 && !strcmp(fault,"last")));
+#endif
     OSStatus result=VTDecompressionSessionDecodeFrameWithOutputHandler(session,sample,
         kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_1xRealTimePlayback,NULL,
         ^(OSStatus error,VTDecodeInfoFlags flags,CVImageBufferRef img,CMTime pts,CMTime duration) {
@@ -98,13 +105,22 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
                 capacity.release();
                 if (!link->alive()) return;
                 if (error) { link->stop(noDecoder); return; }
-                if (!img || (flags&kVTDecodeInfo_FrameDropped)) { link->stats.skip(); return; }
+                bool missed=!img || (flags&kVTDecodeInfo_FrameDropped);
+#if defined(UR_FIXTURE) && !defined(UR_SUNSHINE_WINDOW)
+                missed=missed || injected;
+#endif
+                if (missed) {
+                    if (still) still->finished(seq,false,nowUS());
+                    link->stats.skip();
+                    return;
+                }
                 if (CVPixelBufferGetWidth(img)!=size_t(link->format.width) ||
                     CVPixelBufferGetHeight(img)!=size_t(link->format.height) ||
                     CVPixelBufferGetPixelFormatType(img)!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
                     link->stop(noDecoder); return;
                 }
                 Timing timing{captured,arrival,nowUS(),0,marker};
+                if (still) still->finished(seq,true,timing.decoded);
                 link->stats.decode(timing,first);
                 display(Image(CVPixelBufferRetain(img),CVPixelBufferRelease),timing,seq);
             }

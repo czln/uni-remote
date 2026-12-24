@@ -80,6 +80,20 @@ class ComponentTests(unittest.TestCase):
             self.assertEqual((r['reference'], r['fpsRatio'], r['verdict']), ('moonlight', .96, 'pass'))
             self.assertEqual((r['uniSkipped'], r['refSkipped'], r['uniPsnr']), (6, 0, ''))
 
+    def test_large_retina_present_geometry_must_match_all_rounds(self):
+        rows=matrix("present")
+        for row in rows:
+            low=row["width"]==2560
+            row.update(width=2560 if low else 3024, height=1600 if low else 1964,
+                       drawableWidth=2560,drawableHeight=1600 if low else 1662)
+        self.assertEqual(len(list(assess(rows,"present","retina-presentation",2))),4)
+        for bad in [dict(height=1440),dict(drawableWidth=2559),dict(drawableHeight=1601),
+                    dict(drawableHeight=1678),dict(mode="sync"),dict(drawableWidth="")]:
+            changed=[dict(row) for row in rows]
+            changed[0].update(bad)
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                list(assess(changed,"present","retina-presentation",2))
+
     def test_same_size_wrong_matrix_and_mixed_present_modes(self):
         for key, value in [('width', 384), ('target', 90), ('codec', 'vp9')]:
             rows = matrix()
@@ -149,6 +163,51 @@ def host_session():
 
 
 class LanTests(unittest.TestCase):
+    def test_viewer_input_counters_validate_without_changing_host_summary(self):
+        limits = dict(inputMatched10s=128, inputSuperseded10s=128, inputExpired10s=128, inputPending=32)
+        original = host_session()
+        rows = [dict(r, **limits) for r in original]
+        rows[2].update(inputMatched10s=0, inputSuperseded10s='', inputExpired10s=1, inputPending='')
+        self.assertEqual(list(stats(csv_text(rows)).items()), list(stats(csv_text(original)).items()))
+        for key, maximum in limits.items():
+            for value in (maximum+1, -1, 0.5, '1e1', 'NaN', 'true'):
+                bad = [dict(r) for r in rows]
+                bad[0][key] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    stats(csv_text(bad))
+        for key in (*limits, 'hostIntervalMs', 'hostSampleId'):
+            with self.subTest(omit=key), self.assertRaises(ValueError):
+                stats(csv_text([{k:v for k,v in row.items() if k != key} for row in rows]))
+        with self.assertRaises(ValueError):
+            stats(csv_text(rows).replace('inputMatched10s,inputSuperseded10s', 'inputSuperseded10s,inputMatched10s'))
+        rows[4]['hostSampleId'] = rows[2]['hostSampleId']
+        with self.assertRaises(ValueError):
+            stats(csv_text(rows))
+
+    def test_drawable_size_pairs_are_source_bound_including_warmup(self):
+        base = [dict(r, width=8193, height=8193, inputMatched10s=42, inputSuperseded10s=1,
+                     inputExpired10s=0, inputPending=0) for r in host_session()]
+        rows = [dict(r, drawableWidth=1, drawableHeight=8192) for r in base]
+        rows[1].update(drawableWidth='', drawableHeight='')
+        rows[-1].update(drawableWidth=2001, drawableHeight=1400)
+        self.assertEqual(list(stats(csv_text(rows)).items()), list(stats(csv_text(base)).items()))
+        for key in ('drawableWidth', 'drawableHeight'):
+            for val in ('', 0, -1, 1.5, '1e1', 8193):
+                bad = [dict(r) for r in rows]
+                bad[0][key] = val
+                with self.subTest(key=key, value=val), self.assertRaises(ValueError):
+                    stats(csv_text(bad))
+        for change in [dict(width=''), dict(height=''), dict(width=2000), dict(height=1399), dict(width=2000.5)]:
+            bad = [dict(r) for r in rows]
+            bad[-1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                stats(csv_text(bad))
+        for key in ('drawableWidth', 'drawableHeight', 'inputPending', 'hostSampleId'):
+            with self.subTest(omit=key), self.assertRaises(ValueError):
+                stats(csv_text([{k:v for k,v in row.items() if k != key} for row in rows]))
+        with self.assertRaises(ValueError):
+            stats(csv_text(rows).replace('drawableWidth,drawableHeight', 'drawableHeight,drawableWidth'))
+
     def test_distinct_host_and_viewer_rate_clocks(self):
         rows = host_session()
         for r in rows:
