@@ -78,13 +78,14 @@ function sampleArchive(files, readCsv) {
 
 // Only bind the separate developer test to its exact steady sample intervals.
 // Keep these fields out of the regular application's data and import schema.
-function attachEchoes(raw,samples) {
+function attachEchoes(raw,samples,followup=false) {
   const [header,...lines]=raw.trim().split(/\r?\n/);
   if (header!=='group,profile,startMs,endMs,presentFps,transitP95Ms,echoSamples,echoOver20Ms,echoMaxMs')
     throw Error('Unknown timing table');
-  const expected=new Map(Object.keys(samples)
-    .filter(k=>/^capture(?:(?:62|65)-window-(?:1440p60|4k60)|(?:63|64)-window-1600p(?:60|120))$/.test(k))
-    .map(k=>[k,2]));
+  const trial=followup ?
+    /^capture(?:(?:6[6-9]|7[89]|8[01])-window-(?:1440p60|4k60)|7[0-7]-window-1600p(?:60|120))$/ :
+    /^capture(?:(?:62|65)-window-(?:1440p60|4k60)|(?:63|64)-window-1600p(?:60|120))$/;
+  const expected=new Map(Object.keys(samples).filter(k=>trial.test(k)).map(k=>[k,2]));
   const results=[];
   for(const line of lines) {
     const [group,profile,...v]=line.split(',');
@@ -109,6 +110,44 @@ function attachEchoes(raw,samples) {
   for (const [sample,observed] of results) Object.assign(sample,observed);
 }
 
+function combinationTable(text, followup=false) {
+  const header='encoder,renderer,scenario,profile,fps,width,height,drawableWidth,drawableHeight,'+
+    'presentFps,ageP50,ageP95,intervalP95,freshP50,freshP95,freshAfterLong,'+
+    'captureToReceiveP95,decodeP95,presentWaitP95';
+  const [actual,...lines]=text.trim().split(/\r?\n/);
+  const keys=header.split(',');
+  if (header!==actual || lines.length!==(followup?2:20)) throw Error('Incomplete combined comparison');
+  const seen=new Set();
+  return lines.map(line=>{
+    const fields=line.split(',');
+    const [encoder,renderer,scenario,profile,fps]=fields;
+    const key=fields.slice(0,5).join('-');
+    const tall=profile==='1600';
+    if (fields.length!==keys.length || seen.has(key) || !['uni','sunshine'].includes(encoder) ||
+        !['uni','moonlight'].includes(renderer) || !['normal','controlled'].includes(scenario) ||
+        (!tall && profile!=='4k') || !['60','120'].includes(fps) ||
+        (followup && (!tall || fps!=='120' || scenario!=='controlled')) ||
+        ((followup || !(tall && fps==='120')) && (encoder==='uni')!==(renderer==='uni')) ||
+        fields.slice(5,9).join(',')!==(tall?'2560,1600,2560,1600':'3840,2160,2560,1440'))
+      throw Error('Wrong comparison condition');
+    seen.add(key);
+    const result={encoder,renderer,scenario,profile};
+    for(let i=4;i<keys.length;i++) {
+      const k=keys[i],v=fields[i];
+      if (scenario==='normal' && k.startsWith('fresh')) {
+        if (v!=='') throw Error('Unexpected recovery measurement');
+        result[k]=null;
+      } else if (!/^\d{1,5}(?:\.\d{1,12})?$/.test(v) || +v>30000) {
+        throw Error('Invalid combined comparison value');
+      } else result[k]=Number(v);
+    }
+    if (!(result.presentFps>0 && result.presentFps<=result.fps+1) ||
+        result.ageP95<result.ageP50 || result.freshP95<result.freshP50)
+      throw Error('Invalid combined timing');
+    return result;
+  });
+}
+
 function build() {
   const runs = table('mac-native.csv');
   const frames = table('mac-native-frames.csv');
@@ -120,7 +159,10 @@ function build() {
   }
   const samples = sampleArchive(readdirSync(path.join(root,'docs/mac-sessions')), file=>doc('mac-sessions/'+file));
   attachEchoes(doc('mac-echo-windows.csv'),samples);
-  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons()}).replaceAll('<', '\\u003c');
+  attachEchoes(doc('mac-echo-followup-windows.csv'),samples,true);
+  const combined=combinationTable(doc('mac-combined.csv'));
+  const repeatHigh=combinationTable(doc('mac-combined-repeat.csv'),true);
+  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons(), combined, repeatHigh}).replaceAll('<', '\\u003c');
   return read('report.html')
     .replace('<!--DATA-->', () => json)
     .replace('/*PARSE*/', () => read('parse.cjs'))
@@ -133,4 +175,4 @@ if (require.main === module) {
   writeFileSync(file, build());
   console.log(file);
 }
-module.exports = {build, sampleArchive, attachEchoes};
+module.exports = {build, sampleArchive, attachEchoes, combinationTable};

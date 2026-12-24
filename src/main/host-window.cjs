@@ -1,9 +1,10 @@
 'use strict';
 
-// The main window owns the listener. Keep it alive only when the user has
-// explicitly chosen to minimize. A normal close reaches window-all-closed.
+// A Mac host in use is also the only way back into an unattended machine.
+// Closing that session stops input and video immediately and returns to the
+// visible dashboard. The user can still quit, or disable incoming requests.
 function installHostWindow({app,win,dialog,powerMonitor,platform=process.platform,
-                            state,available,busy=()=>false}) {
+                            state,available,busy=()=>false,stopHosting}) {
   const mac=platform==='darwin';
   const protect=mac && app.isPackaged===true;
   const wc=win.webContents;
@@ -17,7 +18,17 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
     if (!win.isFocused()) win.focus();
   }
   function close(event) {
-    if (event.defaultPrevented || !alive() || state.session || state.enabled!==true || !available()) return;
+    if (event.defaultPrevented || !alive() || state.enabled!==true || !available()) return;
+    const session=state.session;
+    if (session) {
+      if (session.role==='host' && session.phase==='streaming' && !session.authentication &&
+          !asking && !busy() && typeof stopHosting==='function') {
+        // Never block a close on a failed or asynchronous teardown.
+        try { stopHosting(session); } catch { return; }
+        if (alive() && state.session===null) event.preventDefault();
+      }
+      return;
+    }
     if (asking || busy()) return event.preventDefault();
     let choice;
     asking=true;

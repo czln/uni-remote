@@ -1,3 +1,5 @@
+import {mapPoint} from './pointer.mjs';
+
 const $ = id => document.getElementById(id);
 const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || '电脑';
 const osIcon = os => ({darwin: 'mac', win32: 'windows'})[os] || 'display';
@@ -26,6 +28,21 @@ export function createUI(actions) {
   let state, toastTimer, refreshTimer, loginTimer;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
+  let pointerImage;
+
+  // Only the negotiated desktop stream can supply the cursor. Use the
+  // same unclamped image bounds as input, including during a captured drag.
+  const showCursor=()=>video.classList.remove('remote-pointer');
+  function updateCursor(event) {
+    if (!pointerImage) return;
+    const inside=!document.hidden && document.hasFocus() && document.activeElement===video &&
+      mapPoint(video.getBoundingClientRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY);
+    video.classList.toggle('remote-pointer',!!inside);
+  }
+  for (const type of ['pointerenter','pointermove','pointerdown']) video.addEventListener(type,updateCursor);
+  for (const type of ['pointerleave','pointercancel','blur']) video.addEventListener(type,showCursor);
+  for (const type of ['blur','resize','pagehide']) window.addEventListener(type,showCursor);
+  document.addEventListener('visibilitychange',showCursor);
 
   // The main process owns the timeout. Keep its original deadline across
   // confirmation, negotiation and playback, even after a delayed UI tick.
@@ -91,6 +108,7 @@ export function createUI(actions) {
     const native = state?.nativeVideo === true;
     const opts = {width, height, fps: !native && width === 3840 ? Math.min(fps, 60) : fps};
     if (native && $('display-virtual').checked) opts.virtual = true;
+    if (native) opts.cursorMode = $('local-cursor').checked ? 'local' : 'remote';
     return opts;
   }
 
@@ -295,6 +313,10 @@ export function createUI(actions) {
     const key = s ? [s.id, s.phase, authentication, login, first].join(':') : '';
     const changed = key !== sessionKey;
     sessionKey = key;
+    const image=watching && !authentication && state.nativeVideo===true && s.video?.cursorMode==='remote'
+      ? s.video : null;
+    if (changed || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) showCursor();
+    pointerImage=image;
     if (s && $('trust').open) $('trust').close();
     $('home').inert = !!s;
     $('overlay').hidden = !s || watching || (authentication && !viewer);
@@ -348,7 +370,8 @@ export function createUI(actions) {
       negotiating: ['正在准备桌面', viewer ? '等待对方共享主屏幕…' : '正在获取本机主屏幕…'],
       streaming: ['这台电脑正在被控制', (virtual
         ? '对方可以查看并操作独立主屏。断开后会请求系统恢复原布局。'
-        : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint]
+        : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint +
+          (state.platform==='darwin' ? '最小化可移开窗口。关闭会断开本次连接。' : '')]
     };
     const [title, hint] = labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);

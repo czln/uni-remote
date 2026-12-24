@@ -56,6 +56,7 @@ const EXPECTED_COLUMNS = [
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
+  'hostLateMs',
 ];
 
 function makeFullRow(overrides = {}) {
@@ -103,6 +104,7 @@ function makeFullRow(overrides = {}) {
     hostIntervalMs:1000.375,hostSampleAgeMs:8.5,hostSampleId:1,
     inputMatched10s:9,inputSuperseded10s:2,inputExpired10s:0,inputPending:1,
     drawableWidth:1280,drawableHeight:720,
+    hostLateMs:null,
     ...overrides,
   };
 }
@@ -175,6 +177,7 @@ test('serializes full typed diagnostic rows accurately', () => {
     '1000.375','8.5','1',
     '9','2','0','1',
     '1280','720',
+    '',
   ];
   assert.deepEqual(cells, expectedValues);
 });
@@ -199,6 +202,11 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostIntervalMs,1000.375);
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
+  assert.equal(active.hostLateMs,null);
+  const v9=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('drawableHeight')+1));
+  const [withDrawable]=parseSession(v9.map(cells=>cells.join(',')).join('\n'),schema);
+  assert.equal(v9[0].length,71);
+  assert.deepEqual(withDrawable,active);
   const v8=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('inputPending')+1));
   const [withInputCounts]=parseSession(v8.map(cells=>cells.join(',')).join('\n'),schema);
   assert.equal(withInputCounts.inputMatched10s,9);
@@ -235,7 +243,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6,v7,v8].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8,v9].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }
@@ -248,6 +256,7 @@ test('export and import reject impossible continuous presentation and media feed
       key==='hostIntervalMs' ? [0,0.99,60000.01,-1] :
       key==='hostSampleId' ? [0,1.5,Number.MAX_SAFE_INTEGER+1,-1] :
       key==='hostSampleAgeMs' ? [2500.01,-1] :
+      key==='hostLateMs' ? [0,1.5,-1,501] :
       key.startsWith('drawable') ? [0,-1,1.5,8193,2161] :
       key==='inputPending' ? [33,0.5,-1] :
       key.startsWith('input') ? [129,0.5,-1] :
@@ -268,6 +277,27 @@ test('export and import reject impossible continuous presentation and media feed
     hostIntervalMs:60000,hostSampleAgeMs:2500,hostSampleId:Number.MAX_SAFE_INTEGER,
     inputMatched10s:128,inputSuperseded10s:128,inputExpired10s:128,inputPending:32});
   assert.deepEqual(parseSession(serializeCsv([row]),schema),[row]);
+});
+
+test('late arrivals round-trip only for complete and ordered Metal host reports',()=>{
+  const rows=[
+    makeFullRow({hostLateMs:1,hostSampleAgeMs:0}),
+    makeFullRow({elapsedMs:2000,hostSampleId:2}),
+    makeFullRow({elapsedMs:3000,hostSampleId:4,hostLateMs:500,hostSampleAgeMs:0})
+  ];
+  const csv=serializeCsv(rows);
+  const [header,first,onTime,last]=splitCsvLines(csv);
+  assert.equal(header.split(',').length,72);
+  assert.deepEqual([first,onTime,last].map(line=>line.split(',').at(-1)),['1','','500']);
+  assert.deepEqual(parseSession(csv,schema),rows);
+  for (const [key,value] of [['hostSampleId',null],['hostIntervalMs',null],['hostSampleAgeMs',null],
+    ['transport',null],['transport','webrtc']]) {
+    assert.throws(()=>serializeCsv([{...rows[0],[key]:value}]),TypeError);
+    const cells=first.split(',');
+    cells[EXPECTED_COLUMNS.indexOf(key)]=value??'';
+    assert.throws(()=>parseSession(header+'\n'+cells.join(','),schema));
+  }
+  assert.throws(()=>serializeCsv([rows[0],rows[1],{...rows[2],hostSampleId:2}]),/host sample/);
 });
 
 test('export and import require both drawable axes and matching source bounds',()=>{

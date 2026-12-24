@@ -44,6 +44,7 @@ const METRIC_KEYS = Object.freeze([
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
+  'hostLateMs',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -58,7 +59,7 @@ const HOST_STATS_KEYS = Object.freeze([
   'captureMs','captureDropped','captureQueueMs','captureCoalesced',
   'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
   'mediaAckMs','mediaAckP95Ms','targetKbps',
-  // Age is measured on the viewer after arrival and never accepted from a peer.
+  // Age and late arrival are measured by the viewer and never accepted from a peer.
   'hostIntervalMs','hostSampleId',
 ]);
 
@@ -204,6 +205,11 @@ function sanitizeMetrics(input) {
     // Compare the already sanitized snapshot, never read a getter twice.
     if (!validDrawableAxis(out.drawableWidth,out.width) || !validDrawableAxis(out.drawableHeight,out.height)) return null;
   }
+  // Only a complete Metal host report can fill a previously settled viewer row.
+  if (out.hostLateMs!=null && (
+    !Number.isInteger(out.hostLateMs) || out.hostLateMs<1 || out.hostLateMs>500 ||
+    out.transport!=='metal' || out.hostSampleId==null || out.hostSampleAgeMs==null || out.hostIntervalMs==null
+  )) return null;
   return out;
 }
 

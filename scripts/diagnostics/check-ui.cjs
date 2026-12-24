@@ -56,7 +56,31 @@ async function test(){
         $("condition").value=option.value;$("condition").onchange();
         if (!$("compare-body").childElementCount) throw Error("No comparison");
       }
-      select.value="capture63-window-1600p120";select.onchange();
+      for (const shape of ['1600-120','1600-60','4k-60','4k-120']) {
+        $("combo-profile").value=shape;$("combo-profile").onchange();
+        const tallHigh=shape==='1600-120';
+        if ($("combo-repeat").disabled===tallHigh) throw Error("Wrong follow-up selector");
+        for (const delay of tallHigh?['normal','controlled','repeat']:['normal','controlled']) {
+          $("combo-delay").value=delay;$("combo-delay").onchange();
+          const rows=$("combo-rows").children;
+          if (rows.length!==(tallHigh && delay!=='repeat'?4:2)) throw Error("Combined case missing");
+          for(const row of rows) {
+            const cells=[...row.children].map(c=>c.textContent);
+            if (cells.length!==8 || !cells.slice(2,6).every(c=>Number(c)>0) ||
+                !cells.slice(6).every(c=>delay==='normal'?c==='—':Number(c)>0))
+              throw Error("Bad combined values");
+          }
+        }
+      }
+      const presets=[...$("examples").querySelectorAll("button")];
+      if (presets.length!==5) throw Error("Missing shortcuts");
+      for (const button of presets) {
+        button.click();
+        if(button.getAttribute("aria-pressed")!=="true" || !$("summary").childElementCount)
+          throw Error("Wrong quick selection");
+      }
+      if(select.value!=="capture63-window-1600p120" || !$("detail").textContent.includes('303.78 ms'))
+        throw Error("Invalid selected reference");
       const closest=[...$("jump").children].find(e=>e.textContent.startsWith('最高独立回显'));
       if (!closest) throw Error('Missing echo jump target');
       closest.click();
@@ -75,12 +99,17 @@ async function test(){
         const image=await wc.capturePage();
         fs.mkdirSync(path.join(work,'bench'),{recursive:true});
         fs.writeFileSync(path.join(work,'bench','report-'+width+'.png'),image.toPNG());
+        await js('$("combined").scrollIntoView({block:"center"})');
+        await wait(100);
+        const combo=await wc.capturePage();
+        fs.writeFileSync(path.join(work,'bench','combo-'+width+'.png'),combo.toPNG());
+        await js("window.scrollTo(0,0)");
       }
     }
     const csv=serializeCsv([{elapsedMs:1001,intervalMs:1000,width:3840,height:2160,transport:'metal',
       drawableWidth:1500,drawableHeight:844,
       fps:59,presentFps:58,hostSampleId:17,hostSampleAgeMs:20.125,hostIntervalMs:1003.75,rtt:7.5,rttP50Ms:5,rttP95Ms:23.45,rttMaxMs:27,rttSamples:4,
-      inputMatched10s:17,inputSuperseded10s:2,inputExpired10s:0,inputPending:1}]);
+      inputMatched10s:17,inputSuperseded10s:2,inputExpired10s:0,inputPending:1,hostLateMs:37}]);
     async function importTest(data) {
       return js(`const transfer=new DataTransfer();
         transfer.items.add(new File([${JSON.stringify(data)}],"test.csv",{type:"text/csv"}));
@@ -90,6 +119,8 @@ async function test(){
     const good=await importTest(csv);
     assert.equal(good[0],'custom');assert(good[1]);assert.match(good[2],/23\.45/);
     assert.match(good[2],/主机采样/);
+    assert.match(good[2],/晚于本行结算37 ms.*已回填/);
+    assert.doesNotMatch(good[2],/该主机统计可能与本行错位/);
     assert.match(good[2],/接收视频3840 × 2160 px呈现纹理1500 × 844 px/);
     assert.match(good[2],/1003\.75|1,003\.75/);
     assert.match(good[2],/计时标记近 10 秒匹配17 次近 10 秒被取代2 次近 10 秒过期0 次当前等待1 个/);

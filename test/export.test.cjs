@@ -39,3 +39,46 @@ test('only active viewer can export a bounded snapshot, once, to a fresh CSV',as
   await save(id,rows);
   assert.deepEqual(await fs.readdir(dir),['perf.csv']);
 });
+
+test('a new viewer gets a retry result while the old Save dialog is still closing',async()=>{
+  const session={id:'old',role:'viewer',phase:'streaming'};
+  const notices=[];
+  let done,asked=0;
+  const save=createExporter({getSession:()=>session,
+    pick:()=>{asked++;return new Promise(resolve=>{done=resolve;});},
+    notify:(id,message)=>notices.push([id,message])});
+  const rows=[{fps:60}];
+  const old=save('old',rows);
+  await save('old',rows);
+  session.id='new';
+  await save('old',rows);
+  await save('new',[]);
+  session.authentication=true;
+  await save('new',rows);
+  session.authentication=false;
+  assert.deepEqual(notices,[]);
+  await save('new',rows);
+  assert.equal(asked,1);
+  assert.deepEqual(notices,[['new','上一份采样仍在保存，请稍后重试。']]);
+  done({canceled:true});
+  await old;
+  assert.equal(notices.length,1);
+  const retry=save('new',rows);
+  assert.equal(asked,2);
+  done({canceled:true});
+  await retry;
+  assert.deepEqual(notices.at(-1),['new','']);
+});
+
+test('authentication never starts or completes a pending desktop export',async()=>{
+  const session={id:'viewer',role:'viewer',phase:'streaming',authentication:true};
+  let picks=0;
+  const save=createExporter({getSession:()=>session,
+    pick:async()=>{picks++;session.authentication=true;return {canceled:true};},
+    notify:()=>assert.fail('No authentication feedback')});
+  await save('viewer',[{fps:60}]);
+  assert.equal(picks,0);
+  session.authentication=false;
+  await save('viewer',[{fps:60}]);
+  assert.equal(picks,1);
+});

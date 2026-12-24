@@ -125,7 +125,12 @@ async function run() {
     await js('$("resolution").value="3840x2160";$("resolution").dispatchEvent(new Event("change"));'+
       '$("fps").value="120";$("display-virtual").click();$("devices").querySelector("button").click();');
     await flush();
-    assert.deepEqual(quality,settings);
+    assert.deepEqual(quality,{...settings,cursorMode:'local'});
+    await js('$("local-cursor").click();$("devices").querySelector("button").click();');
+    await flush();
+    assert.deepEqual(quality,{...settings,cursorMode:'remote'});
+    await js('$("local-cursor").click();');
+    await fits(['local-cursor']);
     await fits(['allow','permit-input','manage','host','connect','devices','resolution','fps','display-mode-row','display-mode-hint']);
     await snapshot('ui-main');
     const approved={screen:true,input:true};
@@ -282,11 +287,41 @@ async function run() {
     assert.equal(count('exportStats',desktop.id),1);
     assert.equal(exported.length,1);
     assert.equal(exported[0].frames,sample.frames);
+    const feedback='文件已存在，请改用新文件名导出。';
+    const result=(id,message)=>emit('exportResult',{id,message});
+    result(login.id,'旧会话');
+    await flush();
+    await verify('$("perf-export").disabled && !$("perf-export-feedback").textContent','No old export feedback');
+    result(desktop.id,feedback);
+    emit('nativeStats',{id:desktop.id,sample});
+    await flush();
+    await verify('!$("perf-export").disabled && $("perf-export-feedback").textContent==='+JSON.stringify(feedback)+
+      ' && $("perf-export-feedback").closest("#perf-hud") && $("perf-export-feedback").getAttribute("role")==="status"'+
+      ' && $("perf-export-feedback").scrollWidth<=$("perf-export-feedback").clientWidth+1','In-panel response');
+    await fits(['perf-export-feedback','perf-export','perf-hud']);
+    await snapshot('ui-export');
+    await js('$("perf-export").click();');
+    await flush();
+    result(desktop.id,'');
+    await flush();
+    await verify('!$("perf-export").disabled && !$("perf-export-feedback").textContent','Cancel clears feedback');
+    await js('$("perf-export").click();');
+    await flush();
+    result(desktop.id,'已导出本次会话的性能采样。');
+    await flush();
+    await verify('$("perf-export-feedback").textContent.includes("已导出")','Success visible');
     await js('$("end").click();');
     await flush();
     assert.equal(count('stop',desktop.id),1);
     await state(null);
     await verify('$("stage").hidden && $("perf-hud").hidden && !$("remote-video").dataset.nativeWidth','Release');
+    await verify('!$("perf-export-feedback").textContent','Session cleared export status');
+    await state({...desktop,id:'host-sharing',role:'host',phase:'streaming',video:settings,shortcut:true},{enabled:true});
+    await verify('$("cancel").textContent==="停止共享" && $("instruction").textContent.includes("最小化")'+
+      ' && $("instruction").textContent.includes("断开本次")','Host can minimize or stop');
+    await fits(['host-virtual','instruction','session','cancel']);
+    await snapshot('ui-host');
+    await state(null);
     assert.equal(unexpected,false,'Unexpected network, input or privileged operation');
     console.log('PASS: offline login confirmation, handoff, independent display and dashboard recovery');
   } finally {

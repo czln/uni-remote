@@ -383,7 +383,12 @@ async function boot() {
           }
           return;
         case 'connect':
-          if(available() && !firstLogin?.busy && !state.session) controller.connect(payload.host,payload.port,payload.quality);
+          if (state.session || firstLogin?.busy) return;
+          if (!available()) {
+            warn('无法确认本机桌面已解锁。若解锁后仍无法连接，请退出并重新打开 Uni Remote。');
+            return;
+          }
+          controller.connect(payload.host,payload.port,payload.quality);
           return;
         default: controller.command(id,action,payload);
       }
@@ -412,7 +417,11 @@ async function boot() {
     checkEnvironment();
     if (!state.session && isMac) {readStartup();update();}
   });
-  installHostWindow({app,win,dialog,powerMonitor,platform,state,available,busy:()=>firstLogin?.busy===true});
+  installHostWindow({app,win,dialog,powerMonitor,platform,state,available,busy:()=>firstLogin?.busy===true,
+    stopHosting:session=>{
+      if (controller.active?.view!==session) return;
+      controller.stop('本次共享已停止。「允许被控」仍开启，可从已配对的电脑重新连接。');
+    }});
   wc.on('render-process-gone',()=>{controller.stop();win.close();});
   win.on('unresponsive',()=>{
     controller.stop('界面未响应，共享已停止。');

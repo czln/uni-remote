@@ -120,6 +120,8 @@ main {padding:clamp(23px,5vh,58px) clamp(27px,4.35vw,71px) 0}
 .display-mode {display:flex;flex-direction:column;gap:5px;padding-top:9px;border-top:1px solid #edf1f6}
 .display-mode-bar {display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
 .display-mode-label {font-size:13px;color:var(--muted)}
+.cursor-choice {display:inline-flex;align-items:center;gap:7px;margin-inline-start:auto;min-height:30px;font-size:13px;color:var(--soft);white-space:nowrap;cursor:pointer}
+.cursor-choice input {width:15px;height:15px;accent-color:var(--accent)}
 .display-mode-hint {font-size:12px;line-height:1.5;color:var(--muted)}
 .segmented {display:inline-flex;align-items:center;padding:2px;border-radius:9px;background:#edf1f7;border:1px solid #dfe5ef;gap:2px}
 .segmented .segment {position:relative;display:inline-flex;align-items:center;cursor:pointer}
@@ -191,6 +193,7 @@ input[type=checkbox] {width:15px;height:15px;accent-color:var(--accent)}
 #stream-timer.urgent {color:#ffc390}
 #stage.authentication .bar {background:#101e35}
 #stage.authentication video {cursor:default}
+#stage:not(.authentication) video.remote-pointer:focus {cursor:none}
 #stage.authentication .dot,#stage.authentication .perf-hud {display:none!important}
 .metrics {color:#cad2e2;font-size:12px;font-variant-numeric:tabular-nums;gap:13px;white-space:nowrap}
 .bar .square {color:white}

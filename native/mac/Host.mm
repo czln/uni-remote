@@ -28,6 +28,9 @@ uint64_t displayUS(uint64_t ticks) {
     ur::Link _link;
     CGDirectDisplayID _display;
     bool _authentication;
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+    bool _localCursor;
+#endif
     unsigned _loginRetries;
     std::atomic<pid_t> _loginOwner;
     std::atomic<CGWindowID> _loginWindow;
@@ -78,6 +81,14 @@ uint64_t displayUS(uint64_t ticks) {
     _writer=dispatch_queue_create("local.uniremote.upload",qos);
     return self;
 }
+
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+- (BOOL)useLocalCursor {
+    if (_authentication || !NSThread.isMainThread || !_link->alive()) return NO;
+    _localCursor=true;
+    return YES;
+}
+#endif
 
 - (BOOL)allowed {
 #if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
@@ -224,8 +235,12 @@ uint64_t displayUS(uint64_t ticks) {
 #ifdef UR_WINDOW_FIXTURE
     config.showsCursor=NO;
     config.ignoreShadowsSingleWindow=YES;
+#elif defined(UR_SYSTEM_LOGIN_ONLY)
+    config.showsCursor=NO;
 #else
-    config.showsCursor=!_authentication;
+    // Local mode only removes the pointer from the captured image. It does
+    // not hide it on the host or change input routing or permissions.
+    config.showsCursor=!_authentication && !_localCursor;
 #endif
     if (@available(macOS 14.2,*)) config.includeChildWindows=NO;
     config.capturesAudio=NO;
@@ -237,10 +252,7 @@ uint64_t displayUS(uint64_t ticks) {
     // SCStream should never repeat a static desktop just to meet a target.
     // A 120 Hz source sampled at 60 also needs a single pacing clock.
     // Keep the system limit on unknown modes and on the login surface.
-    const bool matched=ur::displayPacesCapture(format.fps,self.sourceHz,_authentication);
-    const bool adaptive=matched ||
-        (format.fps==60 && ur::displayPacesCapture(120,self.sourceHz,_authentication));
-    if (adaptive) _pacer.enable(format.fps,matched);
+    const bool adaptive=_pacer.configure(format.fps,self.sourceHz,_authentication);
     config.minimumFrameInterval=adaptive ? kCMTimeZero : CMTimeMake(1,format.fps);
 #ifdef UR_WINDOW_FIXTURE
     if (const char *p=getenv("UR_WINDOW_INTERVAL")) {

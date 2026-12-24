@@ -10,7 +10,7 @@ namespace {
 struct Endpoint {
     ur::Link link;
     id<URSession> session;
-    bool host;
+    bool host,authentication;
     bool started=false;
 };
 }
@@ -63,7 +63,7 @@ static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fp
         else session=[[URHost alloc] initWithLink:link display:display authentication:authentication];
         if (!session) { close(handle); return nullptr; }
         *fd=handle;
-        return new Endpoint{link,session,display!=0};
+        return new Endpoint{link,session,display!=0,authentication};
     }
 }
 UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd) {
@@ -84,6 +84,14 @@ UR_API void ur_source_hz(Endpoint *endpoint,double hz) {
     if (endpoint && endpoint->host && NSThread.isMainThread)
         [(URHost *)endpoint->session setSourceHz:hz];
 }
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+// Only the regular desktop host may opt out of capturing the cursor.
+UR_API bool ur_use_local_cursor(Endpoint *endpoint) {
+    if (!NSThread.isMainThread || !endpoint || !endpoint->host ||
+        endpoint->authentication || endpoint->started) return false;
+    return [(URHost *)endpoint->session useLocalCursor];
+}
+#endif
 // Optional additive ABI. A login viewer also uses ur_open, so the JS
 // caller must explicitly opt a desktop viewer in before starting any work.
 UR_API void ur_enable_still_recovery(Endpoint *endpoint) {

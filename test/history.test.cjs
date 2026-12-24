@@ -70,3 +70,89 @@ test('backlog, duplicates and stale reports are bounded across session changes',
   assert.equal(h.push({}).captureFps,60);
   assert.equal(h.push({}).captureFps,undefined);
 });
+
+test('a missing native report is repaired from an adjacent pair without shifting the rest of the session',async()=>{
+  const {createHistory}=await import('../src/renderer/history.mjs');
+  const {serializeCsv}=require('../src/main/report.cjs');
+  const {parseSession}=require('../scripts/diagnostics/parse.cjs');
+  const schema=require('../src/main/report.cjs');
+  const start=4519.43;
+  let at=start;
+  const h=createHistory(()=>at);
+  function host(ms,id,sendFps,captureDropped) {
+    at=start+ms;
+    h.host({hostSampleId:id,hostIntervalMs:1000,sendFps,captureDropped});
+  }
+  function report(ms,rate) {
+    at=start+ms;
+    return h.push({transport:'metal',intervalMs:1000,presentFps:rate});
+  }
+  // Relative arrivals from capture63's delayed reporting window.
+  host(13061,13,106,12); report(13123,97);
+  at=start+14000;h.ping(4);
+  const early=report(14127,96);
+  const saved=h.snapshot();
+  host(14305,14,106,14);
+  host(15038,15,46,72);
+  at=start+15061;h.ping(303);
+  const current=report(15127,39);
+  const correction=h.correction();
+  assert.equal(early.hostSampleId,undefined);
+  assert.equal(saved[1].hostSampleId,undefined);
+  assert(Object.isFrozen(correction));
+  assert.strictEqual(correction,h.snapshot()[1]);
+  assert.deepEqual([correction.hostLateMs,correction.hostSampleId,correction.hostSampleAgeMs,correction.controlRtt,
+    correction.presentFps,correction.elapsedMs],[178,14,822,4,96,14127]);
+  assert.deepEqual([current.hostSampleId,current.hostSampleAgeMs,current.controlRtt,current.presentFps,
+    current.sendFps,current.captureDropped,current.hostLateMs],[15,89,303,39,46,72,undefined]);
+  host(16035,16,112,8);
+  assert.equal(report(16126,108).hostSampleId,16);
+  assert.equal(h.correction(),undefined);
+  const rows=parseSession(serializeCsv(h.snapshot()),schema);
+  assert.deepEqual(rows.map(r=>r.hostSampleId),[13,14,15,16]);
+  assert.deepEqual(rows.map(r=>r.hostLateMs),[null,178,null,null]);
+  assert.equal(rows.reduce((n,r)=>n+r.captureDropped,0),106);
+});
+
+test('ambiguous gaps remain blank, and a new host sample is never duplicated across a reset',async()=>{
+  const {createHistory}=await import('../src/renderer/history.mjs');
+  function example({first=1,second=2,third=3,old=2200,last=2970,tick=3000,base=960,stamp=1000}={}) {
+    let at=0;const h=createHistory(()=>at);
+    const local={transport:'metal',intervalMs:1000};
+    const add=(t,id)=>{at=t;h.host({hostSampleId:id,hostIntervalMs:1000,sendFps:55});};
+    add(base,first);at=1000;h.push(local);
+    at=2000;h.push({...local,intervalMs:stamp});
+    add(old,second);add(last,third);at=tick;
+    assert.equal(h.push(local).hostSampleId,third);
+    return h;
+  }
+  for(const opt of [{first:2,second:4,third:5},{third:9},{old:2501},{last:2490},
+    {last:2600,tick:3300},{stamp:620},{base:200}]) {
+    const h=example(opt);
+    assert.equal(h.snapshot()[1].hostSampleId,undefined);
+    assert.equal(h.correction(),undefined);
+    assert.equal(h.push({transport:'metal'}).hostSampleId,undefined);
+  }
+  const h=example();assert.equal(h.correction().hostSampleId,2);
+  h.clear();
+  assert.equal(h.correction(),undefined);
+  assert.deepEqual(h.snapshot(),[]);
+});
+
+test('native recovery works at the history bound and never edits already delivered views',async()=>{
+  const {createHistory}=await import('../src/renderer/history.mjs');
+  let t=10000;const h=createHistory(()=>t);
+  const local={transport:'metal',intervalMs:1000};
+  const send=id=>h.host({hostSampleId:id,hostIntervalMs:1000,captureDropped:1});
+  for (let i=1;i<=1799;i++) {t+=956;send(i);t+=44;h.push(local);}
+  t+=1000;h.push(local);
+  const before=h.snapshot();
+  t+=33;send(1800);t+=920;send(1801);t+=47;h.push(local);
+  const after=h.snapshot();
+  assert.equal(before.length,1800);
+  assert.equal(before.at(-1).hostSampleId,undefined);
+  assert.equal(after.length,1800);
+  assert.equal(after[0].hostSampleId,2);
+  assert.equal(after.at(-2).hostLateMs,33);
+  assert.equal(after.at(-1).hostSampleId,1801);
+});

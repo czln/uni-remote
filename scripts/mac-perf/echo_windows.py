@@ -54,8 +54,11 @@ def windows(samples,replies,offset=0):
 def aligned(frames,echoes,profile,offset=0):
     if not echoes or len(frames)<5 or profile not in lan["CAPTURE_SIZES"]:
         raise ValueError("Insufficient samples or unknown profile")
+    columns=set(frames[0])
+    if columns not in (lan["ALLOWED"],lan["ALLOWED"]-{"hostLateMs"}):
+        raise ValueError("Unexpected window timing schema")
     for row in frames:
-        if (set(row)!=lan["ALLOWED"] or row["transport"]!="metal" or
+        if (set(row)!=columns or row["transport"]!="metal" or
                 (int(row["width"]),int(row["height"]))!=lan["CAPTURE_SIZES"][profile] or
                 not all(row[k] for k in lan["DRAWABLE_SIZE"])):
             raise ValueError("Unexpected window size or timing schema")
@@ -65,8 +68,8 @@ def aligned(frames,echoes,profile,offset=0):
     return stats
 
 
-def matched(folder,offset=0):
-    sources=sorted((folder/"mac-echo").glob("*.csv"))
+def matched(folder,offset=0,followup=False):
+    sources=sorted((folder/("mac-echo-followup" if followup else "mac-echo")).glob("*.csv"))
     if not sources:
         raise ValueError("No paired echoes")
     for path in sources:
@@ -84,8 +87,9 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("docs",type=Path)
     cli.add_argument("--offset",type=int,choices=(-50,0,50),default=0)
+    cli.add_argument("--followup",action="store_true",help="use the separate 0.4.5 encoder comparisons")
     config=cli.parse_args()
-    data=list(matched(config.docs,config.offset))
+    data=list(matched(config.docs,config.offset,config.followup))
     writer=csv.DictWriter(sys.stdout,fieldnames=list(data[0]),lineterminator="\n")
     writer.writeheader()
     writer.writerows(data)

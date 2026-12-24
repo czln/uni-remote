@@ -69,11 +69,11 @@ def summarize(
             out[(is_slow, p)] = (cnt, width90(ts, p) if cnt >= MIN_SAMPLES else None)
     return out
 
-def readout(folder):
+def readout(folder, followup=False):
     from echo_windows import NAME, observations
     from math import ceil
     from statistics import median
-    paths = sorted((folder / "mac-echo").glob("*.csv"))
+    paths = sorted((folder / ("mac-echo-followup" if followup else "mac-echo")).glob("*.csv"))
     if not paths:
         raise ValueError("No timing series")
     for path in paths:
@@ -106,7 +106,9 @@ if __name__ == "__main__":
     import sys
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("docs", type=Path)
-    records = list(readout(cli.parse_args().docs))
+    cli.add_argument("--followup",action="store_true")
+    args = cli.parse_args()
+    records = list(readout(args.docs, args.followup))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")
     writer.writeheader()
     writer.writerows(records)

@@ -37,7 +37,7 @@ const panel=createPerformancePanel({
   onExport() {
     if(!diagnostics()) return;
     const rows=history?.snapshot();
-    if(!rows?.length) return ui.notify('等待第一批采样后即可导出。');
+    if(!rows?.length) return false;
     command('exportStats',rows,session.id);
     return true;
   }
@@ -78,7 +78,7 @@ function sampleRow(id,sample) {
   if(!history || session?.id!==id || session.authentication) return;
   const row=history.push(sample);
   ui.stats(row);
-  panel.push(row);
+  panel.push(row,history.correction?.());
 }
 function clearSession() {
   media?.stop();media=undefined;
@@ -139,9 +139,6 @@ listen((type,payload)=>{
   if(type==='signal') media?.signal?.(payload.signal);
   if(type==='controlRtt') history?.ping(payload.ms);
   if(type==='hostStats') history?.host(payload.sample);
-  if(type==='exportResult') {
-    panel.setExporting(false);
-    if(payload.message) ui.notify(payload.message);
-  }
+  if(type==='exportResult' && diagnostics()) panel.exportResult(payload.message);
 });
 window.addEventListener('pagehide',clearSession);

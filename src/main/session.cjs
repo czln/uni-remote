@@ -15,9 +15,11 @@ function quality(q,native=false) {
       ![30,60,120].includes(q.fps)) throw Error('请选择支持的画质和帧率');
   if (q.virtual!==undefined && (q.virtual!==true || !native))
     throw Error('独立主屏需要双方使用支持该功能的原生版本。');
+  if (q.cursorMode!==undefined && !['local','remote'].includes(q.cursorMode))
+    throw Error('鼠标显示模式无效。');
   // The compatibility path cannot deliver RTP video on M4 with a 4K120 request.
   return {width:q.width,height:q.height,fps:!native && q.width===3840?Math.min(60,q.fps):q.fps,
-    ...(q.virtual?{virtual:true}:{})};
+    ...(q.virtual?{virtual:true}:{}),...(native && q.cursorMode?{cursorMode:q.cursorMode}:{})};
 }
 function validSignal(s, type) {
   if (!s || typeof s !== 'object') return false;
@@ -241,6 +243,14 @@ class Controller {
         link.send({type:'failure',message:error.message});
         link.close(error.message);
       };
+      // Login always has a local pointer. A separate desktop exchange must
+      // explicitly confirm which end draws it, including after a handoff.
+      if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
+            msg.type!=='start' || msg.video!=='metal')) ||
+          (msg.cursorMode!==undefined && (view.authentication || role!=='viewer' ||
+            msg.type!=='videoReady' || !current.native || !current.requested ||
+            !['local','remote'].includes(msg.cursorMode) || msg.cursorMode!==settings?.cursorMode)))
+        return fail(Error('未协商鼠标显示模式。'));
       const hasLoginDisplayOptions=msg.loginDisplay!==undefined || msg.loginMode!==undefined;
       if ((hasLoginDisplayOptions && (role!=='host' || msg.type!=='start' || !view.authentication || view.phase!=='login' ||
           msg.loginDisplay!==true || link.independentDisplay!==true)) ||
@@ -273,12 +283,14 @@ class Controller {
         if (role==='host' && current.consoleAnnounced && msg.type==='consoleConfirmed') this.stop();
         return; // Discard in-flight input and media messages from the old surface.
       }
-      const startNative=(format,display)=>{
+      const startNative=(format,display,cursorMode)=>{
         const alive=()=>this.active===current && link.ready;
         const opened=link.openVideo(socket=>{
           if (!alive()) return socket.destroy();
           try {
-            current.video=this.native({role,format,displayId:display?.id,sourceHz:display?.displayFrequency,socket,authentication:!!view.authentication,onError:error=>{
+            current.video=this.native({role,format,
+              ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
+              displayId:display?.id,sourceHz:display?.displayFrequency,socket,authentication:!!view.authentication,onError:error=>{
                 if (alive() && view.authentication && current.mediaReady) this.endLoginMedia();
                 else fail(error);
               },
@@ -308,7 +320,8 @@ class Controller {
           if (settings.virtual && (format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps))
             throw Error('独立主屏没有达到请求的显示模式。');
           current.gotDescription=true;
-          view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{})};
+          view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{}),
+            ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
           startNative(format);
         } catch (error) { fail(error); }
         return;
@@ -351,8 +364,10 @@ class Controller {
               view.video={width:format.width,height:format.height,fps:format.fps,virtual:true};
             }
             current.gotDescription=current.offered=true;
-            startNative(format,source.display);
+            const cursorMode=!view.authentication && this.native.localCursor===true ? settings.cursorMode : undefined;
+            startNative(format,source.display,cursorMode);
             link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
+              ...(cursorMode?{cursorMode}:{}),
               ...(view.authentication?{authentication:true}:{})});
           } else this.emit('begin',{id,role,settings,sourceId:source.sourceId});
         }).catch(fail);

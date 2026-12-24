@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const test=require('node:test');
 const {installHostWindow}=require('../src/main/host-window.cjs');
 
-function fixture({platform='darwin',packaged=true,before}={}) {
+function fixture({platform='darwin',packaged=true,before,stopHosting}={}) {
   const calls=[],dialogs=[];
   const state={enabled:true,session:null};
   const env={available:true,busy:false,crashed:false,destroyed:false,minimized:false,visible:true,focused:true};
@@ -33,7 +33,7 @@ function fixture({platform='darwin',packaged=true,before}={}) {
     return event.defaultPrevented;
   }
   before?.({win,wc,close});
-  const dispose=installHostWindow({app,win,dialog,powerMonitor,platform,state,
+  const dispose=installHostWindow({app,win,dialog,powerMonitor,platform,state,stopHosting,
     available:()=>env.available,busy:()=>env.busy});
   return {app,win,wc,powerMonitor,state,env,close,calls,dialogs,dispose};
 }
@@ -177,5 +177,42 @@ test('both window closure and explicit disposal remove hooked events exactly onc
     if (manual) f.dispose(); else f.win.emit('closed');
     f.dispose();
     for (const obj of [f.app,f.win,f.wc,f.powerMonitor]) assert.deepEqual(obj.eventNames(),[]);
+  }
+});
+
+test('a packaged Mac host ends live desktop access on close without making the remote Mac unreachable',()=>{
+  const connection={id:'A',role:'host',phase:'streaming'};
+  const ended=[];
+  const f=fixture({stopHosting(session){ended.push(session);f.state.session=null;}});
+  f.state.session=connection;
+  assert(f.close());
+  assert.deepEqual(ended,[connection]);
+  assert.equal(f.state.session,null);
+  assert.equal(f.state.enabled,true);
+  assert.equal(f.dialogs.length,0);
+  assert.deepEqual(f.calls,[]);
+  assert(!f.close(2));
+  assert.equal(f.dialogs.length,1);
+});
+
+test('host close never waits on a partial teardown or intercepts login, cancellation, quit or another role',()=>{
+  const ordinary={role:'host',phase:'streaming'};
+  for (const change of [
+    f=>f.app.emit('before-quit'), f=>f.win.emit('unresponsive'), f=>f.powerMonitor.emit('shutdown'),
+    f=>f.state.session.authentication=true, f=>f.state.session.phase='handoff',
+    f=>f.state.session.role='viewer', f=>f.state.enabled=false, f=>f.env.available=false,
+    f=>f.state.session.phase='negotiating', f=>f.state.session.phase='pairing', f=>f.env.busy=true
+  ]) {
+    let stopped=false;
+    const f=fixture({stopHosting(){stopped=true;}});
+    f.state.session={...ordinary};
+    change(f);
+    assert(!f.close());
+    assert(!stopped);
+  }
+  for (const stopHosting of [()=>{},()=>{throw Error('stop failed');}]) {
+    const f=fixture({stopHosting});
+    f.state.session={...ordinary};
+    assert(!f.close());
   }
 });

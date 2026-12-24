@@ -3,11 +3,36 @@
 const MAX_SAMPLES = 1800;
 const HOST_TTL_MS = 2500;
 const PING_TTL_MS = 9500;
+const REPORT_GRACE_MS = 500;
+const nativePeriod = ms => Number.isFinite(ms) && ms>=750 && ms<=1250;
+const numbered = entry => Number.isSafeInteger(entry.sample.hostSampleId) &&
+  nativePeriod(entry.sample.hostIntervalMs);
+
+// A short delivery stall can move a complete host interval into the following
+// viewer interval. Only amend the last empty row, and only with a consecutive,
+// timed pair whose arrival straddles the midpoint between adjacent viewer
+// ticks. Neither endpoint sends a wall clock or its boot time.
+function fitsGap(rows, older, newer, t, start, local) {
+  const prev=rows.at(-1), base=rows.at(-2);
+  if (prev?.transport!=='metal' || base?.transport!=='metal' ||
+      prev.hostSampleId!=null || prev.hostSampleAgeMs!=null || !nativePeriod(prev.intervalMs) ||
+      !nativePeriod(local.intervalMs) || !Number.isSafeInteger(base.hostSampleId) ||
+      base.hostSampleAgeMs==null || base.hostSampleAgeMs>REPORT_GRACE_MS ||
+      older.sample.hostSampleId!==base.hostSampleId+1 ||
+      newer.sample.hostSampleId!==older.sample.hostSampleId+1) return false;
+  const last=start+prev.elapsedMs;
+  const predicted=start+base.elapsedMs-base.hostSampleAgeMs+older.sample.hostIntervalMs;
+  return nativePeriod(last-start-base.elapsedMs) && nativePeriod(t-last) &&
+    older.at>last && older.at-last<=REPORT_GRACE_MS && older.at<(last+t)/2 &&
+    newer.at>(last+t)/2 && t-newer.at<=REPORT_GRACE_MS &&
+    Math.abs(predicted-last)<=REPORT_GRACE_MS &&
+    Math.abs(predicted+newer.sample.hostIntervalMs-t)<=REPORT_GRACE_MS;
+}
 
 export function createHistory(now = () => performance.now()) {
   const rows = [], pending = [];
   const start = now();
-  let ping, lastHostId=0;
+  let ping, correction, lastHostId=0;
   return {
     host(sample) {
       // Host and viewer tick independently. A late report can arrive right
@@ -26,6 +51,19 @@ export function createHistory(now = () => performance.now()) {
     push(local) {
       const t = now();
       while (pending.length && (t<pending[0].at || t-pending[0].at>HOST_TTL_MS)) pending.shift();
+      correction=undefined;
+      if (local.transport==='metal' && pending.length===2 && pending.every(numbered)) {
+        // An unassignable older report must not leave all later samples one
+        // interval behind. Preserve the hole if the timing is ambiguous.
+        const older=pending.shift();
+        if (fitsGap(rows,older,pending[0],t,start,local)) {
+          const prior=rows.at(-1);
+          correction=Object.freeze({...prior,...older.sample,
+            hostSampleAgeMs:Math.round(t-older.at),
+            hostLateMs:Math.max(1,Math.round(older.at-start-prior.elapsedMs))});
+          rows[rows.length-1]=correction;
+        }
+      }
       const next=pending.shift();
       if (ping && (t < ping.at || t - ping.at > PING_TTL_MS)) ping = undefined;
       const row = Object.freeze({...local, ...next?.sample,
@@ -35,7 +73,8 @@ export function createHistory(now = () => performance.now()) {
       if (rows.length > MAX_SAMPLES) rows.shift();
       return row;
     },
+    correction() { return correction; },
     snapshot() { return rows.slice(); },
-    clear() { rows.length = pending.length = 0; lastHostId=0; ping=undefined; }
+    clear() { rows.length = pending.length = 0; lastHostId=0; ping=correction=undefined; }
   };
 }

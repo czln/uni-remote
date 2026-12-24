@@ -362,6 +362,75 @@ xcrun clang -fobjc-arc -O2 -framework Foundation -framework CoreWLAN \
 work/bench/LinkStatus "$WIFI_INTERFACE" 213 > work/wifi.csv
 ```
 
+## 0.4.5 采集时序与窗口对照
+
+### 120 Hz 主屏的 60 FPS 输出
+
+先照上文编译本机测试窗口。新档 `LocalWindow 1600p60` 要求主屏仍为 2560 × 1600、120 Hz，固定码率时使用 40 Mbps。它只采集自身窗口，编码后直接读回，并不计入网络或解码。每组 8 次，12 秒一段，统计略去前两秒。可从数据包里的 `cadence/` 复算，包括 0.4.4 原始策略、两份未采用候选与 0.4.5 的时间门控头文件。具体顺序在 `cadence_results.py`，另有 6 段相对回调时间和独立 C++ 重放测试。
+
+```sh
+# 以下以项目中的 DATA 指向解压后的测量数据包为例
+python3 -B scripts/mac-perf/cadence_results.py "$DATA/cadence" work/phase-results phase1 phase2 phase3 phase4 phase5
+cmp work/phase-results/mac-cadence.csv docs/mac-cadence.csv
+cmp work/phase-results/mac-cadence-samples.csv docs/mac-cadence-samples.csv
+```
+
+### 采集、编码、网络、解码和实际呈现
+
+两台 Mac 使用相同的 0.4.5 窗口测试库和统一的 72 列记录。受控端只加载自己生成的测试画面。接收端仅发送计时标记，另用前述有限的独立回显核对网络。每档 24 秒，固定编码预算，同一套大窗口接收器。与前文一致，切换主屏前须独立确认实验条件并检查还原状态。第 66–73 轮按显示回调更新，先在 4K 主屏，后在 2560 × 1600 主屏。第 74–81 轮按定时器更新，调换主屏与编码器顺序。只替换编码器，其余链路保持相同。无线环境仍会随实际时间变化。
+
+```sh
+export UR_SECONDS=24 UR_CONSTANT_TARGET=1 UR_DEFAULT_SERVICE=0
+export UR_VIEW_SIZE=workspace UR_OWN_WINDOW=1 UR_REQUIRE_PRIMARY=1 UR_WINDOW_PATH_METRICS=1
+export UR_WINDOW_INTERVAL=auto UR_WINDOW_OVERSAMPLE=0 UR_MOTION=0 UR_WINDOW_DISPLAY_LINK=1
+# 核实 4K 主屏
+measure_window 66 0 0 0
+measure_window 67 1 0 0
+measure_window 68 1 1 0
+measure_window 69 0 1 0
+# 核实 2560 × 1600、120 Hz 主屏
+measure_window 70 0 0 1
+measure_window 71 1 0 1
+measure_window 72 1 1 1
+measure_window 73 0 1 1
+export UR_WINDOW_DISPLAY_LINK=0
+measure_window 74 1 0 1
+measure_window 75 0 0 1
+measure_window 76 0 1 1
+measure_window 77 1 1 1
+# 恢复并核实 4K 主屏
+measure_window 78 1 0 0
+measure_window 79 0 0 0
+measure_window 80 0 1 0
+measure_window 81 1 1 0
+unset UR_VIEW_SIZE UR_WINDOW_PATH_METRICS
+python3 -B scripts/mac-perf/lan-results.py work/bench work/followup capture{66..81}-window
+python3 -B scripts/mac-perf/window_pairs.py --linked-045 work/followup/mac-lan.csv
+python3 -B scripts/mac-perf/window_pairs.py --timer-045 work/followup/mac-lan.csv
+```
+
+原始汇总见 `docs/mac-window-followup.csv`。保留原有 `docs/mac-echo/`，新增各轮数据置于 `docs/mac-echo-followup/`。用 `python3 -B scripts/mac-perf/echo_windows.py docs --followup` 和 `python3 -B scripts/mac-perf/echo_phase.py docs --followup` 复算。正式程序只在普通会话中记录应用内往返时间，不运行此回显实验。若主机报告补写到上一行，`hostLateMs` 记录其比该行初次生成晚到的毫秒数，其他行该列为空，旧数据不改写。
+
+### 同机编码及呈现组合
+
+与上面的 Sunshine、Moonlight 分项对照共用固定源码、SDL2 和 FFmpeg。主控需用 2 倍缩放，主屏工作区能完整放下 1280 × 800 点的窗口，刷新率支持 120 Hz。先结束其他性能测试，保持窗口完整可见，避免切屏。测试程序拒绝非预期绘制尺寸、显示器变动和不可见窗口。各批次只写入新目录，复查已有文件用 `--check`，无需图形环境或开源组件。
+
+```sh
+bash scripts/mac-perf/combined/check-relay.sh
+python3 -B -m unittest discover -s scripts/mac-perf/combined -p 'test_*.py'
+bash scripts/mac-perf/combined/build.sh
+(
+  set -eu
+  cd work/combined
+  python3 -B ../../scripts/mac-perf/combined/run.py paired
+  python3 -B ../../scripts/mac-perf/combined/run.py paired --check
+  python3 -B ../../scripts/mac-perf/combined/run.py repeat-high --repeat-high
+  python3 -B ../../scripts/mac-perf/combined/run.py repeat-high --repeat-high --check
+)
+```
+
+归档只保留相对计时 CSV 和受限格式的完成记录，按同一目录内的 `summary.csv` 和 `trials.csv` 核对。解压后从数据包根目录分别执行 `python3 -B scripts/mac-perf/combined/run.py combined/paired --check` 和 `python3 -B scripts/mac-perf/combined/run.py combined/repeat-high --repeat-high --check`。初测 40 轮，复测仅含 1600p120 加停顿的两组，各 4 轮。实验跳过了桌面采集和网络，查看解释与限制时见[同机对照](../../docs/mac-comparison.md)。
+
 ## 0.2.0 独立诊断程序（历史数据复现）
 
 这是独立的诊断程序，用于确定 Mac 上各段的能力上限。日常会话不依赖这个程序。测试应用不注册监听端口，不模拟键鼠，不读取其他应用的窗口。原生时序写入标准错误，编码数据只通过私有管道进入 SSH，不保存图像或视频文件。

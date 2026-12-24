@@ -213,6 +213,17 @@
   color: #9cb0ce;
   white-space: nowrap;
 }
+.perf-export-feedback:empty {
+  position: absolute;
+}
+.perf-meta:has(.perf-export-feedback:not(:empty)) > :not(.perf-export-feedback) {
+  display: none;
+}
+.perf-export-feedback {
+  color: #dceaff;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
 
 .perf-kpis {
   display: grid;

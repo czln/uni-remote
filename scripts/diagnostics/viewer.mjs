@@ -3,7 +3,7 @@
 // Embedded by build.cjs. No network access, storage, dynamic markup or external assets.
 (() => {
   const $ = id => document.getElementById(id);
-  const {schema, runs, session, samples, comparisons} = JSON.parse($('data').textContent);
+  const {schema, runs, session, samples, comparisons, combined=[], repeatHigh=[]} = JSON.parse($('data').textContent);
   const element = (tag, content, className) => {
     const e = document.createElement(tag);
     if (content != null) e.textContent = content;
@@ -57,7 +57,13 @@
   };
   // Profiles describe received pixels. In particular, 1440p60 was scaled from
   // the 4K primary and 1600p60 was rate-limited on the 120 Hz primary.
+  function pairedEcho(mode,a,b) {
+    const test={rate:'固定',service:'响应式视频',mode:'0.4.5 · 大窗口 · '+mode,echo:true,clock:mode};
+    return [{...test,ids:a},{...test,ids:b,reference:true}];
+  }
   const tests4K = [
+    ...pairedEcho('显示回调',[66,69],[67,68]),
+    ...pairedEcho('定时器',[79,80],[78,81]),
     {ids:[16], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
     {ids:[20], rate:'自适应', service:'响应式视频'},
     {ids:[21], rate:'自适应', service:'默认等级'},
@@ -73,6 +79,8 @@
     {ids:[62,65], rate:'自适应', service:'响应式视频', mode:'0.4.4 · 大窗口及独立回显',echo:true}
   ];
   const tests1600 = [
+    ...pairedEcho('显示回调',[70,73],[71,72]),
+    ...pairedEcho('定时器',[75,76],[74,77]),
     {ids:[17,18], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
     {ids:[19], rate:'自适应', service:'默认等级', mode:'初测'},
     {ids:[26,29], rate:'固定', service:'响应式视频'},
@@ -142,7 +150,8 @@
     } else {
       title = key.startsWith('real') ? '0.3.0 · 主屏与系统共享并行' : '合成持续测试 · ' + key.slice(8, -(profile.length + 1));
     }
-    if (/^0\.4\.[234] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    if (/^0\.4\.[2345] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    if (experiment?.clock) title+=' · '+experiment.clock;
     if (experiment?.echo) title+=' · 同步回显';
     const group = title + '　' + size;
     const label = round ? '第 ' + round + ' 轮' : '';
@@ -459,7 +468,7 @@
   }
 
   function draw() { for (const graph of charts) drawChart(graph); }
-  function showGroup(title, fields) {
+  function showGroup(title, fields, note) {
     const group = element('div', null, 'group');
     const list = element('dl');
     for (const [name, key, unit, digits] of fields) {
@@ -470,6 +479,7 @@
       list.append(line);
     }
     group.append(element('h3', title), list);
+    if (note) group.append(element('p', note, 'note'));
     $('detail').append(group);
   }
   function pixelSize(w,h) {
@@ -537,9 +547,18 @@
       if (row.echoSamples!=null) showGroup('独立回显 · 本区间',[
         metric('收到回复','echoSamples','次',0), metric('超过 20 ms','echoOver20Ms','次',0),
         metric('最长往返','echoMaxMs')]);
-      if (row.hostSampleAgeMs!=null || row.hostSampleId!=null) showGroup('主机采样', [
-        metric('会话内序号','hostSampleId','',0), metric('主机统计间隔','hostIntervalMs'),
-        metric('收到后等待记录','hostSampleAgeMs')]);
+      if (row.hostSampleAgeMs!=null || row.hostSampleId!=null) {
+        const fields=[metric('会话内序号','hostSampleId','',0), metric('主机统计间隔','hostIntervalMs'),
+          metric('收到后等待记录','hostSampleAgeMs')];
+        let note;
+        if (row.hostLateMs!=null) {
+          fields.push(metric('晚于本行结算','hostLateMs','ms',0));
+          note='主控收到迟到的主机统计后，已回填本行原先空缺的数据。';
+        } else if (row.hostSampleAgeMs>500) {
+          note='该主机统计可能与本行错位。';
+        }
+        showGroup('主机采样',fields,note);
+      }
       if (hasCoverage) showGroup('计时标记',coverage);
       if (row.transport==='metal') showGroup('原生计时',[
         metric('视频 RTT P50','rttP50Ms'),metric('视频 RTT P95','rttP95Ms'),
@@ -558,7 +577,39 @@
     draw();
   }
 
+  // Jump to actual records, never to a fabricated mix across separate runs.
+  const examples=new Map();
+  for (const [key,label,field] of [
+    ['capture66-window-4k60','4K60 · 显示回调'],
+    ['capture73-window-1600p120','120 FPS · 快速更新'],
+    ['capture75-window-1600p120','120 FPS · 采集偏慢','captureFps'],
+    ['capture70-window-1600p120','120 FPS · 网络波动','echoMaxMs'],
+    ['capture63-window-1600p120','历史 · 约 303 ms 突发','echoMaxMs']
+  ]) {
+    if (!samples[key]) continue;
+    const button=element('button',label);
+    button.setAttribute('aria-controls','dataset summary detail');
+    button.title=descriptions.get(key).name;
+    button.onclick=()=>{
+      options.value=key;
+      options.onchange();
+      if (field) {
+        let best, index;
+        rows.forEach((row,i)=>{
+          if (i<2 || !finite(row[field])) return;
+          if (best==null || (field==='captureFps' ? row[field]<best : row[field]>best)) {
+            best=row[field]; index=i;
+          }
+        });
+        if(index!=null) choose(index);
+      }
+    };
+    $('examples').append(button);
+    examples.set(key,button);
+  }
   function load() {
+    for(const [key,button] of examples)
+      button.setAttribute('aria-pressed',String(key===options.value));
     run = native.get(options.value);
     rows = run ? run.frames : options.value === 'custom' ? imported : samples[options.value] || session;
     hasCoverage = !run && rows.some(r=>r.transport==='metal' && coverage.some(([,key])=>finite(r[key])));
@@ -647,9 +698,36 @@
       $('compare-body').append(tr);
     }
   }
+  function showCombination() {
+    const profile=$('combo-profile').value || '1600-120';
+    const canRepeat=profile==='1600-120';
+    $('combo-repeat').disabled=!canRepeat;
+    if(!canRepeat && $('combo-delay').value==='repeat') $('combo-delay').value='controlled';
+    const delay=$('combo-delay').value || 'normal';
+    const repeat=delay==='repeat';
+    const entries=repeat?repeatHigh.slice():combined.filter(r=>r.profile+'-'+r.fps===profile && r.scenario===delay);
+    const body=$('combo-rows');
+    body.replaceChildren();
+    const names={uni:'Uni Remote',sunshine:'Sunshine',moonlight:'Moonlight'};
+    const order=r=>2*Number(r.encoder!=='uni')+Number(r.renderer!=='uni');
+    for(const row of entries.sort((a,b)=>order(a)-order(b))) {
+      const tr=element('tr');
+      tr.append(element('td',names[row.encoder]),element('td',names[row.renderer]));
+      for(const field of ['presentFps','ageP50','ageP95','intervalP95','freshP95','freshAfterLong'])
+        tr.append(element('td',format(row[field])));
+      body.append(tr);
+    }
+    const r=entries[0];
+    $('combo-context').textContent=r ? (repeat?'四轮复测。':'两轮初测。')+'实际绘制 '+r.drawableWidth+' × '+r.drawableHeight+
+      '。双向各至少等待 2 ms。'+(delay!=='normal'?
+      '视频每 250 ms 暂停 65 ms，另有一次 320 ms 的长停顿。':'无额外停顿，恢复时间显示为「—」。') : '暂无可用记录。';
+  }
+  $('combo-profile').onchange=showCombination;
+  $('combo-delay').onchange=showCombination;
+  showCombination();
   $('condition').onchange=compare;
   compare();
-  options.value = ['capture54-window-4k60','capture52-window-4k60','capture48-window-4k60','final5-motion-4k60']
+  options.value = ['capture66-window-4k60','capture54-window-4k60','capture52-window-4k60','capture48-window-4k60','final5-motion-4k60']
     .find(key=>cases.includes(key)) || cases[0] || 'D';
   load();
   new ResizeObserver(draw).observe($('a'));

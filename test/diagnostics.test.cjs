@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {readFileSync} = require('node:fs');
 const {runInNewContext} = require('node:vm');
-const {build, sampleArchive, attachEchoes} = require('../scripts/diagnostics/build.cjs');
+const {build, sampleArchive, attachEchoes, combinationTable} = require('../scripts/diagnostics/build.cjs');
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
@@ -64,6 +64,45 @@ test('0.4.3 host intervals retain their sequence checks and leave later input co
   assert(first);
   lines[2]=lines[2].replace(/,[^,]*$/,','+first);
   assert.throws(()=>parse(lines.join('\n')));
+});
+
+test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()=>{
+  const original=readFileSync(path.resolve(__dirname,'../docs/mac-sessions/capture59-window-1600p60.csv'),'utf8');
+  const lines=original.trimEnd().split(/\r?\n/);
+  assert.equal(lines[0].split(',').length,71);
+  assert.match(lines[0],/,drawableWidth,drawableHeight$/);
+  const rows=parse(original);
+  assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
+  assert(rows.every(r=>r.hostLateMs===null));
+  const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
+  assert.equal(restored[0],lines[0]+',hostLateMs');
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','));
+});
+
+test('late samples require precise whole milliseconds and a complete native host observation',()=>{
+  const source={transport:'metal',hostIntervalMs:999.9,hostSampleAgeMs:0};
+  const encoded=schema.serializeCsv([
+    {...source,elapsedMs:1000,hostSampleId:1,hostLateMs:1},
+    {...source,elapsedMs:2000,hostSampleId:2,hostLateMs:500},
+    {...source,elapsedMs:3000,hostSampleId:3}
+  ]);
+  assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
+  const [header,line]=encoded.split('\r\n');
+  assert.equal(header.split(',').length,72);
+  const edit=(key,value)=>{
+    const cells=line.split(',');
+    cells[header.split(',').indexOf(key)]=value;
+    return header+'\n'+cells.join(',');
+  };
+  for (const v of ['0','-1','01','1.5','501','999','Infinity','1e2','true',' 2','2 ']) {
+    assert.throws(()=>parse(edit('hostLateMs',v)),/采样格式无效/);
+  }
+  for (const key of ['hostIntervalMs','hostSampleAgeMs','hostSampleId','transport']) {
+    assert.throws(()=>parse(edit(key,'')),/采样格式无效/);
+  }
+  assert.throws(()=>parse(edit('transport','webrtc')),/采样格式无效/);
+  assert.throws(()=>parse(encoded.replace('drawableHeight,hostLateMs','hostLateMs,drawableHeight')),/列名不匹配/);
+  assert.throws(()=>parse(encoded.replace('drawableWidth,drawableHeight,hostLateMs','hostLateMs')),/列名不匹配/);
 });
 
 test('drawable dimensions are per sample, and old profiles never imply a display size',()=>{
@@ -219,6 +258,42 @@ function loadReport(samples, viewport = 0) {
   });
   return ids;
 }
+
+test('the host timing note follows only the selected row without realigning historical values',()=>{
+  const old=parse(readFileSync(path.resolve(__dirname,'../docs/mac-sessions/capture59-window-1600p60.csv'),'utf8'));
+  const stale=old.findIndex(row=>row.hostSampleAgeMs>500);
+  assert(stale>=0);
+  const latest=parse(fixtureRows());
+  const host={hostSampleId:1,hostIntervalMs:998.5,hostSampleAgeMs:500};
+  Object.assign(latest[0],host);
+  Object.assign(latest[1],host,{hostSampleId:2,hostSampleAgeMs:500.25});
+  Object.assign(latest[2],host,{hostSampleId:3,hostSampleAgeMs:0,hostLateMs:19});
+  Object.assign(latest[3],host,{hostSampleId:4,hostSampleAgeMs:720,hostLateMs:500});
+  const dom=loadReport({'capture59-window-1600p60':old,'capture1-window-4k60':latest});
+  dom.dataset.value='capture1-window-4k60';
+  dom.dataset.onchange();
+  const select=i=>{
+    dom.sample.valueAsNumber=i;
+    dom.sample.oninput();
+    const group=dom.detail.children.find(g=>g.children[0].textContent==='主机采样');
+    return {fields:Object.fromEntries(group.children[1].children.map(line=>line.children.map(el=>el.textContent))),
+      note:group.children[2]?.textContent};
+  };
+  const late=select(2);
+  assert.equal(late.fields['晚于本行结算'],'19 ms');
+  assert.equal(late.fields['收到后等待记录'],'0.00 ms');
+  assert.match(late.note,/已回填/);
+  assert.match(select(3).note,/已回填/);
+  assert.equal(select(1).note,'该主机统计可能与本行错位。');
+  assert.equal(select(0).note,undefined);
+  dom.dataset.value='capture59-window-1600p60';
+  dom.dataset.onchange();
+  const history=select(stale);
+  assert.equal(history.fields['晚于本行结算'],undefined);
+  assert.equal(history.fields['收到后等待记录'],old[stale].hostSampleAgeMs.toFixed(2)+' ms');
+  assert.equal(history.fields['会话内序号'],String(old[stale].hostSampleId));
+  assert.equal(history.note,'该主机统计可能与本行错位。');
+});
 
 test('sender feedback and target appear separately from RTT and measured send bitrate', () => {
   const rows=parse(fixtureRows());
@@ -731,8 +806,23 @@ test('the independent echo experiment is kept separate and allows locating a coi
   const html=build();
   const {samples}=JSON.parse(html.match(/<script id="data" type="application\/json">(.*?)<\/script>/s)[1]);
   const echo=Object.values(samples).filter(rows=>rows.some(r=>r.echoSamples!=null));
-  assert.equal(echo.length,8);
-  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288);
+  assert.equal(echo.length,40);
+  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288+32*22);
+  const latest=Object.fromEntries(Object.entries(samples).filter(([k])=>/^capture(6[6-9]|7[0-9]|8[01])-/.test(k)));
+  const report=loadReport(latest,320);
+  assert.equal(report.dataset.value,'capture66-window-4k60');
+  for (const [key,source,codec] of [
+    ['capture66-window-4k60','显示回调','Uni Remote'],
+    ['capture78-window-4k60','定时器','Sunshine'],
+    ['capture71-window-1600p120','显示回调','Sunshine'],
+    ['capture75-window-1600p120','定时器','Uni Remote']
+  ]) {
+    report.dataset.value=key;report.dataset.onchange();
+    assert(report.source.textContent.includes(source) && report.source.textContent.includes(codec+' 编码器'));
+    assert.match(report['round-title'].textContent,/0\.4\.5.*同步回显.*共 4 轮/);
+    assert.equal(report['round-medians'].children.length,2);
+    assert(report.jump.children.some(n=>n.textContent.startsWith('最高独立回显')));
+  }
   const selected={};
   for(const k of ['capture58-window-1600p120','capture61-window-1600p120','capture63-window-1600p120',
     'capture64-window-1600p120','capture62-window-4k60','capture65-window-4k60']) selected[k]=samples[k];
@@ -753,4 +843,59 @@ test('the independent echo experiment is kept separate and allows locating a coi
   assert.equal(entries()['最长往返'],undefined);
   assert.equal(jump(),undefined);
   assert.doesNotMatch(ui.source.textContent,/独立回显/);
+});
+
+test('combined summary admits only verified cases, timings, geometry and distinct arms',()=>{
+  const raw=readFileSync(path.resolve(__dirname,'../docs/mac-combined.csv'),'utf8');
+  const repeat=readFileSync(path.resolve(__dirname,'../docs/mac-combined-repeat.csv'),'utf8');
+  const table=combinationTable(raw);
+  assert.equal(table.length,20);
+  assert.equal(table.filter(r=>r.freshP95===null).length,10);
+  assert.equal(combinationTable(repeat,true).length,2);
+  assert.throws(()=>combinationTable(raw,true));
+  assert.throws(()=>combinationTable(repeat));
+  const lines=raw.trim().split('\n');
+  const change=(key,v,index=1)=>{
+    const copy=lines.slice(), row=copy[index].split(',');
+    row[copy[0].split(',').indexOf(key)]=v;
+    copy[index]=row.join(',');
+    return copy.join('\n');
+  };
+  const normal=lines.findIndex(r=>r.includes(',normal,'));
+  const held=lines.findIndex(r=>r.includes(',controlled,'));
+  for(const bad of [raw.replace('encoder','code'),raw.trim().split('\n').slice(0,-1).join('\n'),
+      raw.replace(lines[1],lines[2]),change('encoder','=uni'),change('renderer','<script>'),
+      change('fps','90'),change('profile','4k',normal),change('drawableHeight','-1'),
+      change('freshP50','0',normal),change('freshP95','',held),change('ageP95','0'),
+      change('ageP50','2e1'),change('presentFps','0'),change('presentFps','121.1'),
+      change('decodeP95','NaN'),change('presentWaitP95','30000.01')]) {
+    assert.throws(()=>combinationTable(bad));
+  }
+  assert.throws(()=>combinationTable(repeat.replace('controlled','normal'),true));
+});
+
+test('the reader keeps initial, single-component and four-trial results separate',()=>{
+  const d=loadReport({'capture1-window-4k60':parse(fixtureRows())});
+  const profile=d['combo-profile'],delay=d['combo-delay'],rows=d['combo-rows'];
+  const values=i=>rows.children[i].children.map(e=>e.textContent);
+  assert.equal(rows.children.length,4);
+  assert.deepEqual(values(0).slice(0,2),['Uni Remote','Uni Remote']);
+  assert.deepEqual(values(3).slice(0,2),['Sunshine','Moonlight']);
+  assert.equal(values(0)[6],'—');
+  delay.value='controlled';delay.onchange();
+  assert.notEqual(values(0)[6],'—');
+  assert.match(d['combo-context'].textContent,/两轮初测.*65 ms.*320 ms/);
+  delay.value='repeat';delay.onchange();
+  assert.equal(rows.children.length,2);
+  assert.match(d['combo-context'].textContent,/四轮复测/);
+  assert.equal(d['combo-repeat'].disabled,false);
+  profile.value='4k-120';profile.onchange();
+  assert.equal(delay.value,'controlled');
+  assert.equal(d['combo-repeat'].disabled,true);
+  assert.match(d['combo-context'].textContent,/两轮初测.*2560 × 1440/);
+  assert.equal(rows.children.length,2);
+  delay.value='normal';delay.onchange();
+  assert.equal(values(0)[7],'—');
+  profile.value='none';profile.onchange();
+  assert.equal(rows.children.length,0);
 });

@@ -250,7 +250,7 @@ static void checkHeaders() {
 static void checkMetrics() {
     Metrics m(format);
     uint64_t t=nowUS();
-    m.present({t-8000,t-6000,t-4000,t-3000},t);
+    m.present({t-8000,t-6000,t-4000,t-3000},t-1000);
     assert(m.report(false)[@"frameAgeMs"]==NSNull.null);
     t=nowUS();
     // Host is 25 ms ahead, 1.5 ms in each direction.
@@ -286,6 +286,49 @@ static void checkMetrics() {
     assert([result[@"inputSuperseded10s"] isEqual:@0] && [result[@"inputExpired10s"] isEqual:@0]);
     assert([result[@"inputFrameMs"] doubleValue]>1);
     assert(viewer.report(false)[@"inputFrameMs"]==NSNull.null);
+}
+
+static void checkDistinctPresentations() {
+    Metrics m(format);
+    const auto marker=m.beginInput();
+    const auto end=nowUS();
+    m.sync(end-3000,end-2000,end-2000,end-1000);
+    // Drop malformed clocks before they can advance the timeline.
+    for (auto bad:std::array<uint64_t,4>{0,UINT64_MAX,end+1000000,end-11000000})
+        m.present({.input=marker},bad);
+    m.present({end-12000,end-6000,end-4000,end-3000,0,1280,720},end);
+    // The next callback shares the same timestamp. It must not change the
+    // visible size, consume a newer mark or alter the latency distribution.
+    const Timing duplicate{end-40000,end-30000,end-20000,end-10000,marker,640,360};
+    m.present(duplicate,end);
+    auto row=m.report(false);
+    assert([row[@"frames"] isEqual:@1] && [row[@"ageSamples"] isEqual:@1]);
+    assert([row[@"frameAgeP95Ms"] isEqual:@12] && [row[@"presentWaitMs"] isEqual:@4]);
+    assert([row[@"renderMs"] isEqual:@3] && [row[@"inputPending"] isEqual:@1]);
+    assert([row[@"inputSamples"] isEqual:@0] && [row[@"drawableWidth"] isEqual:@1280]);
+    m.present(duplicate,end);
+    row=m.report(false);
+    assert([row[@"frames"] isEqual:@1] && [row[@"presentFps"] isEqual:@0]);
+    assert([row[@"ageSamples"] isEqual:@0] && row[@"frameAgeMs"]==NSNull.null);
+    assert(row[@"renderMs"]==NSNull.null && row[@"presentWaitMs"]==NSNull.null);
+    assert([row[@"inputPending"] isEqual:@1] && [row[@"inputSamples"] isEqual:@0]);
+    // Do not quantize to milliseconds or discard short, distinct intervals.
+    m.present(duplicate,end+1);
+    row=m.report(false);
+    assert([row[@"frames"] isEqual:@2] && [row[@"ageSamples"] isEqual:@2]);
+    assert([row[@"inputPending"] isEqual:@0] && [row[@"inputMatched10s"] isEqual:@1]);
+    assert([row[@"presentIntervalMs"] doubleValue]==.001);
+    assert([row[@"drawableWidth"] isEqual:@640]);
+
+    // A late, distinct callback cannot make a fresh percentile look stale.
+    Metrics late(format);
+    late.sync(end-3000,end-2000,end-2000,end-1000);
+    late.present({.capture=end-15000},end);
+    late.present({.capture=end-2010000},end-2000000);
+    late.present({.capture=end-2050000},end-2000000);
+    row=late.report(false);
+    assert([row[@"frames"] isEqual:@2] && [row[@"ageSamples"] isEqual:@2]);
+    assert([row[@"frameAgeP95Ms"] isEqual:@15]);
 }
 
 static void checkOutputSize() {
@@ -508,11 +551,15 @@ static void checkPresentIntervals() {
     order.present({},end-20000);
     order.present({},end-20000);
     row=order.report(false);
+    assert([row[@"frames"] isEqual:@3]);
     assert([row[@"presentIntervalSamples"] unsignedIntValue]==2);
     assert([row[@"presentIntervalMs"] doubleValue]==10.);
     assert([row[@"presentIntervalMaxMs"] doubleValue]==20.);
     order.present({},end);
-    empty(order.report(false));
+    order.present({},end-20000);
+    row=order.report(false);
+    empty(row);
+    assert([row[@"frames"] isEqual:@3] && [row[@"presentFps"] isEqual:@0]);
 
     Metrics gap(format);
     gap.present({},end-1025001);
@@ -535,6 +582,9 @@ static void checkPresentIntervals() {
     Metrics bounded(format);
     for (int i=3000;i>=0;i--) bounded.present({},end-i*1000);
     assert([bounded.report(false)[@"presentIntervalSamples"] unsignedIntValue]==2048);
+    bounded.present({},end-2900000); // Same timestamp whose entry was evicted.
+    row=bounded.report(false);
+    assert([row[@"frames"] isEqual:@3001] && [row[@"presentFps"] isEqual:@0]);
 }
 
 static void checkTransport() {
@@ -580,6 +630,7 @@ int main() {
         checkDecodeSlots();
         checkHeaders();
         checkMetrics();
+        checkDistinctPresentations();
         checkInputHistory();
         checkOutputSize();
         checkMediaAcknowledgements();

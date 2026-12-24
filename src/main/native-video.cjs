@@ -47,7 +47,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,enableStillRecovery;
+  let classify,enableStillRecovery,useLocalCursor;
+  if (version===1) {
+    try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
+  }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
     try {classify=lib.func('bool ur_responsive_media(int)');} catch {}
@@ -56,11 +59,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const input=lib.func('uint32_t ur_input(void *, uint32_t)');
   const sync=lib.func('void ur_sync(void *, bool)');
   const close=lib.func('void ur_close(void *)');
-  return ({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication})=>{
+  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor})=>{
     const viewer=role==='viewer';
+    const requestCursor=role==='host' && authentication===false && localCursor===true;
+    if (requestCursor && !launch.localCursor) throw Error('此原生组件不支持本机指针。');
     const view=viewer ? win.getNativeWindowHandle().readBigUInt64LE() : 0n;
     const {width,height,kbps,fps,codec}=format;
-    const fd=Buffer.alloc(4);
+    const fd=Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
     if (login && (version!==1 || fps!==30 || codec!=='H265' || width>1920 || height>1080))
       throw Error('系统登录视频参数无效。');
@@ -77,12 +82,18 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       clearTimeout(pendingReport);
       const old=pointer;
       pointer=null;
-      if (pipe) {
-        socket.unpipe(pipe);
-        pipe.unpipe(socket);
-        pipe.destroy();
-      }
-      close(old);
+      try {
+        if (pipe) {
+          try {
+            socket.unpipe(pipe);
+            pipe.unpipe(socket);
+          } finally {pipe.destroy();}
+        } else {
+          // The native socketpair has two owners. If construction failed,
+          // Node never took responsibility for the returned descriptor.
+          try {require('node:fs').closeSync(fd.readInt32LE());} catch {}
+        }
+      } finally {close(old);}
     }
     function check(ended=false) {
       if (!pointer) return;
@@ -102,6 +113,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false});
       pipe.on('error',()=>check(true));
       pipe.once('close',()=>check(true));
+      if (requestCursor) {
+        let enabled=false;
+        try {enabled=useLocalCursor(pointer)===true;} catch {}
+        if (!enabled) throw Error('无法启用本机指针，请重新连接。');
+      }
       const raw=socket._handle?.fd;
       const applied=!!(classify && Number.isInteger(raw) && raw>=0 && classify(raw));
       onServiceClass?.(applied);
@@ -154,6 +170,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       layout(rect) { if (pointer && viewer && validLayout(rect)) layout(pointer,...rect); }
     };
   };
+  return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideo(win,packaged) {
   if (process.platform!=='darwin' || process.arch!=='arm64' ||

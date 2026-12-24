@@ -10,6 +10,7 @@ function parseSession(text, schema) {
   const inputCounts = {inputMatched10s:128, inputSuperseded10s:128, inputExpired10s:128, inputPending:32};
   const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
     Number.isSafeInteger(source) && size <= source;
+  const v9 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('drawableHeight')+1);
   const v8 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('inputPending')+1);
   const v7 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('hostSampleId')+1);
   const v6 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('rttSamples')+1);
@@ -23,6 +24,7 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v9.join(',') ? v9
     : header === v8.join(',') ? v8
     : header === v7.join(',') ? v7
     : header === v6.join(',') ? v6
@@ -77,6 +79,10 @@ function parseSession(text, schema) {
     if (row.drawableWidth != null || row.drawableHeight != null) {
       if (!validAxis(row.drawableWidth,row.width) || !validAxis(row.drawableHeight,row.height)) fail();
     }
+    if (row.hostLateMs!=null && (
+      !Number.isInteger(row.hostLateMs) || row.hostLateMs<1 || row.hostLateMs>500 ||
+      row.transport!=='metal' || row.hostSampleId==null || row.hostSampleAgeMs==null || row.hostIntervalMs==null
+    )) fail();
     if (row.hostSampleId != null) {
       if (row.hostSampleId <= lastHostId) fail();
       lastHostId = row.hostSampleId;

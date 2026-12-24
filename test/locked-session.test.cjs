@@ -799,3 +799,56 @@ test('first login deadline covers TCP backoff and stalled TLS, with an independe
   t.mock.timers.tick(5000);
   assert.equal(g.dials.length,17);
 });
+
+test('a local pointer only changes a negotiated native desktop capture, never the system login surface',async t=>{
+  const ready={type:'videoReady',virtual:true,format:{width:3840,height:2160,kbps:100000,fps:120,codec:'H265'}};
+  for (const cursorMode of ['local','remote']) {
+    const request={...desktop,cursorMode};
+    const screen=fixture(t,'viewer',{loginRequired:false},request);
+    assert.deepEqual(screen.link.sent[0].settings,request);
+    screen.link.receive({...ready,cursorMode});
+    assert.equal(screen.state.session.video.cursorMode,cursorMode);
+    assert.equal(screen.video.localCursor,undefined);
+    const initial=fixture(t,'viewer',{},request);
+    initial.command('openLogin');
+    assert.deepEqual(initial.link.sent,[independentAuthStart]);
+    initial.link.receive({...authReady,cursorMode});
+    assert.equal(initial.link.opens,0);
+    assert.equal(initial.state.session,null);
+    const signIn=fixture(t,'host');
+    signIn.link.receive({...authStart,settings:{...login,cursorMode}});
+    assert.equal(signIn.state.session,null);
+    assert.equal(signIn.prepared.length,0);
+    for (const capability of [true,false]) {
+      const host=fixture(t,'host',{loginRequired:false});
+      host.source.virtual=true;
+      host.c.native.localCursor=capability;
+      host.link.receive({type:'start',settings:request,video:'metal'});
+      await drain();
+      assert.equal(host.video.localCursor,capability && cursorMode==='local' ? true : undefined);
+      assert.deepEqual(host.link.sent,[{...ready,...(capability?{cursorMode}:{})}]);
+    }
+  }
+  const old=fixture(t,'viewer',{loginRequired:false},{...desktop,cursorMode:'local'});
+  old.link.receive(ready);
+  assert(old.state.session.video);
+  assert.equal(old.state.session.video.cursorMode,undefined);
+  const mismatch=fixture(t,'viewer',{loginRequired:false},{...desktop,cursorMode:'remote'});
+  mismatch.link.receive({...ready,cursorMode:'local'});
+  assert.equal(mismatch.link.opens,0);
+  assert.equal(mismatch.state.session,null);
+});
+
+test('cursor preference is stripped for compatibility and malformed values cannot start capture',async t=>{
+  const {quality}=require('../src/main/session.cjs');
+  assert.deepEqual(quality({...login,cursorMode:'local'},false),login);
+  for(const cursorMode of [false,'',null,'unexpected',{},1]) {
+    assert.throws(()=>quality({...login,cursorMode},true));
+    const f=fixture(t,'host',{loginRequired:false});
+    f.link.receive({type:'start',settings:{...desktop,cursorMode},video:'metal'});
+    await drain();
+    assert.equal(f.link.opens,0);
+    assert.equal(f.prepared.length,0);
+    assert.equal(f.state.session,null);
+  }
+});

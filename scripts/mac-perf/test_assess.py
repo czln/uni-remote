@@ -163,6 +163,31 @@ def host_session():
 
 
 class LanTests(unittest.TestCase):
+    def test_late_host_report_needs_complete_metadata_and_preserves_summary(self):
+        tail = ('mediaAckMs', 'mediaAckP95Ms', 'targetKbps',
+                'rttP50Ms', 'rttP95Ms', 'rttMaxMs', 'rttSamples',
+                'hostIntervalMs', 'hostSampleAgeMs', 'hostSampleId',
+                'inputMatched10s', 'inputSuperseded10s', 'inputExpired10s', 'inputPending',
+                'drawableWidth', 'drawableHeight')
+        fields = sorted(lan['ALLOWED'].difference(tail, {'hostLateMs'})) + list(tail)
+        self.assertEqual(len(fields), 71)
+        legacy = [dict(dict.fromkeys(fields, ''), **r) for r in host_session()]
+        rows = [dict(r, hostLateMs=ms) for r, ms in zip(legacy, (1, '', 500, '', 12))]
+        self.assertEqual(list(stats(csv_text(rows)).items()), list(stats(csv_text(legacy)).items()))
+        for value in (0, -1, 501, .5, '1.0', '1e1', 'NaN', 'inf', 'bad'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                stats(csv_text([dict(rows[0], hostLateMs=value)] + rows[1:]))
+        for key in ('hostIntervalMs', 'hostSampleAgeMs', 'hostSampleId'):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                stats(csv_text([dict(rows[0], **{key:''})] + rows[1:]))
+        for key in (*tail, 'codec'):
+            with self.subTest(omit=key), self.assertRaises(ValueError):
+                stats(csv_text([{k:v for k,v in row.items() if k != key} for row in rows]))
+        with self.assertRaises(ValueError):
+            stats(csv_text(rows).replace('drawableHeight,hostLateMs', 'hostLateMs,drawableHeight'))
+        with self.assertRaises(ValueError):
+            stats(csv_text([dict(rows[0], transport='webrtc')] + rows[1:]))
+
     def test_viewer_input_counters_validate_without_changing_host_summary(self):
         limits = dict(inputMatched10s=128, inputSuperseded10s=128, inputExpired10s=128, inputPending=32)
         original = host_session()

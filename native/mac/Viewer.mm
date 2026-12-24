@@ -261,8 +261,10 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 #ifdef UR_RENDER_COMPARE
         displayed(stamp.capture,presented.presentedTime);
 #endif
-        const auto shown=(uint64_t)(presented.presentedTime*1e6+0.5);
-        if (shown>=stamp.decoded && shown<=ur::nowUS()+1000) {
+        // Check before converting. Discarded drawables can lack a valid time.
+        const auto us=presented.presentedTime*1e6+0.5;
+        const uint64_t shown=us>=1 && us<double(ur::nowUS()+1001) ? uint64_t(us) : 0;
+        if (shown && shown>=stamp.decoded) {
             link->stats.present(stamp,shown);
             link->ready();
         } else {

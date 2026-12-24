@@ -125,6 +125,10 @@
               <label class="segment"><input type="radio" id="display-original" name="display-mode" value="original" checked><span>原主屏</span></label>
               <label class="segment"><input type="radio" id="display-virtual" name="display-mode" value="virtual"><span>独立主屏</span></label>
             </div>
+            <label class="cursor-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
+              <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
+              本机指针
+            </label>
           </div>
           <p id="display-mode-hint" class="display-mode-hint">「独立主屏」按所选尺寸创建或复用虚拟屏。断开后会请求 macOS 恢复原布局。</p>
         </div>

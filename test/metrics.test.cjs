@@ -32,6 +32,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
+  'hostLateMs',
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -185,6 +186,33 @@ test('host report identity and duration are bounded metadata, with age assigned 
       else assert.equal(sanitizeHostStats(input),null);
     }
   }
+});
+
+test('only the viewer can record bounded late arrivals of complete Metal host reports', () => {
+  const base={transport:'metal',hostSampleId:1,hostIntervalMs:1000.5,hostSampleAgeMs:0};
+  for (const hostLateMs of [1,22,500]) {
+    assert.equal(sanitizeMetrics({...base,hostLateMs}).hostLateMs,hostLateMs);
+    assert.equal(sanitizeHostStats({hostLateMs}),null);
+    assert.deepEqual(sanitizeHostStats({...base,sendFps:60,hostLateMs}),sanitizeHostStats({...base,sendFps:60}));
+  }
+  for (const hostLateMs of [null,undefined]) {
+    assert.equal(sanitizeMetrics({transport:'webrtc',hostLateMs}).hostLateMs,null);
+  }
+  for (const hostLateMs of [0,-1,1.5,500.1,501,NaN,Infinity,'1','=1',true,{},[]]) {
+    assert.equal(sanitizeMetrics({...base,hostLateMs}),null);
+  }
+  for (const key of Object.keys(base)) {
+    for (const absent of [null,undefined]) assert.equal(sanitizeMetrics({...base,hostLateMs:5,[key]:absent}),null);
+  }
+  for (const override of [{transport:'webrtc'},{hostSampleId:0},{hostSampleAgeMs:2501},{hostIntervalMs:0}]) {
+    assert.equal(sanitizeMetrics({...base,hostLateMs:5,...override}),null);
+  }
+  let reads=0;
+  const sample={...base,encodeFps:60,get hostLateMs() { return ++reads===1 ? 10 : -1; }};
+  assert(!Object.hasOwn(sanitizeHostStats(sample),'hostLateMs'));
+  assert.equal(reads,0);
+  assert.equal(sanitizeMetrics(sample).hostLateMs,10);
+  assert.equal(reads,1);
 });
 
 test('frame confirmation uses bounded sender values and never exposes frame IDs or raw times', () => {

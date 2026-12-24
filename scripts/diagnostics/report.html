@@ -50,6 +50,10 @@ section,aside {background:var(--paper); border-radius:14px; border:1px solid var
 .mark {display:inline-block; width:17px; border-top:2px solid var(--ink)}
 .plot {display:block; width:100%; height:157px; touch-action:pan-y; cursor:crosshair}
 .graph + .graph {margin-top:18px}
+#examples {display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:8px 0}
+#examples:empty {display:none}
+#examples button {padding:6px 9px; font-size:12px; color:var(--muted); border-radius:8px}
+#examples button[aria-pressed=true] {background:var(--wash); color:var(--blue); border-color:var(--blue)}
 #jump {display:flex; flex-wrap:wrap; gap:7px; margin-top:15px; align-items:center}
 #jump:empty {display:none}
 #jump span {color:var(--muted); font-size:12px}
@@ -76,6 +80,11 @@ aside {max-height:650px; overflow:auto; scrollbar-gutter:stable}
 #compare {margin:18px 0 14px}
 #compare>p {margin-top:10px; max-width:90ch}
 #compare .row {gap:14px}
+#combined {margin:16px 0}
+#combined .case {max-width:100%; min-width:0}
+#combined>p {margin-top:10px; max-width:94ch}
+#combined td:nth-child(2),#combined th:nth-child(2) {text-align:left}
+#combined td:nth-child(3) {font-weight:620; color:var(--blue)}
 .scroll-table {overflow-x:auto; margin-top:18px}
 table {border-collapse:collapse; white-space:nowrap; width:100%; font-size:13px}
 th,td {text-align:right; padding:11px 12px; border-top:1px solid var(--border)}
@@ -139,6 +148,7 @@ td.issue {color:var(--b3)}
   <select id="dataset" aria-label="选择测量记录"></select>
   <span id="status"></span>
 </div>
+<div id="examples" role="group" aria-label="直达实测片段"></div>
 <div id="summary"></div>
 <p id="source" class="note" aria-live="polite"></p>
 <div class="panels">
@@ -197,6 +207,33 @@ td.issue {color:var(--b3)}
   <p id="compare-type" class="note"></p>
   <div class="scroll-table"><table aria-label="各档位帧率和延迟对照"><thead id="compare-head"></thead><tbody id="compare-body"></tbody></table></div>
   <p class="note">分项按多轮中位数对照。帧率达到参照的 95%，P50 和 P95 额外延迟均不超过四分之一帧，编码亮度 PSNR 降幅不超过 1 dB，码率增幅不超过 10% 时，记为通过。通过不代表跑满目标帧率。整套产品的端到端耗时仍需单独实测。</p>
+</section>
+<section id="combined">
+  <div class="row">
+    <h2>编码与呈现组合对照</h2>
+    <div class="case">
+      <select id="combo-profile" aria-label="选择组合测试档位">
+        <option value="1600-120">2560 × 1600 · 120 FPS</option>
+        <option value="1600-60">2560 × 1600 · 60 FPS</option>
+        <option value="4k-60">3840 × 2160 · 60 FPS</option>
+        <option value="4k-120">3840 × 2160 · 120 FPS</option>
+      </select>
+      <select id="combo-delay" aria-label="模拟传输条件">
+        <option value="normal">固定延迟</option>
+        <option value="controlled">加入短时停顿</option>
+        <option value="repeat" id="combo-repeat" disabled>停顿复测 · 4 轮</option>
+      </select>
+    </div>
+  </div>
+  <p class="note" id="combo-context" aria-live="polite"></p>
+  <div class="scroll-table" tabindex="0" aria-label="左右滚动查看完整对照表">
+    <table aria-label="相同解码和传输条件下的帧率与延迟">
+      <thead><tr><th>编码器</th><th>呈现器</th><th>呈现 FPS</th><th>画面 P50</th><th>画面 P95</th>
+      <th>帧间隔 P95</th><th>短停顿后恢复 P95</th><th>长停顿后恢复</th></tr></thead>
+      <tbody id="combo-rows"></tbody>
+    </table>
+  </div>
+  <p class="note">同一台 M5 Pro 内运行，HEVC 合成画面，共用硬件解码器和机内传输。帧率按去重后的实际呈现时刻统计，时间单位为毫秒。恢复耗时从允许继续传输算到首张新生成的画面呈现。每个组合初测两轮。1600p 120 FPS 的停顿复测另做四轮。表中为所选批次的中位数。没有测网络或真实桌面，无法代表完整开源产品。</p>
 </section>
 <details>
   <summary>各项数据如何解读</summary>

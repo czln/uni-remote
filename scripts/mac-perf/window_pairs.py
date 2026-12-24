@@ -29,11 +29,15 @@ def metric(value):
     return number
 
 
-def compare_csv(stream, *, revised=False, workspace=False):
-    # Identical ABBA schedules, different revisions and output viewport.
-    if revised and workspace:
+def compare_csv(stream, *, revised=False, workspace=False, followup=None):
+    if int(revised)+int(workspace)+int(followup is not None)>1 or followup not in (None,"linked","timer"):
         raise ValueError("select one test generation")
-    shift = 32 if workspace else 12 if revised else 0
+    # The second 0.4.5 block reverses both screen and encoder order.
+    shift = 44 if followup else 32 if workspace else 12 if revised else 0
+    starts = {name: (100-start if followup=="timer" else start+shift)
+              for name,(_,_,start) in PROFILES.items()}
+    pairs = ((1, 2), (0, 3)) if followup=="timer" else ((0, 3), (1, 2))
+    workspace = workspace or bool(followup)
     reader = csv.DictReader(stream, strict=True)
     fields = reader.fieldnames or []
     if fields:
@@ -41,7 +45,7 @@ def compare_csv(stream, *, revised=False, workspace=False):
     if any(fields.count(key) != 1 for key in REQUIRED_COLUMNS):
         raise ValueError("invalid header")
     selected = {(f"capture{n}-window", profile): (str(w), str(h))
-                for profile, (w, h, start) in PROFILES.items() for n in range(start+shift, start+shift+4)}
+                for profile, (w, h, _) in PROFILES.items() for n in range(starts[profile], starts[profile]+4)}
     samples = {}
     textures = {}
     if workspace and any(fields.count(k)!=1 for k in ("drawableWidth","drawableHeight")):
@@ -68,9 +72,9 @@ def compare_csv(stream, *, revised=False, workspace=False):
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(OUTPUT_COLUMNS)
-    for profile, (_, _, start) in PROFILES.items():
-        arms = [{k: median(samples[(f"capture{start+shift+i}-window", profile)][k] for i in pair)
-                 for k in METRICS} for pair in ((0, 3), (1, 2))]
+    for profile, start in starts.items():
+        arms = [{k: median(samples[(f"capture{start+i}-window", profile)][k] for i in pair)
+                 for k in METRICS} for pair in pairs]
         a, b = arms
         if not b["presentFps"] or not b["captureFps"]:
             raise ValueError("missing baseline")
@@ -87,14 +91,15 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     revised = args[:1] == ["--revised"]
     workspace = args[:1] == ["--workspace"]
-    if revised or workspace:
+    followup = {"--linked-045":"linked","--timer-045":"timer"}.get(args[0]) if args else None
+    if revised or workspace or followup:
         args = args[1:]
     if len(args) != 1 or args[0].startswith("-"):
-        print("usage: python3 window_pairs.py [--revised|--workspace] metrics.csv", file=sys.stderr)
+        print("usage: python3 window_pairs.py [--revised|--workspace|--linked-045|--timer-045] metrics.csv", file=sys.stderr)
         return 2
     try:
         with open(args[0], encoding="utf-8-sig", newline="") as handle:
-            output = compare_csv(handle, revised=revised, workspace=workspace)
+            output = compare_csv(handle, revised=revised, workspace=workspace, followup=followup)
     except (OSError, ValueError, csv.Error):
         print("error: invalid or incomplete window comparison", file=sys.stderr)
         return 1

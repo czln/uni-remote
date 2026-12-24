@@ -169,6 +169,29 @@ class WindowPairsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             window_pairs.compare_csv(io.StringIO(_render_csv(revised)))
 
+    def test_045_alternating_refresh_modes_and_encoder_orders(self):
+        columns=BASE_HEADER+["drawableWidth","drawableHeight"]
+        base=_base_rows()
+        expected=window_pairs.compare_csv(io.StringIO(_render_csv(base)))
+        combined=[]
+        for mode in ("linked","timer"):
+            for r in base:
+                n=int(r["group"][7:9])
+                i=(n-22)%4
+                if mode=="linked":
+                    trial=n+44
+                else:
+                    # A moves to the two middle slots in the second block.
+                    trial=(78 if n<26 else 74)+(1,0,3,2)[i]
+                combined.append(dict(r,group=f"capture{trial}-window",drawableWidth="1152",drawableHeight="648"))
+        all_rows=_render_csv(combined+base,columns)
+        for mode in ("linked","timer"):
+            self.assertEqual(window_pairs.compare_csv(io.StringIO(all_rows),followup=mode),expected)
+            with self.assertRaises(ValueError):
+                window_pairs.compare_csv(io.StringIO(all_rows),workspace=True,followup=mode)
+        with self.assertRaises(ValueError):
+            window_pairs.compare_csv(io.StringIO(all_rows),followup="unknown")
+
     def test_workspace_runs_never_mix_with_prior_viewports(self):
         workspace = _base_rows()
         for row in workspace:

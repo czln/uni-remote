@@ -94,8 +94,10 @@ uint64_t Metrics::afterInput(uint64_t sourceTime) {
 }
 void Metrics::present(Timing t,uint64_t when) {
     std::lock_guard lock(mutex);
-    // Metal completion callbacks may arrive out of order. Count one interval
-    // per distinct pair of presentation times, independent of the host clock.
+    // The same Metal presentation can complete twice, even across reports.
+    // Admit each exact local microsecond once for all metrics and markers.
+    const auto now=nowUS();
+    if (!when || when==lastPresent || (when>now ? when-now>1000 : now-when>presentationWindowUS)) return;
     if (when>lastPresent) {
         const bool measured=t.drawableWidth && t.drawableHeight &&
             t.drawableWidth<=uint32_t(format.width) && t.drawableHeight<=uint32_t(format.height);
@@ -103,12 +105,17 @@ void Metrics::present(Timing t,uint64_t when) {
         lastHeight=measured ? t.drawableHeight : 0;
         count.newPresentation=true;
         presentationTimes.push_back(when);
-    } else if (when && when<lastPresent && lastPresent-when<=presentationWindowUS) {
+        lastPresent=when;
+    } else {
+        // A very late callback may already have aged out of the bounded
+        // history. Don't let it re-enter as a new presentation.
+        if (presentationTimes.empty() || lastPresent-when>presentationWindowUS ||
+            (presentationTimes.size()==maxIntervals+1 && when<presentationTimes.front())) return;
         auto it=std::lower_bound(presentationTimes.begin(),presentationTimes.end(),when);
-        if (it!=presentationTimes.end() && *it!=when) presentationTimes.insert(it,when);
+        if (it==presentationTimes.end() || *it==when) return;
+        presentationTimes.insert(it,when);
     }
     if (presentationTimes.size()>maxIntervals+1) presentationTimes.pop_front();
-    lastPresent=std::max(lastPresent,when);
     total++;
     count.presented++;
     inputHistory.presented(t.input,when);
@@ -117,7 +124,12 @@ void Metrics::present(Timing t,uint64_t when) {
     if (auto diff=offset(when)) {
         const uint64_t adjusted=t.capture+*diff;
         if (adjusted && when>=adjusted && when-adjusted<=10000000) {
-            ages.emplace_back(when,(when-adjusted)/1000.0);
+            // Expiry and freshness both use presentation order, not callback order.
+            auto at=ages.end();
+            if (!ages.empty() && when<ages.back().first)
+                at=std::lower_bound(ages.begin(),ages.end(),when,
+                    [](const auto& age,uint64_t time){return age.first<time;});
+            ages.emplace(at,when,(when-adjusted)/1000.0);
             if (ages.size()>2048) ages.pop_front();
         }
     }

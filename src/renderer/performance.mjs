@@ -165,7 +165,7 @@ function setTone(node, tone) {
   else delete node.dataset.tone;
 }
 
-function normalizeSample(raw, prev) {
+function normalizeSample(raw, prev, now=performance.now()) {
   const sample = {};
   for (const key of NUMERIC_KEYS) {
     sample[key] = num(raw[key]);
@@ -178,11 +178,12 @@ function normalizeSample(raw, prev) {
   sample.limitation = Object.prototype.hasOwnProperty.call(LIMITATION_INFO, raw.limitation)
     ? raw.limitation : null;
 
-  const now = performance.now();
   sample._at = now;
 
-  let dtMs = null;
-  if (prev) {
+  // Deltas are measured at the source. IPC jitter or a late host correction
+  // must not change their duration. Fall back for older reports only.
+  let dtMs = sample.intervalMs > 0 ? sample.intervalMs : null;
+  if (!dtMs && prev) {
     if (sample.elapsedMs != null && prev.elapsedMs != null && sample.elapsedMs > prev.elapsedMs) {
       dtMs = sample.elapsedMs - prev.elapsedMs;
     } else if (prev._at != null && now > prev._at) {
@@ -375,7 +376,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   const history = [];
-  let open = false;
+  let open = false, exportTimer;
 
   // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
   const refs = {};
@@ -419,6 +420,13 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
     // 2. Meta strip
     const meta = el('div', 'perf-meta');
+    // Metal sits above the DOM outside the HUD. Use the existing metadata
+    // row so a result remains visible without covering the remote image.
+    const feedback = el('span', 'perf-export-feedback');
+    feedback.id = 'perf-export-feedback';
+    feedback.setAttribute('role','status');
+    feedback.setAttribute('aria-atomic','true');
+    exportBtn.setAttribute('aria-describedby', feedback.id);
     const resChip = el('span', 'perf-chip perf-chip-strong', '—');
     resChip.title = '接收到的视频画面尺寸，单位为像素。';
     const codecChip = el('span', 'perf-chip', '编码 —');
@@ -437,7 +445,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       hwChip, el('span', 'perf-chip-sep', '·'),
       decEffChip, el('span', 'perf-chip-sep', '·'),
       limitChip,
-      sessionMeta
+      sessionMeta, feedback
     );
 
     // 3. Hero KPIs
@@ -594,7 +602,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, healthGrid);
 
     Object.assign(refs, {
-      target, statusPill, statusText, syncBtn, exportBtn, exportLabel, closeBtn,
+      target, statusPill, statusText, syncBtn, exportBtn, exportLabel, closeBtn, feedback,
       resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
@@ -610,13 +618,25 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   function setExporting(pending) {
+    clearTimeout(exportTimer);
+    refs.feedback.textContent='';
     refs.exportBtn.disabled=pending;
     refs.exportLabel.textContent=pending ? '导出中…' : '导出 CSV';
   }
+  function exportResult(message) {
+    if (!refs.exportBtn.disabled) return;
+    setExporting(false);
+    const text=cleanText(message,100);
+    if (!text || hud.inert) return;
+    refs.feedback.textContent=text;
+    exportTimer=setTimeout(()=>{refs.feedback.textContent='';},6500);
+  }
   function handleExport() {
-    if (refs.exportBtn.disabled) return;
+    if (!open || hud.inert || refs.exportBtn.disabled) return;
     onResetInput?.();
-    setExporting(onExport?.() === true);
+    setExporting(true);
+    if (!history.length) exportResult('等待第一批采样后即可导出。');
+    else if (onExport?.()!==true) exportResult('');
     restoreVideoFocus();
   }
 
@@ -668,20 +688,16 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
   function computeWindowDeltas(key) {
     let total = 0;
-    let count = 0;
     let totalDtMs = 0;
     for (const s of history) {
-      if (s[key] != null) {
-        total += s[key];
-        count++;
-        if (s._dtMs != null && s._dtMs > 0) totalDtMs += s._dtMs;
-      }
+      // Include measured zeroes but not a counter lacking a time interval,
+      // nor a duration with no matching counter.
+      if (s[key]==null || !(s._dtMs>0)) continue;
+      total += s[key];
+      totalDtMs += s._dtMs;
     }
-    if (count === 0) return {total: null, perSec: null};
-    return {
-      total,
-      perSec: totalDtMs > 0 ? total / (totalDtMs / 1000) : null
-    };
+    if (!totalDtMs) return {total: null, perSec: null};
+    return {total,perSec:total/(totalDtMs/1000)};
   }
 
   function renderEmpty() {
@@ -1015,9 +1031,17 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     renderEmpty();
   }
 
-  function push(sample) {
+  function push(sample,previousCorrection) {
     if (!sample || typeof sample !== 'object') return;
-    const prev = history.length ? history[history.length - 1] : null;
+    let prev = history.at(-1);
+    if (prev?.metal && sample.transport==='metal' && previousCorrection?.transport==='metal' &&
+        prev.elapsedMs!=null && prev.elapsedMs===previousCorrection.elapsedMs && prev.hostSampleId==null &&
+        Number.isSafeInteger(previousCorrection.hostSampleId) && previousCorrection.hostSampleId>0) {
+      // A late host report fills a gap in the previous point. Preserve the
+      // original local clock and deltas instead of treating it as a new tick.
+      prev=normalizeSample({...previousCorrection,intervalMs:prev.intervalMs}, history.at(-2), prev._at);
+      history[history.length-1]=prev;
+    }
     history.push(normalizeSample(sample, prev));
     if (history.length > MAX_HISTORY) history.shift();
     if (open) render();
@@ -1154,5 +1178,5 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     negotiated={width,height};
     renderTarget(history.at(-1));
   }
-  return {push, reset, toggle, hide, setTarget, setFormat, setExporting};
+  return {push, reset, toggle, hide, setTarget, setFormat, exportResult};
 }

@@ -25,8 +25,9 @@ ALLOWED = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAW
     "presentFps", "sendMbps", "loss", "freezes", "jitterMs", "bufferMs", "processingMs", "assemblyMs",
     "packetQueueMs", "lastFrameAgoMs", "jitterTargetMs", "captureDropped", "renderMs", "transitP95Ms",
     "tcpBufferedBytes", "captureCoalesced", "presentIntervalMs", "presentIntervalP95Ms", "presentIntervalMaxMs", "presentIntervalSamples",
+    "hostLateMs",
 }
-COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId",
+COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId", "hostLateMs",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?")
 PROFILES = {"1440p60", "1440p120", "4k60", "4k120"}
@@ -51,7 +52,13 @@ def checked_rows(raw, *, replay=False):
     if not required <= set(names) <= ALLOWED or len(names) != len(set(names)):
         raise ValueError("Missing, unknown or duplicate metric columns")
     tail = FEEDBACK
-    if set(names).intersection(DRAWABLE_SIZE):
+    if "hostLateMs" in names:
+        # A delayed report annotates a settled row in the full viewer export.
+        # Older, shorter archives remain readable with their original schemas.
+        if set(names) != ALLOWED:
+            raise ValueError("Incomplete late report schema")
+        tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) + DRAWABLE_SIZE + ("hostLateMs",)
+    elif set(names).intersection(DRAWABLE_SIZE):
         tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) + DRAWABLE_SIZE
     elif set(names).intersection(INPUT_COUNTS):
         tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS)
@@ -87,6 +94,8 @@ def checked_rows(raw, *, replay=False):
                 raise ValueError("Invalid host interval")
             elif key == "hostSampleAgeMs" and float(value) > 2500:
                 raise ValueError("Invalid host sample age")
+            elif key == "hostLateMs" and (not 1 <= int(value) <= 500 or not all(row[k] for k in HOST_TIMING)):
+                raise ValueError("Invalid late host report")
             elif key == "hostSampleId":
                 sample_id = int(value)
                 if not last_host_id < sample_id <= 2**53 - 1:
