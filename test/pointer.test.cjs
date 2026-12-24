@@ -426,6 +426,38 @@ test('login allows Shift and releases previously sent keys even under a blocked 
   ]);
 });
 
+test('login releases held ordinary keys before Command can swallow keyup and preserves Shift', async t => {
+  const {events, key} = await setup(t, {isLogin: () => true});
+  for (const side of ['Left', 'Right']) {
+    key('keydown', 'ShiftRight');
+    key('keydown', 'ArrowLeft');
+    key('keydown', 'Meta' + side, true);
+    // ArrowLeft keyup never reaches the page. Neither a stale repeat nor
+    // Command itself may turn into input in the system window.
+    key('keyup', 'Meta' + side);
+    key('keydown', 'ArrowLeft', false, true);
+    key('keydown', 'ArrowLeft');
+    key('keyup', 'ArrowLeft');
+    key('keyup', 'ShiftRight');
+    assert.deepEqual(events.splice(0).map(e => [e.code, e.down]), [
+      ['ShiftRight', true], ['ArrowLeft', true], ['ArrowLeft', false],
+      ['ArrowLeft', true], ['ArrowLeft', false], ['ShiftRight', false]
+    ]);
+  }
+});
+
+test('login ignores redundant downs and recovers even if the Command press itself was missed', async t => {
+  const {events, key} = await setup(t, {isLogin: () => true});
+  key('keydown', 'ArrowRight');
+  key('keydown', 'ArrowRight', false, true);
+  key('keydown', 'ArrowRight');
+  assert.equal(key('keydown', 'Tab', true), false);
+  key('keyup', 'Tab', true);
+  key('keyup', 'MetaLeft');
+  key('keyup', 'ArrowRight');
+  assert.deepEqual(events.map(e => [e.code, e.down]), [['ArrowRight', true], ['ArrowRight', false]]);
+});
+
 test('login filter follows session changes and leaves local and desktop shortcuts intact', async t => {
   let login = true;
   const {events, key, reset} = await setup(t, {isLogin: () => login});

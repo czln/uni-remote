@@ -30,6 +30,21 @@ export function createUI(actions) {
   let firstOptionsKey, permissionsOpened=false;
   let pointerImage;
   let displayOwner, displayKey, displayChoices=[];
+  const viewerOnly=()=>state?.viewerProfile===true;
+
+  // A beacon is only a hint. The main process checks both trust records
+  // against the actual TLS connection, including for manually typed IPs.
+  function connectionBlock(host,port,source) {
+    if (!viewerOnly()) return '';
+    const matches=(state.devices || []).filter(d=>d.host===host && d.port===port);
+    if (matches.length>1) return '地址冲突';
+    if (!state.trusted?.length) return '未记住';
+    if (!matches.length) return source ? '设备已离线' : '';
+    const id=matches[0].id;
+    if (source && source.id!==id) return '设备已更换';
+    return typeof id==='string' && /^[0-9a-f]{64}$/.test(id) &&
+      state.trusted.some(peer=>peer.id===id) ? '' : '未记住';
+  }
 
   // Only the negotiated desktop stream can supply the cursor. Use the
   // same unclamped image bounds as input, including during a captured drag.
@@ -128,6 +143,7 @@ export function createUI(actions) {
   }
 
   async function call(action, ...args) {
+    if (viewerOnly() && !['connect','refresh','stop','fullscreen','openLogin'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
     if (state?.session && !['stop','approve','openLogin','fullscreen'].includes(action)) return;
     try {
@@ -168,6 +184,13 @@ export function createUI(actions) {
       $('host').focus();
       return;
     }
+    const blocked=connectionBlock(match[1],port);
+    if (blocked) {
+      notify(blocked==='地址冲突' ? '多台设备使用了这个地址。请刷新列表后再连接。' :
+        '此设备不在当前资料的信任列表中。请连接双方都已记住的设备。');
+      $('host').focus();
+      return;
+    }
     call('connect', match[1], port, quality());
   }
 
@@ -179,7 +202,7 @@ export function createUI(actions) {
     btn.setAttribute('aria-label', btn.title);
     btn.append(el('span', 'truncate', address), icon('copy'));
     btn.onclick = async () => {
-      if (state.session) return;
+      if (state.session || viewerOnly()) return;
       try {
         await navigator.clipboard.writeText(address);
         notify('已复制本机地址');
@@ -201,15 +224,24 @@ export function createUI(actions) {
       (trustedList ? '身份 ' + device.id.slice(0, 12) : device.host));
     if (trustedList) detail.title = device.id;
     desc.append(name, detail);
+    wrap.append(glyph, desc);
+    if (trustedList && viewerOnly()) return wrap;
+    const blocked=!trustedList && connectionBlock(device.host,device.port,device);
+    if (blocked) {
+      wrap.append(el('span', 'unpaired', blocked));
+      return wrap;
+    }
     const btn = el('button', '', trustedList ? '撤销信任' : '连接');
     btn.type = 'button';
     if (trustedList) {
       btn.onclick = () => call('forget', device.id);
     } else {
       btn.append(icon('right'));
-      btn.onclick = () => call('connect', device.host, device.port, quality());
+      btn.onclick = () => {
+        if (!connectionBlock(device.host,device.port,device)) call('connect', device.host, device.port, quality());
+      };
     }
-    wrap.append(glyph, desc, btn);
+    wrap.append(btn);
     return wrap;
   }
 
@@ -227,13 +259,13 @@ export function createUI(actions) {
 
   function selectedMac() {
     const entry=state?.firstLogin;
-    if (state?.platform!=='darwin' || state.session || entry?.installed!==true ||
+    if (viewerOnly() || state?.platform!=='darwin' || state.session || entry?.installed!==true ||
         entry.eligible!==true || entry.enabledPeer!==null) return;
     return state.trusted?.find(peer=>trustedMac(peer) && peer.id===$('first-login-peer').value);
   }
 
   function renderFirstLogin(s) {
-    const entry=s.platform==='darwin' && s.firstLogin;
+    const entry=!viewerOnly() && s.platform==='darwin' && s.firstLogin;
     const installed=entry?.installed===true;
     const assigned=typeof entry?.enabledPeer==='string' && entry.enabledPeer.length>0;
     const visible=installed || assigned;
@@ -272,21 +304,31 @@ export function createUI(actions) {
     $('local-platform').textContent = osName(s.platform) + (s.version ? '  ·  v' + s.version : '');
     $('local-os').setAttribute('href', '#i-' + osIcon(s.platform));
     const {addresses = [], devices = [], trusted = []} = s;
+    const readonly=viewerOnly();
+    $('connect').disabled=readonly && !trusted.length;
+    $('viewer-profile').hidden=!readonly;
+    $('addresses').hidden=$('access').hidden=readonly;
+    $('trust-hint').hidden=readonly;
+    $('trust-readonly').hidden=!readonly;
     const online = addresses.length > 0;
     $('lan-status').textContent = online ? '局域网可用' : '未连接局域网';
     $('lan').classList.toggle('online', online);
-    const key = JSON.stringify([addresses, s.port]);
+    const key = readonly ? 'hidden' : JSON.stringify([addresses, s.port]);
     if (addressesKey !== key) {
       addressesKey = key;
-      $('addresses').replaceChildren(...(online ? addresses.map(ip => addressRow(ip, s.port)) :
+      $('addresses').replaceChildren(...(readonly ? [] : online ? addresses.map(ip => addressRow(ip, s.port)) :
         [el('p', '', '未找到局域网地址')]));
     }
-    $('allow').disabled = false;
-    $('allow').setAttribute('aria-checked', String(Boolean(s.enabled)));
-    const item = s.platform==='darwin' && s.loginItem;
+    $('allow').disabled = readonly;
+    $('allow').setAttribute('aria-checked', String(!readonly && Boolean(s.enabled)));
+    const item = !readonly && s.platform==='darwin' && s.loginItem;
     const first=renderFirstLogin(s);
-    $('manage-label').textContent = $('trust-title').textContent = item || first ? '信任与启动' : '信任管理';
+    $('manage-label').textContent = $('trust-title').textContent = readonly ? '已记住的设备' :
+      item || first ? '信任与启动' : '信任管理';
     $('login-item-row').hidden = !item;
+    const missingStartup=!!item && !first && s.firstLogin===null && s.standardProfile===true && s.enabled===true;
+    $('first-login-missing').hidden=!missingStartup;
+    $('login-item').setAttribute('aria-describedby','login-item-hint login-item-state'+(missingStartup?' first-login-missing':''));
     $('login-item').disabled = !!s.session || item?.available!==true;
     $('login-item').setAttribute('aria-checked', String(item?.enabled===true));
     const message = item?.message || '';
@@ -299,15 +341,15 @@ export function createUI(actions) {
     const missing=s.platform==='darwin' && (!s.permissions?.screen || !s.permissions?.input || postingDenied);
     $('access-hint').textContent = !s.enabled ? '关闭时仍可连接其他电脑。' : missing
       ? '接入已开启，补全下方权限后才能共享。' : '已开启。新设备连接时需核对配对码。';
-    $('permission-tip').hidden=!(s.enabled && missing);
+    $('permission-tip').hidden=readonly || !(s.enabled && missing);
     $('permission-tip').textContent=postingDenied
       ?'辅助功能已允许，系统仍拒绝键鼠投递。请核对授权的应用路径，退出后重开。':permissionHelp;
-    $('permissions').hidden = s.platform !== 'darwin';
+    $('permissions').hidden = readonly || s.platform !== 'darwin';
     for (const kind of ['screen', 'input']) {
       const btn = $('permit-' + kind);
       const blocked = kind==='input' && postingDenied;
       const granted = !!s.permissions?.[kind] && !blocked;
-      btn.disabled = granted;
+      btn.disabled = readonly || granted;
       btn.querySelector('.grant span').textContent = granted ? '已授权' : blocked ? '待核对' : '去授权';
       btn.querySelector('.grant use').setAttribute('href', granted ? '#i-check' : '#i-north');
     }
@@ -318,17 +360,17 @@ export function createUI(actions) {
     $('empty-desc').textContent = online ?
       '在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。' :
       '接入 Wi-Fi 或网线后，设备列表会自动更新。';
-    const newDevices = JSON.stringify(devices);
+    const newDevices = JSON.stringify(readonly ? [devices,trusted.map(peer=>peer.id)] : devices);
     if (devicesKey !== newDevices) {
       devicesKey = newDevices;
       $('devices').replaceChildren(...devices.map(device => row(device, false)));
     }
-    const newTrust = JSON.stringify(trusted);
+    const newTrust = JSON.stringify([readonly,trusted]);
     if (trustKey !== newTrust) {
       trustKey = newTrust;
       $('trust-count').textContent = trusted.length;
       $('trusted').replaceChildren(...(trusted.length ? trusted.map(device => row(device, true)) :
-        [el('p', '', '还没有信任的设备。配对时可勾选「记住此设备」。')]));
+        [el('p', '', readonly ? '此资料没有已记住的设备。' : '还没有信任的设备。配对时可勾选「记住此设备」。')]));
     }
   }
 
@@ -354,9 +396,10 @@ export function createUI(actions) {
     const first = authentication && s.firstLogin===true;
     const known = authentication && s.peer?.id && state.trusted?.find(device => device.id === s.peer.id);
     const login = viewer && authentication && s.phase === 'login' && !!known;
-    const pairing = !authentication && s?.phase === 'pairing';
+    const blocked=viewerOnly() && !authentication && (s?.phase==='pairing' || s?.phase==='waiting');
+    const pairing = !authentication && !blocked && s?.phase === 'pairing';
     const virtual = !authentication && Boolean(s?.video?.virtual);
-    const key = s ? [s.id, s.phase, authentication, login, first].join(':') : '';
+    const key = s ? [s.id, s.phase, authentication, login, first, blocked].join(':') : '';
     const changed = key !== sessionKey;
     sessionKey = key;
     const image=watching && !authentication && state.nativeVideo===true && s.video?.cursorMode==='remote'
@@ -380,6 +423,7 @@ export function createUI(actions) {
     $('viewer-virtual').hidden = !(watching && virtual);
     $('host-virtual').hidden = !(!viewer && streaming && virtual);
     $('open-login').hidden = !login;
+    $('remember').disabled=viewerOnly();
     if (changed) {
       $('open-login').disabled = !login;
       $('code').textContent = '';
@@ -420,7 +464,8 @@ export function createUI(actions) {
         : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint +
           (state.platform==='darwin' ? '最小化可移开窗口。关闭会断开本次连接。' : '')]
     };
-    const [title, hint] = labels[s.phase] || labels.connecting;
+    const [title, hint] = blocked ? ['无法建立新配对','当前资料只读。请取消连接，选择双方都已记住的设备。']
+      : labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);
     $('phase-icon').setAttribute('href', streaming ? '#i-display' : '#i-shield');
     $('phase').textContent = title;
@@ -428,7 +473,7 @@ export function createUI(actions) {
     $('peer-name').textContent = name;
     $('peer-name').title = name;
     $('peer-ip').textContent = s.peer?.platform ? osName(s.peer.platform) + '  ·  ' + s.host : '';
-    const code = authentication ? '' : String(s.code || '');
+    const code = authentication || blocked ? '' : String(s.code || '');
     $('verify').hidden = !pairing && !(s.phase === 'waiting' && code);
     $('remember').parentElement.hidden = !pairing;
     $('code').textContent = code.length === 8 ? code.slice(0,4) + ' ' + code.slice(4) : code;
@@ -444,10 +489,13 @@ export function createUI(actions) {
 
   function render(next) {
     const previousError = state?.error;
+    const switched = state && viewerOnly()!==(next.viewerProfile===true);
+    if (switched && $('trust').open) $('trust').close();
     state = next;
     updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
+    if (switched && !next.session) $('host').focus({preventScroll:true});
     if (next.error && next.error !== previousError) {
       const hint=next.error==='无法连接或安全连接已中断' ?
         '。请确认对方保持清醒且已开启「允许被控」。锁屏登录需双方已记住对方。':'';
@@ -467,7 +515,7 @@ export function createUI(actions) {
   $('manual').onsubmit = manual;
   $('allow').onclick = () => call('setEnabled', !state.enabled);
   const localSetting = event => event.isTrusted && document.hasFocus() && $('trust').open &&
-    !state?.session && state?.platform==='darwin' && !event.currentTarget.disabled;
+    !viewerOnly() && !state?.session && state?.platform==='darwin' && !event.currentTarget.disabled;
   $('login-item').onclick = event => {
     if (!localSetting(event) || !state.loginItem?.available) return;
     call('setLoginItem', !state.loginItem.enabled);

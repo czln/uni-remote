@@ -75,9 +75,13 @@ async function test(){
         }
       }
       const presets=[...$("examples").querySelectorAll("button")];
-      if (presets.length!==8) throw Error("Missing shortcuts");
+      if (presets.length!==9) throw Error("Missing shortcuts");
       for (const button of presets) {
         button.click();
+        if (button.textContent.includes('事件循环')) {
+          if (!$("detail").textContent.includes('主控最大值') || !$("detail").textContent.includes('被控最大值') ||
+              !$("source").textContent.includes('1 ms 标称采样间隔')) throw Error('Missing loop observations');
+        }
         if (button.textContent.includes('3520 × 1980')) {
           const expected=button.textContent.includes('固定')?'near1-motion':
             button.textContent.endsWith('文字')?'near6-text':'near8-motion';
@@ -95,9 +99,25 @@ async function test(){
       if (!$("detail").textContent.includes('303.78 ms')) throw Error('Wrong independent RTT');
       return count;`);
     assert(count>30);
+    assert.equal(await js('return $("pair-profile").value;'),'4k60');
     for (const width of [1280,860,390,320]) {
       win.setContentSize(width,860);
       await wait(95);
+      await js(`
+        const select=$("pair-profile"), details=$("pair-details");
+        details.open=true;
+        for (const [v,text] of [["1600p120","2560 × 1600"],["1980p120","3520 × 1980"],
+                                 ["4k120","3840 × 2160"],["4k60","3840 × 2160"]]) {
+          select.value=v;
+          select.dispatchEvent(new Event("change"));
+          if ($("pair-rows").childElementCount!==2 || $("pair-trials").childElementCount!==8 ||
+              !$("pair-context").textContent.includes(text) ||
+              !$("pair-context").textContent.includes(v==="1600p120"?"2560 × 1600":"2560 × 1440") ||
+              !$("pair-context").textContent.includes(v==="1980p120"||v==="4k120"?"合成":"动画") ||
+              !$("pair-rows").textContent.includes("Sunshine") ||
+              document.documentElement.scrollWidth>innerWidth+1) throw Error("Incorrect two-Mac table or overflow");
+        }
+        details.open=false;`);
       const result=await js(`return [innerWidth,document.documentElement.scrollWidth,
         $("a").width,$("b").width,$("source").textContent.length];`);
       assert.equal(result[0],width);
@@ -107,6 +127,10 @@ async function test(){
         const image=await wc.capturePage();
         fs.mkdirSync(path.join(work,'bench'),{recursive:true});
         fs.writeFileSync(path.join(work,'bench','report-'+width+'.png'),image.toPNG());
+        await js('$("pair-profile").closest("section").scrollIntoView({block:"center"})');
+        await wait(100);
+        const paired=await wc.capturePage();
+        fs.writeFileSync(path.join(work,'bench','paired-'+width+'.png'),paired.toPNG());
         await js('$("combined").scrollIntoView({block:"center"})');
         await wait(100);
         const combo=await wc.capturePage();
@@ -115,7 +139,8 @@ async function test(){
       }
     }
     const csv=serializeCsv([{elapsedMs:1001,intervalMs:1000,width:3840,height:2160,transport:'metal',
-      drawableWidth:1500,drawableHeight:844,
+      drawableWidth:1500,drawableHeight:844,ageSamples:58,presentIntervalSamples:57,clockBoundMs:1.45,
+      visibleAgeP95Ms:61.43,visibleAgeOver50Pct:13.2,visibleAgeOver100Pct:0,visibleAgeDurationMs:940.6,
       fps:59,presentFps:58,hostSampleId:17,hostSampleAgeMs:20.125,hostIntervalMs:1003.75,rtt:7.5,rttP50Ms:5,rttP95Ms:23.45,rttMaxMs:27,rttSamples:4,
       inputMatched10s:17,inputSuperseded10s:2,inputExpired10s:0,inputPending:1,hostLateMs:37}]);
     async function importTest(data) {
@@ -127,6 +152,7 @@ async function test(){
     const good=await importTest(csv);
     assert.equal(good[0],'custom');assert(good[1]);assert.match(good[2],/23\.45/);
     assert.match(good[2],/主机采样/);
+    assert.match(good[2],/可见帧龄.*帧龄 P9561\.43 ms.*超过 100 ms0\.00 %/);
     assert.match(good[2],/晚于本行结算37 ms.*已回填/);
     assert.doesNotMatch(good[2],/该主机统计可能与本行错位/);
     assert.match(good[2],/接收视频3840 × 2160 px呈现纹理1500 × 844 px/);

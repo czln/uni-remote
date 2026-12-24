@@ -536,6 +536,24 @@ python3 -B scripts/mac-perf/echo_windows.py docs --animation | cmp - docs/mac-ec
 
 最后一行只核对已有的独立回显结果。重跑时需使用新目录内的会话 CSV 和对应回显，不能混用既有记录。
 
+## 0.4.7 双机组件、可见帧龄和导出
+
+[双机组件说明](lan-pair/README.md)给出已核实的发送端文件清单、两种源的边界、主屏前提、图形测试步骤及离线重算指令。A、B 分别为本项目和固定开源编码及呈现实现，不能当作完整产品对照。已有 32 场主试验的档位表会随离线报告生成。诊断面板的 CSV 导入还可检查单场 `samples.csv`。
+
+[串流中导出](export-stream.md)用实际的两个 JS 进程和合成视频核对分批传递、事件循环回调间隔和保存文件。正常会话不会发送测试标记或写入基准数据。控制台认证期间暂停诊断，认证前的帧、标记和诊断不会跨入新的桌面会话。
+
+以下操作只读已保存的测量数据，无需图形窗口或 SSH。先将 `DATA` 指向解压后的完整测量目录。
+
+```sh
+python3 -B scripts/mac-perf/loop_evidence.py docs --check
+python3 -B -m unittest discover -s scripts/mac-perf/lan-pair
+node --unhandled-rejections=strict scripts/mac-perf/lan-pair/test.cjs
+node scripts/mac-perf/pressure-replay.cjs "$DATA/lan-pair"
+python3 -B "$DATA/experiments047/verify.py"
+```
+
+同目录的 `experiments047/README.md` 列明第 25–31 节的独立历史补丁及重算顺序。跳过已被更新帧取代的输出只做实验。发布版仅在 4K120 HEVC 普通会话使用非阻塞的编码完成通知，其他档位和登录画面不变。
+
 ## 0.2.0 独立诊断程序（历史数据复现）
 
 这是独立的诊断程序，用于确定 Mac 上各段的能力上限。日常会话不依赖这个程序。测试应用不注册监听端口，不模拟键鼠，不读取其他应用的窗口。原生时序写入标准错误，编码数据只通过私有管道进入 SSH，不保存图像或视频文件。

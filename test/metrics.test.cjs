@@ -33,6 +33,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
   'hostLateMs',
+  'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -278,6 +279,27 @@ test('the viewer alone supplies drawable dimensions in pairs bounded by source p
   }
   for (const changes of [{width:null},{height:undefined},{height:1599.5},{width:2000},{height:1399}])
     assert.equal(sanitizeMetrics({...shape,...changes}),null);
+});
+
+test('time-weighted frame age is local to the viewer and never supplied by host reports',()=>{
+  const visible={visibleAgeP95Ms:83,visibleAgeOver50Pct:12,visibleAgeOver100Pct:1.2,visibleAgeDurationMs:9732.02};
+  const base={transport:'metal',ageSamples:1050,presentIntervalSamples:1049,clockBoundMs:1.5,presentFps:99.9};
+  assert.equal(sanitizeHostStats(visible),null);
+  const host=sanitizeHostStats({...visible,sendFps:105});
+  assert.deepEqual(host,sanitizeHostStats({sendFps:105}));
+  const viewer=sanitizeMetrics({...base,...visible,...host});
+  for (const [key,value] of Object.entries(visible)) {
+    assert(!Object.hasOwn(host,key));
+    assert.equal(viewer[key],value);
+    let reads=0;
+    const sample={...base,...visible,sendFps:105,get [key]() {return ++reads===1?value:NaN;}};
+    assert.deepEqual(sanitizeHostStats(sample),host);
+    assert.equal(reads,0);
+    assert.equal(sanitizeMetrics(sample)[key],value);
+    assert.equal(reads,1);
+    for (const invalid of [null,undefined,-1,NaN,Infinity,true,'0','=1',[],{}])
+      assert.equal(sanitizeMetrics({...base,...visible,[key]:invalid}),null);
+  }
 });
 
 test('sanitizeControlRtt validates finite non-negative milliseconds', () => {

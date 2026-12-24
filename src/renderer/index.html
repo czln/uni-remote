@@ -45,7 +45,12 @@
         </div>
         <div id="addresses"></div>
       </section>
-      <div class="access">
+      <section id="viewer-profile" aria-labelledby="viewer-profile-label" hidden>
+        <h2 id="viewer-profile-label"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>仅作主控</h2>
+        <p>当前配对资料只读，只能连接双方都已记住的设备。这台电脑不接受控制。</p>
+        <p>选择「连接」→「返回默认资料」可恢复常规模式。</p>
+      </section>
+      <div class="access" id="access">
         <div class="row">
           <h2 id="access-label">允许被控</h2>
           <button type="button" id="allow" role="switch" aria-checked="false" aria-labelledby="access-label" disabled></button>
@@ -139,14 +144,16 @@
 
   <dialog id="trust" aria-labelledby="trust-title">
     <div class="row"><h2 id="trust-title">信任管理</h2><button type="button" id="trust-close" class="square" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div>
-    <p>双方都记住对方且允许被控时，可以免确认重连。撤销后需要重新配对。</p>
+    <p id="trust-hint">双方都记住对方且允许被控时，可以免确认重连。撤销后需要重新配对。</p>
+    <p id="trust-readonly" hidden>此列表只读。连接时会核对两台电脑是否都记住了对方。</p>
     <div id="trusted"></div>
     <section id="login-item-row" hidden>
       <div class="row">
         <h3 id="login-item-label">登录后启动</h3>
         <button type="button" id="login-item" role="switch" aria-checked="false" aria-labelledby="login-item-label" aria-describedby="login-item-hint login-item-state" disabled></button>
       </div>
-      <p id="login-item-hint">登录这台 Mac 的桌面后自动打开 Uni Remote。重启后的首次登录仍需单独完成。</p>
+      <p id="login-item-hint">进入这台 Mac 的桌面后自动打开 Uni Remote。</p>
+      <p id="first-login-missing" hidden><strong>重启后首次登录尚未就绪</strong>尚未验证首次登录组件。请先让管理员核对安装，再为组件单独授权。仅开启上方开关无法在登录前连接。</p>
       <p id="login-item-state" role="status"></p>
       <p id="startup-probe" hidden></p>
     </section>

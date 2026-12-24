@@ -17,6 +17,7 @@ const host=destination.split('@')[1];
 const motion=process.env.UR_MOTION==='1';
 const ownWindow=process.env.UR_OWN_WINDOW==='1';
 const near=process.env.UR_NEAR_4K==='1';
+const observeLoop=process.env.UR_LOOP_OBSERVE==='1';
 const retina=process.env.UR_RETINA==='1';
 if (near && (retina || ownWindow)) throw Error('Near-4K compares only synthetic 16:9 sources');
 if (retina && ownWindow) throw Error('Retina profiles use only the synthetic pixel generator');
@@ -38,6 +39,7 @@ async function connect(id) {
   const remote=spawn('/usr/bin/ssh',['-T','-o','StrictHostKeyChecking=yes','-o','BatchMode=yes',
     '-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=5',
     destination,'cd '+work+' && NODE_PATH="$HOME/Applications/Uni Remote.app/Contents/Resources/app/node_modules" '+
+    (observeLoop?'UR_LOOP_OBSERVE=1 ':'')+
     (retina?'UR_RETINA=1 ':'')+(ordinary?'UR_DEFAULT_SERVICE=1 ':'')+(reference?'UR_REFERENCE_ENCODER=1 ':'')+
     (continuous?'UR_WINDOW_CA_ANIMATION=1 ':'')+(displayLink?'UR_WINDOW_DISPLAY_LINK=1 ':'')+(constant?'UR_CONSTANT_TARGET=1 ':'')+(main?'UR_REQUIRE_PRIMARY=1 ':'')+(oversample?'UR_WINDOW_OVERSAMPLE=1 ':'')+(high?'UR_WINDOW_120=1 ':'')+(ownWindow && interval!=='auto'?'UR_WINDOW_INTERVAL='+interval+' ':'')+(motion?'UR_MOTION=1 ':'')+'/opt/homebrew/bin/node scripts/mac-perf/'+
       (ownWindow?'window-host.cjs ':'fixture-host.cjs ')+id],
@@ -71,5 +73,5 @@ const profiles=near?[['1440p120',2560,120,1440],['1980p120',3520,120,1980],['4k1
 if (process.env.UR_REVERSE==='1') profiles.reverse();
 const observePath=process.env.UR_WINDOW_PATH_METRICS==='1';
 if (observePath && (!ownWindow || !main)) throw Error('Independent RTT checks require the primary test window');
-launch({host,connect,profiles,observePath,seconds:Number(process.env.UR_SECONDS||12),
+launch({host,connect,profiles,observePath,observeLoop,seconds:Number(process.env.UR_SECONDS||12),
   folder:path.resolve(__dirname,'../../work/bench',run+(ownWindow?'-window':motion?'-motion':'-text'))});

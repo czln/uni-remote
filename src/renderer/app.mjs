@@ -3,9 +3,10 @@ import {startMedia} from './media.mjs';
 import {attachInput} from './pointer.mjs';
 import {createPerformancePanel} from './performance.mjs';
 import {createHistory} from './history.mjs';
+import {createExportSender} from './export-chunks.mjs';
 
 const {command,listen}=window.uni;
-let session,media,history,loginRequest;
+let session,media,history,loginRequest,exportChunks;
 const ui=createUI({
   connect:(host,port,quality)=>command('connect',{host,port,quality}),
   forget:id=>command('forget',id),
@@ -35,13 +36,10 @@ const panel=createPerformancePanel({
   video:ui.video, onResetInput:()=>{if (diagnostics()) reset();},
   onSync:enabled=>{if (diagnostics()) command('displaySync',enabled,session.id);},
   onExport() {
-    if(!diagnostics()) return;
-    const rows=history?.snapshot();
-    if(!rows?.length) return false;
-    command('exportStats',rows,session.id);
-    return true;
+    return diagnostics() && exporter.begin(session.id,history?.snapshot(),exportChunks);
   }
 });
+const exporter=createExportSender(command,message=>panel.exportResult(message));
 window.addEventListener('keydown',e=>{
   if (!watching() || e.code!=='KeyS' || !e.shiftKey || e.altKey || !(e.ctrlKey || e.metaKey)) return;
   e.preventDefault();
@@ -81,6 +79,7 @@ function sampleRow(id,sample) {
   panel.push(row,history.correction?.());
 }
 function clearSession() {
+  exporter.cancel();
   media?.stop();media=undefined;
   history?.clear();history=undefined;
   panel.reset();
@@ -96,6 +95,8 @@ listen((type,payload)=>{
       clearSession();
     }
     session=next;
+    exportChunks=payload.exportChunks===true;
+    if (!diagnostics()) exporter.cancel();
     if (session?.role==='viewer' && session.authentication &&
         (!session.peer?.id || !payload.trusted?.some(peer=>peer.id===session.peer.id))) {
       loginRequest=undefined;
@@ -139,6 +140,7 @@ listen((type,payload)=>{
   if(type==='signal') media?.signal?.(payload.signal);
   if(type==='controlRtt') history?.ping(payload.ms);
   if(type==='hostStats') history?.host(payload.sample);
-  if(type==='exportResult' && diagnostics()) panel.exportResult(payload.message);
+  if(type==='exportPull' && diagnostics()) exporter.pull(payload);
+  if(type==='exportResult' && diagnostics()) exporter.result(payload);
 });
 window.addEventListener('pagehide',clearSession);

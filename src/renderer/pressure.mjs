@@ -39,6 +39,27 @@ function retries(samples) {
   return increases>=2 && slow(samples.at(-1)) && samples.filter(slow).length>=2;
 }
 
+// Sender ACK and receiver transit tails can rise together while the host
+// discards captures at its in-flight limit. Report those two observations
+// before the stage loss. Neither identifies a cause or requires extra probes.
+function slowPath(samples) {
+  let previous=0,seen=0,latest=false;
+  for (const s of samples) {
+    latest=false;
+    const id=s.hostSampleId;
+    if (!Number.isSafeInteger(id) || id<=0) continue;
+    if (id<=previous) return false;
+    previous=id;
+    if (s._framesUnchanged || !valid(s.hostSampleAgeMs) || s.hostSampleAgeMs>500 ||
+        !valid(s.clockBoundMs) || s.clockBoundMs>10 ||
+        !valid(s.receiveFps) || s.receiveFps<15 || !valid(s.presentFps) || s.presentFps<15 ||
+        !valid(s.transitP95Ms) || s.transitP95Ms<40 || !valid(s.mediaAckP95Ms) || s.mediaAckP95Ms<40) continue;
+    latest=true;
+    ++seen;
+  }
+  return latest && seen>=3;
+}
+
 export function pressureHint(history) {
   const samples=Array.isArray(history)?tail(history):[];
   if (samples.length<3) return '';
@@ -52,6 +73,7 @@ export function pressureHint(history) {
   if (sustained(s=>valid(s.fps) && s.fps>=5 && valid(s.presentFps) && s.presentFps<=.5))
     return '已解码但持续未呈现';
   if (retries(samples)) return '近期多次重传且帧确认耗时偏高';
+  if (slowPath(samples)) return '传输与帧确认 P95 多次达到 40 ms';
   if (sustained(skips('captureDropped','captureFps'))) return '采集到编码持续丢帧';
   if (sustained(short('fps','presentFps'))) return '呈现帧率持续低于解码帧率';
   if (sustained(short('sendFps','receiveFps',false))) return '接收帧率持续低于发送帧率';

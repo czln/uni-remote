@@ -149,6 +149,21 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             // Even synchronous VT callbacks must run after accept() below.
             if (host) dispatch_async(host->_queue,^{ [host dropped:index]; });
         });
+#ifdef UR_ENCODER_WAKE_ACTIVE
+        const auto& output=self->_link->format;
+        if (ur::EncoderWake::supported(output.width,output.height,output.fps,output.hevc,self->_authentication)) {
+            dispatch_queue_t captureQueue=self->_queue;
+            self->_encoder->wakeOnCapacity([weakSelf,captureQueue] {
+                // Copy a weak reference into the block itself. The std::function
+                // that posts it can already be gone when the queue drains.
+                __weak URHost *queuedHost=weakSelf;
+                dispatch_async(captureQueue,^{
+                    URHost *host=queuedHost;
+                    if (host && host->_encoder && host->_encoder->resumeCapacity()) [host pump];
+                });
+            });
+        }
+#endif
         if (!self->_encoder->open()) { self->_link->stop(ur::noEncoder); return; }
 #ifdef UR_FIXTURE
         const auto format=self->_link->format;
@@ -464,6 +479,12 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         _pacer.accepted(tick);
 #ifdef UR_DESKTOP_RECOVERY_HOST
         if (_still.active() && !_leaseArmed) [self armStillLease];
+#endif
+#ifdef UR_ENCODER_WAKE_ACTIVE
+    } else if (_encoder->waitingOnCapacity()) {
+        // Only capacity waits replace the 1 ms retry. A delayed wake comes
+        // back through the normal pacing, credit, liveness and error checks.
+        return;
 #endif
     } else if (!_retry) {
         _retry=true;

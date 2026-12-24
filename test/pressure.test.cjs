@@ -435,3 +435,20 @@ test('does not mutate input history or sample objects', () => {
   );
   assert.equal(pressureHint(history), '采集到编码持续丢帧');
 });
+
+test('show recurring aligned transit and ACK tails before capture skips, without inferring a cause',()=>{
+  const stamp=(n,extra={})=>({hostSampleId:n,hostSampleAgeMs:400,clockBoundMs:1.2,
+    mediaAckP95Ms:62,transitP95Ms:40,captureDropped:8,...extra});
+  const samples=makeSeries([stamp(1),{},stamp(3),{},stamp(5)]);
+  assert.equal(pressureHint(samples),'传输与帧确认 P95 多次达到 40 ms');
+  assertValidHintFormat(pressureHint(samples));
+  for (const missing of [{hostSampleAgeMs:501},{hostSampleAgeMs:null},{hostSampleId:3},
+    {clockBoundMs:10.1},{clockBoundMs:null},{mediaAckP95Ms:39.99},{transitP95Ms:39.99},
+    {presentFps:14.99},{receiveFps:0},{receiveFps:'55'},{_framesUnchanged:true}]) {
+    const less=[...samples.slice(0,4),{...samples[4],...missing}];
+    assert.equal(pressureHint(less),'采集到编码持续丢帧');
+  }
+  assert.equal(pressureHint(makeSeries([stamp(1),stamp(2),stamp(3),{}])),'');
+  const retried=makeSeries([stamp(1),stamp(2),stamp(3)].map((r,i)=>({...r,tcpRetransmits:i})));
+  assert.equal(pressureHint(retried),'近期多次重传且帧确认耗时偏高');
+});

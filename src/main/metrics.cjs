@@ -45,6 +45,7 @@ const METRIC_KEYS = Object.freeze([
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
   'hostLateMs',
+  'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -210,6 +211,17 @@ function sanitizeMetrics(input) {
     !Number.isInteger(out.hostLateMs) || out.hostLateMs<1 || out.hostLateMs>500 ||
     out.transport!=='metal' || out.hostSampleId==null || out.hostSampleAgeMs==null || out.hostIntervalMs==null
   )) return null;
+  // The viewer can measure time on screen only with calibrated, continuous
+  // presentations. Missing coverage must never look like a zero-delay sample.
+  const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
+    visibleAgeOver100Pct:over100, visibleAgeDurationMs:span}=out;
+  if (p95!=null || over50!=null || over100!=null || span!=null) {
+    if (out.transport!=='metal' || out.clockBoundMs==null || !(out.presentFps>0) ||
+        !Number.isInteger(out.ageSamples) || out.ageSamples<1 || out.ageSamples>2048 ||
+        !Number.isInteger(out.presentIntervalSamples) || out.presentIntervalSamples<1 || out.presentIntervalSamples>2048 ||
+        p95==null || p95>10500 || over50==null || over50>100 || over100==null || over100>over50 ||
+        !(span>0 && span<=10000)) return null;
+  }
   return out;
 }
 

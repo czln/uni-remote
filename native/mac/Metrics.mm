@@ -1,12 +1,10 @@
 #include "Channel.hpp"
+#include "VisibleAge.hpp"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
 
 namespace ur {
-// Gap policy for the continuous-presentation distribution only. Keep longer
-// gaps visible in FPS and lastFrameAgoMs, without assigning a cause to them.
-static constexpr uint64_t presentationGapUS=500000, presentationWindowUS=10000000;
 static constexpr size_t maxIntervals=2048;
 static constexpr uint64_t rttWindowUS=10000000, rttStaleUS=2500000;
 static constexpr size_t maxRoundtrips=64;
@@ -184,7 +182,7 @@ std::optional<int64_t> Metrics::offset(uint64_t now) {
 }
 NSDictionary *Metrics::report(bool host) {
     if (!enabled()) return nil;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
     const uint64_t now=nowUS();
     const double seconds=std::max(0.001,(now-lastReport)/1000000.0);
     lastReport=now;
@@ -193,6 +191,8 @@ NSDictionary *Metrics::report(bool host) {
     const double mbps=c.bytes*8.0/1000000.0/seconds;
     while (!marks.empty() && marks.front().time+2000000<now) marks.pop_front();
     if (host) {
+        const int target=targetKbps;
+        lock.unlock();
         std::sort(c.mediaAck.begin(),c.mediaAck.end());
         return @{@"hostIntervalMs":seconds<=60 ? @(seconds*1000) : NSNull.null,
                  @"captureFps":@(c.captured/seconds),@"encodeFps":@(c.encoded/seconds),
@@ -201,11 +201,12 @@ NSDictionary *Metrics::report(bool host) {
                  @"captureMs":average(c.delay),@"captureQueueMs":average(c.admission),@"captureDropped":@(c.skipped),
                  @"captureCoalesced":@(c.coalesced),
                  @"mediaAckMs":average(c.mediaAck),@"mediaAckP95Ms":percentile(c.mediaAck,.95),
-                 @"targetKbps":@(targetKbps),
+                 @"targetKbps":@(target),
                  @"powerEfficientEncoder":@YES};
     }
     id uncertainty=NSNull.null, rtt=NSNull.null;
-    if (offset(now)) {
+    const bool calibrated=offset(now).has_value();
+    if (calibrated) {
         int64_t minRTT=INT64_MAX;
         for (auto &sample:clocks) minRTT=std::min(minRTT,sample.roundtrip);
         uncertainty=@(minRTT/2000.0);
@@ -223,34 +224,49 @@ NSDictionary *Metrics::report(bool host) {
         heartbeats.reserve(roundtrips.size());
         for (const auto &sample:roundtrips)
             if (now-sample.first<=rttWindowUS) heartbeats.push_back(sample.second);
-        std::sort(heartbeats.begin(),heartbeats.end());
     }
-    while (!ages.empty() && ages.front().first+10000000<now) ages.pop_front();
-    if (c.presented && offset(now) && !ages.empty() && ages.back().first+1500000>=now) {
-        for (const auto &entry:ages) c.age.push_back(entry.second);
-    }
-    std::sort(c.transit.begin(),c.transit.end());
-    std::sort(c.age.begin(),c.age.end());
+    // Snapshot before pruning, so a hold straddling the rolling window can
+    // be clipped at its left boundary. Preserve the old per-frame population.
     const auto markers=inputHistory.report(now,c.presented>0);
     const auto& input=markers.delays;
-    Samples intervals;
+    const auto width=lastWidth,height=lastHeight;
+    const auto latest=lastPresent,frames=total;
     const uint64_t cutoff=now>presentationWindowUS ? now-presentationWindowUS : 0;
+    std::vector<std::pair<uint64_t,double>> measured;
+    std::vector<uint64_t> times;
+    if (c.presented && calibrated && !ages.empty() && ages.back().first+1500000>=now)
+        measured.assign(ages.begin(),ages.end());
+    if (c.newPresentation && latest+presentationGapUS>=now && presentationTimes.size()>1)
+        times.assign(presentationTimes.begin(),presentationTimes.end());
+    while (!ages.empty() && ages.front().first<cutoff) ages.pop_front();
     while (!presentationTimes.empty() && presentationTimes.front()<cutoff) presentationTimes.pop_front();
-    if (c.newPresentation && lastPresent+presentationGapUS>=now && presentationTimes.size()>1) {
-        intervals.reserve(presentationTimes.size()-1);
-        for (size_t i=presentationTimes.size()-1;i>0;--i) {
-            const auto delta=presentationTimes[i]-presentationTimes[i-1];
-            if (delta>presentationGapUS) break;
+    lock.unlock();
+
+    // No sorting or time-weighted calculation on the presentation thread.
+    c.age.reserve(measured.size());
+    for (const auto &entry:measured)
+        if (entry.first>=cutoff) c.age.push_back(entry.second);
+    std::sort(heartbeats.begin(),heartbeats.end());
+    std::sort(c.transit.begin(),c.transit.end());
+    std::sort(c.age.begin(),c.age.end());
+    Samples intervals;
+    if (times.size()>1) {
+        intervals.reserve(times.size()-1);
+        for (size_t i=times.size()-1;i>0;--i) {
+            const auto delta=times[i]-times[i-1];
+            if (delta>presentationGapUS || times[i-1]<cutoff) break;
             intervals.push_back(delta/1000.0);
         }
         std::sort(intervals.begin(),intervals.end());
     }
+    const auto visible=!c.age.empty() && !intervals.empty()
+        ? visibleAge(times,measured,now) : std::nullopt;
     return @{@"intervalMs":@(seconds*1000),@"width":@(format.width),@"height":@(format.height),
-             @"drawableWidth":lastWidth ? @(lastWidth) : NSNull.null,
-             @"drawableHeight":lastHeight ? @(lastHeight) : NSNull.null,
+             @"drawableWidth":width ? @(width) : NSNull.null,
+             @"drawableHeight":height ? @(height) : NSNull.null,
              @"codec":format.hevc?@"H265":@"H264",@"transport":@"metal",
              @"receiveFps":@(c.received/seconds),@"fps":@(c.decoded/seconds),
-             @"presentFps":@(c.presented/seconds),@"mbps":@(mbps),@"frames":@(total),
+             @"presentFps":@(c.presented/seconds),@"mbps":@(mbps),@"frames":@(frames),
              @"presentIntervalMs":percentile(intervals,.50),@"presentIntervalP95Ms":percentile(intervals,.95),
              @"presentIntervalMaxMs":percentile(intervals,1.),@"presentIntervalSamples":@(intervals.size()),
              @"powerEfficientDecoder":@YES,@"rtt":rtt,@"clockBoundMs":uncertainty,
@@ -261,8 +277,12 @@ NSDictionary *Metrics::report(bool host) {
              @"inputSuperseded10s":@(markers.superseded),@"inputExpired10s":@(markers.expired),
              @"inputPending":@(markers.pending),
              @"ageSamples":@(c.age.size()),@"dropped":@(c.skipped),
-             @"lastFrameAgoMs":lastPresent && now>=lastPresent ? @((now-lastPresent)/1000.0) : NSNull.null,
+             @"lastFrameAgoMs":latest && now>=latest ? @((now-latest)/1000.0) : NSNull.null,
              @"frameAgeMs":percentile(c.age,.50),@"frameAgeP95Ms":percentile(c.age,.95),
+             @"visibleAgeP95Ms":visible ? @(visible->p95Ms) : NSNull.null,
+             @"visibleAgeOver50Pct":visible ? @(visible->over50Pct) : NSNull.null,
+             @"visibleAgeOver100Pct":visible ? @(visible->over100Pct) : NSNull.null,
+             @"visibleAgeDurationMs":visible ? @(visible->durationMs) : NSNull.null,
              @"presentWaitMs":average(c.present),@"renderMs":average(c.gpu),@"transitMs":average(c.transit),
              @"transitP95Ms":percentile(c.transit,.95),
              @"assemblyMs":average(c.assembly),@"decodeMs":average(c.decode),@"processingMs":average(c.processing)};

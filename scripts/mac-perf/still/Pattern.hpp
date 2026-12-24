@@ -11,7 +11,9 @@
 
 inline std::atomic<unsigned> live=0;
 struct URPattern {
-    URPattern(int w,int h) { assert(w==16 && h==16); }
+    // Native dimensions drive admission policy. Neither mock encoder reads the
+    // image, so use a tiny lifetime-counted allocation for both profiles.
+    URPattern(int w,int h) { assert((w==16 && h==16) || (w==3840 && h==2160)); }
     std::shared_ptr<__CVBuffer> frame(int) const {
         CVPixelBufferRef image=nullptr;
         auto bytes=calloc(1,16*16);

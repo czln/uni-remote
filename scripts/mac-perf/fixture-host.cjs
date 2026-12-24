@@ -6,6 +6,7 @@ const {makePairing}=require('../../src/main/pairing.cjs');
 const {Controller}=require('../../src/main/session.cjs');
 const {loadVideo}=require('../../src/main/native-video.cjs');
 const {isIPv4}=require('node:net');
+const {privateIP,allowed,interfaces}=require('../../src/main/discovery.cjs');
 const path=require('node:path');
 const fs=require('node:fs');
 const os=require('node:os');
@@ -17,14 +18,29 @@ async function generator(peer,ip,host,ownWindow=0,replay) {
   if (ownWindow && (!local || !Number.isSafeInteger(ownWindow) || ownWindow<1)) throw Error('Local test window only');
   if (!/^[a-f0-9]{64}$/.test(peer) || !isIPv4(ip) || !isIPv4(host) ||
       host==='0.0.0.0' || ip==='0.0.0.0') throw Error('Fixture peer required');
-  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ur-gen-'));
+  const lab=!local && !ownWindow && !replay && require.main===module;
+  if (!local && !lab) throw Error('Use the isolated LAN fixture');
+  let base=os.tmpdir();
+  if (lab) {
+    base=fs.realpathSync(path.resolve(__dirname,'../..'));
+    const st=fs.lstatSync(base);
+    if (!/^\/private\/tmp\/uni-remote-perf\.[a-zA-Z0-9]+$/.test(base) || !st.isDirectory() ||
+        st.uid!==process.getuid() || st.mode&0o077 || !privateIP(host) ||
+        !allowed(ip,interfaces().filter(i=>i.address===host)))
+      throw Error('Isolated, same-subnet laboratory endpoint required');
+  }
+  const dir=fs.mkdtempSync(path.join(base,'ur-gen-'));
   const cleanup=()=>fs.rmSync(dir,{recursive:true,force:true});
   process.once('exit',cleanup);
   const pairing=await makePairing({dir,name:'画面发生器',platform:'darwin',nativeVideo:true,heartbeatMs:1000});
-  const reference=replay?.encoder==='sunshine';
-  const bridge=reference ? loadVideo(path.resolve(__dirname,'../../work/ref-synthetic/Reference.dylib'),null,104)
+  const compare=lab && process.env.UR_SYNTHETIC_REF==='1';
+  if (compare && (process.env.UR_MOTION!=='1' || process.env.UR_CONSTANT_TARGET!=='1' || process.env.UR_RETINA))
+    throw Error('Synthetic reference requires the fixed high-motion test');
+  const reference=compare || replay?.encoder==='sunshine';
+  const options=lab ? {onServiceClass:v=>console.error('Sender responsive class',v)} : {};
+  const bridge=reference ? loadVideo(path.resolve(__dirname,'../../work/ref-synthetic/Reference.dylib'),null,104,options)
     : ownWindow ? loadVideo(path.resolve(__dirname,'../../work/bench/Window.dylib'),null,102)
-    : loadVideo(path.resolve(__dirname,'../../work/bench/Fixture.dylib'),null,101);
+    : loadVideo(path.resolve(__dirname,'../../work/bench/Fixture.dylib'),null,101,options);
   const native=!replay?bridge:options=>{
     if (options.authentication || options.role!=='host' || options.displayId!==1)
       throw Error('Synthetic replay only');
@@ -33,7 +49,10 @@ async function generator(peer,ip,host,ownWindow=0,replay) {
     return bridge({...options,socket});
   };
   const state={enabled:true,devices:[],error:''};
-  const controller=new Controller({pairing,state,native,isLocal:addr=>addr===ip,
+  // Never instrument the imported loopback/replay generator.
+  const observe=!local && !ownWindow && !replay && require.main===module && process.env.UR_LOOP_OBSERVE==='1';
+  const start=observe ? require('./event-loop-sampler.cjs').observeHost(native,()=>controller.active?.hostSampleId) : native;
+  const controller=new Controller({pairing,state,native:start,isLocal:addr=>addr===ip,
     update(){},onEnd(){},emit(){},
     onPair(){
       const session=state.session;
@@ -43,6 +62,8 @@ async function generator(peer,ip,host,ownWindow=0,replay) {
     },
     prepare:async (useNative,settings,authentication)=>{
       if (!useNative || authentication || settings.virtual) throw Error('Fixture requires ordinary native video');
+      if (compare && (settings.fps!==120 || ![[2560,1600],[3520,1980],[3840,2160]].some(
+        ([w,h])=>settings.width===w && settings.height===h))) throw Error('Unexpected reference size');
       const retina=process.env.UR_RETINA==='1';
       if (retina && (ownWindow || ![[2560,1600],[3024,1964]].some(([w,h])=>
         settings.width===w && settings.height===h))) throw Error('Unexpected synthetic display format');

@@ -57,6 +57,7 @@ const EXPECTED_COLUMNS = [
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
   'hostLateMs',
+  'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
 ];
 
 function makeFullRow(overrides = {}) {
@@ -105,6 +106,7 @@ function makeFullRow(overrides = {}) {
     inputMatched10s:9,inputSuperseded10s:2,inputExpired10s:0,inputPending:1,
     drawableWidth:1280,drawableHeight:720,
     hostLateMs:null,
+    visibleAgeP95Ms:null,visibleAgeOver50Pct:null,visibleAgeOver100Pct:null,visibleAgeDurationMs:null,
     ...overrides,
   };
 }
@@ -128,7 +130,8 @@ test('exports expected schema columns and empty rows produce header-only RFC4180
 });
 
 test('serializes full typed diagnostic rows accurately', () => {
-  const row = makeFullRow({ freezes: -0, codec: 'AV1', powerEfficientEncoder: false, powerEfficientDecoder: true, limitation: 'bandwidth' });
+  const row = makeFullRow({ freezes: -0, codec: 'AV1', powerEfficientEncoder: false, powerEfficientDecoder: true, limitation: 'bandwidth',
+    visibleAgeP95Ms:53.125,visibleAgeOver50Pct:5.4,visibleAgeOver100Pct:0,visibleAgeDurationMs:9811.5 });
   const csv = serializeCsv([row]);
   const lines = splitCsvLines(csv);
 
@@ -178,6 +181,7 @@ test('serializes full typed diagnostic rows accurately', () => {
     '9','2','0','1',
     '1280','720',
     '',
+    '53.125','5.4','0','9811.5',
   ];
   assert.deepEqual(cells, expectedValues);
 });
@@ -203,6 +207,9 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
   assert.equal(active.hostLateMs,null);
+  const v10=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('hostLateMs')+1));
+  assert.equal(v10[0].length,72);
+  assert.deepEqual(parseSession(v10.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
   const v9=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('drawableHeight')+1));
   const [withDrawable]=parseSession(v9.map(cells=>cells.join(',')).join('\n'),schema);
   assert.equal(v9[0].length,71);
@@ -243,7 +250,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6,v7,v8,v9].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8,v9,v10].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }
@@ -251,7 +258,7 @@ test('continuous presentation timing round-trips while previous native exports k
 
 test('export and import reject impossible continuous presentation and media feedback fields', () => {
   const [header,raw]=splitCsvLines(serializeCsv([makeFullRow()]));
-  for (const key of EXPECTED_COLUMNS.slice(EXPECTED_COLUMNS.indexOf('presentIntervalMs'))) {
+  for (const key of EXPECTED_COLUMNS.slice(EXPECTED_COLUMNS.indexOf('presentIntervalMs'),EXPECTED_COLUMNS.indexOf('visibleAgeP95Ms'))) {
     const invalid=key==='presentIntervalSamples' ? [2049,0.5,-1] :
       key==='hostIntervalMs' ? [0,0.99,60000.01,-1] :
       key==='hostSampleId' ? [0,1.5,Number.MAX_SAFE_INTEGER+1,-1] :
@@ -287,8 +294,8 @@ test('late arrivals round-trip only for complete and ordered Metal host reports'
   ];
   const csv=serializeCsv(rows);
   const [header,first,onTime,last]=splitCsvLines(csv);
-  assert.equal(header.split(',').length,72);
-  assert.deepEqual([first,onTime,last].map(line=>line.split(',').at(-1)),['1','','500']);
+  assert.equal(header.split(',').length,76);
+  assert.deepEqual([first,onTime,last].map(line=>line.split(',')[EXPECTED_COLUMNS.indexOf('hostLateMs')]),['1','','500']);
   assert.deepEqual(parseSession(csv,schema),rows);
   for (const [key,value] of [['hostSampleId',null],['hostIntervalMs',null],['hostSampleAgeMs',null],
     ['transport',null],['transport','webrtc']]) {
@@ -298,6 +305,58 @@ test('late arrivals round-trip only for complete and ordered Metal host reports'
     assert.throws(()=>parseSession(header+'\n'+cells.join(','),schema));
   }
   assert.throws(()=>serializeCsv([rows[0],rows[1],{...rows[2],hostSampleId:2}]),/host sample/);
+});
+
+test('visible age export and import require one complete calibrated Metal observation',()=>{
+  const age={visibleAgeP95Ms:83.375,visibleAgeOver50Pct:8.5,visibleAgeOver100Pct:1.25,visibleAgeDurationMs:9900.125};
+  const base=makeFullRow(age);
+  const [header,raw]=splitCsvLines(serializeCsv([base]));
+  const csv=changes=>{
+    const cells=raw.split(',');
+    for (const [key,value] of Object.entries(changes)) cells[EXPECTED_COLUMNS.indexOf(key)]=value??'';
+    return header+'\n'+cells.join(',');
+  };
+  const invalid=changes=>{
+    assert.throws(()=>serializeCsv([{...base,...changes}]),TypeError);
+    assert.throws(()=>parseSession(csv(changes),schema),/采样格式无效/);
+  };
+  for (const [key,values] of Object.entries({
+    visibleAgeP95Ms:[10500.001],visibleAgeDurationMs:[0,10000.001],
+    visibleAgeOver50Pct:[100.001,1],visibleAgeOver100Pct:[100.001,8.501],
+    presentFps:[0],clockBoundMs:[],ageSamples:[0,1.5,2049],presentIntervalSamples:[0,1.5,2049],
+  })) {
+    for (const value of [null,...values,-0.01,NaN,Infinity,true,'=1']) invalid({[key]:value});
+  }
+  invalid({transport:null});
+  invalid({transport:'webrtc'});
+  invalid({visibleAgeOver50Pct:100.01,visibleAgeOver100Pct:100.01});
+  // Every partial combination is invalid even when the populated values are zero.
+  const keys=Object.keys(age);
+  for (let bits=1;bits<15;bits++) {
+    invalid(Object.fromEntries(keys.map((key,i)=>[key,bits&(1<<i)?(i===3?1:0):null])));
+  }
+  const upper=makeFullRow({visibleAgeP95Ms:10500,visibleAgeOver50Pct:100,visibleAgeOver100Pct:100,
+    visibleAgeDurationMs:10000,ageSamples:2048,presentIntervalSamples:2048});
+  const lower=makeFullRow({visibleAgeP95Ms:0,visibleAgeOver50Pct:0,visibleAgeOver100Pct:0,
+    visibleAgeDurationMs:0.001,clockBoundMs:0,presentFps:0.05,ageSamples:1,presentIntervalSamples:1});
+  for (const row of [base,upper,lower,{elapsedMs:1,transport:'webrtc'},
+      {elapsedMs:1,transport:'metal',ageSamples:0,presentIntervalSamples:0,presentFps:0}]) {
+    const decoded=parseSession(serializeCsv([row]),schema)[0];
+    for (const k of keys) assert.equal(decoded[k],row[k]??null);
+  }
+});
+
+test('a 72-column backfilled row retains every original value without inventing visible age',()=>{
+  const [names,values]=splitCsvLines(serializeCsv([makeFullRow({hostLateMs:7})]))
+    .map(line=>line.split(',').slice(0,72).join(','));
+  const [prior]=parseSession('\uFEFF'+names+'\n'+values+'\n',schema);
+  assert.equal(prior.hostLateMs,7);
+  for (const key of EXPECTED_COLUMNS.slice(72)) assert.equal(prior[key],null);
+  assert.deepEqual(splitCsvLines(serializeCsv([prior])),[EXPECTED_COLUMNS.join(','),values+',,,,']);
+  for(const n of [1,2,3]) {
+    const tail=EXPECTED_COLUMNS.slice(72,72+n).join(',');
+    assert.throws(()=>parseSession(names+','+tail+'\n'+values+','.repeat(n),schema),/列名不匹配/);
+  }
 });
 
 test('export and import require both drawable axes and matching source bounds',()=>{

@@ -62,27 +62,72 @@ async function identity(dir) {
       credentials = read(file);
     }
   }
-  const { cert, key } = credentials;
+  return verifyIdentity(credentials);
+}
+
+function verifyIdentity({ cert, key }) {
   const certificate = new X509Certificate(cert);
   if (!certificate.checkPrivateKey(createPrivateKey(key))) throw new Error('本机身份文件不匹配');
   return { cert, key, id: fingerprint(certificate) };
 }
 
-async function makePairing({ dir, name, platform = process.platform, timeoutMs = 60_000,
-  heartbeatMs = 3000, nativeVideo = false, independentDisplay = false, lockScreen = false, displayHints = false }) {
+const PROFILE_ERROR='无法核实已有主控资料，请重新选择原来的配对资料。';
+const PROFILE_ONLY='这些主控资料只能连接双方已记住的设备。';
+
+// A local selection supplies a single, read-only snapshot. Do not open its
+// directory as an ordinary profile, even when validation or a later check fails.
+function readOnlyViewer(options) {
+  if (!Object.hasOwn(options,'viewerProfile')) return null;
+  try {
+    const profile=options.viewerProfile;
+    if (!object(profile) || typeof profile.valid!=='function') throw Error();
+    const verify=profile.valid;
+    let stale=false;
+    function valid() {
+      if (!stale) {
+        try { stale=verify()!==true; } catch { stale=true; }
+      }
+      return !stale;
+    }
+    if (!valid()) throw Error();
+    const {credentials,saved}=profile;
+    const record=(item,...fields)=>object(item) && Object.keys(item).length===fields.length &&
+      fields.every(field=>Object.hasOwn(item,field));
+    if (!record(credentials,'cert','key') || typeof credentials.cert!=='string' || typeof credentials.key!=='string' ||
+        !/^-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/.test(credentials.cert) ||
+        !/^-----BEGIN ((?:EC |RSA )?PRIVATE KEY)-----\r?\n[A-Za-z0-9+/=\r\n]+-----END \1-----\s*$/.test(credentials.key))
+      throw Error();
+    const local=verifyIdentity(credentials);
+    if (!record(saved,'owner','peers') || saved.owner!==local.id ||
+        !Array.isArray(saved.peers) || !saved.peers.length) throw Error();
+    const pins=new Map();
+    for (const p of saved.peers) {
+      if (!record(p,'id','name','platform') || typeof p.id!=='string' || !ID.test(p.id) ||
+          p.id===local.id || pins.has(p.id) || !label(p.name) || !platformSupported(p.platform)) throw Error();
+      pins.set(p.id,Object.freeze({id:p.id,name:p.name,platform:p.platform}));
+    }
+    if (!valid()) throw Error();
+    return {local,pins,valid};
+  } catch { throw Error(PROFILE_ERROR); }
+}
+
+async function makePairing(config) {
+  const { dir, name, platform = process.platform, timeoutMs = 60_000,
+    heartbeatMs = 3000, nativeVideo = false, independentDisplay = false, lockScreen = false, displayHints = false }=config;
   if (!label(name) || !platformSupported(platform)) throw new Error('本机名称或平台无效');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const viewer=readOnlyViewer(config);
+  if (!viewer) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Native key decoders and JSON parsers can include fragments of their
   // input in error text. Never forward that text to a startup dialog.
   let localIdentity;
-  try {localIdentity=await identity(dir);} catch {
+  try {localIdentity=viewer ? viewer.local : await identity(dir);} catch {
     throw Error('无法核实本机设备身份，请检查身份文件、系统时间和访问权限。');
   }
   const { cert, key, id }=localIdentity;
-  const trustFile = path.join(dir, 'trusted.json');
-  const saved = read(trustFile);
+  const trustFile = viewer ? null : path.join(dir, 'trusted.json');
+  const saved = viewer ? null : read(trustFile);
   const sessions = new Set();
-  const pins = new Map();
+  const pins = viewer ? viewer.pins : new Map();
   // A new local identity must not inherit the previous identity's peer approvals.
   if (saved?.owner === id && Array.isArray(saved.peers)) {
     for (const peer of saved.peers) {
@@ -93,6 +138,7 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
   }
 
   function updatePin(peerId, peer) {
+    if (viewer) throw Error(PROFILE_ONLY);
     const next = new Map(pins);
     if (peer) next.set(peerId, peer);
     else {
@@ -111,7 +157,10 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     ALPNProtocols: [ALPN], rejectUnauthorized: false,
   };
 
-  const media = platform==='darwin' && nativeVideo ? mediaTransport(options,fingerprint) : null;
+  const media = platform==='darwin' && nativeVideo ? mediaTransport(options,certificate=>{
+    if (viewer && !viewer.valid()) throw Error(PROFILE_ERROR);
+    return fingerprint(certificate);
+  }) : null;
 
   const offersDisplay = !!media && independentDisplay === true;
   const offersLogin = !!media && lockScreen === true;
@@ -162,6 +211,7 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     }
 
     function sendHello() {
+      if (viewer && !viewer.valid()) { stop(PROFILE_ERROR,false); return false; }
       if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
       return write({ type: 'hello', name, platform, known: pinnedAtStart,
         video:media ? VIDEO_ALPN : undefined,
@@ -209,11 +259,13 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       if (msg.type === 'bye') return stop(state === 'ready' ? '对方结束了会话' : '对方拒绝或取消了配对', false);
       if (state === 'hello' && msg.type === 'hello' && label(msg.name) && platformSupported(msg.platform) &&
           typeof msg.known === 'boolean') {
+        if (viewer && !viewer.valid()) return stop(PROFILE_ERROR,false);
+        const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
+        if (viewer && !remembered) return stop(PROFILE_ONLY,false);
         negotiated=!!media && msg.platform==='darwin' && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
         display=negotiated && offersDisplay && msg.independentDisplay===true;
         login=negotiated && offersLogin && msg.lockScreen===true;
-        const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
         // Only the host can require login. A locked host waits for a matching
         // pinned hello before publishing its name, state or a session object.
         if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {
@@ -292,6 +344,9 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       if (peerId === id) return stop('不能连接本机身份', false);
       if (expectedId && expectedId !== peerId) return stop('设备身份已发生变化，请重新核对', false);
       pinnedAtStart=pins.has(peerId);
+      // Manual addresses may have no discovery ID. Verify the actual TLS
+      // identity before exposing any application hello or pairing prompt.
+      if (viewer && !pinnedAtStart) return stop(PROFILE_ONLY,false);
       if (!sameConsole()) return stop('系统状态已更改，请重新连接。',false);
       if (incoming && lockedAtStart && !(offersLogin && pinnedAtStart)) return stop('无法接入',false);
       state = 'hello';
@@ -316,20 +371,21 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       peerId: { get: () => peerId },
     });
     media?.attach(session,socket,incoming);
-    if (incoming && media) {
+    if ((incoming || viewer) && media) {
       // The control and media handshakes are separate. A console change
       // between reservation and proof must not expose the previous mode.
       const reserve=session.openVideo;
-      session.openVideo=use=>typeof use==='function' && sameConsole() && reserve(video=>{
-        if (!sameConsole()) {
+      const current=viewer ? viewer.valid : sameConsole;
+      session.openVideo=use=>typeof use==='function' && current() && reserve(video=>{
+        if (!current()) {
           video.destroy();
-          return stop('系统状态已更改，请重新连接。');
+          return stop(viewer ? PROFILE_ERROR : '系统状态已更改，请重新连接。');
         }
         use(video);
       });
     }
     session.approve = (remember = false) => {
-      if (state !== 'pair' || localConsent || typeof remember !== 'boolean') return false;
+      if (viewer || state !== 'pair' || localConsent || typeof remember !== 'boolean') return false;
       if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
       localConsent = { remember };
       if (!write({ type: 'approve', remember })) return false;
@@ -363,8 +419,9 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
 
   return {
     id,
-    trusted: () => [...pins.values()],
+    trusted: () => viewer && !viewer.valid() ? [] : [...pins.values()],
     forget(peerId) {
+      if (viewer) throw Error(PROFILE_ONLY);
       for (const session of sessions) {
         if (session.peerId === peerId) session.close('已撤销设备信任');
       }
@@ -372,7 +429,9 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       updatePin(peerId, null);
       return true;
     },
-    listen({ host, port, allowAddress, onSession, isLocked = () => false }) {
+    listen(config) {
+      if (viewer) return Promise.reject(Error(PROFILE_ONLY));
+      const { host, port, allowAddress, onSession, isLocked = () => false }=config;
       return new Promise((resolve, reject) => {
         const server = tls.createServer({ ...options, ALPNProtocols:media ? [ALPN,VIDEO_ALPN] : [ALPN], requestCert: true, handshakeTimeout: Math.min(timeoutMs, 10_000) }, socket => {
           if (!allowAddress(socket.remoteAddress)) return socket.destroy();
@@ -404,6 +463,10 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       });
     },
     dial({ host, port, expectedId }) {
+      if (viewer) {
+        if (!viewer.valid()) throw Error(PROFILE_ERROR);
+        if (expectedId!==undefined && !pins.has(expectedId)) throw Error(PROFILE_ONLY);
+      }
       return makeSession(tls.connect({ ...options, host, port }), false, expectedId);
     },
   };

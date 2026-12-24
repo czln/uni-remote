@@ -17,8 +17,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.4.6-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
-| `dist/Uni-Remote-0.4.6-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-0.4.7-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-0.4.7-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,7 +41,7 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.6-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.7-Windows-x64.zip
 ```
 
 ## 验证范围
@@ -75,3 +75,9 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
 5. [登录窗口预检包](../scripts/mac-prelogin/README.md)仅供获准的系统能力测试。应用安装及正常升级均不安装该包，也不会自动注册登录项。
 
 Windows 保留官方运行时二进制文件，仅为主程序改名，文件资源管理器中的图标可能仍为 Electron 图标。打包脚本核对可执行文件与原生模块的 x64 架构、压缩包完整性和关键文件。项目未加 Windows 发布者签名。上述检查不能替代在 Windows 设备上实际启动和双向操控，也不能验证真实帧率和关屏表现。
+
+## 原主控资料与普通双击启动
+
+0.4.7 起，Mac 上的原生「连接」菜单可以把用户本人选定的一套配对资料用作只读主控。自定义目录启动时也能选择当前资料。程序先要求本机确认用户身份选择，检查文件归属、权限、证书、私钥与公开身份是否匹配、信任清单是否有效。默认目录中只另存一份权限为 0600 的 `controller-profile.json`，包含位置与公开指纹。选择前、握手时和已建立的会话中均检查资料是否仍然有效。原有资料不复制，主控角色无法监听接入或创建新配对。恢复默认资料只清除这份选择记录。
+
+[Electron 的重启接口](https://www.electronjs.org/docs/latest/api/app#apprelaunchoptions)支持指定新实例的参数。应用明确传空参数并退出原实例，避免带入旧的自定义目录或调试参数。独立资料模式与系统登录项分开。切换前还会核对[主程序登录项的实际状态](https://www.electronjs.org/docs/latest/api/app#appgetloginitemsettingsoptions-macos-windows)。本地开发签名未经公证，无法用设置值替代实际重启后的验收。

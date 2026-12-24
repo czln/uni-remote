@@ -31,6 +31,7 @@ const NUMERIC_KEYS = [
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
+  'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
 ];
 
 function num(value) {
@@ -87,6 +88,24 @@ function fmtLoss(v) {
   if (v == null) return '—';
   const decimals = v > 0 && v < 0.1 ? 2 : 1;
   return v.toFixed(decimals) + '%';
+}
+
+function visiblePercent(v) {
+  if (v > 0 && v < 0.01) return '<0.01%';
+  if (v > 99.99 && v < 100) return '>99.99%';
+  return v.toFixed(2) + '%';
+}
+
+// The percentages and time-weighted percentile share one denominator.
+// Do not preserve any of them when a sample is incomplete or stale.
+function hasVisibleAge(s) {
+  const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
+    visibleAgeOver100Pct:over100, visibleAgeDurationMs:duration} = s;
+  return s.metal && s.ageSamples >= 1 && s.clockBoundMs != null && s.clockBoundMs >= 0 &&
+    s.presentIntervalSamples >= 1 && s.presentFps > 0 && !s._framesUnchanged &&
+    (s.lastFrameAgoMs == null || s.lastFrameAgoMs <= 500) &&
+    duration > 0 && duration <= 10000 && p95 != null && p95 >= 0 && p95 <= 10500 &&
+    over50 != null && over100 != null && over100 >= 0 && over100 <= over50 && over50 <= 100;
 }
 
 function fmtAgo(v) {
@@ -377,6 +396,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
   const history = [];
   let open = false, exportTimer;
+  let nativeTarget = false;
 
   // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
   const refs = {};
@@ -566,7 +586,22 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       ['presentIntervalSamples','间隔样本','本机 Metal 记录的最近连续区间，最多 10 秒。静止画面无新间隔'],
       ['clockBoundMs','时钟误差估计','最近 6 秒最低往返时间的一半，未考虑系统时钟漂移']
     ];
-    for (const [key, label, desc] of delayDefs) {
+    const visibleSection = el('div', 'perf-visible-age');
+    visibleSection.hidden = true;
+    visibleSection.setAttribute('role', 'group');
+    visibleSection.setAttribute('aria-label', '按画面停留时间加权的可见帧龄');
+    const visibleHead = el('div', 'perf-section-head');
+    visibleHead.append(el('span', 'perf-section-title', '可见帧龄 · 按时间加权'), el('span', '', '近 10 秒 · 估算'));
+    const visibleGrid = el('div', 'perf-delays');
+    visibleSection.append(visibleHead, visibleGrid);
+    const visibleDefs = [
+      ['visibleAgeP95Ms', '可见帧龄 P95', '从采集回调起计时，画面停留时帧龄持续增长。95% 的有效时间内，帧龄不超过此值。上方延迟按新帧统计，两项都未计入输入投递。', fmtMsUnit],
+      ['visibleAgeOver50Pct', '超过 50 ms', '可见帧龄超过 50 ms 的时间占有效时长的比例，包含超过 100 ms 的时间。', visiblePercent],
+      ['visibleAgeOver100Pct', '超过 100 ms', '可见帧龄超过 100 ms 的时间占有效时长的比例。', visiblePercent],
+      ['visibleAgeDurationMs', '有效时长', '只累计近 10 秒内已校时、已由下一帧替换的画面停留时间。两帧相隔超过 500 ms 时重新统计。静止无新帧时显示 —。', v =>
+        v >= 1000 ? (v / 1000).toFixed(2) + ' s' : v < 0.1 ? '<0.1 ms' : fmtMsUnit(v)]
+    ];
+    for (const [key, label, desc, visibleFormat] of [...delayDefs, ...visibleDefs]) {
       const cell = el('div', 'perf-delay-cell');
       cell.title = desc;
       const lbl = el('span', 'perf-cell-label', label);
@@ -577,8 +612,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
         sub = el('span', 'perf-cell-sub is-missing', '目标 —');
         cell.append(sub);
       }
-      delayGrid.append(cell);
-      delayCells[key] = {cell, val, sub};
+      (visibleFormat ? visibleGrid : delayGrid).append(cell);
+      delayCells[key] = {cell, val, sub, visibleFormat};
     }
     delaySection.append(delayHead, delayGrid);
 
@@ -599,14 +634,14 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     const healthRate = makeHealthCell('收 / 发码率', '当前接收码率与发送码率 (Mbps)');
     const healthIdle = makeHealthCell('距上一帧', '距离最近一帧到达的时间，用于识别静止/无新帧');
 
-    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, healthGrid);
+    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid);
 
     Object.assign(refs, {
       target, statusPill, statusText, syncBtn, exportBtn, exportLabel, closeBtn, feedback,
       resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
-      stageCells, delayCells,
+      stageCells, delayCells, visibleSection,
       healthDropped, healthFreezes, healthRate, healthIdle
     });
   }
@@ -921,8 +956,14 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     }
 
     // Stage Delays
-    for (const [key, {cell, val, sub}] of Object.entries(refs.delayCells)) {
+    refs.visibleSection.hidden = !nativeTarget || !s.metal || !!hud.inert;
+    const measured = !refs.visibleSection.hidden && hasVisibleAge(s);
+    for (const [key, {cell, val, sub, visibleFormat}] of Object.entries(refs.delayCells)) {
       const v = s[key];
+      if (visibleFormat) {
+        setText(val, measured ? visibleFormat(v) : '—', !measured);
+        continue;
+      }
       if (key==='presentIntervalSamples' || key==='rttSamples' || key==='targetKbps') {
         const value=key==='targetKbps' && v!=null ? fmtMbps(v/1000)+' Mbps' : fmtCount(v);
         setText(val,value,v==null);
@@ -1022,6 +1063,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
   function reset() {
     history.length = 0;
+    nativeTarget = false;
+    refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
     requestedFps=streamFps=negotiated=undefined;
     refs.target.textContent='— 表示未提供数据';
@@ -1032,7 +1075,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   function push(sample,previousCorrection) {
-    if (!sample || typeof sample !== 'object') return;
+    if (!sample || typeof sample !== 'object' || hud?.inert || sample.authentication) return;
     let prev = history.at(-1);
     if (prev?.metal && sample.transport==='metal' && previousCorrection?.transport==='metal' &&
         prev.elapsedMs!=null && prev.elapsedMs===previousCorrection.elapsedMs && prev.hostSampleId==null &&
@@ -1149,6 +1192,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     }
   }
   function setTarget({width,height,fps},metal=false) {
+    nativeTarget = metal === true;
+    refs.visibleSection.hidden = !nativeTarget || !!hud.inert;
     negotiated=undefined;
     requestedFps=streamFps=fps;
     refs.kpiRtt.lbl.textContent=metal?'当前视频 RTT':'视频 RTT';

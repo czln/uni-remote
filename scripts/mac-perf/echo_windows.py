@@ -55,7 +55,7 @@ def aligned(frames,echoes,profile,offset=0):
     if not echoes or len(frames)<5 or profile not in lan["CAPTURE_SIZES"]:
         raise ValueError("Insufficient samples or unknown profile")
     columns=set(frames[0])
-    if columns not in (lan["ALLOWED"],lan["ALLOWED"]-{"hostLateMs"}):
+    if columns not in (*lan["FULL_EXPORTS"],lan["LATE_COLUMNS"]-{"hostLateMs"}):
         raise ValueError("Unexpected window timing schema")
     for row in frames:
         if (set(row)!=columns or row["transport"]!="metal" or

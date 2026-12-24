@@ -19,11 +19,19 @@ async function until(test,label) {
   throw Error('Timeout '+label);
 }
 async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profiles,seconds=6,folder,
-                    fixture=host==='127.0.0.1',observePath=false,inspect=false,ready=()=>{},step=()=>{}}) {
+                    fixture=host==='127.0.0.1',observePath=false,observeLoop=false,inspect=false,exportProbe=null,ready=()=>{},step=()=>{}}) {
   const dir=app.getPath('userData');
   if (!dir.includes('loop-') || seconds<3 || seconds>45 || profiles.length>8) throw Error('Test guard');
+  if (exportProbe && (host!=='127.0.0.1' || fixture!==true || inspect || observePath || observeLoop || profiles.length!==1))
+    throw Error('Export stress requires a single synthetic loopback profile');
+  if (observeLoop && (fixture || host==='127.0.0.1' || process.env.UR_LOOP_OBSERVE!=='1'))
+    throw Error('Loop observation is limited to the LAN fixture');
   fs.mkdirSync(folder,{recursive:true});
   const win=buildWindow({show:false,partition:'native-testing'});
+  if (exportProbe) {
+    win.setFocusable(false);
+    win.setIgnoreMouseEvents(true);
+  }
   const area=screen.getPrimaryDisplay().workArea;
   const large=process.env.UR_VIEW_SIZE==='workspace';
   if (large) {
@@ -45,7 +53,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
   const state={platform:'darwin',nativeVideo:true,name:'接收测试',addresses:[],port:49762,enabled:false,
     devices:[{host,id:remote.id,port:remote.port,name:'画面发生器',platform:'darwin'}],
     permissions:{input:false,screen:false},trusted:[],session:null,error:''};
-  let ended=false,rows,probe,observation,epoch;
+  let ended=false,rows,probe,observation,epoch,loop,loopFormat;
   const visibility=[];
   function markVisible(event) {
     if (!win.isDestroyed()) visibility.push({ms:Math.round(performance.now()),event,
@@ -53,18 +61,33 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
   }
   for (const event of ['show','hide','minimize','restore']) win.on(event,()=>markVisible(event));
   const emit=(type,val)=>{
-    if (type==='begin' && observePath && val.role==='viewer' && val.native===true && !val.authentication)
-      epoch=new Date();
+    if (type==='begin' && val.role==='viewer' && val.native===true && !val.authentication) {
+      if (observePath) epoch=new Date();
+      if (observeLoop) {
+        assert(!loop);
+        // Same local epoch as independent echoes, immediately before the
+        // renderer creates CSV history. No wall clock is logged.
+        loop=require('./event-loop-sampler.cjs').sampler('viewer',loopFormat);
+      }
+    }
     wc.send('uni:event',type,val);
+    if (exportProbe && type==='nativeStats') exportProbe.sample(val.sample);
+    if (loop && type==='nativeStats') {
+      assert(state.session?.id===val.id && !state.session.authentication);
+      const {width,height,fps}=state.session.video;
+      assert(width===loopFormat.width && height===loopFormat.height && fps===loopFormat.fps);
+      loop.sample();
+    }
   };
   const update=()=>emit('state',state);
   const controller=new Controller({pairing,state,native,emit,update,isLocal:ip=>ip===host,
-    onEnd(){},onPair(){},prepare(){throw Error('test viewer only');}});
+    onEnd(){loop?.stop();loop=null;},onPair(){},prepare(){throw Error('test viewer only');}});
   installPermissions(wc,controller,state);
   const js=source=>wc.executeJavaScript(source);
   const click=selector=>js('document.querySelector('+JSON.stringify(selector)+').click()');
   const onCommand=(event,action,payload,id)=>{
     if(event.sender!==wc || event.senderFrame!==wc.mainFrame) return;
+    if (exportProbe && (action==='input' || exportProbe.handle(action,payload,id))) return;
     if(action==='initial') update();
     else if(action==='stop') controller.stop();
     else if(action==='exportStats' && state.session?.id===id && state.session.phase==='streaming') {
@@ -83,6 +106,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
       rows=null;
       epoch=null;
       const setting={width,height:width===3840?2160:width===3520?1980:width===3024?1964:1600,fps};
+      if (observeLoop) loopFormat={width,height:pixelHeight??(width===3840?2160:1440),fps};
       const start=performance.now();
       win.moveTop();
       markVisible('connect-'+name);
@@ -164,6 +188,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
   } finally {
     fs.writeFileSync(path.join(folder,'visibility.json'),JSON.stringify(visibility));
     observation?.stop();
+    loop?.stop();
     clearInterval(probe);
     ended=true;
     controller.stop();

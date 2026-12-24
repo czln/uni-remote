@@ -9,12 +9,12 @@
 :root {
   color-scheme: light dark;
   --bg:#f3f6fa; --paper:white; --text:#192b44; --muted:#52677e; --border:#dce4ed; --blue:#215cd9;
-  --b2:#007765; --b3:#b74819; --b4:#7553bd; --b5:#a64887; --b6:#587528; --b7:#bd2640; --wash:#eaf1ff;
+  --b2:#007765; --b3:#b74819; --b4:#7553bd; --b5:#a64887; --b6:#587528; --b7:#bd2640; --b8:#036e92; --wash:#eaf1ff;
 }
 @media (prefers-color-scheme:dark) {
   :root {
     --bg:#101720; --paper:#192331; --text:#ecf3ff; --muted:#adbed0; --border:#324155; --blue:#8bb7ff;
-    --b2:#54d8bd; --b3:#ffad76; --b4:#baa4ff; --b5:#ff99ce; --b6:#cae27b; --b7:#ff788d; --wash:#253c60;
+    --b2:#54d8bd; --b3:#ffad76; --b4:#baa4ff; --b5:#ff99ce; --b6:#cae27b; --b7:#ff788d; --b8:#7cd9fa; --wash:#253c60;
   }
 }
 * {box-sizing:border-box}
@@ -77,6 +77,20 @@ details p {max-width:86ch; margin-top:8px}
 footer {margin-top:20px}
 .panels {align-items:start}
 aside {max-height:650px; overflow:auto; scrollbar-gutter:stable}
+#pair {margin:16px 0}
+#pair>p {margin-top:10px}
+#pair table {color:var(--text)}
+#pair td:nth-child(2) {color:var(--blue); font-weight:620}
+#pair small {display:block; margin-top:2px; font-weight:400}
+#pair-details {margin-top:8px; color:var(--muted)}
+#pair-details summary {color:var(--blue)}
+#pair-details .scroll-table {margin-top:8px}
+#pair-details th,#pair-details td {padding-block:7px}
+@media (max-width:940px) {
+  #pair th:first-child {position:sticky; left:0; background:var(--paper); box-shadow:1px 0 var(--border)}
+  #pair-rows th {white-space:normal; min-width:9em; width:9em}
+  #pair .scroll-table::before {content:"左右滑动查看全部指标"; display:block; font-size:12px; color:var(--muted); padding-bottom:6px}
+}
 #compare {margin:18px 0 14px}
 #compare>p {margin-top:10px; max-width:90ch}
 #compare .row {gap:14px}
@@ -191,6 +205,36 @@ td.issue {color:var(--b3)}
   <p class="note">帧率与接收端丢帧略去前两次采样。呈现帧率按帧数增量除以实测时长计算，采集与编码按可用区间加权。延迟单位为 ms，取末次采样中最近 10 秒的有效帧。各轮测试条件可能不同，结果逐轮列出。点选轮次可查看时序。</p>
   <p class="note">同一档位相同策略至少有两轮时，按列计算各轮结果的中位数。缺测不参与计算，有效轮数减少时另行标注。P50 和 P95 各自取多轮中位数，未合并原始帧。策略未记录的轮次仅列出原值。</p>
 </details>
+<section id="pair">
+  <div class="row">
+    <h2>双机局域网组件对照</h2>
+    <select id="pair-profile" aria-label="选择双机测试档位" aria-controls="pair-context pair-rows pair-trials">
+      <option value="4k60">3840 × 2160 · 60 FPS · 窗口</option>
+      <option value="1600p120">2560 × 1600 · 120 FPS · 窗口</option>
+      <option value="1980p120">3520 × 1980 · 120 FPS · 合成</option>
+      <option value="4k120">3840 × 2160 · 120 FPS · 合成</option>
+    </select>
+  </div>
+  <p id="pair-context" class="note" aria-live="polite"></p>
+  <div class="scroll-table" tabindex="0" aria-label="左右滚动查看双机中位数及范围">
+    <table aria-label="双机组件对照，每组四场的中位数和最小值至最大值">
+      <thead><tr><th>编码器 / 呈现器</th><th>呈现 FPS</th><th>画面 P95</th><th>可见帧龄 P95</th><th>标记 P95</th><th>回显 P95</th><th>实收 Mbps</th></tr></thead>
+      <tbody id="pair-rows"></tbody>
+    </table>
+  </div>
+  <p class="note">每组 4 场，主数值为中位数，下方为最小值至最大值。延迟单位为 ms。缺测显示「—」，不参与汇总。</p>
+  <details id="pair-details">
+    <summary>8 场记录 · 按测试顺序</summary>
+    <div class="scroll-table" tabindex="0" aria-label="左右滚动查看各场记录">
+      <table aria-label="双机组件对照，按实际测试顺序列出各场结果">
+        <thead><tr><th>场次与组合</th><th>呈现 FPS</th><th>画面 P95</th><th>可见帧龄 P95</th><th>标记 P95</th><th>回显 P95</th><th>实收 Mbps</th></tr></thead>
+        <tbody id="pair-trials"></tbody>
+      </table>
+    </div>
+    <p>每场 22 秒。帧率、实收码率与独立回显略去前两次采样。画面、可见帧龄与标记 P95 取末次报告近 10 秒的有效数据。可见帧龄按画面停留时间加权。标记只用于计时，没有投递键鼠。回显为相同网络下独立测量的往返时间。</p>
+  </details>
+  <p class="note">两组共用相同来源、TLS 传输和 VideoToolbox 解码器，仅更换编码器和呈现器。结果仅代表这些组件，不能据此判断完整产品、真实桌面或登录性能。</p>
+</section>
 <section id="compare">
   <div class="row">
     <h2>开源实现对照</h2>

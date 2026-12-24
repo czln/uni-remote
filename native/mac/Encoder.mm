@@ -135,6 +135,12 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
         error = true;
         return false;
     }
+#ifdef UR_ENCODER_WAKE_ACTIVE
+    if (notify && deadline) {
+        if (!wake.acquire([this] {return dispatch_semaphore_wait(capacity,DISPATCH_TIME_NOW)==0;}))
+            return false;
+    } else {
+#endif
     uint64_t arrival=nowUS();
     // A short wait keeps the hardware fed without adding a full frame of delay.
     unsigned admission=350000;
@@ -143,6 +149,9 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #endif
     const uint64_t wait=deadline>arrival ? std::min<uint64_t>(deadline-arrival,admission/format.fps) : 0;
     if (dispatch_semaphore_wait(capacity,dispatch_time(DISPATCH_TIME_NOW,wait*1000))) return false;
+#ifdef UR_ENCODER_WAKE_ACTIVE
+    }
+#endif
     if (error) { dispatch_semaphore_signal(capacity); return false; }
     const uint64_t submit = nowUS();
     // Preserve elapsed source ticks when an overloaded encoder skips input.
@@ -175,7 +184,13 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
                     if (!copy(sample,frame)) error = true;
                     else callback(std::move(frame));
                 }
+#ifdef UR_ENCODER_WAKE_ACTIVE
+                // Keep the slot through writeFrame/onDrop. In particular,
+                // update _encoded before any newly woken pump checks credit.
+                releaseCapacity();
+#else
                 dispatch_semaphore_signal(capacity);
+#endif
             }
         });
     if (result != noErr) { dispatch_semaphore_signal(capacity); error = true; return false; }

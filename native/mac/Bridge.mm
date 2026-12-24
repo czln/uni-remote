@@ -32,15 +32,15 @@ UR_API uint32_t ur_version() {
 
 #if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
 // ABI 104 sends continuous generated NV12 frames only. The receiving
-// endpoint is always in the separate ABI 101 fixture.
+// endpoint always belongs to an independent synthetic test receiver.
 static constexpr bool syntheticSender(uintptr_t view,uint32_t display,int w,int h,int fps,bool hevc) {
     return !view && display==1 && hevc && (fps==60 || fps==120) &&
         ((w==1920 && h==1080) || (w==2560 && (h==1440 || h==1600)) ||
-         (w==3024 && h==1964) || (w==3840 && h==2160));
+         (w==3024 && h==1964) || (w==3520 && h==1980 && fps==120) || (w==3840 && h==2160));
 }
 static_assert(syntheticSender(0,1,1920,1080,60,true) && syntheticSender(0,1,2560,1440,120,true) &&
               syntheticSender(0,1,2560,1600,120,true) && syntheticSender(0,1,3024,1964,60,true) &&
-              syntheticSender(0,1,3840,2160,60,true));
+              syntheticSender(0,1,3520,1980,120,true) && syntheticSender(0,1,3840,2160,60,true));
 static_assert(!syntheticSender(1,0,1920,1080,60,true) && !syntheticSender(0,2,1920,1080,60,true) &&
               !syntheticSender(0,1,220,160,60,true) && !syntheticSender(0,1,2560,1600,30,true) &&
               !syntheticSender(0,1,3840,2160,120,false));

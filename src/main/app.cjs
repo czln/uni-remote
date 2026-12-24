@@ -6,6 +6,7 @@ const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 const os=require('node:os');
 const {makePairing}=require('./pairing.cjs');
+const {controllerMenu}=require('./controller-menu.cjs');
 const {discover,allowed,interfaces,PORT}=require('./discovery.cjs');
 const {nativeVideo}=require('./native-video.cjs');
 const {macConsole}=require('./mac-console.cjs');
@@ -120,16 +121,27 @@ async function boot() {
   const primary=native && machine?.display ? createVirtualDisplay({api:machine.display,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
-  const pairing=await makePairing({dir,name,platform,nativeVideo:!!native,
-    independentDisplay:!!primary,lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'});
+  const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,
+    lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
+  const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
+  let canChoose=()=>false;
+  let local=()=>consoleMode({session:machine?.session(),requiresSession:true,
+    lockEvent:powerMonitor.getSystemIdleState(1)==='locked'})==='desktop';
+  const selection=isMac && app.isPackaged ? controllerMenu({app,win,dialog,dir,defaultDir,options,local:()=>local(),canChoose:()=>canChoose()}) : null;
+  const selected=selection ? await selection.start() : {pairing:await makePairing(options)};
+  if (!selected || win.isDestroyed()) {app.quit();return;}
+  const {pairing,valid}=selected;
+  const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
-  const state={name,platform,version:app.getVersion(),nativeVideo:!!native,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
+  const state={name,platform,version:app.getVersion(),nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),session:null,error:''};
-  let server,lan,blocker,listenEpoch=0,disposed=false,activeDisplay;
+  let server,lan,blocker,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
-  const standardProfile=isMac && app.isPackaged && dir===path.join(app.getPath('appData'),'Uni Remote');
+  const standardProfile=isMac && app.isPackaged && dir===defaultDir && !viewerProfile;
+  state.viewerProfile=viewerProfile;
   const loginItem=createLoginItem({app,platform,standardProfile,busy:()=>disposed || !!state.session});
+  state.standardProfile=standardProfile;
   const installed=()=>machine?.firstLoginInstalled?.()===true;
   const firstLogin=standardProfile
     ? firstLoginSettings({dir,pairing,enabled:()=>state.enabled,
@@ -143,7 +155,7 @@ async function boot() {
         confirm:async options=>(await dialog.showMessageBox(win,options)).response===1,
         open:target=>shell.openPath(target)}) : null;
   function readStartup() {
-    state.loginItem=loginItem.read();
+    state.loginItem=viewerProfile?null:loginItem.read();
     state.firstLogin=firstLogin?.read()??null;
     if (state.loginItem) state.preLogin=require('./login-readiness.cjs').readLoginReadiness();
   }
@@ -154,8 +166,10 @@ async function boot() {
     } catch {return 'blocked';}
   }
   const available=()=>!disposed && !suspended && !locked && (!machine || mode()==='desktop');
+  local=()=>available() && mode()==='desktop' && !state.session && !firstLogin?.busy;
+  canChoose=()=>!hostingChanges && !server && !state.enabled;
   readStartup();
-  const canHost=()=>state.enabled && !firstLogin?.busy && mode()!=='blocked';
+  const canHost=()=>!viewerProfile && state.enabled && !firstLogin?.busy && mode()!=='blocked';
   wc.on('before-input-event',(_event,key)=>{
     const watching=state.session?.role==='viewer' && state.session.phase==='streaming';
     wc.setIgnoreMenuShortcuts(watching && !(key.meta && ['KeyW','KeyQ'].includes(key.code)));
@@ -169,7 +183,14 @@ async function boot() {
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
+  const exportStats=createExporter({
+    getSession:()=>disposed || state.session?.authentication ? null : state.session,
+    pick:options=>dialog.showSaveDialog(win,options),
+    request:payload=>emit('exportPull',payload),
+    notify:(id,message,token)=>emit('exportResult',{id,message,token})
+  });
   const onEnd=(_role,{resuming=false}={})=>{
+    exportStats.cancel();
     activeDisplay=undefined;
     primary?.release();
     if (blocker!==undefined) {powerSaveBlocker.stop(blocker);blocker=undefined;}
@@ -230,7 +251,7 @@ async function boot() {
     const modes=await machine?.display?.reusable?.();
     return canHost() && mode()==='login' ? modes : null;
   }
-  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,canResume:available,onPair:role=>{
+  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
     if(role==='host' && available()) {
       if(win.isMinimized()) win.restore();
       win.show();
@@ -239,6 +260,11 @@ async function boot() {
   installPermissions(wc,controller,state);
 
   async function enable(value,restore=false) {
+    if (viewerProfile || selection?.busy) return;
+    ++hostingChanges;
+    try {await setHosting(value,restore);} finally {--hostingChanges;}
+  }
+  async function setHosting(value,restore) {
     if (value && state.enabled && server) return;
     const epoch=++listenEpoch;
     if(!value) {
@@ -312,6 +338,10 @@ async function boot() {
   }
   function reconcileConsole() {
     if (disposed || !state.session) return;
+    if (viewerProfile && !valid()) {
+      controller.stop('主控资料或信任记录已改变，连接已停止。请重新打开应用。');
+      return;
+    }
     const actual=mode();
     if (state.session.role==='host' && state.session.authentication) {
       if (actual==='desktop') controller.consoleReady();
@@ -328,11 +358,6 @@ async function boot() {
     }
     checkEnvironment();
   }
-  const exportStats=createExporter({
-    getSession:()=>disposed || state.session?.authentication ? null : state.session,
-    pick:options=>dialog.showSaveDialog(win,options),
-    notify:(id,message)=>emit('exportResult',{id,message})
-  });
   function failedRevocation() {
     void enable(false);
     warn('接入已停止。首次登录授权未能完整清除，重启前请检查设置并重新撤销。');
@@ -351,7 +376,8 @@ async function boot() {
     if (!disposed) {readStartup();update();}
   }
   function handle(event,action,payload,id) {
-    if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) return;
+    if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame || selection?.busy) return;
+    if (viewerProfile && ['loginItem','firstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
     try {
       switch(action) {
         case 'initial': return update();
@@ -371,6 +397,8 @@ async function boot() {
           return;
         case 'stop': controller.cancel(id); return;
         case 'exportStats': void exportStats(id,payload); return;
+        case 'exportChunk': exportStats.chunk(id,payload); return;
+        case 'exportCancel': exportStats.cancel(id,payload); return;
         case 'fullscreen': if(state.session?.role==='viewer') win.setFullScreen(!win.isFullScreen());return;
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
@@ -391,6 +419,7 @@ async function boot() {
           return;
         case 'connect':
           if (state.session || firstLogin?.busy) return;
+          if (viewerProfile && !valid()) return warn('主控资料或信任记录已改变，请重新打开应用。');
           if (!available()) {
             warn('无法确认本机桌面已解锁。若解锁后仍无法连接，请退出并重新打开 Uni Remote。');
             return;
@@ -448,7 +477,10 @@ async function boot() {
   if (disposed) return;
   lan=discover({identity:{name,platform,id:pairing.id},advertise:canHost,
     update:devices=>{state.devices=devices;update();},warn});
-  if (pref.read()) await enable(true,true);
+  if (!viewerProfile && pref.read()) await enable(true,true);
+  if (!disposed && selection) {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{role:'appMenu'},selection.menu(pairing.id,warn),{role:'editMenu'}]));
+  }
   update();
 }
 

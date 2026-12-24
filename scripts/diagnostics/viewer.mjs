@@ -3,7 +3,7 @@
 // Embedded by build.cjs. No network access, storage, dynamic markup or external assets.
 (() => {
   const $ = id => document.getElementById(id);
-  const {schema, runs, session, samples, comparisons, combined=[], repeatHigh=[], swept=[]} = JSON.parse($('data').textContent);
+  const {schema, runs, session, samples, comparisons, combined=[], repeatHigh=[], swept=[], paired=[]} = JSON.parse($('data').textContent);
   const element = (tag, content, className) => {
     const e = document.createElement(tag);
     if (content != null) e.textContent = content;
@@ -33,7 +33,7 @@
     metric('近 10 秒被取代','inputSuperseded10s','次',0), metric('近 10 秒过期','inputExpired10s','次',0),
     metric('当前等待','inputPending','个',0)];
   const timing = [metric('采集回调至呈现', 'captureCallbackToPresentMs'), metric('源显示至呈现', 'sourceToPresentMs')];
-  const ink = ['--blue', '--b2', '--b3', '--b4', '--b5', '--b6', '--b7'];
+  const ink = ['--blue', '--b2', '--b3', '--b4', '--b5', '--b6', '--b7', '--b8'];
   function selectOption(key, name, parent = options) {
     const item = element('option', name);
     item.value = key;
@@ -61,7 +61,10 @@
     const test={rate:'固定',service:'响应式视频',mode:'0.4.5 · 大窗口 · '+mode,echo:true,clock:mode};
     return [{...test,ids:a},{...test,ids:b,reference:true}];
   }
+  const loops={rate:'自适应',service:'响应式视频',mode:'0.4.6 · 大窗口 · 事件循环实测',
+    clock:'系统连续动画',echo:true,loop:true};
   const tests4K = [
+    {...loops,ids:[92,95]},
     ...pairedEcho('显示回调',[66,69],[67,68]),
     ...pairedEcho('定时器',[79,80],[78,81]),
     {ids:[16], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
@@ -79,6 +82,7 @@
     {ids:[62,65], rate:'自适应', service:'响应式视频', mode:'0.4.4 · 大窗口及独立回显',echo:true}
   ];
   const tests1600 = [
+    {...loops,ids:[93,94]},
     ...pairedEcho('系统连续动画',[82,85,87,88],[83,84,86,89]),
     {ids:[90,91],rate:'自适应',service:'响应式视频',mode:'0.4.5 · 大窗口 · 系统连续动画',clock:'系统连续动画',echo:true},
     ...pairedEcho('显示回调',[70,73],[71,72]),
@@ -157,7 +161,7 @@
     } else {
       title = key.startsWith('real') ? '0.3.0 · 主屏与系统共享并行' : '合成持续测试 · ' + key.slice(8, -(profile.length + 1));
     }
-    if (/^0\.4\.[2345] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
+    if (/^0\.4\.[23456] · /.test(experiment?.mode)) title=experiment.mode.split(' · ')[0]+' · '+title;
     if (experiment?.clock) title+=' · '+experiment.clock;
     if (experiment?.echo) title+=' · 同步回显';
     const group = title + '　' + size;
@@ -333,6 +337,7 @@
           if (windows.length) description+='有效区间 '+windows.length+' 个，呈现低于目标 95% 的有 '+low.length+
             ' 个，其中 '+slow.length+' 个同时出现回显超过 20 ms。';
         }
+        if (exp?.loop) description+='事件循环探针含 1 ms 标称采样间隔，双方用本地时钟分别测量。';
         $('source').textContent='Mac mini ' + info.display + '，请求 ' + info.size + '。' + description +
           'ScreenCaptureKit 只采集测试进程自己的合成滚动窗口。仅发送计时标记，未投递系统键鼠。完整桌面、解锁和登录后性能仍需单独验收。';
       } else if (key.startsWith('replay')) {
@@ -479,13 +484,24 @@
   }
 
   function draw() { for (const graph of charts) drawChart(graph); }
+  function detailValue(row, key, unit, digits) {
+    if (Array.isArray(key)) return pixelSize(row[key[0]],row[key[1]]);
+    const v=row[key];
+    // Match the live HUD. Never round a measured duration away or turn
+    // a nonzero tail into zero or a partial tail into the entire window.
+    if (key==='visibleAgeOver50Pct' || key==='visibleAgeOver100Pct') {
+      if (v>0 && v<0.01) return '<0.01 %';
+      if (v>99.99 && v<100) return '>99.99 %';
+    }
+    if (key==='visibleAgeDurationMs' && v>0 && v<0.1) return '<0.1 ms';
+    return format(v,unit,digits);
+  }
   function showGroup(title, fields, note) {
     const group = element('div', null, 'group');
     const list = element('dl');
     for (const [name, key, unit, digits] of fields) {
       const line = element('div');
-      const value=Array.isArray(key) ? pixelSize(rows[selected][key[0]],rows[selected][key[1]]) :
-        format(rows[selected][key], unit, digits);
+      const value=detailValue(rows[selected],key,unit,digits);
       line.append(element('dt', name), element('dd', value));
       list.append(line);
     }
@@ -523,9 +539,14 @@
     }
     add('最低呈现',r=>r.presentFps,'FPS',true);
     add('最高画面 P95',r=>r.frameAgeP95Ms,'ms');
+    add('最高可见帧龄 P95',r=>r.visibleAgeP95Ms,'ms');
     if(rows.some(r=>finite(r.rttMaxMs))) add('最高视频 RTT',r=>r.rttMaxMs,'ms');
     else add('最高视频 RTT',r=>r.rtt,'ms');
     add('最高独立回显',r=>r.echoMaxMs,'ms');
+    if (rows.some(r=>finite(r.viewerLoopMaxMs))) {
+      add('主控最长间隔',r=>r.viewerLoopMaxMs,'ms');
+      add('被控最长间隔',r=>r.hostLoopMaxMs,'ms');
+    }
     add('最多重传',(r,i)=>{
       const previous=rows[i-1]?.tcpRetransmits;
       if (!finite(previous) || !finite(r.tcpRetransmits)) return null;
@@ -555,9 +576,18 @@
       showGroup('阶段读数', [metric('编码', 'encodeMs'), metric('组帧', 'assemblyMs'), metric('抖动缓冲', 'bufferMs'),
         metric('解码', 'decodeMs'), metric('接收至解码', 'processingMs'), metric('距上帧', 'lastFrameAgoMs'),
         metric('统计间隔', 'intervalMs'), metric('延迟样本', 'ageSamples', '帧', 0)]);
+      if (metal && rows.some(r=>finite(r.visibleAgeDurationMs))) {
+        showGroup('可见帧龄 · 按停留时间加权',[
+          metric('帧龄 P95','visibleAgeP95Ms'),metric('有效时长','visibleAgeDurationMs','ms',1),
+          metric('超过 50 ms','visibleAgeOver50Pct','%'),metric('超过 100 ms','visibleAgeOver100Pct','%')],
+          '按画面从采集到被替换的时间估算。近 10 秒只计校时有效的完整显示区间，间隔超过 500 ms 后重新起算。');
+      }
       if (row.echoSamples!=null) showGroup('独立回显 · 本区间',[
         metric('收到回复','echoSamples','次',0), metric('超过 20 ms','echoOver20Ms','次',0),
         metric('最长往返','echoMaxMs')]);
+      if (row.viewerLoopMaxMs!=null) showGroup('事件循环间隔 · 本区间',[
+        metric('主控 P95','viewerLoopP95Ms'),metric('主控最大值','viewerLoopMaxMs'),
+        metric('被控 P95','hostLoopP95Ms'),metric('被控最大值','hostLoopMaxMs')]);
       if (row.hostSampleAgeMs!=null || row.hostSampleId!=null) {
         const fields=[metric('会话内序号','hostSampleId','',0), metric('主机统计间隔','hostIntervalMs'),
           metric('收到后等待记录','hostSampleAgeMs')];
@@ -597,7 +627,8 @@
     ['near1-motion-1980p120','3520 × 1980 · 固定码率波动','rttMaxMs'],
     ['capture73-window-1600p120','120 FPS · 快速更新'],
     ['capture75-window-1600p120','120 FPS · 采集偏慢','captureFps'],
-    ['capture70-window-1600p120','120 FPS · 网络波动','echoMaxMs'],
+    ['capture93-window-1600p120','120 FPS · 网络与事件循环','echoMaxMs'],
+    ['capture95-window-4k60','4K60 · 网络与事件循环','echoMaxMs'],
     ['capture63-window-1600p120','历史 · 约 303 ms 突发','echoMaxMs']
   ]) {
     if (!samples[key]) continue;
@@ -633,6 +664,7 @@
     const hasInput = rows.some(r => finite(r.inputFrameMs) || finite(r.inputFrameP95Ms));
     const input = marker() ? '标记' : '输入';
     const delays = hasInput ? [...ages, metric(input + ' P50', 'inputFrameMs'), metric(input + ' P95', 'inputFrameP95Ms')] : [...ages];
+    if (rows.some(r=>finite(r.visibleAgeP95Ms))) delays.push(metric('可见帧龄 P95','visibleAgeP95Ms'));
     if (rows.some(r=>finite(r.echoMaxMs))) delays.push(metric('独立回显最大值','echoMaxMs'));
     charts = run
       ? [panel('a', '画面延迟', 'ms', timing), panel('b', '分段耗时', 'ms', stages)]
@@ -712,6 +744,54 @@
       $('compare-body').append(tr);
     }
   }
+  function showPair() {
+    const profile=$('pair-profile').value || '4k60';
+    const batch=paired.filter(r=>r.profile===profile);
+    const body=$('pair-rows'),trials=$('pair-trials'),context=$('pair-context');
+    body.replaceChildren();
+    trials.replaceChildren();
+    if (batch.length!==8) {
+      context.textContent='该档位暂无完整对照记录。';
+      return;
+    }
+    const first=batch[0];
+    const scene=first.source==='window'?'测试程序自己的连续动画窗口':'合成高动态画面，跳过桌面采集';
+    context.textContent='Mac mini M4 → MacBook Pro M5 Pro · '+scene+'。实收 '+first.width+' × '+first.height+
+      '，实际绘制 '+first.drawableWidth+' × '+first.drawableHeight+'。';
+    const fields=['presentFps','frameAgeP95Ms','visibleAgeP95Ms','inputFrameP95Ms','echoP95Ms','mbps'];
+    const names={A:'Uni Remote / Uni Remote',B:'Sunshine / Moonlight'};
+    const rowLabel=text=>{
+      const header=element('th',text);
+      header.setAttribute('scope','row');
+      return header;
+    };
+    for (const group of ['A','B']) {
+      const set=batch.filter(r=>r.group===group);
+      const tr=element('tr');
+      tr.append(rowLabel(group+' · '+names[group]));
+      for (const key of fields) {
+        const values=set.map(r=>r[key]).filter(finite);
+        const value=format(median(values));
+        const cell=element('td',value);
+        if (values.length) {
+          const range=format(Math.min(...values))+'–'+format(Math.max(...values));
+          const count=values.length<set.length?' · '+values.length+' 场':'';
+          cell.append(element('small',range+count));
+          cell.setAttribute('aria-label','中位数 '+value+'，范围 '+range+'，共 '+values.length+' 场');
+        }
+        tr.append(cell);
+      }
+      body.append(tr);
+    }
+    for (const [index,r] of batch.entries()) {
+      const tr=element('tr');
+      tr.append(rowLabel(String(index+1)+' · '+r.group));
+      for (const key of fields) tr.append(element('td',format(r[key])));
+      trials.append(tr);
+    }
+  }
+  $('pair-profile').onchange=showPair;
+  showPair();
   function showCombination() {
     const profile=$('combo-profile').value || '1600-120';
     const canRepeat=profile==='1600-120';

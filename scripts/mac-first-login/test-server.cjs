@@ -10,6 +10,8 @@ const fs=require('node:fs');
 const path=require('node:path');
 const {makePairing}=require('../../src/main/pairing.cjs');
 const {Controller}=require('../../src/main/session.cjs');
+const {createControllerProfile}=require('../../src/main/controller-profile.cjs');
+const {controllerMenu}=require('../../src/main/controller-menu.cjs');
 const selfsigned=require('selfsigned');
 const {mediaTransport,VIDEO_ALPN}=require('../../src/main/media-tls.cjs');
 const executable=process.argv[2];
@@ -41,13 +43,28 @@ async function identity() {
 
 // The shipping pairing loader creates its own temporary identity. Only its
 // public fingerprint crosses into the broker mock, never the viewer key.
-async function pairedViewer(hostPin) {
-  const dir=fs.mkdtempSync(path.join(path.dirname(executable),'mock-pair-'));
+async function pairedViewer(hostPin,selected=false) {
+  const home=fs.realpathSync.native(fs.mkdtempSync(path.join(path.dirname(executable),'mock-pair-')));
+  const dir=selected ? path.join(home,'Fixture · 选择') : home;
   const opts={dir,name:'Test Mac',platform:'darwin',nativeVideo:true,lockScreen:true,
     independentDisplay:true,heartbeatMs:200,timeoutMs:3000};
   const pin=(await makePairing(opts)).id;
   fs.writeFileSync(path.join(dir,'trusted.json'),JSON.stringify({owner:pin,
     peers:[{id:hostPin,name:'Test Host',platform:'darwin'}]}),{flag:'wx',mode:0o600});
+  if (selected) {
+    // A disposable local home and a new selection. Exercise the app's exact
+    // viewer-only loader and revocation hooks, without any native dialogs.
+    const defaultDir=path.join(home,'Library','Application Support','Uni Remote');
+    fs.mkdirSync(defaultDir,{recursive:true,mode:0o700});
+    const store=createControllerProfile({home,defaultDir});
+    store.set(dir,pin);
+    const menu=controllerMenu({dir:defaultDir,defaultDir,store,options:{...opts,dir:defaultDir},
+      app:{},win:{isDestroyed:()=>true},dialog:{},idle:()=>true,local:()=>false});
+    const {pairing,valid}=await menu.start();
+    assert(valid() && pairing.id===pin && pairing.trusted().length===1);
+    assert(!fs.existsSync(path.join(defaultDir,'identity.json')));
+    return {pin,pairing,valid,revoke:()=>store.clear()};
+  }
   const pairing=await makePairing(opts);
   assert(pairing.id===pin && pairing.trusted().length===1);
   return {pin,pairing};
@@ -55,7 +72,7 @@ async function pairedViewer(hostPin) {
 
 async function fixture(test,application=false) {
   const host=await identity();
-  const viewer=application ? await pairedViewer(host.pin) : await identity();
+  const viewer=application ? await pairedViewer(host.pin,application==='selected') : await identity();
   const unknown=application ? null : await identity();
   const child=spawn(executable,[],{stdio:['pipe','pipe','inherit','pipe']});
   const done=once(child,'exit');
@@ -182,7 +199,7 @@ async function fixture(test,application=false) {
       return {send,barrier,closed,prepare,connectMedia,open,bye:()=>s.write(encode({type:'bye'}))};
     }
     await test({control,unknown,expect,dial,markers,command:c=>child.stdio[3].write(c),
-      pairing:viewer.pairing,hostPin:host.pin,port,receiveFrame,
+      pairing:viewer.pairing,hostPin:host.pin,port,receiveFrame,valid:viewer.valid,revoke:viewer.revoke,
       desktop:other=>desktopFixture(host,viewer.pin,port,other)});
     await expect('END',9000);
     const [code,signal]=await done;
@@ -301,7 +318,7 @@ async function desktopFixture(host,viewerPin,port,changedIdentity) {
   }};
 }
 
-async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,desktop},outcome,nearFps=0) {
+async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,desktop,valid,revoke},outcome,nearFps=0) {
   const host='127.0.0.1';
   const quality=nearFps ? {width:3520,height:1980,fps:nearFps,virtual:true} :
     {width:3840,height:2160,fps:120,virtual:true};
@@ -316,7 +333,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     dials.push(link);
     return link;
   };
-  const controller=new Controller({state,pairing,isLocal:ip=>ip===host,
+  const controller=new Controller({state,pairing,isLocal:ip=>ip===host,...(valid && {canResume:valid}),
     update:()=>phases.push(state.session?.phase),
     emit:(type,payload)=>{if(type==='begin') starts.push(payload.authentication===true);},
     onPair:()=>phases.push('pairing'),onEnd:(_role,flags)=>{if(flags?.resuming)resumes++;},
@@ -367,13 +384,16 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
       console.log('PASS cancellation by the original login ID survives a TCP refusal');
       return;
     }
-    if (outcome==='forget') {
-      pairing.forget(hostPin);
+    if (outcome==='forget' || outcome==='deselect') {
+      if (outcome==='deselect') {
+        assert(revoke());
+        assert(!valid() && !pairing.trusted().length);
+      } else pairing.forget(hostPin);
       await until(()=>!state.session,'viewer revoked during retry');
       assert.equal(dials.length,2);
       assert.deepEqual(starts,[true]);
       assert(!controller.active && state.error);
-      console.log('PASS viewer revocation after refusal prevents redial');
+      console.log('PASS viewer revocation after refusal prevents redial',outcome);
       return;
     }
     service=await desktop(outcome==='changed');
@@ -408,7 +428,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     await until(()=>service.inputs.length,'fresh input receiver');
     assert.deepEqual(service.inputs,['reset']);
     console.log('PASS independent console signal, real TCP refusal, fresh pinned desktop and preserved quality',
-      quality.width,quality.height,quality.fps);
+      quality.width,quality.height,quality.fps,valid?'selected':'default');
   } finally {
     controller.stop();
     await service?.close();
@@ -489,6 +509,8 @@ async function run() {
   for (const outcome of ['resume','changed','cancel','forget'])
     await fixture(ctx=>handoff(ctx,outcome),true);
   for (const fps of [60,120]) await fixture(ctx=>handoff(ctx,'resume',fps),true);
+  for (const outcome of ['resume','changed','deselect'])
+    await fixture(ctx=>handoff(ctx,outcome),'selected');
   await fixture(async({control,unknown,expect,dial,markers,command})=>{
     await control({client:unknown});
     console.log('PASS reject unknown client');

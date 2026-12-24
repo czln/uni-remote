@@ -162,6 +162,58 @@ def host_session():
                                        (0, 2500, 1.5, '', 23), (1, 2, 4, '', 8))]
 
 
+class VisibleAgeTests(unittest.TestCase):
+    def setUp(self):
+        self.keys = ("visibleAgeP95Ms", "visibleAgeOver50Pct", "visibleAgeOver100Pct", "visibleAgeDurationMs")
+        self.assertEqual(lan["VISIBLE_AGE"], self.keys)
+        tail = (*lan["FEEDBACK"], *lan["RTT_WINDOW"], *lan["HOST_TIMING"],
+                *lan["INPUT_COUNTS"], *lan["DRAWABLE_SIZE"], "hostLateMs")
+        fields = sorted(lan["LATE_COLUMNS"].difference(tail)) + list(tail)
+        self.assertEqual(len(fields), 72)
+        self.old = [dict(dict.fromkeys(fields, ""), **s) for s in host_session()]
+        for row in self.old:
+            row.update(presentFps=60, clockBoundMs=0, ageSamples=1, presentIntervalSamples=1)
+        self.rows = [dict(s, **dict(zip(self.keys, (24.1, 20, 10, 9999.99)))) for s in self.old]
+
+    def test_preserve_old_values_and_last_snapshot(self):
+        old = stats(csv_text(self.old))
+        self.assertFalse(set(self.keys).intersection(old))
+        self.rows[0].update(visibleAgeP95Ms=0, visibleAgeOver50Pct=0, visibleAgeOver100Pct=0,
+                            visibleAgeDurationMs=.001)
+        self.rows[-1].update(visibleAgeP95Ms=10500, visibleAgeOver50Pct=100, visibleAgeOver100Pct=100,
+                             visibleAgeDurationMs=10000, ageSamples=2048, presentIntervalSamples=2048)
+        for k in ("ageSamples", "presentIntervalSamples"):
+            self.old[-1][k] = self.rows[-1][k]
+        old = stats(csv_text(self.old))
+        result = stats(csv_text(self.rows))
+        self.assertEqual(list(result.items())[:-4], list(old.items()))
+        self.assertEqual(list(result.items())[-4:], list(zip(self.keys, ("10500", "100", "100", "10000"))))
+        self.rows[-1].update(dict.fromkeys(self.keys, ""))
+        self.rows[-1].update(presentFps=0, ageSamples=0, clockBoundMs="", presentIntervalSamples=0)
+        static = stats(csv_text(self.rows))
+        self.assertEqual([static[k] for k in self.keys], [""] * 4)
+
+    def test_reject_partial_or_misordered_extension_even_if_empty(self):
+        blank = [dict(s, **dict.fromkeys(self.keys, "")) for s in self.old]
+        self.assertEqual(len(list(lan["checked_rows"](csv_text(blank)))), 5)
+        for missing in (*self.keys, "hostLateMs", "drawableWidth", "codec"):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                stats(csv_text([{k:v for k,v in r.items() if k != missing} for r in blank]))
+        for a, b in zip(("hostLateMs", *self.keys), self.keys):
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                stats(csv_text(blank).replace(a+","+b,b+","+a))
+
+    def test_visible_quartet_context_and_ranges_even_during_warmup(self):
+        invalid = dict(visibleAgeP95Ms=(10500.001,), visibleAgeOver50Pct=(100.1, 9.9),
+                       visibleAgeOver100Pct=(20.1, 101), visibleAgeDurationMs=(0, 10000.01),
+                       clockBoundMs=("",), ageSamples=(0, 2049, 1.2),
+                       presentIntervalSamples=(0, 2049, 1.2), presentFps=(0,), transport=("webrtc",))
+        for key, values in invalid.items():
+            for value in (*values, "", -1, "NaN", "inf", "=1", "null"):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    stats(csv_text([dict(self.rows[0], **{key:value}), *self.rows[1:]]))
+
+
 class LanTests(unittest.TestCase):
     def test_late_host_report_needs_complete_metadata_and_preserves_summary(self):
         tail = ('mediaAckMs', 'mediaAckP95Ms', 'targetKbps',
@@ -169,7 +221,7 @@ class LanTests(unittest.TestCase):
                 'hostIntervalMs', 'hostSampleAgeMs', 'hostSampleId',
                 'inputMatched10s', 'inputSuperseded10s', 'inputExpired10s', 'inputPending',
                 'drawableWidth', 'drawableHeight')
-        fields = sorted(lan['ALLOWED'].difference(tail, {'hostLateMs'})) + list(tail)
+        fields = sorted(lan['LATE_COLUMNS'].difference(tail, {'hostLateMs'})) + list(tail)
         self.assertEqual(len(fields), 71)
         legacy = [dict(dict.fromkeys(fields, ''), **r) for r in host_session()]
         rows = [dict(r, hostLateMs=ms) for r, ms in zip(legacy, (1, '', 500, '', 12))]
@@ -425,7 +477,7 @@ class LanTests(unittest.TestCase):
     def test_near_4k_requires_both_full_profiles_and_confirmed_output_sizes(self):
         cases={"1440p120":(2560,1440),"1980p120":(3520,1980),"4k120":(3840,2160)}
         tail=('mediaAckMs','mediaAckP95Ms','targetKbps',*lan["RTT_WINDOW"],*lan["HOST_TIMING"],
-              *lan["INPUT_COUNTS"],*lan["DRAWABLE_SIZE"],'hostLateMs')
+              *lan["INPUT_COUNTS"],*lan["DRAWABLE_SIZE"],'hostLateMs',*lan["VISIBLE_AGE"])
         columns=sorted(lan["ALLOWED"].difference(tail))+list(tail)
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
             root=Path(tmp)

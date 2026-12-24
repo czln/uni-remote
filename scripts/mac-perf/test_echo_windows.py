@@ -38,7 +38,7 @@ class EchoTests(unittest.TestCase):
             aligned(frames,[(2700,6)],"1600p60")
 
     def test_late_column_does_not_shift_viewer_echo_boundaries(self):
-        previous=lan["ALLOWED"]-{"hostLateMs"}
+        previous=lan["LATE_COLUMNS"]-{"hostLateMs"}
         self.assertEqual(len(previous),71)
         legacy=[dict(dict.fromkeys(previous,""),transport="metal",width="2560",height="1600",
                      drawableWidth="2560",drawableHeight="1600",elapsedMs=str(i*1000+80),
@@ -49,7 +49,9 @@ class EchoTests(unittest.TestCase):
         original=aligned(legacy,replies,"1600p60")
         self.assertEqual([r["echoSamples"] for r in original],[2,2,0])
         self.assertEqual(aligned(current,replies,"1600p60"),original)
-        for frames in [legacy[:2]+current[2:], current[:2]+legacy[2:],
+        visible=[dict(r,**dict.fromkeys(lan["VISIBLE_AGE"],"")) for r in current]
+        self.assertEqual(aligned(visible,replies,"1600p60"),original)
+        for frames in [legacy[:2]+current[2:], current[:2]+legacy[2:], current[:2]+visible[2:],
                        [{k:v for k,v in r.items() if k!="codec"} for r in current]]:
             with self.assertRaises(ValueError):
                 aligned(frames,replies,"1600p60")

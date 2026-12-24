@@ -97,7 +97,9 @@ async function main() {
       throw Error('Only this process test window is allowed');
     return media(options);
   };
-  controller=new Controller({pairing,state,native,isLocal:addr=>addr===ip,
+  const start=process.env.UR_LOOP_OBSERVE==='1'
+    ? require('./event-loop-sampler.cjs').observeHost(native,()=>controller.active?.hostSampleId) : native;
+  controller=new Controller({pairing,state,native:start,isLocal:addr=>addr===ip,
     update(){},onEnd(){},emit(){},
     onPair(){
       const session=state.session;

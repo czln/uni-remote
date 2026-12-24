@@ -111,6 +111,46 @@ function attachEchoes(raw,samples,followup=false) {
   for (const [sample,observed] of results) Object.assign(sample,observed);
 }
 
+// These eight development traces have per-second loop histograms and
+// independent replies. Keep the separate process clocks out of user imports.
+function attachLoops(raw,samples) {
+  const header='group,profile,ordinal,hostSampleId,startMs,endMs,fps,below95,echoMaxMs,echoSamples,'+
+    'echoOver20Ms,slow,slowEarlier,slowLater,hostP95Ms,hostMaxMs,viewerP95Ms,viewerMaxMs,loopOverFrame';
+  const [first,...lines]=raw.trim().split(/\r?\n/);
+  if (header!==first || lines.length!==176) throw Error('Incomplete loop timing table');
+  const pending=new Map();
+  for (const n of [92,93,94,95]) {
+    for (const profile of n===92||n===95?['1440p60','4k60']:['1600p60','1600p120']) {
+      const key='capture'+n+'-window-'+profile;
+      if (samples[key]?.length!==24) throw Error('Missing measured loop session');
+      pending.set(key,2);
+    }
+  }
+  const bindings=[];
+  for(const line of lines) {
+    const [group,profile,...values]=line.split(',');
+    const key=group+'-'+profile,i=pending.get(key);
+    if (!i || i>=24 || values.length!==17 || values.some(v=>!/^\d{1,6}(?:\.\d{1,6})?$/.test(v)))
+      throw Error('Malformed loop interval');
+    const [ordinal,id,start,end,fps,below,max,count,slow,now,early,late,h95,hMax,v95,vMax,over]=values.map(Number);
+    const row=samples[key][i], target=profile.endsWith('120')?120:60;
+    if (ordinal!==i+1 || id!==row.hostSampleId || start!==samples[key][i-1].elapsedMs-80 ||
+        end!==row.elapsedMs-80 || start>=end || !Number.isFinite(row.presentFps) ||
+        Math.abs(fps-row.presentFps)>.00051 || below!==Number(fps<.95*target) ||
+        !Number.isInteger(count) || count<1 || count>450 || max>5000 ||
+        !Number.isInteger(slow) || slow>count || now!==Number(max>20) || now!==Number(slow>0) ||
+        ![early,late].every(flag=>[0,1].includes(flag)) || h95<=0 || v95<=0 ||
+        h95>hMax || v95>vMax || Math.max(hMax,vMax)>5000 ||
+        over!==Number(Math.max(hMax,vMax)>1000/target))
+      throw Error('Loop timing mismatch');
+    bindings.push([row,{echoSamples:count,echoOver20Ms:slow,echoMaxMs:max,
+      hostLoopP95Ms:h95,hostLoopMaxMs:hMax,viewerLoopP95Ms:v95,viewerLoopMaxMs:vMax}]);
+    pending.set(key,i+1);
+  }
+  if ([...pending.values()].some(next=>next!==24)) throw Error('Missing loop interval');
+  for (const [row,extra] of bindings) Object.assign(row,extra);
+}
+
 function combinationTable(text, followup=false) {
   const header='encoder,renderer,scenario,profile,fps,width,height,drawableWidth,drawableHeight,'+
     'presentFps,ageP50,ageP95,intervalP95,freshP50,freshP95,freshAfterLong,'+
@@ -187,6 +227,99 @@ function sweptTable(text) {
   });
 }
 
+// Pinned two-Mac comparison. Trial names, sources and component combinations
+// must match the plan in order, even for columns omitted from the HTML.
+const pairHeader=
+  'tag,group,encoder,renderer,profile,source,sourceWidth,sourceHeight,sourceHz,drawableWidth,'+
+  'drawableHeight,targetFps,kbps,firstMs,marks,viewerResponsive,senderResponsive,samples,seconds,frames,'+
+  'presentFps,captureFps,encodeFps,sendFps,receiveFps,fps,mbps,captureMs,captureQueueMs,encodeMs,'+
+  'transitMs,decodeMs,presentWaitMs,rtt,controlRtt,width,height,frameAgeMs,frameAgeP95Ms,ageSamples,'+
+  'clockBoundMs,inputFrameMs,inputFrameP95Ms,inputSamples,tcpPackets,tcpRetransmits,tcpRetransmitBytes,'+
+  'viewerDropped,presentFpsP05,presentFpsMin,cadenceTargetFps,below95TimePct,mediaAckMs,mediaAckP95Ms,'+
+  'targetKbps,rttP50Ms,rttP95Ms,rttMaxMs,rttSamples,maxVideoRttMs,maxTransitP95Ms,visibleAgeP95Ms,'+
+  'visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,steadyRows,hostRows,hostSeconds,sendMbps,'+
+  'hostLateRows,ageRows,visibleAgeRows,inputRows,renderMs,assemblyMs,packetQueueMs,inputMatched10s,'+
+  'inputSuperseded10s,inputExpired10s,inputPending,presentIntervalSamples,presentIntervalMs,'+
+  'presentIntervalP95Ms,presentIntervalMaxMs,echoRows,echoSamples,echoP50Ms,echoP95Ms,echoMaxMs,'+
+  'echoOver20Ms,echoOver20Pct';
+const pairPlan=[
+  ['prod4','4k60','window',3840,2160,60,'ABBABAAB'],
+  ['prod16','1600p120','window',2560,1600,120,'ABBABAAB'],
+  ['sim19','1980p120','synthetic',3520,1980,120,'BAABABBA'],
+  ['sim4','4k120','synthetic',3840,2160,120,'ABBABAAB']
+];
+function pairedTable(text) {
+  const check=ok=>{if (!ok) throw Error('Invalid two-Mac comparison');};
+  check(typeof text==='string' && text.length<=131072);
+  const [header,...lines]=text.replace(/\r?\n$/,'').split(/\r?\n/);
+  const keys=pairHeader.split(',');
+  check(header===pairHeader && lines.length===32);
+  const counters=new Set(['firstMs','marks','frames','viewerDropped','inputMatched10s','inputSuperseded10s',
+    'inputExpired10s','inputPending','echoOver20Ms','tcpPackets','tcpRetransmits','tcpRetransmitBytes']);
+  return lines.map((line,i)=>{
+    const [prefix,profile,source,width,height,fps,order]=pairPlan[Math.floor(i/8)];
+    const group=order[i%8],tall=height===1600;
+    const tag=prefix+'0'+(i%8+1);
+    const cells=line.split(',');
+    const meta=[tag,group,group==='A'?'uni':'sunshine',group==='A'?'uni':'moonlight',profile,source];
+    check(cells.length===keys.length && meta.every((s,n)=>s===cells[n]));
+    const r={};
+    for (let j=meta.length;j<keys.length;j++) {
+      const k=keys[j],v=cells[j];
+      if (v==='') {r[k]=null;continue;}
+      check(v.length<=32 && /^(?:0|[1-9]\d{0,15})(?:\.\d+)?(?:[eE]-\d{1,2})?$/.test(v));
+      const tc=k.startsWith('tcp');
+      check(+v<=(tc?Number.MAX_SAFE_INTEGER:k==='firstMs'?75000:k.endsWith('Ms')?60000:1000000));
+      if (counters.has(k) || k.endsWith('Rows') || k.endsWith('Samples')) check(/^\d+$/.test(v));
+      if (k.endsWith('Rows')) check(+v<=20);
+      if (k.endsWith('Pct')) check(+v<=100);
+      r[k]=+v;
+    }
+    const kbps=tall||fps===60?60000:100000;
+    check(r.width===width && r.height===height && r.targetFps===fps && r.cadenceTargetFps===fps &&
+      r.sourceWidth===(tall?2560:3840) && r.sourceHeight===(tall?1600:2160) &&
+      (source==='window'?Math.abs(r.sourceHz-fps)<1:r.sourceHz===fps) &&
+      r.drawableWidth===2560 && r.drawableHeight===(tall?1600:1440) && r.kbps===kbps &&
+      (r.targetKbps===null || r.targetKbps===kbps) && r.viewerResponsive===1 && r.senderResponsive===1);
+    check(['firstMs','viewerDropped','below95TimePct','presentFpsP05','presentFpsMin','receiveFps','fps',
+      'mbps','ageRows','visibleAgeRows','inputRows','hostRows','hostLateRows','echoRows','echoSamples',
+      'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending'].every(k=>r[k]!==null));
+    // Native intervals are measured, not assumed to be exactly one second.
+    check(r.samples===22 && r.steadyRows===20 && r.seconds>=10 && r.seconds<=30 && r.frames>0 &&
+      r.presentFps>0 && r.presentFps<=fps+1 && Math.abs(r.presentFps-r.frames/r.seconds)<0.002 &&
+      r.presentFpsMin<=r.presentFpsP05 && r.mbps<=10000 && r.marks>0 && r.marks<=136 &&
+      r.hostLateRows<=r.hostRows && r.visibleAgeRows<=r.ageRows && r.echoRows<=r.echoSamples);
+    const withCount=(n,limit,fields)=>{
+      check(n!==null && n<=limit && fields.every(k=>(r[k]!==null)===(n>0)));
+    };
+    withCount(r.hostRows,20,['captureFps','encodeFps','sendFps','hostSeconds','sendMbps']);
+    withCount(r.ageSamples,2048,['frameAgeMs','frameAgeP95Ms']);
+    withCount(r.inputSamples,2048,['inputFrameMs','inputFrameP95Ms']);
+    withCount(r.presentIntervalSamples,2048,['presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs']);
+    withCount(r.rttSamples,64,['rttP50Ms','rttP95Ms','rttMaxMs']);
+    withCount(r.echoSamples,220,['echoP50Ms','echoP95Ms','echoMaxMs','echoOver20Ms','echoOver20Pct']);
+    check(r.frameAgeMs<=r.frameAgeP95Ms && r.frameAgeP95Ms<=10000 && r.clockBoundMs<=20 &&
+      (!r.ageSamples || (r.clockBoundMs!==null && r.ageRows)) && (!r.inputSamples || r.inputRows) &&
+      r.inputFrameMs<=r.inputFrameP95Ms && r.inputFrameP95Ms<2000 && r.inputSamples<=r.inputMatched10s &&
+      r.inputMatched10s+r.inputSuperseded10s+r.inputExpired10s+r.inputPending<=r.marks &&
+      r.rttP50Ms<=r.rttP95Ms && r.rttP95Ms<=r.rttMaxMs && r.rttMaxMs<=8000 &&
+      r.presentIntervalMs<=r.presentIntervalP95Ms && r.presentIntervalP95Ms<=r.presentIntervalMaxMs &&
+      r.presentIntervalMaxMs<=500);
+    // An earlier valid window does not supply a missing final snapshot.
+    const span=r.visibleAgeDurationMs;
+    withCount(span===null?0:1,1,['visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct']);
+    if (span!==null) check(span>0 && span<=10000 && r.visibleAgeRows && r.ageSamples && r.presentIntervalSamples &&
+      r.visibleAgeP95Ms<=10500 && r.visibleAgeOver100Pct<=r.visibleAgeOver50Pct);
+    if (r.echoSamples) check(r.echoRows && r.echoP50Ms<=r.echoP95Ms && r.echoP95Ms<=r.echoMaxMs &&
+      r.echoMaxMs<=5000 && r.echoOver20Ms<=r.echoSamples && (r.echoOver20Ms>0)===(r.echoMaxMs>20) &&
+      Math.abs(r.echoOver20Pct-100*r.echoOver20Ms/r.echoSamples)<=0.000501);
+    // Keep the source CSV and every unused field outside the offline report.
+    return {group,profile,source,width,height,drawableWidth:r.drawableWidth,drawableHeight:r.drawableHeight,
+      presentFps:r.presentFps,frameAgeP95Ms:r.frameAgeP95Ms,visibleAgeP95Ms:r.visibleAgeP95Ms,
+      inputFrameP95Ms:r.inputFrameP95Ms,echoP95Ms:r.echoP95Ms,mbps:r.mbps};
+  });
+}
+
 function build() {
   const runs = table('mac-native.csv');
   const frames = table('mac-native-frames.csv');
@@ -200,10 +333,12 @@ function build() {
   attachEchoes(doc('mac-echo-windows.csv'),samples);
   attachEchoes(doc('mac-echo-followup-windows.csv'),samples,true);
   attachEchoes(doc('mac-echo-animation-windows.csv'),samples,'animation');
+  attachLoops(doc('mac-loop-intervals.csv'),samples);
   const combined=combinationTable(doc('mac-combined.csv'));
   const repeatHigh=combinationTable(doc('mac-combined-repeat.csv'),true);
   const swept=sweptTable(doc('mac-swept.csv'));
-  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons(), combined, repeatHigh, swept}).replaceAll('<', '\\u003c');
+  const paired=pairedTable(doc('mac-paired.csv'));
+  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons(), combined, repeatHigh, swept, paired}).replaceAll('<', '\\u003c');
   return read('report.html')
     .replace('<!--DATA-->', () => json)
     .replace('/*PARSE*/', () => read('parse.cjs'))
@@ -216,4 +351,4 @@ if (require.main === module) {
   writeFileSync(file, build());
   console.log(file);
 }
-module.exports = {build, sampleArchive, attachEchoes, combinationTable, sweptTable};
+module.exports = {build, sampleArchive, attachEchoes, attachLoops, combinationTable, sweptTable, pairedTable, pairHeader};

@@ -1,6 +1,7 @@
 #include "Decoder.hpp"
 #include "CaptureRate.hpp"
 #include "ConfirmClock.hpp"
+#include "VisibleAge.hpp"
 #include <cassert>
 #include <thread>
 
@@ -637,6 +638,124 @@ static void checkPresentIntervals() {
     assert([row[@"frames"] isEqual:@3001] && [row[@"presentFps"] isEqual:@0]);
 }
 
+static void checkVisibleAge() {
+    using Age=std::pair<uint64_t,double>;
+    const auto measure=[](const std::vector<uint64_t>& times,const std::vector<Age>& ages,uint64_t now) {
+        return visibleAge(times,ages,now);
+    };
+    const auto close=[](double x,double y){assert(std::abs(x-y)<1e-8);};
+    assert(!measure({0},{{0,10}},100));
+    assert(!measure({0,500001},{{0,10}},500001));
+    assert(!measure({0,1000},{{0,10}},501001));
+    assert(!measure({0,1000},{{0,10}},999));
+    assert(!measure({0,1000},{{1000,10}},1000)); // No calibrated closed hold.
+    for (auto bad:{-1.,10000.001,double(INFINITY),double(NAN)})
+        assert(!measure({0,1},{{0,bad}},1));
+
+    // The 95th percentile is exactly the left endpoint of a plateau.
+    auto h=measure({0,95000,100000},{{0,5},{95000,130}},100000);
+    assert(h && h->durationMs==100 && h->p95Ms==100 && h->over50Pct==55 && h->over100Pct==5);
+    // Overlaps, exact ties, sub-millisecond data, and two inclusive limits.
+    h=measure({0,10000,30000},{{0,5},{10000,3}},30000);
+    assert(h && h->durationMs==30 && h->p95Ms==21.5);
+    h=measure({0,1,2},{{0,.001},{1,.001}},2);
+    assert(h && h->durationMs==.002);
+    close(h->p95Ms,.00195);
+    h=measure({0,500000},{{0,10000}},1000000);
+    assert(h && h->p95Ms==10475 && h->over50Pct==100 && h->over100Pct==100);
+
+    // A hold with no calibrated age must not extend the previous image.
+    h=measure({0,10000,20000,40000,100000},{{0,10},{20000,50}},100000);
+    assert(h && h->durationMs==30 && h->p95Ms==68.5 && !h->over100Pct);
+    close(h->over50Pct,200./3);
+
+    // Clip a frame already 100 ms into its hold at the window boundary.
+    std::vector<uint64_t> times{0};
+    for (unsigned i=200000;i<=10100000;i+=100000) times.push_back(i);
+    h=measure(times,{{0,10}},10100000);
+    assert(h && h->durationMs==100 && h->p95Ms==205);
+    times.clear();
+    std::vector<Age> ages;
+    for (uint64_t i=0;i<=1200;i++) {
+        times.push_back(i*1000000/120);
+        ages.emplace_back(times.back(),20.);
+    }
+    h=visibleAge(times,ages,10000000);
+    assert(h && h->durationMs==10000 && !h->over50Pct && !h->over100Pct);
+    close(h->p95Ms,20.+9500./1200);
+
+    const auto empty=[](NSDictionary *row) {
+        for (NSString *key in @[@"visibleAgeP95Ms",@"visibleAgeDurationMs",
+                                @"visibleAgeOver50Pct",@"visibleAgeOver100Pct"])
+            assert(row[key]==NSNull.null);
+    };
+    const auto end=nowUS()-1000;
+    const auto calibrate=[end](Metrics& m){m.sync(end-3000,end-2000,end-2000,end-1000);};
+    Metrics m(format);
+    calibrate(m);
+    m.present({.capture=end-130000},end-120000);
+    m.present({.capture=end-200000},end);
+    m.present({.capture=end-140000},end-100000); // late insertion
+    m.present({.capture=end-150000},end-100000); // same time, different age
+    auto row=m.report(false);
+    // Per-frame P95 includes the last image. Only the first two holds are
+    // closed. Their age ranges are [10,30) and [40,140) milliseconds.
+    assert([row[@"frameAgeP95Ms"] isEqual:@200] && [row[@"ageSamples"] isEqual:@3]);
+    assert([row[@"presentIntervalSamples"] isEqual:@2]);
+    assert([row[@"visibleAgeDurationMs"] isEqual:@120] && [row[@"visibleAgeP95Ms"] isEqual:@134]);
+    assert([row[@"visibleAgeOver50Pct"] isEqual:@75]);
+    close([row[@"visibleAgeOver100Pct"] doubleValue],100./3);
+    auto json=[NSJSONSerialization dataWithJSONObject:row options:0 error:nullptr];
+    assert(json.length>0 && json.length<4096);
+    empty(m.report(false)); // No new frames, even when the history is fresh.
+    m.present({.capture=end-220000},end-150000);
+    empty(m.report(false)); // Only a late callback, no advance.
+    assert(!m.report(true)[@"visibleAgeP95Ms"]);
+
+    Metrics cold(format);
+    cold.present({.capture=end-140000},end-130000);
+    cold.present({.capture=end-120000},end-110000);
+    empty(cold.report(false));
+    calibrate(cold);
+    cold.present({.capture=end-60000},end-50000);
+    empty(cold.report(false)); // Sync cannot calibrate prior frames retroactively.
+    cold.present({.capture=end-10000},end);
+    row=cold.report(false);
+    assert([row[@"visibleAgeDurationMs"] isEqual:@50] && [row[@"visibleAgeP95Ms"] isEqual:@57.5]);
+
+    Metrics expired(format);
+    // Calibration was valid when both frames arrived, but has expired by
+    // the report boundary. Never revive those values from stale evidence.
+    expired.sync(end-6003000,end-6002000,end-6002000,end-6001000);
+    expired.present({.capture=end-30000},end-20000);
+    expired.present({.capture=end-20000},end-10000);
+    row=expired.report(false);
+    assert(row[@"clockBoundMs"]==NSNull.null && [row[@"presentIntervalSamples"] isEqual:@1]);
+    empty(row);
+
+    Metrics stale(format);
+    calibrate(stale);
+    stale.present({.capture=end-650000},end-640000);
+    stale.present({.capture=end-600000},end-590000);
+    empty(stale.report(false));
+    stale.present({.capture=end-20000},end-10000); // New section after 580 ms silence.
+    empty(stale.report(false));
+    stale.present({.capture=end-10000},end);
+    row=stale.report(false);
+    assert([row[@"visibleAgeDurationMs"] isEqual:@10] && [row[@"visibleAgeP95Ms"] isEqual:@19.5]);
+
+    Metrics bounded(format);
+    calibrate(bounded);
+    for (unsigned i=0;i<=3000;i++) {
+        const auto when=end-(3000-i)*1000;
+        bounded.present({.capture=when-22000},when);
+    }
+    row=bounded.report(false);
+    assert([row[@"ageSamples"] isEqual:@2048] && [row[@"presentIntervalSamples"] isEqual:@2048]);
+    assert([row[@"visibleAgeDurationMs"] isEqual:@2047]); // one retained interval has no age
+    close([row[@"visibleAgeP95Ms"] doubleValue],22.95);
+}
+
 static void checkTransport() {
     auto link=std::make_shared<Channel>(format);
     int fd=link->openPair();
@@ -687,6 +806,7 @@ int main() {
         checkMediaAcknowledgements();
         checkMediaRoundtrips();
         checkPresentIntervals();
+        checkVisibleAge();
         checkTransport();
         puts("Native media checks passed");
     }

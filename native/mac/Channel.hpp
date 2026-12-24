@@ -99,7 +99,12 @@ public:
     Channel(const Channel&)=delete;
     Channel& operator=(const Channel&)=delete;
     ~Channel() { if (fd>=0) close(fd); }
+#ifdef UR_LAN_RECEIVER
+    // Benchmark child only. Inherit the unnamed stream from its TLS parent.
+    bool adoptReceiver();
+#else
     int openPair();
+#endif
     bool alive() const { int value=state.load(); return value==running || value==waiting; }
     int status() const { return state.load(); }
     void ready() { int old=waiting; state.compare_exchange_strong(old,running); }

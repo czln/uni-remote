@@ -1,0 +1,9 @@
+group,profile,rows,viewerRecords,hostRecords,viewerMissing,hostMissing,viewerTail,hostTail,hostUnmatched,hostFiltered
+capture92-window,1440p60,24,24,24,0,0,0,0,0,0
+capture92-window,4k60,24,24,24,0,0,0,0,0,0
+capture93-window,1600p60,24,24,24,0,0,0,0,0,0
+capture93-window,1600p120,24,24,24,0,0,0,0,0,0
+capture94-window,1600p120,24,24,24,0,0,0,0,0,0
+capture94-window,1600p60,24,24,24,0,0,0,0,0,0
+capture95-window,4k60,24,24,24,0,0,0,0,0,0
+capture95-window,1440p60,24,24,24,0,0,0,0,0,0

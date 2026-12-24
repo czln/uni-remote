@@ -15,18 +15,21 @@ RTT_WINDOW = ("rttP50Ms", "rttP95Ms", "rttMaxMs", "rttSamples")
 HOST_TIMING = ("hostIntervalMs", "hostSampleAgeMs", "hostSampleId")
 INPUT_COUNTS = {"inputMatched10s": 128, "inputSuperseded10s": 128, "inputExpired10s": 128, "inputPending": 32}
 DRAWABLE_SIZE = ("drawableWidth", "drawableHeight")
+VISIBLE_AGE = ("visibleAgeP95Ms", "visibleAgeOver50Pct", "visibleAgeOver100Pct", "visibleAgeDurationMs")
 TCP_COUNTS = ("tcpPackets", "tcpRetransmits", "tcpRetransmitBytes")
 LAST = ("width", "height", "frameAgeMs", "frameAgeP95Ms", "ageSamples", "clockBoundMs",
         "inputFrameMs", "inputFrameP95Ms", "inputSamples") + TCP_COUNTS
 REQUIRED = set(RATES + TIMES + LAST) | {"elapsedMs", "intervalMs", "frames", "transport", "dropped"}
 ENUMS = {"transport": {"metal"}, "codec": {"", "H265"}, "limitation": {""},
          "powerEfficientEncoder": {"", "true", "false"}, "powerEfficientDecoder": {"", "true", "false"}}
-ALLOWED = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAWABLE_SIZE) | set(INPUT_COUNTS) | {
+LATE_COLUMNS = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAWABLE_SIZE) | set(INPUT_COUNTS) | {
     "presentFps", "sendMbps", "loss", "freezes", "jitterMs", "bufferMs", "processingMs", "assemblyMs",
     "packetQueueMs", "lastFrameAgoMs", "jitterTargetMs", "captureDropped", "renderMs", "transitP95Ms",
     "tcpBufferedBytes", "captureCoalesced", "presentIntervalMs", "presentIntervalP95Ms", "presentIntervalMaxMs", "presentIntervalSamples",
     "hostLateMs",
 }
+ALLOWED = LATE_COLUMNS | set(VISIBLE_AGE)
+FULL_EXPORTS = (LATE_COLUMNS, ALLOWED)
 COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId", "hostLateMs",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?")
@@ -53,12 +56,15 @@ def checked_rows(raw, *, replay=False):
     if not required <= set(names) <= ALLOWED or len(names) != len(set(names)):
         raise ValueError("Missing, unknown or duplicate metric columns")
     tail = FEEDBACK
-    if "hostLateMs" in names:
-        # A delayed report annotates a settled row in the full viewer export.
-        # Older, shorter archives remain readable with their original schemas.
-        if set(names) != ALLOWED:
-            raise ValueError("Incomplete late report schema")
+    visible = bool(set(names).intersection(VISIBLE_AGE))
+    if "hostLateMs" in names or visible:
+        # Both extensions require the full preceding viewer schema. Never
+        # read a partial or interleaved visible-age group, even if blank.
+        if set(names) != (ALLOWED if visible else LATE_COLUMNS):
+            raise ValueError("Incomplete viewer export schema")
         tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) + DRAWABLE_SIZE + ("hostLateMs",)
+        if visible:
+            tail += VISIBLE_AGE
     elif set(names).intersection(DRAWABLE_SIZE):
         tail += RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) + DRAWABLE_SIZE
     elif set(names).intersection(INPUT_COUNTS):
@@ -106,6 +112,14 @@ def checked_rows(raw, *, replay=False):
             for key, source in zip(DRAWABLE_SIZE, ("width", "height")):
                 if not row[key] or not row[source] or not 1 <= int(row[key]) <= min(8192, int(row[source])):
                     raise ValueError("Invalid drawable size")
+        if visible and any(row[k] for k in VISIBLE_AGE):
+            if (not all(row[k] for k in VISIBLE_AGE) or row["transport"] != "metal" or
+                    not row["clockBoundMs"] or float(row["presentFps"] or 0) <= 0 or
+                    not all(1 <= int(row[k] or 0) <= 2048 for k in ("ageSamples", "presentIntervalSamples"))):
+                raise ValueError("Missing visible age context")
+            p95, over50, over100, duration = (float(row[k]) for k in VISIBLE_AGE)
+            if not (0 <= p95 <= 10500 and 0 <= over100 <= over50 <= 100 and 0 < duration <= 10000):
+                raise ValueError("Invalid visible age metrics")
         end, frames = float(row["elapsedMs"]), int(row["frames"])
         if end <= previous or frames < total or float(row["intervalMs"]) <= 0:
             raise ValueError("Session discontinuity")
@@ -188,6 +202,11 @@ def stats(raw, warmup=2, *, target_fps=None, expected_size=None, replay=False):
     # warmup heartbeats. The largest interval P95 is not a session-wide P95.
     for field, peak in (("rttMaxMs", "maxVideoRttMs"), ("transitP95Ms", "maxTransitP95Ms")):
         result[peak] = max((float(r[field]) for r in measured if r.get(field)), default="")
+    if VISIBLE_AGE[0] in measured[0]:
+        # Closed presentation windows overlap. Keep just the last snapshot,
+        # including blanks on a static desktop, without altering older reports.
+        for field in VISIBLE_AGE:
+            result[field] = measured[-1][field]
     if not all(v=="" or (math.isfinite(float(v)) and float(v)>=0) for v in result.values()):
         raise ValueError("Malformed metrics")
     return result

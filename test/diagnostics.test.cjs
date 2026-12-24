@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {readFileSync} = require('node:fs');
 const {runInNewContext} = require('node:vm');
-const {build, sampleArchive, attachEchoes, combinationTable, sweptTable} = require('../scripts/diagnostics/build.cjs');
+const {build, sampleArchive, attachEchoes, attachLoops, combinationTable, sweptTable, pairedTable, pairHeader} = require('../scripts/diagnostics/build.cjs');
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
@@ -75,8 +75,8 @@ test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()
   assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
   assert(rows.every(r=>r.hostLateMs===null));
   const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
-  assert.equal(restored[0],lines[0]+',hostLateMs');
-  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','));
+  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs');
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+',,,,,'));
 });
 
 test('late samples require precise whole milliseconds and a complete native host observation',()=>{
@@ -88,7 +88,7 @@ test('late samples require precise whole milliseconds and a complete native host
   ]);
   assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
   const [header,line]=encoded.split('\r\n');
-  assert.equal(header.split(',').length,72);
+  assert.equal(header.split(',').length,76);
   const edit=(key,value)=>{
     const cells=line.split(',');
     cells[header.split(',').indexOf(key)]=value;
@@ -221,8 +221,7 @@ test('capture archives use numeric rounds and reject unrecognized names, dimensi
 
 // Execute the same inlined viewer that users open offline. The optional drawing
 // surface checks chart coordinates at the mobile CSS content width without a GUI.
-function loadReport(samples, viewport = 0) {
-  const html = build();
+function loadReport(samples, viewport = 0, html = build()) {
   const data = JSON.parse(html.match(/<script id="data" type="application\/json">(.*?)<\/script>/s)[1]);
   data.samples = samples;
   class Element {
@@ -806,8 +805,8 @@ test('the independent echo experiment is kept separate and allows locating a coi
   const html=build();
   const {samples}=JSON.parse(html.match(/<script id="data" type="application\/json">(.*?)<\/script>/s)[1]);
   const echo=Object.values(samples).filter(rows=>rows.some(r=>r.echoSamples!=null));
-  assert.equal(echo.length,60);
-  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288+32*22+16*22+4*38);
+  assert.equal(echo.length,60+8);
+  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288+32*22+16*22+4*38+8*22);
   const ca=Object.fromEntries(Object.entries(samples).filter(([k])=>/^capture(8[2-9]|9[01])-/.test(k)));
   assert.equal(Object.keys(ca).length,20);
   const windowReport=loadReport(ca,320);
@@ -956,4 +955,228 @@ test('near-4K fixtures use 16:9 profile validation and preserve the marker bound
   d.dataset.value=key;d.dataset.onchange();
   assert.match(d.source.textContent,/3520 × 1980.*合成.*2582 × 1453.*没有采集主屏/);
   assert.match(d.meaning.textContent,/计时标记/);
+});
+
+test('loop traces bind only to the measured host sample and viewer interval, atomically',()=>{
+  const root=path.resolve(__dirname,'../docs');
+  const raw=readFileSync(path.join(root,'mac-loop-intervals.csv'),'utf8');
+  const groups=[92,93,94,95].flatMap(i=>([92,95].includes(i)?['4k60','1440p60']:['1600p60','1600p120'])
+    .map(name=>'capture'+i+'-window-'+name+'.csv'));
+  const sets=sampleArchive(groups,file=>readFileSync(path.join(root,'mac-sessions',file),'utf8'));
+  const item=sets['capture92-window-1440p60'];
+  const parts=raw.trim().split('\n');
+  for (const [index,value] of [[1,'1600p120'],[2,'25'],[3,'0'],[4,'0'],[6,'0'],[8,'5001'],[9,'0'],
+      [10,'451'],[11,'2'],[12,'3'],[13,'NaN'],[14,'99999'],[16,'0'],[18,'2']]) {
+    const broken=parts.slice();
+    const cells=broken.at(-1).split(',');
+    cells[index]=value;
+    broken[broken.length-1]=cells.join(',');
+    assert.throws(()=>attachLoops(broken.join('\n'),sets));
+    assert.equal(item[2].viewerLoopMaxMs,undefined);
+  }
+  assert.throws(()=>attachLoops(parts.slice(0,-1).join('\n'),sets));
+  attachLoops(raw,sets);
+  assert.equal(item[1].viewerLoopMaxMs,undefined);
+  assert.equal(item[2].viewerLoopMaxMs,2.238);
+  assert.equal(item[2].hostLoopP95Ms,1.714);
+  const high=sets['capture93-window-1600p120'].slice(2);
+  assert.equal(Math.max(...high.map(r=>r.echoMaxMs)),75.558);
+  assert.equal(Math.max(...high.map(r=>r.viewerLoopMaxMs)),4.387);
+  const doc=loadReport(sets);
+  doc.dataset.value='capture93-window-1600p120';doc.dataset.onchange();
+  assert.match(doc.source.textContent,/事件循环探针含 1 ms/);
+  const entries=()=>Object.fromEntries(doc.detail.children.flatMap(group=>
+    group.children[1].children.map(line=>line.children.map(el=>el.textContent))));
+  assert.match(entries()['主控最大值'],/ms$/);
+  assert.match(entries()['被控最大值'],/ms$/);
+  doc.jump.children.find(b=>b.textContent.startsWith('主控最长间隔')).onclick();
+  assert.equal(entries()['主控最大值'],'4.39 ms');
+  assert.equal(schema.CSV_COLUMNS.includes('viewerLoopMaxMs'),false);
+});
+
+test('visible frame age remains distinct from display delay, and blanks stay unknown',()=>{
+  const old=readFileSync(path.resolve(__dirname,'../docs/mac-sessions/near6-text-1980p120.csv'),'utf8');
+  const original=parse(old);
+  assert.equal(old.split(/\r?\n/)[0].split(',').length,72);
+  assert(original.every(r=>r.visibleAgeDurationMs===null && r.visibleAgeP95Ms===null));
+  const first=original[2];
+  const measured={...first,visibleAgeP95Ms:62.078,visibleAgeOver50Pct:12.78,visibleAgeOver100Pct:0,
+    visibleAgeDurationMs:1800.2};
+  const sample=parse(schema.serializeCsv([measured,original[3]]));
+  const ui=loadReport({'near6-text-1980p120':sample},320);
+  ui.dataset.value='near6-text-1980p120';ui.dataset.onchange();
+  const entries=()=>Object.fromEntries(ui.detail.children.flatMap(group=>
+    group.children[1].children.map(line=>line.children.map(el=>el.textContent))));
+  assert.equal(entries()['帧龄 P95'],'—');
+  ui.sample.valueAsNumber=0;ui.sample.oninput();
+  assert.equal(entries()['帧龄 P95'],'62.08 ms');
+  assert.equal(entries()['有效时长'],'1800.2 ms');
+  assert.equal(entries()['超过 50 ms'],'12.78 %');
+  assert.equal(entries()['超过 100 ms'],'0.00 %');
+  assert.notEqual(entries()['画面 P95'],entries()['帧龄 P95']);
+});
+
+test('visible age detail preserves nonzero durations and ratios near both boundaries', () => {
+  const key='near6-text-1980p120';
+  const rows=parse(readFileSync(path.resolve(__dirname,'../docs/mac-sessions/'+key+'.csv'),'utf8'));
+  const [a,b]=rows.slice(2,4);
+  const data=parse(schema.serializeCsv([
+    {...a,visibleAgeP95Ms:94,visibleAgeOver50Pct:99.999,visibleAgeOver100Pct:0.001,visibleAgeDurationMs:0.01},
+    {...b,visibleAgeP95Ms:98,visibleAgeOver50Pct:99.99,visibleAgeOver100Pct:0.01,visibleAgeDurationMs:0.1}
+  ]));
+  const ui=loadReport({[key]:data},320);
+  ui.dataset.value=key;ui.dataset.onchange();
+  const entries=()=>Object.fromEntries(ui.detail.children.flatMap(group=>
+    group.children[1].children.map(line=>line.children.map(el=>el.textContent))));
+  assert.equal(entries()['有效时长'],'0.1 ms');
+  assert.equal(entries()['超过 50 ms'],'99.99 %');
+  assert.equal(entries()['超过 100 ms'],'0.01 %');
+  ui.sample.valueAsNumber=0;ui.sample.oninput();
+  assert.equal(entries()['有效时长'],'<0.1 ms');
+  assert.equal(entries()['超过 50 ms'],'>99.99 %');
+  assert.equal(entries()['超过 100 ms'],'<0.01 %');
+});
+
+
+// Fully synthetic rows exercise every planned slot without changing docs/.
+// Group A measurements vary by trial so range, median and sort bugs are visible.
+function pairFixture(edit=()=>{}) {
+  const keys=pairHeader.split(',');
+  const lines=[pairHeader];
+  for (const [prefix,profile,source,width,height,fps,kbps,order] of [
+    ['prod4','4k60','window',3840,2160,60,60000,'ABBABAAB'],
+    ['prod16','1600p120','window',2560,1600,120,60000,'ABBABAAB'],
+    ['sim19','1980p120','synthetic',3520,1980,120,100000,'BAABABBA'],
+    ['sim4','4k120','synthetic',3840,2160,120,100000,'ABBABAAB']
+  ]) {
+    for (const [i,group] of [...order].entries()) {
+      const row={tag:prefix+'0'+(i+1),profile,source,group,width,height,
+        encoder:group==='A'?'uni':'sunshine',renderer:group==='A'?'uni':'moonlight',
+        sourceWidth:height===1600?2560:3840,sourceHeight:height===1600?1600:2160,sourceHz:fps,
+        drawableWidth:2560,drawableHeight:height===1600?1600:1440,
+        targetFps:fps,kbps,firstMs:200,marks:112,viewerResponsive:1,senderResponsive:1,
+        samples:22,seconds:20,frames:(fps-i)*20,presentFps:fps-i,captureFps:fps,encodeFps:fps,
+        sendFps:fps,receiveFps:fps,fps,mbps:45+i,frameAgeMs:11,frameAgeP95Ms:20+i,ageSamples:400,
+        clockBoundMs:0.6,inputFrameMs:13,inputFrameP95Ms:30+i,inputSamples:45,
+        viewerDropped:0,presentFpsP05:45,presentFpsMin:35,cadenceTargetFps:fps,below95TimePct:7.1,
+        targetKbps:kbps,rttP50Ms:2,rttP95Ms:6,rttMaxMs:10,rttSamples:44,
+        visibleAgeP95Ms:33+i,visibleAgeOver50Pct:1.002,visibleAgeOver100Pct:0.04,
+        visibleAgeDurationMs:9950.142,steadyRows:20,hostRows:19,hostSeconds:19.123,sendMbps:46,
+        hostLateRows:0,ageRows:20,visibleAgeRows:20,inputRows:20,
+        inputMatched10s:45,inputSuperseded10s:1,inputExpired10s:0,inputPending:0,
+        presentIntervalSamples:381,presentIntervalMs:8,presentIntervalP95Ms:14,presentIntervalMaxMs:20,
+        echoRows:20,echoSamples:180,echoP50Ms:2,echoP95Ms:4+i,echoMaxMs:24,echoOver20Ms:1,echoOver20Pct:0.556};
+      edit(row,lines.length);
+      lines.push(keys.map(k=>row[k]??'').join(','));
+    }
+  }
+  return lines.join('\n')+'\n';
+}
+
+test('two-Mac comparison requires exact header, geometry, duration and balanced trial order',()=>{
+  const raw=pairFixture();
+  const checked=pairedTable(raw.replaceAll('\n','\r\n'));
+  assert.equal(checked.length,32);
+  assert.equal(checked[0].group,'A');
+  assert.equal(checked[16].group,'B');
+  assert.equal(checked[16].width,3520);
+  assert.equal(checked[16].drawableWidth,2560);
+  assert.equal(checked[16].visibleAgeP95Ms,33);
+  assert.equal(checked[16].tag,undefined);
+  assert.equal(checked[16].marks,undefined);
+  const bad=fields=>pairFixture((row,index)=>{if(index===1) Object.assign(row,fields);});
+  for (const fields of [
+    {tag:'prod402'},{group:'B',encoder:'sunshine',renderer:'moonlight'},{source:'synthetic'},
+    {sourceWidth:1920},{sourceHeight:1080},{sourceHz:120},{targetFps:120},{cadenceTargetFps:120},
+    {kbps:100000},{targetKbps:100000},{width:2560},{height:1440},{drawableWidth:3840},{drawableHeight:1600},
+    {viewerResponsive:0},{senderResponsive:0},{samples:21},{steadyRows:19},{seconds:0},{frames:1180},
+    {profile:'4k120'},{encoder:'sunshine'},{renderer:'moonlight'},{marks:0},{hostLateRows:20},{hostRows:21}
+  ]) assert.throws(()=>pairedTable(bad(fields)),/two-Mac/);
+  const lines=raw.trimEnd().split('\n');
+  for (const malformed of [raw.replace('width,height','height,width'),raw+' \n',
+    raw.replace(lines[4],lines[3]),lines.slice(0,-1).join('\n'),raw+lines[1],raw.replace(lines[1],lines[1]+','),
+    raw.replace(lines[3]+'\n'+lines[4],lines[4]+'\n'+lines[3])])
+    assert.throws(()=>pairedTable(malformed),/two-Mac/);
+});
+
+test('two-Mac comparison validates optional snapshots and numeric columns before retaining chart fields',()=>{
+  for (const fields of [
+    {tag:'<script>'},{captureMs:'=1+1'},{rtt:'0x10'},{decodeMs:' 3'},{maxVideoRttMs:Infinity},
+    {mediaAckP95Ms:'NaN'},{presentFps:''},{frames:'0001200'},{mbps:''},{mbps:-1},{mbps:10001},
+    {firstMs:1.5},{viewerDropped:''},{tcpRetransmitBytes:'9007199254740992'},
+    {ageSamples:0},{frameAgeP95Ms:5},{clockBoundMs:''},{ageRows:0},{presentIntervalSamples:0},
+    {visibleAgeP95Ms:''},{visibleAgeDurationMs:0},{visibleAgeOver50Pct:101},{visibleAgeOver100Pct:10},
+    {visibleAgeRows:0},{inputFrameMs:''},{inputFrameP95Ms:2000},{inputMatched10s:1},{inputSamples:0},
+    {echoP95Ms:30},{echoSamples:0},{echoOver20Ms:0},{echoOver20Pct:2},{echoSamples:10.5},{rttSamples:65}
+  ]) {
+    assert.throws(()=>pairedTable(pairFixture((row,i)=>{if(i===1) Object.assign(row,fields);})),/two-Mac/);
+  }
+  const good=pairedTable(pairFixture((r,i)=>{
+    if (i!==1) return;
+    // Earlier snapshots exist, but no final calibrated frame or echoed sample.
+    Object.assign(r,{ageSamples:0,frameAgeMs:'',frameAgeP95Ms:'',clockBoundMs:'',
+      visibleAgeP95Ms:'',visibleAgeDurationMs:'',visibleAgeOver50Pct:'',visibleAgeOver100Pct:'',
+      inputSamples:0,inputFrameMs:'',inputFrameP95Ms:'',
+      echoRows:0,echoSamples:0,echoP50Ms:'',echoP95Ms:'',echoMaxMs:'',echoOver20Ms:'',echoOver20Pct:''});
+  }));
+  for (const field of ['frameAgeP95Ms','visibleAgeP95Ms','inputFrameP95Ms','echoP95Ms'])
+    assert.equal(good[0][field],null);
+});
+
+// Use the actual offline scripts with in-memory data rather than constructing a
+// second project archive for this fixture.
+function pairUI(table) {
+  const read=name=>readFileSync(path.resolve(__dirname,'../scripts/diagnostics',name),'utf8');
+  const payload={schema:{},runs:[],comparisons:[],session:[],paired:table};
+  const html=read('report.html').replace('<!--DATA-->',JSON.stringify(payload))
+    .replace('/*VIEW*/',()=>read('viewer.mjs')).replace('/*PARSE*/',()=>read('parse.cjs'));
+  return loadReport({'capture1-window-4k60':parse(fixtureRows())},320,html);
+}
+
+test('two-Mac controls keep the selected profile separate and preserve all eight trials at small widths',()=>{
+  const d=pairUI(pairedTable(pairFixture()));
+  const select=d['pair-profile'],title=d['pair-context'],sheet=d['pair-rows'],list=d['pair-trials'];
+  const values=(root,i)=>root.children[i].children.map(e=>e.textContent);
+  assert.match(title.textContent,/连续动画窗口.*实收 3840 × 2160.*实际绘制 2560 × 1440/);
+  assert.deepEqual(values(sheet,0),['A · Uni Remote / Uni Remote','56.00','24.00','37.00','34.00','8.00','49.00']);
+  assert.equal(sheet.children[0].children[1].children[0].textContent,'54.00–60.00');
+  assert.equal(sheet.children[0].children[0].scope,'row');
+  assert.match(sheet.children[0].children[1]['aria-label'],/中位数 56\.00.*54\.00–60\.00.*4 场/);
+  assert.equal(values(sheet,1)[0],'B · Sunshine / Moonlight');
+  const initial=d.dataset.value;
+  for (const [option,match] of [
+    ['1600p120',/连续动画窗口.*实收 2560 × 1600.*实际绘制 2560 × 1600/],
+    ['1980p120',/合成高动态画面.*实收 3520 × 1980.*实际绘制 2560 × 1440/],
+    ['4k120',/合成高动态画面.*实收 3840 × 2160.*实际绘制 2560 × 1440/],
+    ['4k60',/连续动画窗口.*实收 3840 × 2160.*实际绘制 2560 × 1440/]
+  ]) {
+    select.value=option;select.onchange();
+    assert.match(title.textContent,match);
+    assert.equal(sheet.children.length,2);
+    assert.equal(list.children.length,8);
+    const sequence=option==='1980p120'?'BAABABBA':'ABBABAAB';
+    for (let i=0;i<8;i++) {
+      assert.equal(values(list,i)[0],(i+1)+' · '+sequence[i]);
+      assert.equal(values(list,i)[1],((option==='4k60'?60:120)-i).toFixed(2));
+    }
+    assert.equal(d.dataset.value,initial);
+  }
+  select.value='wrong';select.onchange();
+  assert.equal(sheet.children.length,0);
+  assert.equal(list.children.length,0);
+  assert.match(title.textContent,/暂无/);
+});
+
+test('two-Mac medians show incomplete coverage, skip unknowns and count measured zero',()=>{
+  const d=pairUI(pairedTable(pairFixture((r,i)=>{
+    if (r.group==='B' || i===1) Object.assign(r,{inputSamples:0,inputFrameMs:'',inputFrameP95Ms:''});
+    if (i===1) Object.assign(r,{echoP50Ms:0,echoP95Ms:0});
+  })));
+  const med=d['pair-rows'].children,trial=d['pair-trials'].children;
+  assert.equal(med[0].children[4].textContent,'35.00');
+  assert.equal(med[0].children[4].children[0].textContent,'33.00–36.00 · 3 场');
+  assert.equal(med[1].children[4].textContent,'—');
+  assert.equal(med[1].children[4].children.length,0);
+  assert.equal(trial[0].children[4].textContent,'—');
+  assert.equal(trial[0].children[5].textContent,'0.00');
 });

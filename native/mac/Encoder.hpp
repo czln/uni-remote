@@ -6,6 +6,11 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_COMPARE) && \
+    !defined(UR_SUNSHINE_WINDOW) && !defined(UR_POOL_BENCH)
+#define UR_ENCODER_WAKE_ACTIVE
+#include "EncoderWake.hpp"
+#endif
 #ifdef UR_POOL_BENCH
 #if defined(UR_COMPARE) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE) || defined(UR_SUNSHINE_WINDOW) || defined(UR_SYSTEM_LOGIN_ONLY)
 #error "The synthetic pool trial must not be linked to another fixture or login target"
@@ -82,6 +87,13 @@ public:
     Encoder(const Encoder&) = delete;
     Encoder& operator=(const Encoder&) = delete;
     bool open();
+#ifdef UR_ENCODER_WAKE_ACTIVE
+    // Configure on the capture queue, before open(). Never change the
+    // callback while VT may be using it, including during finish().
+    void wakeOnCapacity(std::function<void()> f) { if (!session) notify=std::move(f); }
+    bool waitingOnCapacity() const { return wake.waiting(); }
+    bool resumeCapacity() { return wake.resume(); }
+#endif
 #ifdef UR_POOL_BENCH
     // Exclusive to the standalone NV12 trial. The stamp array and the
     // borrowed pool never outlive the calling benchmark and this session.
@@ -113,6 +125,14 @@ private:
     OnDrop onDrop;
     VTCompressionSessionRef session = nullptr;
     dispatch_semaphore_t capacity = dispatch_semaphore_create(2);
+#ifdef UR_ENCODER_WAKE_ACTIVE
+    EncoderWake wake;
+    std::function<void()> notify;
+    void releaseCapacity() {
+        dispatch_semaphore_signal(capacity);
+        if (notify && wake.released()) notify();
+    }
+#endif
     std::atomic<unsigned> dropped{0};
     std::atomic<bool> error{false}, requireSync{true};
     int timebase = 0;

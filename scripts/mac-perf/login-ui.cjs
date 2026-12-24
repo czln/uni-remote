@@ -47,9 +47,12 @@ async function run() {
   ]};
   const signIn={width:1920,height:1080,fps:30};
   const sample={width:3840,height:2160,fps:119,presentFps:118,transport:'metal',
-    frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118};
+    frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118,
+    ageSamples:118,presentIntervalSamples:117,clockBoundMs:1.5,
+    visibleAgeP95Ms:57.3,visibleAgeOver50Pct:13.46,visibleAgeOver100Pct:0,visibleAgeDurationMs:984};
   const calls=[];
   let initial=0,quality,exported,unexpected=false;
+  const pages=[];
   wc.session.webRequest.onBeforeRequest((request,done)=>{
     const blocked=!request.url.startsWith('file:') && !request.url.startsWith('data:');
     if (blocked) unexpected=true;
@@ -61,6 +64,7 @@ async function run() {
     if (action==='input' && payload?.type!=='reset') unexpected=true;
     if (action==='connect') quality=payload.quality;
     if (action==='exportStats') exported=payload;
+    if (action==='exportChunk') pages.push({id,...payload});
     if (['firstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
     calls.push({action,id,...(action==='openLogin'?{choice:payload}:{})});
   }
@@ -141,6 +145,19 @@ async function run() {
     await fits(['local-cursor']);
     await fits(['allow','permit-input','manage','host','connect','devices','resolution','fps','display-mode-row','display-mode-hint']);
     await snapshot('ui-main');
+    await state(null,{viewerProfile:true});
+    await verify('!$("viewer-profile").hidden && $("access").hidden && $("permissions").hidden && '+
+      '$("addresses").hidden && !$("connect").disabled && !$("devices").querySelector("button").disabled',
+      'Previously paired controller stays outbound only');
+    await fits(['viewer-profile','manage','host','connect','devices','display-mode-row','resolution','fps']);
+    await snapshot('ui-controller-profile');
+    await js('$("manage").click();');
+    await verify('$("trust").open && !$("trust-readonly").hidden && $("login-item-row").hidden && '+
+      '$("first-login-row").hidden && !$("trusted").querySelector("button")','Trusted list is read-only');
+    await fits(['trust-readonly','trust-close']);
+    await js('$("trust-close").click();');
+    await state(null);
+    await verify('$("viewer-profile").hidden && !$("access").hidden && !$("addresses").hidden','Default profile restores hosting controls');
     const approved={screen:true,input:true};
     await state(null,{enabled:true,permissions:approved,canPost:false});
     await verify('!$("permit-input").disabled && $("permit-input").textContent.includes("待核对")'+
@@ -154,6 +171,23 @@ async function run() {
     assert.equal(count('loginItem'),0);
     await verify('$("trust").open && !$("login-item-row").hidden && $("startup-probe").hidden','Startup controls');
     await snapshot('ui-startup');
+    await verify('$("first-login-missing").hidden','No host startup notice for viewers');
+    await state(null,{enabled:true,loginItem:{...loginItem,enabled:true},firstLogin:null,standardProfile:true});
+    await verify('!$("first-login-missing").hidden && $("first-login-row").hidden && '+
+      '$("first-login-missing").textContent.includes("首次登录尚未就绪") && !$("first-login-missing").querySelector("button")',
+      'Starting after login cannot imply first-login support');
+    await fits(['trust-close','login-item','first-login-missing']);
+    await snapshot('ui-startup-missing');
+    await state(null,{enabled:true,loginItem,standardProfile:true,firstLogin:{
+      installed:false,eligible:false,enabledPeer:peer.id,message:'旧授权待撤销'}});
+    await verify('$("first-login-missing").hidden && !$("first-login-revoke").hidden','Prior grant remains revocable');
+    await state(null,{enabled:true,loginItem,firstLogin:null,standardProfile:true});
+    await verify('!$("first-login-missing").hidden && $("first-login-row").hidden','Notice returns after revoking a stale grant');
+    await state(null,{enabled:true,loginItem,firstLogin:null,standardProfile:false});
+    await verify('$("first-login-missing").hidden','Nonstandard controller profile has no setup path');
+    await state(null,{enabled:false,loginItem,firstLogin:null,standardProfile:true});
+    await verify('$("first-login-missing").hidden && !$("login-item").getAttribute("aria-describedby").includes("first-login-missing")',
+      'Do not show deployment status for an inactive host');
     await state(null,{loginItem,preLogin:{status:'current',available:true,console:true,loginDone:false,
       screen:false,accessibility:true,canPost:false,display:true}});
     await verify('!$("startup-probe").hidden && $("startup-probe").textContent.includes("录屏、输入投递")','Unavailable prelogin capabilities');
@@ -328,11 +362,23 @@ async function run() {
     await fits(['viewer-virtual','session-metrics','perf-toggle','fullscreen','end']);
     await js('$("perf-toggle").click();');
     await verify('!$("perf-hud").hidden','Restored HUD');
+    await js('document.querySelector(".perf-visible-age").scrollIntoView({block:"center"})');
+    await flush();
+    await verify('!document.querySelector(".perf-visible-age").hidden && '+
+      '["57.3 ms","13.46%","0.00%","984"].every(t=>document.querySelector(".perf-visible-age").textContent.includes(t))',
+      'Visible screen-time age measurements');
+    await verify('[...document.querySelectorAll(".perf-visible-age .perf-delay-cell")].length===4 && '+
+      '[...document.querySelectorAll(".perf-visible-age .perf-delay-cell")].every(c=>c.clientWidth>0 && c.scrollWidth<=c.clientWidth+1)',
+      'No clipping in visible age cells');
+    await snapshot('ui-visible-age');
+    await js('$("perf-export").scrollIntoView({block:"nearest"})');
+    await flush();
     await js('$("perf-export").click();');
     await flush();
     assert.equal(count('exportStats',desktop.id),1);
     assert.equal(exported.length,1);
     assert.equal(exported[0].frames,sample.frames);
+    assert.equal(exported[0].visibleAgeP95Ms,sample.visibleAgeP95Ms);
     const feedback='文件已存在，请改用新文件名导出。';
     const result=(id,message)=>emit('exportResult',{id,message});
     result(login.id,'旧会话');
@@ -356,12 +402,48 @@ async function run() {
     result(desktop.id,'已导出本次会话的性能采样。');
     await flush();
     await verify('$("perf-export-feedback").textContent.includes("已导出")','Success visible');
+
+    // Exercise the packaged sender from a real button click. The desktop
+    // accumulated two samples above. New samples must not modify a snapshot.
+    await state({...desktop,phase:'streaming',video:settings},{exportChunks:true});
+    await js('$("perf-close").click()');
+    for (let i=3;i<=65;i++) emit('nativeStats',{id:desktop.id,sample:{...sample,frames:i*118}});
+    await flush();
+    await js('$("perf-toggle").click();$("perf-export").click()');
+    await flush();
+    assert.deepEqual(Object.keys(exported).sort(),['count','token']);
+    assert.equal(exported.count,65);
+    const token=exported.token;
+    const batch=(id,offset,count)=>emit('exportPull',{id,token,offset,count});
+    emit('nativeStats',{id:desktop.id,sample:{...sample,frames:66*118}});
+    batch(login.id,0,32);
+    await flush();
+    assert.equal(pages.length,0);
+    for (const offset of [0,32,64]) {
+      batch(desktop.id,offset,Math.min(32,65-offset));
+      await flush();
+    }
+    assert.deepEqual(pages.map(p=>[p.id,p.token,p.offset,p.rows.length]),
+      [[desktop.id,token,0,32],[desktop.id,token,32,32],[desktop.id,token,64,1]]);
+    assert.equal(pages.at(-1).rows[0].frames,65*118);
+    assert(pages.every(p=>p.rows.every(r=>r.visibleAgeP95Ms===sample.visibleAgeP95Ms)));
+    emit('exportResult',{id:desktop.id,token,message:'已导出'});
+    await flush();
+    await verify('!$("perf-export").disabled','Pull export completed');
+    await js('$("perf-export").click()');
+    await flush();
+    assert.equal(exported.count,66);
+    assert.notEqual(exported.token,token);
     await js('$("end").click();');
     await flush();
     assert.equal(count('stop',desktop.id),1);
     await state(null);
     await verify('$("stage").hidden && $("perf-hud").hidden && !$("remote-video").dataset.nativeWidth','Release');
     await verify('!$("perf-export-feedback").textContent','Session cleared export status');
+    assert.equal(count('exportCancel',desktop.id),1);
+    emit('exportPull',{id:desktop.id,token:exported.token,offset:0,count:32});
+    await flush();
+    assert.equal(pages.length,3);
     await state({...desktop,id:'host-sharing',role:'host',phase:'streaming',video:settings,shortcut:true},{enabled:true});
     await verify('$("cancel").textContent==="停止共享" && $("instruction").textContent.includes("最小化")'+
       ' && $("instruction").textContent.includes("断开本次")','Host can minimize or stop');

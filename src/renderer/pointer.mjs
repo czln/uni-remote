@@ -183,9 +183,14 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     // Login sends physical codes. Dropping only the modifier would turn
     // shortcuts into plain text. Still release keys pressed before the chord.
     if (isLogin()) {
+      // Command never enters the login key set. Release earlier ordinary
+      // presses here because their keyup can be swallowed by macOS. The
+      // flag also covers focus changes that hid Command's own keydown.
+      if (down && !e.repeat && (e.metaKey || code==='MetaLeft' || code==='MetaRight')) releaseChord();
       if (!loginKeys.has(code)) return;
       if (!down) return release(code);
-      if (e.metaKey || e.altKey || e.ctrlKey) return;
+      // Both authentication receivers expect distinct physical transitions.
+      if (e.metaKey || e.altKey || e.ctrlKey || e.repeat || keys.has(code)) return;
     }
     if (local) return;
     // A held key can outlive login or focus. Ignore orphan events before
