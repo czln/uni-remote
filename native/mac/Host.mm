@@ -70,6 +70,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     uint64_t _displayTime,_arrival,_sourceID;
     std::atomic<uint64_t> _encoded,_acked,_lastOutput;
     bool _retry;
+#ifdef UR_ADMISSION_ACTIVE
+    dispatch_source_t _admissionTimer;
+#endif
 #ifdef UR_FIXTURE
     std::unique_ptr<URPattern> _fixture;
     dispatch_source_t _timer;
@@ -162,6 +165,21 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
                     if (host && host->_encoder && host->_encoder->resumeCapacity()) [host pump];
                 });
             });
+#ifdef UR_ADMISSION_ACTIVE
+            // Keep the original immediate policy if no timer is available.
+            // Neither the timer nor an early idle wake retains the host.
+            self->_admissionTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,
+                                                        DISPATCH_TIMER_STRICT,captureQueue);
+            if (self->_admissionTimer) {
+                dispatch_block_t retry=^{
+                    URHost *host=weakSelf;
+                    if (host && host->_encoder && host->_encoder->admissionDeadline()) [host pump];
+                };
+                dispatch_source_set_event_handler(self->_admissionTimer,retry);
+                dispatch_resume(self->_admissionTimer);
+                self->_encoder->deferSecondFrame([captureQueue,retry] { dispatch_async(captureQueue,retry); });
+            }
+#endif
         }
 #endif
         if (!self->_encoder->open()) { self->_link->stop(ur::noEncoder); return; }
@@ -473,12 +491,25 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // A stalled connection must not accumulate hundreds of milliseconds of
     // frames. Keep at most one fresh unencoded image while awaiting credit.
     const uint64_t bound=_link->format.fps>60 ? 5 : 3;
-    if (_encoded.load()-_acked.load()>=bound) return;
+    if (_encoded.load()-_acked.load()>=bound) {
+#ifdef UR_ADMISSION_ACTIVE
+        if (_admissionTimer) _encoder->creditBlocked();
+#endif
+        return;
+    }
     if (_encoder->encode(_latest.get(),_latest.index(),_displayTime,_arrival,_arrival+1000000/_link->format.fps)) {
         _latest.accept();
         _pacer.accepted(tick);
 #ifdef UR_DESKTOP_RECOVERY_HOST
         if (_still.active() && !_leaseArmed) [self armStillLease];
+#endif
+#ifdef UR_ADMISSION_ACTIVE
+    } else if (const auto at=_encoder->admissionDeadline()) {
+        // A newer source can still call pump immediately. An early, stale
+        // or displaced wake always rechecks the live candidate and credit.
+        const auto now=ur::nowUS();
+        dispatch_source_set_timer(_admissionTimer,dispatch_time(DISPATCH_TIME_NOW,
+            at>now ? int64_t(at-now)*1000 : 0),DISPATCH_TIME_FOREVER,0);
 #endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     } else if (_encoder->waitingOnCapacity()) {
@@ -577,6 +608,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (void)stop {
     _link->stop();
     dispatch_async(_queue,^{
+#ifdef UR_ADMISSION_ACTIVE
+        if (self->_admissionTimer) dispatch_source_cancel(self->_admissionTimer);
+        self->_admissionTimer=nil;
+#endif
 #ifdef UR_FIXTURE
         if (self->_timer) dispatch_source_cancel(self->_timer);
         self->_fixture.reset();

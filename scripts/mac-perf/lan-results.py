@@ -21,15 +21,29 @@ LAST = ("width", "height", "frameAgeMs", "frameAgeP95Ms", "ageSamples", "clockBo
         "inputFrameMs", "inputFrameP95Ms", "inputSamples") + TCP_COUNTS
 REQUIRED = set(RATES + TIMES + LAST) | {"elapsedMs", "intervalMs", "frames", "transport", "dropped"}
 ENUMS = {"transport": {"metal"}, "codec": {"", "H265"}, "limitation": {""},
-         "powerEfficientEncoder": {"", "true", "false"}, "powerEfficientDecoder": {"", "true", "false"}}
-LATE_COLUMNS = REQUIRED | set(ENUMS) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAWABLE_SIZE) | set(INPUT_COUNTS) | {
+         "powerEfficientEncoder": {"", "true", "false"}, "powerEfficientDecoder": {"", "true", "false"},
+         "displaySync": {"", "true", "false"}}
+LATE_COLUMNS = REQUIRED | (set(ENUMS) - {"displaySync"}) | set(FEEDBACK + RTT_WINDOW + HOST_TIMING + DRAWABLE_SIZE) | set(INPUT_COUNTS) | {
     "presentFps", "sendMbps", "loss", "freezes", "jitterMs", "bufferMs", "processingMs", "assemblyMs",
     "packetQueueMs", "lastFrameAgoMs", "jitterTargetMs", "captureDropped", "renderMs", "transitP95Ms",
     "tcpBufferedBytes", "captureCoalesced", "presentIntervalMs", "presentIntervalP95Ms", "presentIntervalMaxMs", "presentIntervalSamples",
     "hostLateMs",
 }
+# Keep the historical 76-column set used to generate existing LAN fixtures.
 ALLOWED = LATE_COLUMNS | set(VISIBLE_AGE)
-FULL_EXPORTS = (LATE_COLUMNS, ALLOWED)
+VIEWER_COLUMNS = tuple(("elapsedMs intervalMs ageSamples width height fps captureFps encodeFps sendFps receiveFps "
+                 "presentFps mbps sendMbps rtt controlRtt loss dropped freezes jitterMs bufferMs decodeMs "
+                 "encodeMs processingMs assemblyMs packetQueueMs frameAgeMs frameAgeP95Ms presentWaitMs "
+                 "lastFrameAgoMs frames jitterTargetMs codec powerEfficientEncoder powerEfficientDecoder "
+                 "limitation transport captureMs captureDropped transitMs renderMs clockBoundMs "
+                 "inputFrameMs inputFrameP95Ms inputSamples captureQueueMs transitP95Ms tcpPackets "
+                 "tcpRetransmits tcpRetransmitBytes tcpBufferedBytes captureCoalesced presentIntervalMs "
+                 "presentIntervalP95Ms presentIntervalMaxMs presentIntervalSamples").split()) + (
+    FEEDBACK + RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) +
+    DRAWABLE_SIZE + ("hostLateMs",) + VISIBLE_AGE)
+SYNC_COLUMNS = VIEWER_COLUMNS + ("displaySync",)
+VIEWER_SCHEMAS = (VIEWER_COLUMNS, SYNC_COLUMNS)
+FULL_EXPORTS = (LATE_COLUMNS, ALLOWED, set(SYNC_COLUMNS))
 COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId", "hostLateMs",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?")
@@ -49,6 +63,12 @@ RUN_NAME = re.compile(r"capture[1-9][0-9]*-window|(?:final|retina|near)[1-9][0-9
 def checked_rows(raw, *, replay=False):
     reader = csv.DictReader(raw.splitlines())
     names = reader.fieldnames or []
+    # Only the complete current schema may contain this final viewer field.
+    # Leave the reader's keys intact so missing and explicit false stay distinct.
+    if "displaySync" in names:
+        if tuple(names) != SYNC_COLUMNS:
+            raise ValueError("Invalid display synchronization schema")
+        names = names[:-1]
     # A loopback transport without an OS TCP handle has no packet counters.
     required = REQUIRED
     if replay and not any(k in names for k in (*TCP_COUNTS, "tcpBufferedBytes")):

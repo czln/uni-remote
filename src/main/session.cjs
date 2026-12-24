@@ -566,7 +566,7 @@ class Controller {
     }
     if (view.phase==='streaming' && c.native) {
       if (action==='layout') c.video?.layout(payload);
-      if (action==='displaySync') c.video?.sync(payload);
+      if (action==='displaySync' && !view.authentication && typeof payload==='boolean') c.video?.sync(payload);
     }
     if (action==='input' && view.phase==='streaming') {
       const mark=!view.authentication && c.native && payload?.type!=='reset' && c.video?.input?.();

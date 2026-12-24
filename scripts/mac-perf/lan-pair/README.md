@@ -72,3 +72,16 @@ python3 -B scripts/mac-perf/lan-pair/results.py work/lan-pair work/lan-pair/pilo
 另有独立的四组合复测，标签为 cross1901 至 cross1916。统一为 1980p120、22 秒，顺序 ABDC、BCAD、CDBA、DACB。保持与主试验分开，不追加到原 32 行中。
 
 每场只保存 `samples.csv`、`echo.csv`、`info.json`。前者可以在离线报告中作为单场记录导入。按启动时生成的临时身份配对，每场结束销毁身份并核实远端进程已退出。结果不能证明未接显示器时的系统桌面、真实输入、跨重启登录或完整开源应用表现。
+
+## 呈现时机
+
+新增 `cadence.py` 用于复算 1440p120 的接收端对照。A 使用默认即时提交，B 使用垂直同步，C 为本地实验用的 CAMetalDisplayLink。C 的截止时间按调用呈现前的读数判断，实际帧率仍根据成功呈现数计算。C 的计数含预热和收尾，A 与 B 缺少这类计数。三组使用同一台 M4 上的合成输入和同一套 Uni Remote 编解码器，使用独立回显标出同时出现的长延迟。
+
+在 0.4.8 的测量包解压目录执行以下命令，无需设备。
+
+```sh
+python3 -B scripts/mac-perf/lan-pair/cadence.py present/raw present/1440p120/pilot 1440p120 --pilot --check
+python3 -B scripts/mac-perf/lan-pair/cadence.py present/raw present/1440p120/series 1440p120 --check
+```
+
+实验接收器按上文依赖构建。把 `experiments047/cadence.patch` 应用于 `d79cc4f` 的独立临时副本，运行 `bash scripts/mac-perf/lan-pair/build.sh --test`。按 A、B、C 传入本机环境变量 `UR_CADENCE_ARM`。每场只选 uni 编码、uni 呈现、1440p120、22 秒。预试依次使用 p14a01、p14b02 和 p14c03。正式批次由 `cadence.py` 的 `schedule` 固定，依次使用 ABC、BCA、CAB、CBA、BAC、ACB。每场必须匹配 `cadence.txt` 中的模式。测试接收器不随正式应用分发。

@@ -77,6 +77,16 @@ class Results(unittest.TestCase):
                 self.assertEqual((s["samples"], s["steadyRows"], s["hostRows"], s["seconds"]), (12,10,10,10))
         self.assertEqual(run(*series(seconds=40))["seconds"], 38)
 
+    def test_sync_column_does_not_change_paired_statistics(self):
+        meta, rows, echoes = series()
+        old = run(meta, rows, echoes)
+        for i, row in enumerate(rows):
+            row["displaySync"] = ("", "false", "true")[i % 3]
+        self.assertEqual(run(meta, rows, echoes), old)
+        rows[0]["displaySync"] = "0"
+        with self.assertRaises(ValueError):
+            run(meta, rows, echoes)
+
     def test_clocks_weighted_independently_and_warmup_removed(self):
         m, r, e = series()
         r[0].update(hostIntervalMs=1321, sendMbps=9700, mbps=7000, captureFps=5)

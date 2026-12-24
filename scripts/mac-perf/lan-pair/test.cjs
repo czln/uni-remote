@@ -154,7 +154,13 @@ test('Controller forwards only probe marks, drains terminal stdout after media E
     assert(!JSON.stringify(info).includes(id) && !JSON.stringify(info).includes(o.host));
     const rows=samples.trimEnd().split('\r\n');
     assert.equal(rows.length,13);
-    assert.equal(CSV_COLUMNS.length,76);
+    assert.equal(CSV_COLUMNS.length,77);
+    assert.equal(CSV_COLUMNS.at(-1),'displaySync');
+    for (const data of rows.slice(1)) {
+      const fields=data.split(',');
+      assert.equal(fields.length,CSV_COLUMNS.length);
+      assert.equal(fields.at(-1),''); // Renderer probe has no native UI setting.
+    }
     assert.equal(rows[0],CSV_COLUMNS.join(','));
     assert.equal(rows[1].split(',')[CSV_COLUMNS.indexOf('captureFps')],'120');
     assert.equal(rows[2].split(',')[CSV_COLUMNS.indexOf('captureFps')],'');

@@ -10,6 +10,12 @@
     !defined(UR_SUNSHINE_WINDOW) && !defined(UR_POOL_BENCH)
 #define UR_ENCODER_WAKE_ACTIVE
 #include "EncoderWake.hpp"
+#ifndef UR_RENDER_COMPARE
+#include "AdmissionTiming.hpp"
+#if UR_ADMISSION_DELAY_US
+#define UR_ADMISSION_ACTIVE
+#endif
+#endif
 #endif
 #ifdef UR_POOL_BENCH
 #if defined(UR_COMPARE) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE) || defined(UR_SUNSHINE_WINDOW) || defined(UR_SYSTEM_LOGIN_ONLY)
@@ -94,6 +100,13 @@ public:
     bool waitingOnCapacity() const { return wake.waiting(); }
     bool resumeCapacity() { return wake.resume(); }
 #endif
+#ifdef UR_ADMISSION_ACTIVE
+    // Enable only after a supported host has its one-shot timer ready.
+    void deferSecondFrame(std::function<void()> f) { if (!session && notify) idleNotify=std::move(f); }
+    uint64_t admissionDeadline() const { return retryAt; } // capture queue only
+    // Credit pressure must never be classified as a slow hardware queue.
+    void creditBlocked() { pressure.reset(); retryAt=0; }
+#endif
 #ifdef UR_POOL_BENCH
     // Exclusive to the standalone NV12 trial. The stamp array and the
     // borrowed pool never outlive the calling benchmark and this session.
@@ -132,6 +145,13 @@ private:
         dispatch_semaphore_signal(capacity);
         if (notify && wake.released()) notify();
     }
+#endif
+#ifdef UR_ADMISSION_ACTIVE
+    AdmissionTiming<> timing;
+    AdmissionPressure pressure;
+    uint64_t retryAt=0;
+    std::function<void()> idleNotify;
+    void releaseTimed(uint64_t index,uint64_t published);
 #endif
     std::atomic<unsigned> dropped{0};
     std::atomic<bool> error{false}, requireSync{true};

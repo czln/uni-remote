@@ -20,5 +20,10 @@
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
 - (void)enableStillRecovery;
 - (void)setDisplaySync:(BOOL)enabled;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE) && !defined(UR_COMPARE) && \
+    !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+#define UR_DESKTOP_SYNC_SAMPLE
+- (NSNumber *)sampleDisplaySync;
+#endif
 - (void)layout:(NSRect)rect exclude:(NSRect)hole;
 @end

@@ -29,7 +29,7 @@ function sample(i) {
     hostSampleAgeMs:i%37?72:965, hostSampleId:id, inputMatched10s:8, inputSuperseded10s:0,
     inputExpired10s:0, inputPending:1, drawableWidth:2582, drawableHeight:1453, hostLateMs:i%37?null:35,
     visibleAgeP95Ms:41.79,visibleAgeOver50Pct:1.426,visibleAgeOver100Pct:0.1,
-    visibleAgeDurationMs:Math.min(id,10)*991.67
+    visibleAgeDurationMs:Math.min(id,10)*991.67, displaySync:i%600>=300
   };
 }
 

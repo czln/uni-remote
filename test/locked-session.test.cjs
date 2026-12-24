@@ -1093,3 +1093,15 @@ test('unknown, repeated, forged and stale choices never start video',t=>{
   const g=lockedChoice(t);g.link.receive(response);g.link.trustedReconnect=false;g.command('openLogin',4);
   assert(g.link.closed);assert.deepEqual(g.link.sent,[query]);
 });
+
+test('authentication viewer cannot change desktop synchronization or record its state',t=>{
+  const f=viewingLogin(t);
+  let changes=0;
+  f.c.active.video.sync=()=>{changes++;};
+  f.command('displaySync',true);
+  f.command('displaySync',false);
+  f.video.onSample({transport:'metal',displaySync:true,presentFps:30});
+  assert.equal(changes,0);
+  assert.equal(f.events.filter(e=>e.type==='nativeStats').length,0);
+  assert.equal(f.phase,'streaming');
+});

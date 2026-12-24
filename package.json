@@ -1,7 +1,7 @@
 {
   "name": "uni-remote",
   "productName": "Uni Remote",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "局域网双向桌面控制",
   "private": true,
   "main": "src/main/entry.cjs",
@@ -9,7 +9,7 @@
     "build:mac": "bash native/mac/build.sh work/native/UniVideo.dylib production && bash native/mac/build-display-mode.sh work/native/UniDisplayMode",
     "test:report": "node scripts/mac-perf/loop-run.cjs --report-ui",
     "test:first-login": "bash scripts/mac-first-login/check.sh",
-    "test:mac": "bash scripts/mac-perf/check-native.sh && bash scripts/mac-perf/still/check.sh && node scripts/mac-perf/loop-run.cjs --login-ui && bash native/mac/build.sh work/bench/Fixture.dylib fixture && node scripts/mac-perf/loop-run.cjs --session && UR_SINGLE_FRAME=1 UR_DROP_FIRST=1 UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs && UR_DROP_DECODE=first UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs && UR_DROP_DECODE=last UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs",
+    "test:mac": "bash scripts/mac-perf/check-native.sh && bash scripts/mac-perf/check-admission.sh && bash scripts/mac-perf/still/check.sh && node scripts/mac-perf/loop-run.cjs --login-ui && bash native/mac/build.sh work/bench/Fixture.dylib fixture && node scripts/mac-perf/loop-run.cjs --session && UR_SINGLE_FRAME=1 UR_DROP_FIRST=1 UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs && UR_DROP_DECODE=first UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs && UR_DROP_DECODE=last UR_SECONDS=4 node scripts/mac-perf/loop-run.cjs",
     "test:mac-window": "npm run build:mac && bash native/mac/build.sh work/bench/Window.dylib window && node scripts/mac-perf/loop-run.cjs --window",
     "start": "electron .",
     "test": "node --test test/*.test.cjs",

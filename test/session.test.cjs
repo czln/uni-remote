@@ -598,7 +598,7 @@ test('Mac native presentation gates input, ignores WebRTC controls and releases 
   const endpoints={};
   const {viewer,host}=await setup(t,options=>{
     const endpoint=endpoints[options.role]={...options,stops:0,layouts:0,
-      stop(){this.stops++;}, layout(){this.layouts++;}, sync(){}};
+      stop(){this.stops++;}, layout(){this.layouts++;}, syncs:[],sync(v){this.syncs.push(v);}};
     return endpoint;
   });
   host.prepare=()=>({...host.source(),display:{id:7,bounds:{width:1920,height:1080},scaleFactor:2,displayFrequency:60}});
@@ -607,6 +607,8 @@ test('Mac native presentation gates input, ignores WebRTC controls and releases 
   approve(viewer,host,true);
   await until(()=>endpoints.host && endpoints.viewer,'two pinned native endpoints');
   const h=endpoints.host,v=endpoints.viewer;
+  viewer.command('displaySync',true);
+  assert.deepEqual(v.syncs,[]);
   assert.equal(h.format.width,3024);
   assert.equal(h.format.height,1700);
   assert.equal(h.format.fps,60);
@@ -626,19 +628,27 @@ test('Mac native presentation gates input, ignores WebRTC controls and releases 
   assert.equal(host.phase,'negotiating');
   h.onReady();
   await until(()=>host.phase==='streaming','host has also sent media');
+  host.command('displaySync',true);
+  for (const value of [undefined, null, 1, 'false', {}, true, false]) viewer.command('displaySync',value);
+  assert.deepEqual(v.syncs,[true,false]);
+  assert.deepEqual(h.syncs,[]);
   viewer.command('layout',[0,51,900,600,0,0,0,0]);
   assert.equal(v.layouts,1);
   viewer.command('input',key);
   await until(()=>host.inputs.length===1,'authorized native input');
   h.onSample({captureMs:3,encodeMs:4,captureFps:60});
-  v.onSample({presentFps:60,transport:'metal'});
+  v.onSample({presentFps:60,transport:'metal',displaySync:false});
   await until(()=>viewer.eventsOf('hostStats').length,'host stats over control');
   assert.equal(viewer.eventsOf('hostStats')[0].sample.captureMs,3);
   assert.equal(viewer.eventsOf('nativeStats')[0].sample.presentFps,60);
+  assert.equal(viewer.eventsOf('nativeStats')[0].sample.displaySync,false);
+  assert(!Object.hasOwn(viewer.eventsOf('hostStats')[0].sample,'displaySync'));
   const stale=viewer.id;
   host.pairing.forget(viewer.pairing.id);
   await until(()=>!viewer.phase && !host.phase,'revoked both native sessions');
   viewer.controller.command(stale,'layout',[]);
+  viewer.controller.command(stale,'displaySync',true);
+  assert.deepEqual(v.syncs,[true,false]);
   v.onReady();
   v.onSample({presentFps:119});
   assert.equal(viewer.eventsOf('nativeStats').length,1);

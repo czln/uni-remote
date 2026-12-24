@@ -10,6 +10,7 @@ function parseSession(text, schema) {
   const inputCounts = {inputMatched10s:128, inputSuperseded10s:128, inputExpired10s:128, inputPending:32};
   const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
     Number.isSafeInteger(source) && size <= source;
+  const v11 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('visibleAgeDurationMs')+1);
   const v10 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('hostLateMs')+1);
   const v9 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('drawableHeight')+1);
   const v8 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('inputPending')+1);
@@ -25,6 +26,7 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v11.join(',') ? v11
     : header === v10.join(',') ? v10
     : header === v9.join(',') ? v9
     : header === v8.join(',') ? v8
@@ -48,7 +50,8 @@ function parseSession(text, schema) {
     for (let i = 0; i < columns.length; i++) {
       const key = columns[i], value = cells[i];
       if (value === '') continue;
-      if (key === 'hardware' || key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder') {
+      if (key === 'hardware' || key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder' ||
+          key === 'displaySync') {
         if (value !== 'true' && value !== 'false') fail();
         // The early hardware flag and the final energy efficiency flag differ.
         if (key !== 'hardware') row[key] = value === 'true';
@@ -78,6 +81,7 @@ function parseSession(text, schema) {
       }
     }
     if (row.elapsedMs == null || row.elapsedMs < previous) fail();
+    if (row.displaySync != null && row.transport !== 'metal') fail();
     if (row.drawableWidth != null || row.drawableHeight != null) {
       if (!validAxis(row.drawableWidth,row.width) || !validAxis(row.drawableHeight,row.height)) fail();
     }

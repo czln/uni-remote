@@ -487,6 +487,7 @@
   function detailValue(row, key, unit, digits) {
     if (Array.isArray(key)) return pixelSize(row[key[0]],row[key[1]]);
     const v=row[key];
+    if (key==='displaySync') return v===true ? '开' : v===false ? '关' : '—';
     // Match the live HUD. Never round a measured duration away or turn
     // a nonzero tail into zero or a partial tail into the entire window.
     if (key==='visibleAgeOver50Pct' || key==='visibleAgeOver100Pct') {
@@ -569,8 +570,11 @@
       const metal=row.transport==='metal';
       const prefix = metal ? '各阶段帧率' : row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
       showGroup(prefix + '　·　' + (row.codec || '编码未知') + (metal ? ' · Metal' : ''), rates);
-      if (metal) showGroup('画面尺寸',[
-        ['接收视频',['width','height']],['呈现纹理',['drawableWidth','drawableHeight']]]);
+      if (metal) showGroup('画面尺寸与同步',[
+        ['接收视频',['width','height']],['呈现纹理',['drawableWidth','drawableHeight']],
+        ['垂直同步','displaySync']],
+        row.displaySync==null ? null :
+          '垂直同步为采样时读取的 Metal 状态。近 10 秒的统计可能包含切换前的画面。');
       showGroup('画面与网络', [...ages, metric('丢包', 'loss', '%'), metric('丢帧', 'dropped', '帧', 0),
         metric('发出码率', 'sendMbps', 'Mbps'), metric('接收码率', 'mbps', 'Mbps')]);
       showGroup('阶段读数', [metric('编码', 'encodeMs'), metric('组帧', 'assemblyMs'), metric('抖动缓冲', 'bufferMs'),

@@ -7,6 +7,8 @@ const TIMEOUT='等待虚拟显示器生效超时';
 const INIT='虚拟显示器初始化失败';
 const UNCONFIRMED='尚未确认主屏和显示器排列已恢复，请检查显示器设置。';
 const RETIRING='系统仍保留独立主屏，请沿用当前模式或稍后再试。';
+const LAYOUT_CHANGED='显示器排列已变化，已保留当前设置。';
+const RESTORE_FAILED='系统未能还原原来的主屏，请检查显示器设置。';
 class DisplayError extends Error {}
 
 // CGDirectDisplayID is unsigned, whereas Chromium can expose a signed int.
@@ -47,11 +49,14 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     for (;;) {
       const state=api.restored(token);
       if (state===1) return true;
-      if (state===-1) return warn('显示器排列已变化，已保留当前设置。');
-      if (state===-2) return warn('系统未能还原原来的主屏，请检查显示器设置。');
-      if (state!==0 && state!==2) return warn(UNCONFIRMED);
+      if (state===-1) return warn(LAYOUT_CHANGED);
+      if (state===-2) return warn(RESTORE_FAILED);
+      if (state!==0 && state!==2 && state!==3 && state!==4) return warn(UNCONFIRMED);
       const remaining=end-now();
-      if (!Number.isFinite(remaining) || remaining<=0) return warn(state===2?RETIRING:UNCONFIRMED);
+      if (!Number.isFinite(remaining) || remaining<=0) {
+        if (state===3 || state===4) return warn('系统仍保留独立主屏。'+(state===3?LAYOUT_CHANGED:RESTORE_FAILED));
+        return warn(state===2?RETIRING:UNCONFIRMED);
+      }
       await wait(Math.min(80,remaining));
     }
   }

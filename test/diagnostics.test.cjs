@@ -75,8 +75,47 @@ test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()
   assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
   assert(rows.every(r=>r.hostLateMs===null));
   const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
-  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs');
-  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+',,,,,'));
+  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync');
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+',,,,,,'));
+});
+
+test('0.4.7 exports retain visible age and leave the new synchronization reading unknown',()=>{
+  const measured={elapsedMs:1000,transport:'metal',clockBoundMs:1.25,presentFps:120,
+    ageSamples:120,presentIntervalSamples:119,visibleAgeP95Ms:32.31,
+    visibleAgeOver50Pct:0.3,visibleAgeOver100Pct:0,visibleAgeDurationMs:996.25};
+  const [header,line]=schema.serializeCsv([measured]).split('\r\n');
+  assert.match(header,/,visibleAgeDurationMs,displaySync$/);
+  const oldHeader=header.slice(0,header.lastIndexOf(','));
+  const oldLine=line.slice(0,-1);
+  assert.equal(oldHeader.split(',').length,76);
+  assert.match(oldLine,/,996\.25$/);
+  const rows=parse(oldHeader+'\n'+oldLine);
+  assert.equal(rows[0].displaySync,null);
+  assert.equal(rows[0].visibleAgeDurationMs,996.25);
+  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+',\r\n');
+  assert.throws(()=>parse(oldHeader+'\n'+oldLine+',false'),/采样格式无效/);
+  assert.throws(()=>parse(header+'\n'+oldLine),/采样格式无效/);
+});
+
+test('display synchronization accepts only exact boolean readbacks on native viewer rows',()=>{
+  const row={transport:'metal',elapsedMs:0};
+  const encoded=schema.serializeCsv([{...row,displaySync:true},{...row,displaySync:false},row,
+    {transport:'webrtc',elapsedMs:1000}]);
+  assert.deepEqual(parse(encoded).map(r=>r.displaySync),[true,false,null,null]);
+  assert.equal(schema.serializeCsv(parse(encoded)),encoded);
+  const [header,first,second]=encoded.split('\r\n');
+  assert.match(first,/,true$/);
+  assert.match(second,/,false$/);
+  for (const illegal of ['1','0','TRUE','False','on','null',' true','false ','true,','<img>','=1']) {
+    assert.throws(()=>parse(header+'\n'+first.slice(0,-4)+illegal),/采样格式无效/);
+  }
+  for (const t of ['webrtc','']) {
+    for (const line of [first,second]) {
+      assert.throws(()=>parse(header+'\n'+line.replace(',metal,',','+t+',')),/采样格式无效/);
+    }
+  }
+  assert.throws(()=>parse(encoded.replace('visibleAgeDurationMs,displaySync','displaySync,visibleAgeDurationMs')),
+    /列名不匹配/);
 });
 
 test('late samples require precise whole milliseconds and a complete native host observation',()=>{
@@ -88,7 +127,7 @@ test('late samples require precise whole milliseconds and a complete native host
   ]);
   assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
   const [header,line]=encoded.split('\r\n');
-  assert.equal(header.split(',').length,76);
+  assert.equal(header.split(',').length,77);
   const edit=(key,value)=>{
     const cells=line.split(',');
     cells[header.split(',').indexOf(key)]=value;
@@ -257,6 +296,50 @@ function loadReport(samples, viewport = 0, html = build()) {
   });
   return ids;
 }
+
+test('the imported timeline shows each Metal sync reading without forward filling or leaking into WebRTC',async()=>{
+  const key='capture1-window-4k60';
+  const dom=loadReport({[key]:parse(fixtureRows())},320);
+  dom.dataset.querySelector=selector=>{
+    assert.equal(selector,'option[value="custom"]');
+    return dom.dataset.children.find(item=>item.value==='custom');
+  };
+  const getSync=()=>{
+    const entries=Object.fromEntries(dom.detail.children.flatMap(group=>
+      group.children[1].children.map(line=>line.children.map(el=>el.textContent))));
+    return entries['垂直同步'];
+  };
+  const upload=async text=>{
+    dom.file.files=[{size:text.length,text:async()=>text}];
+    await dom.file.onchange();
+  };
+  const rows=parse(fixtureRows());
+  rows[0].displaySync=true;
+  rows[1].displaySync=false;
+  rows[3].displaySync=true;
+  const text=schema.serializeCsv(rows);
+  await upload(text);
+  assert.equal(dom.dataset.value,'custom');
+  assert.equal(dom.err.hidden,true);
+  assert.equal(getSync(),'开');
+  assert(dom.detail.children.some(g=>g.children[2]?.textContent.includes('近 10 秒的统计可能包含切换前的画面')));
+  for (const [i,value] of [[1,'关'],[2,'—'],[0,'开']]) {
+    dom.sample.valueAsNumber=i; dom.sample.oninput();
+    assert.equal(getSync(),value);
+  }
+  await upload(text.replace(',true\r\n',',1\r\n'));
+  assert.equal(dom.err.hidden,false);
+  assert.equal(getSync(),'开');
+  const legacy=text.trimEnd().split(/\r?\n/).map(line=>line.slice(0,line.lastIndexOf(','))).join('\n');
+  await upload(legacy);
+  assert.equal(dom.err.hidden,true);
+  assert.equal(getSync(),'—');
+  assert(!dom.detail.children.some(g=>g.children[2]?.textContent.includes('切换前')));
+  await upload(schema.serializeCsv([{transport:'webrtc',elapsedMs:0,fps:30}]));
+  assert.equal(dom.err.hidden,true);
+  assert.equal(getSync(),undefined);
+  assert.equal(dom.dataset.children.filter(item=>item.value==='custom').length,1);
+});
 
 test('the host timing note follows only the selected row without realigning historical values',()=>{
   const old=parse(readFileSync(path.resolve(__dirname,'../docs/mac-sessions/capture59-window-1600p60.csv'),'utf8'));

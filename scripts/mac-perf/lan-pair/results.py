@@ -31,16 +31,7 @@ SIZES = {**lan["CAPTURE_SIZES"], **lan["NEAR_SIZES"]}
 INFO = set("encoder renderer profile seconds firstMs width height fps kbps drawableWidth drawableHeight "
            "source sourceWidth sourceHeight sourceHz viewerResponsive senderResponsive marks".split())
 TAG = re.compile(r"[a-z0-9]{1,22}")
-COLUMNS = tuple(("elapsedMs intervalMs ageSamples width height fps captureFps encodeFps sendFps receiveFps "
-                 "presentFps mbps sendMbps rtt controlRtt loss dropped freezes jitterMs bufferMs decodeMs "
-                 "encodeMs processingMs assemblyMs packetQueueMs frameAgeMs frameAgeP95Ms presentWaitMs "
-                 "lastFrameAgoMs frames jitterTargetMs codec powerEfficientEncoder powerEfficientDecoder "
-                 "limitation transport captureMs captureDropped transitMs renderMs clockBoundMs "
-                 "inputFrameMs inputFrameP95Ms inputSamples captureQueueMs transitP95Ms tcpPackets "
-                 "tcpRetransmits tcpRetransmitBytes tcpBufferedBytes captureCoalesced presentIntervalMs "
-                 "presentIntervalP95Ms presentIntervalMaxMs presentIntervalSamples").split()) + (
-    lan["FEEDBACK"] + lan["RTT_WINDOW"] + lan["HOST_TIMING"] + tuple(lan["INPUT_COUNTS"]) +
-    lan["DRAWABLE_SIZE"] + ("hostLateMs",) + lan["VISIBLE_AGE"])
+COLUMNS = lan["VIEWER_COLUMNS"]
 HOST = lan["HOST_RATES"] + lan["HOST_TIMING"] + (
     "sendMbps", "captureDropped", "captureCoalesced", "powerEfficientEncoder", "targetKbps")
 EXTRA = ("captureMs", "captureQueueMs", "encodeMs", "packetQueueMs", "mediaAckMs",
@@ -94,7 +85,7 @@ def metadata(raw):
 
 
 def validate(rows, m):
-    check(len(rows) == m["seconds"] and tuple(rows[0]) == COLUMNS)
+    check(len(rows) == m["seconds"] and tuple(rows[0]) in lan["VIEWER_SCHEMAS"])
     previous = 0
     for i, r in enumerate(rows, 1):
         check(r["codec"] == "H265" and r["powerEfficientDecoder"] == "true")

@@ -16,7 +16,9 @@ int ur_display_promote(void *holder);
 bool ur_display_valid(void *holder);
 // Closing drops the native holder synchronously. The token never references
 // it and is safe to poll until the next holder is opened. 1 = restored,
-// 0 = settling, 2 = temporary display still online, negative = unavailable.
+// 0 = settling. -1 = layout changed, -2 = restore failed, -3 = invalid poll.
+// While a temporary display remains online, keep polling for all three
+// states: 2 = settling, 3 = layout changed, 4 = restore failed.
 uint32_t ur_display_retire(void *holder);
 int ur_display_restore_state(uint32_t token);
 bool ur_display_waiting(void);

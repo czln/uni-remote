@@ -554,10 +554,25 @@
   }
 }
 
-#perf-vsync[aria-pressed="true"] {
+#perf-vsync {
+  gap: 0;
+  padding-inline: 7px;
+}
+.perf-sync-value {
+  min-width: 1.15em;
+  text-align: center;
+  margin-left: 5px;
+}
+#perf-vsync[data-display-sync="on"] {
   background:#225ede;
   border-color:#5386f7;
   color:white;
+}
+#perf-vsync[data-display-sync="pending"] {
+  border-color: #87b5ff;
+}
+@media (max-width: 410px) {
+  #perf-vsync .perf-sync-prefix { display: none; }
 }
 
 @media (max-height: 645px) {

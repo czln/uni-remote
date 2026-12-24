@@ -174,7 +174,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
         if (!pointer || authentication || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
         return input(pointer,mark);
       },
-      sync(enabled) { if (pointer && viewer && typeof enabled==='boolean') sync(pointer,enabled); },
+      sync(enabled) { if (pointer && viewer && !authentication && typeof enabled==='boolean') sync(pointer,enabled); },
       layout(rect) { if (pointer && viewer && validLayout(rect)) layout(pointer,...rect); }
     };
   };

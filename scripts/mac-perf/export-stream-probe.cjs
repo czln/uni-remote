@@ -81,7 +81,8 @@ async function install(id,arm,makeSample,watch,success) {
 function makeProbe(arm,root) {
   assert(arm==='A'||arm==='B');
   assert.equal(MAX_ROWS,1800);
-  assert.equal(CSV_COLUMNS.length,76);
+  assert.equal(CSV_COLUMNS.length,77);
+  assert.equal(CSV_COLUMNS.at(-1),'displaySync');
   const expected=Buffer.from(serializeCsv(Array.from({length:MAX_ROWS},(_,i)=>sample(i))));
   const video=[],slots=[],files=[];
   let target,win,state,save,slot,queued=false,closed=false,failed=false;

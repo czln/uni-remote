@@ -34,6 +34,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'drawableWidth','drawableHeight',
   'hostLateMs',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
+  'displaySync',
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -300,6 +301,29 @@ test('time-weighted frame age is local to the viewer and never supplied by host 
     for (const invalid of [null,undefined,-1,NaN,Infinity,true,'0','=1',[],{}])
       assert.equal(sanitizeMetrics({...base,...visible,[key]:invalid}),null);
   }
+});
+
+test('only a local Metal sample can supply the actual boolean display sync state',()=>{
+  for (const displaySync of [true,false]) {
+    assert.equal(sanitizeMetrics({transport:'metal',displaySync}).displaySync,displaySync);
+    assert.equal(sanitizeMetrics({transport:'webrtc',displaySync}),null);
+    assert.equal(sanitizeMetrics({displaySync}),null);
+    assert.equal(sanitizeHostStats({displaySync}),null);
+    assert.deepEqual(sanitizeHostStats({sendFps:59,displaySync}),sanitizeHostStats({sendFps:59}));
+  }
+  for (const displaySync of [null,undefined]) {
+    assert.equal(sanitizeMetrics({transport:'metal',displaySync}).displaySync,null);
+    assert.equal(sanitizeMetrics({transport:'webrtc',displaySync}).displaySync,null);
+  }
+  for (const displaySync of [0,1,NaN,'true','false','TRUE','=TRUE()','',[],{}]) {
+    assert.equal(sanitizeMetrics({transport:'metal',displaySync}),null);
+  }
+  let reads=0;
+  const sample={transport:'metal',sendFps:60,get displaySync(){return ++reads===1?false:'untrusted';}};
+  assert(!Object.hasOwn(sanitizeHostStats(sample),'displaySync'));
+  assert.equal(reads,0);
+  assert.equal(sanitizeMetrics(sample).displaySync,false);
+  assert.equal(reads,1);
 });
 
 test('sanitizeControlRtt validates finite non-negative milliseconds', () => {

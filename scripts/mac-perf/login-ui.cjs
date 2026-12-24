@@ -47,7 +47,7 @@ async function run() {
   ]};
   const signIn={width:1920,height:1080,fps:30};
   const sample={width:3840,height:2160,fps:119,presentFps:118,transport:'metal',
-    frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118,
+    frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118,displaySync:false,
     ageSamples:118,presentIntervalSamples:117,clockBoundMs:1.5,
     visibleAgeP95Ms:57.3,visibleAgeOver50Pct:13.46,visibleAgeOver100Pct:0,visibleAgeDurationMs:984};
   const calls=[];
@@ -333,6 +333,8 @@ async function run() {
     await flush();
     await verify('$("perf-hud").hidden && $("size-stat").textContent==="—"','Login diagnostics blocked');
     assert.equal(count('exportStats'),0);
+    assert.equal(count('displaySync'),0);
+    await verify('$("perf-vsync").hidden && $("perf-vsync").dataset.displaySync==="unknown"','Login clears sync readback');
     assert.equal(count('stop',login.id),0);
 
     await state({...login,phase:'handoff'});
@@ -362,6 +364,13 @@ async function run() {
     await fits(['viewer-virtual','session-metrics','perf-toggle','fullscreen','end']);
     await js('$("perf-toggle").click();');
     await verify('!$("perf-hud").hidden','Restored HUD');
+    await fits(['perf-hud','perf-vsync','perf-export','perf-close']);
+    await verify('$("perf-vsync").dataset.displaySync==="off" && $("perf-vsync").textContent.includes("关")'+
+      ' && $("perf-vsync").scrollWidth<=$("perf-vsync").clientWidth+1 && '+
+      '$("perf-vsync").getBoundingClientRect().right<=$("perf-export").getBoundingClientRect().left'+
+      ' && $("perf-export").getBoundingClientRect().right<=$("perf-close").getBoundingClientRect().left',
+      'Local display status with all actions at minimum window size');
+    await snapshot('ui-display-sync');
     await js('document.querySelector(".perf-visible-age").scrollIntoView({block:"center"})');
     await flush();
     await verify('!document.querySelector(".perf-visible-age").hidden && '+
@@ -378,6 +387,7 @@ async function run() {
     assert.equal(count('exportStats',desktop.id),1);
     assert.equal(exported.length,1);
     assert.equal(exported[0].frames,sample.frames);
+    assert.equal(exported[0].displaySync,false);
     assert.equal(exported[0].visibleAgeP95Ms,sample.visibleAgeP95Ms);
     const feedback='文件已存在，请改用新文件名导出。';
     const result=(id,message)=>emit('exportResult',{id,message});

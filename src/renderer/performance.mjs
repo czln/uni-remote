@@ -190,6 +190,8 @@ function normalizeSample(raw, prev, now=performance.now()) {
     sample[key] = num(raw[key]);
   }
   sample.metal=raw.transport==='metal';
+  const displaySync=sample.metal && Object.hasOwn(raw,'displaySync') ? raw.displaySync : null;
+  sample.displaySync=typeof displaySync==='boolean' ? displaySync : null;
   sample.codec = cleanText(raw.codec, 24);
   sample.powerEfficientEncoder = typeof raw.powerEfficientEncoder === 'boolean' ? raw.powerEfficientEncoder : null;
   sample.powerEfficientDecoder = typeof raw.powerEfficientDecoder === 'boolean'
@@ -397,6 +399,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   const history = [];
   let open = false, exportTimer;
   let nativeTarget = false;
+  let syncRequested=false, syncPending=0, syncPaint;
 
   // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
   const refs = {};
@@ -429,11 +432,13 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     closeBtn.setAttribute('aria-label', '隐藏性能面板');
     closeBtn.append(icon('close'));
 
-    const syncBtn=el('button','perf-btn','垂直同步');
+    const syncBtn=el('button','perf-btn');
+    const syncValue=el('span','perf-sync-value','—');
+    syncBtn.append(el('span','perf-sync-prefix','垂直'),el('span','','同步'),syncValue);
     syncBtn.type='button';
     syncBtn.id='perf-vsync';
     syncBtn.hidden=true;
-    syncBtn.title='仅本次会话生效。开启可减少画面撕裂，可能增加显示延迟。';
+    syncBtn.setAttribute('aria-label','垂直同步');
     syncBtn.setAttribute('aria-pressed','false');
     actions.append(syncBtn,exportBtn,closeBtn);
     head.append(titleGroup, actions);
@@ -637,7 +642,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid);
 
     Object.assign(refs, {
-      target, statusPill, statusText, syncBtn, exportBtn, exportLabel, closeBtn, feedback,
+      target, statusPill, statusText, syncBtn, syncValue, exportBtn, exportLabel, closeBtn, feedback,
       resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
@@ -650,6 +655,48 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     if (!videoEl || typeof videoEl.focus !== 'function') return;
     if (videoEl.closest('[hidden]')) return;
     videoEl.focus({preventScroll: true});
+  }
+
+  // The button toggles the requested setting. Its suffix reports only a
+  // viewer-side readback, never an optimistic acknowledgement of a click.
+  function renderSync(actual=null) {
+    const {syncBtn,syncValue}=refs;
+    const state=syncPending ? 'pending' : actual==null ? 'unknown' : actual ? 'on' : 'off';
+    const paint=state+syncRequested;
+    if (syncPaint===paint) return;
+    syncPaint=paint;
+    const status=syncPending ? (syncRequested?'已请求开启':'已请求关闭')+'，等待本机采样确认。'
+      : actual==null ? '本机未提供垂直同步状态。'
+      : '采样时本机垂直同步已'+(actual?'开启':'关闭')+'。';
+    syncBtn.dataset.displaySync=state;
+    syncBtn.setAttribute('aria-pressed',String(syncRequested));
+    syncBtn.setAttribute('aria-busy',String(!!syncPending));
+    syncValue.textContent=syncPending ? '…' : actual==null ? '—' : actual ? '开' : '关';
+    syncBtn.title=status+'仅本次会话生效。开启可减少画面撕裂，可能增加显示延迟。近 10 秒的统计可能包含切换前的画面。';
+    syncBtn.setAttribute('aria-description',syncBtn.title);
+  }
+
+  function resetSync(visible) {
+    syncRequested=false;
+    syncPending=0;
+    refs.syncBtn.hidden=!visible;
+    renderSync();
+  }
+
+  function readSync(sample) {
+    if (!nativeTarget || !sample.metal) {
+      if (!refs.syncBtn.hidden) resetSync(false);
+      return;
+    }
+    if (refs.syncBtn.hidden) refs.syncBtn.hidden=false;
+    // One native reading can already be in the 80 ms host-report grace
+    // period. Skip it even if it happens to match after rapid toggles.
+    if (syncPending>0) {
+      syncPending--;
+      if (syncPending) return;
+    }
+    if (sample.displaySync!=null) syncRequested=sample.displaySync;
+    renderSync(sample.displaySync);
   }
 
   function setExporting(pending) {
@@ -1064,6 +1111,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   function reset() {
     history.length = 0;
     nativeTarget = false;
+    resetSync(false);
     refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
     requestedFps=streamFps=negotiated=undefined;
@@ -1075,7 +1123,11 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   function push(sample,previousCorrection) {
-    if (!sample || typeof sample !== 'object' || hud?.inert || sample.authentication) return;
+    if (!hud || !sample || typeof sample !== 'object') return;
+    if (hud?.inert || sample.authentication) {
+      resetSync(false);
+      return;
+    }
     let prev = history.at(-1);
     if (prev?.metal && sample.transport==='metal' && previousCorrection?.transport==='metal' &&
         prev.elapsedMs!=null && prev.elapsedMs===previousCorrection.elapsedMs && prev.hostSampleId==null &&
@@ -1085,7 +1137,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       prev=normalizeSample({...previousCorrection,intervalMs:prev.intervalMs}, history.at(-2), prev._at);
       history[history.length-1]=prev;
     }
-    history.push(normalizeSample(sample, prev));
+    const next=normalizeSample(sample, prev);
+    readSync(next);
+    history.push(next);
     if (history.length > MAX_HISTORY) history.shift();
     if (open) render();
   }
@@ -1149,10 +1203,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
     refs.syncBtn.addEventListener('click',event=>{
       event.stopPropagation();
-      const enabled=refs.syncBtn.getAttribute('aria-pressed')!=='true';
-      refs.syncBtn.setAttribute('aria-pressed',String(enabled));
+      if (!open || !nativeTarget || hud.inert || refs.syncBtn.hidden) return;
+      syncRequested=!syncRequested;
+      syncPending=2;
+      renderSync();
       onResetInput?.();
-      onSync?.(enabled);
+      onSync?.(syncRequested);
       restoreVideoFocus();
     });
     refs.exportBtn.addEventListener('click', event => {
@@ -1203,8 +1259,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     refs.kpiLoss.card.title=metal?'等待输入和对应时间之后的新帧':'网络丢包率与抖动';
     refs.hwChip.title=metal?'VideoToolbox 硬件编码':'发送端报告的编码器能效，不保证硬件加速';
     refs.decEffChip.title=metal?'VideoToolbox 硬件解码':'接收端解码器能效状态';
-    refs.syncBtn.hidden=!metal;
-    refs.syncBtn.setAttribute('aria-pressed','false');
+    resetSync(nativeTarget && !hud.inert);
     refs.limitChip.title='质量受限原因';
     refs.sessionMeta.title=metal?'已运行时长 · 累计实际呈现帧数':'已运行时长 · 累计解码帧数';
     for (const key of ['captureMs','transitMs','renderMs','clockBoundMs','captureQueueMs','transitP95Ms',

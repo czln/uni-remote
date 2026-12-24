@@ -46,6 +46,7 @@ const METRIC_KEYS = Object.freeze([
   'drawableWidth','drawableHeight',
   'hostLateMs',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
+  'displaySync',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -179,7 +180,7 @@ function sanitizeMetrics(input) {
     } else if (key === 'codec') {
       if (typeof value !== 'string' || !CODECS.includes(value)) return null;
       out[key] = value;
-    } else if (key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder') {
+    } else if (key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder' || key === 'displaySync') {
       if (typeof value !== 'boolean') return null;
       out[key] = value;
     } else if (key === 'limitation') {
@@ -202,6 +203,8 @@ function sanitizeMetrics(input) {
       out[key] = num;
     }
   }
+  // Only the viewer's own Metal layer can report its current sync state.
+  if (out.displaySync!=null && out.transport!=='metal') return null;
   if (out.drawableWidth!=null || out.drawableHeight!=null) {
     // Compare the already sanitized snapshot, never read a getter twice.
     if (!validDrawableAxis(out.drawableWidth,out.width) || !validDrawableAxis(out.drawableHeight,out.height)) return null;

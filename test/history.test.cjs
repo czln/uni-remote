@@ -29,6 +29,45 @@ test('diagnostic history only retains the latest 1800 intervals',async()=>{
   assert.equal(history.snapshot().length,1800);
 });
 
+test('normal and late host reports never override or manufacture local Metal display sync',async()=>{
+  const {createHistory}=await import('../src/renderer/history.mjs');
+  const {serializeCsv}=require('../src/main/report.cjs');
+  let t=0;
+  const history=createHistory(()=>t);
+  const local={transport:'metal',intervalMs:1000};
+  let reads=0;
+  const host=(at,id)=>{
+    t=at;
+    history.host({hostSampleId:id,hostIntervalMs:1000,captureFps:120,
+      get displaySync(){++reads;return true;},get transport(){++reads;return 'webrtc';}});
+  };
+  host(950,1);
+  t=1000;
+  assert.equal(history.push(local).displaySync,undefined);
+  t=2000;
+  const prior=history.push({...local,displaySync:false});
+  host(2050,2);
+  host(2950,3);
+  t=3000;
+  const current=history.push({...local,displaySync:true});
+  const late=history.correction();
+  assert.equal(late.hostSampleId,2);
+  assert.equal(late.hostLateMs,50);
+  assert.equal(prior.displaySync,false);
+  assert.equal(late.displaySync,false);
+  assert.equal(current.displaySync,true);
+  assert.equal(current.transport,'metal');
+  assert.equal(reads,0);
+  const lines=serializeCsv(history.snapshot()).trimEnd().split('\r\n');
+  assert.deepEqual(lines.map(line=>line.split(',').at(-1)),['displaySync','','false','true']);
+  history.clear();
+  assert.equal(history.push(local).displaySync,undefined);
+  for (const sample of [{displaySync:true},{transport:'webrtc',displaySync:false},
+    {...local,displaySync:'true'},{...local,displaySync:1}]) {
+    assert.equal(history.push(sample).displaySync,undefined);
+  }
+});
+
 test('a missing tick is blank and adjacent host intervals never double-count source skips',async()=>{
   const {createHistory}=await import('../src/renderer/history.mjs');
   let t=0;

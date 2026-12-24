@@ -39,10 +39,17 @@ export function createHistory(now = () => performance.now()) {
       // beside the next one. Carry at most one extra to the next tick and
       // never repeat a count when there is no new report. Older peers have
       // no ordinal, but each incoming event is still consumed only once.
-      const id=sample?.hostSampleId;
-      if (!sample || (id!=null && (!Number.isSafeInteger(id) || id<=lastHostId))) return;
+      if (!sample) return;
+      // The main process already filters host reports. Keep the local layer
+      // state and transport authoritative on both merge and late backfill.
+      const host=Object.create(null);
+      for (const key of Object.keys(sample)) {
+        if (key!=='displaySync' && key!=='transport') host[key]=sample[key];
+      }
+      const id=host.hostSampleId;
+      if (id!=null && (!Number.isSafeInteger(id) || id<=lastHostId)) return;
       if (id!=null) lastHostId=id;
-      pending.push({sample, at:now()});
+      pending.push({sample:host, at:now()});
       if (pending.length>2) pending.shift();
     },
     ping(ms) {
@@ -66,10 +73,11 @@ export function createHistory(now = () => performance.now()) {
       }
       const next=pending.shift();
       if (ping && (t < ping.at || t - ping.at > PING_TTL_MS)) ping = undefined;
-      const row = Object.freeze({...local, ...next?.sample,
+      const row = {...local, ...next?.sample,
         ...(next ? {hostSampleAgeMs:Math.round(t-next.at)} : {}),
-        controlRtt:ping?.ms ?? null, elapsedMs:Math.max(0, Math.round(t - start))});
-      rows.push(row);
+        controlRtt:ping?.ms ?? null, elapsedMs:Math.max(0, Math.round(t - start))};
+      if (row.transport!=='metal' || typeof row.displaySync!=='boolean') delete row.displaySync;
+      rows.push(Object.freeze(row));
       if (rows.length > MAX_SAMPLES) rows.shift();
       return row;
     },

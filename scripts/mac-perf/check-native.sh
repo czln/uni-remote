@@ -27,3 +27,9 @@ work/native/adaptive-rate
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Inative/mac \
     -mmacosx-version-min=14.0 scripts/mac-perf/CaptureRateTests.cpp -o work/native/capture-rate
 work/native/capture-rate
+
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 native/mac/{Channel,Metrics}.mm \
+    scripts/mac-perf/SyncStateTests.mm -framework Foundation -framework CoreFoundation \
+    -o work/native/sync-state
+work/native/sync-state

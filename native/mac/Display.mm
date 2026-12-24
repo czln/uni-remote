@@ -317,7 +317,13 @@ UR_SCREEN int ur_display_restore_state(uint32_t token) {
     Snapshot current;
     if (!snapshot(current)) return last.error;
     if (last.temporary && std::binary_search(current.online.begin(),current.online.end(),last.temporary) &&
-        ours(last.temporary)) return 2;
+        ours(last.temporary)) {
+        // Keep the retirement pending without hiding the original problem.
+        // If the system later restores the layout, the next poll can return 1.
+        if (last.error==-1) return 3;
+        if (last.error==-2) return 4;
+        return 2;
+    }
     return restored(last.before,current) ? 1 : last.error;
 }
 UR_SCREEN void ur_display_close(void *holder) { (void)ur_display_retire(holder); }

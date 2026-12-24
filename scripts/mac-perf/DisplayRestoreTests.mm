@@ -219,6 +219,30 @@ static void restoreFailure() {
     assert(ur_display_restore_state(token)==-2 && primary()==8);
     refuse=false;
 }
+static void retainedAfterError() {
+    for (bool external:{true,false}) {
+        screens={{1,physical()}};
+        auto *owner=prepareNew();
+        screens[8]=remote(1920);
+        assert(ur_display_promote(owner)==1 && primary()==8);
+        const int moved=transactions;
+        if (external) screens.at(1).rotation=90;
+        else refuse=true;
+        const auto token=ur_display_retire(owner);
+        refuse=false;
+        const int expected=moved+(external?0:1);
+        assert(transactions==expected && primary()==8);
+        assert(ur_display_restore_state(token)==(external?3:4));
+        // The temporary display is gone. The old arrangement has not
+        // returned yet, so only the original failure should remain.
+        screens={{1,physical()}};
+        screens.at(1).rotation=90;
+        assert(ur_display_restore_state(token)==(external?-1:-2));
+        screens.at(1).rotation=0;
+        assert(ur_display_restore_state(token)==1);
+        assert(transactions==expected); // polling never retries the move
+    }
+}
 int main() {
     @autoreleasepool {
         fresh();
@@ -227,6 +251,7 @@ int main() {
         headless();
         externalChange();
         restoreFailure();
+        retainedAfterError();
         puts("Display restoration tests passed (simulated topology)");
     }
 }

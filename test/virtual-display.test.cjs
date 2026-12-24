@@ -257,7 +257,8 @@ test('release drops the handle synchronously and polls only the returned token u
 
 test('unconfirmed restoration reports one local message and never retries close',async()=>{
   for (const [state,match] of [[-2,/未能还原/],[-1,/保留当前设置/],[0,/未确认/],[2,/仍保留/],
-    [true,/未确认/],[-3,/未确认/],['throw',/未确认/],['pointer',/未确认/],['close',/未确认/]]) {
+    [true,/未确认/],[-3,/未确认/],[5,/未确认/],['3',/未确认/],['4',/未确认/],
+    ['throw',/未确认/],['pointer',/未确认/],['close',/未确认/]]) {
     const warnings=[];
     const f=fixture({restoreTimeoutMs:105,onRestoreError:s=>{warnings.push(s);throw Error('closed UI');},api:{
       close(p){f.closed.push(p.id);if(state==='close')throw Error('private');return state==='pointer'?p:5;},
@@ -268,9 +269,50 @@ test('unconfirmed restoration reports one local message and never retries close'
     assert.equal(warnings.length,1);
     assert.match(warnings[0],match);
     assert.doesNotMatch(warnings[0],/private/);
-    if (state===0 || state===2) assert.equal(f.time,155);
+    assert.equal(f.time,state===0 || state===2?155:50);
     await f.vd.release();
     assert.deepEqual(f.closed,[101]);
+  }
+});
+
+test('a retained screen can still recover after an external change or a failed restoration',async()=>{
+  for (const state of [3,4]) {
+    const states=[state,state,1],warnings=[];
+    const f=fixture({restoreTimeoutMs:105,onRestoreError:s=>warnings.push(s),api:{
+      close(p){f.closed.push(p.id);return 6;},
+      restored(token){assert.equal(token,6);return states.shift();}
+    }});
+    await f.vd.acquire(hd);
+    const cleanup=f.vd.release();
+    assert.equal(f.vd.restoring,cleanup);
+    assert.equal(await cleanup,true);
+    assert.equal(f.time,155);
+    assert.deepEqual(states,[]);
+    assert.deepEqual(warnings,[]);
+    assert.deepEqual(f.closed,[101]);
+    assert.equal(f.vd.restoring,null);
+  }
+});
+
+test('combined restore warnings distinguish a retained screen from one already removed',async()=>{
+  for (const [pending,terminal,why,other] of [[3,-1,/保留当前设置/,/未能还原/],[4,-2,/未能还原/,/保留当前设置/]]) {
+    for (const retained of [true,false]) {
+      const states=retained?[pending,pending,pending]:[pending,terminal];
+      const warnings=[];
+      const f=fixture({restoreTimeoutMs:105,onRestoreError:s=>warnings.push(s),api:{
+        close(p){f.closed.push(p.id);return 7;},
+        restored(token){assert.equal(token,7);return states.shift();}
+      }});
+      await f.vd.acquire(hd);
+      assert.equal(await f.vd.release(),false);
+      assert.equal(f.time,retained?155:130);
+      assert.deepEqual(states,[]);
+      assert.equal(warnings.length,1);
+      assert.match(warnings[0],why);
+      assert.doesNotMatch(warnings[0],other);
+      assert.equal(warnings[0].includes('仍保留独立主屏'),retained);
+      assert.deepEqual(f.closed,[101]);
+    }
   }
 });
 

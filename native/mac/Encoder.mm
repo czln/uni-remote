@@ -124,7 +124,20 @@ bool Encoder::copy(CMSampleBufferRef sample, Frame &frame) {
     return CMBlockBufferCopyDataBytes(block,0,size,out) == noErr;
 }
 
+#ifdef UR_ADMISSION_ACTIVE
+void Encoder::releaseTimed(uint64_t index,uint64_t published) {
+    using Completion=AdmissionTiming<>::Completion;
+    const auto action=timing.complete(index,published);
+    if (action==Completion::invalid) { error=true; return; }
+    releaseCapacity();
+    if (action==Completion::wake) idleNotify();
+}
+#endif
+
 bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, uint64_t capture, uint64_t deadline) {
+#ifdef UR_ADMISSION_ACTIVE
+    retryAt=0;
+#endif
     if (!session || error || !buffer || index<=lastInput) return false;
 #ifdef UR_POOL_BENCH
     if (index>trialStamps.size()) {error=true; return false;}
@@ -154,6 +167,25 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #endif
     if (error) { dispatch_semaphore_signal(capacity); return false; }
     const uint64_t submit = nowUS();
+#ifdef UR_ADMISSION_ACTIVE
+    // A zero-deadline still refresh is always a single nonblocking try.
+    // Deferral leaves the PTS, keyframe request and source index untouched.
+    const bool timed=deadline && idleNotify;
+    if (!deadline && idleNotify) creditBlocked();
+#if defined(UR_PRESSURE_FORCE_TIMING)
+#if !defined(UR_STILL_CPU) || !defined(UR_FIXTURE)
+#error "Unconditional timing is only for the synthetic CPU harness"
+#endif
+    auto *policy=static_cast<AdmissionPressure*>(nullptr);
+#else
+    auto *policy=&pressure;
+#endif
+    if (timed && !timing.begin(index,capture,submit,retryAt,policy)) {
+        if (!retryAt) error=true;
+        releaseCapacity();
+        return false;
+    }
+#endif
     // Preserve elapsed source ticks when an overloaded encoder skips input.
     // Compressing away the missed ticks would also cut the bit budget.
     counter+=std::min<uint64_t>(index-lastInput,format.fps);
@@ -174,25 +206,42 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
                 if (index==1 && getenv("UR_SINGLE_FRAME") && getenv("UR_DROP_FIRST"))
                     flags|=kVTEncodeInfo_FrameDropped;
 #endif
+#ifdef UR_ADMISSION_ACTIVE
+                uint64_t published=0;
+#endif
                 if (status) error = true;
                 else if (!sample || (flags & kVTEncodeInfo_FrameDropped)) {
                     ++dropped;
                     if (key) requireSync = true;
+#ifdef UR_ADMISSION_ACTIVE
+                    if (timed) published=nowUS();
+#endif
                     if (onDrop) onDrop(index);
                 } else {
                     Frame frame{index,display,capture,submit,nowUS(),{},{}};
                     if (!copy(sample,frame)) error = true;
-                    else callback(std::move(frame));
+                    else {
+#ifdef UR_ADMISSION_ACTIVE
+                        if (timed) published=nowUS();
+#endif
+                        callback(std::move(frame));
+                    }
                 }
 #ifdef UR_ENCODER_WAKE_ACTIVE
                 // Keep the slot through writeFrame/onDrop. In particular,
                 // update _encoded before any newly woken pump checks credit.
+#ifdef UR_ADMISSION_ACTIVE
+                if (timed) { releaseTimed(index,published ? published : nowUS()); return; }
+#endif
                 releaseCapacity();
 #else
                 dispatch_semaphore_signal(capacity);
 #endif
             }
         });
+#ifdef UR_ADMISSION_ACTIVE
+    if (timed && result!=noErr) { error=true; releaseTimed(index,nowUS()); return false; }
+#endif
     if (result != noErr) { dispatch_semaphore_signal(capacity); error = true; return false; }
     return true;
 }

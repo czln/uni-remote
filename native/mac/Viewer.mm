@@ -290,6 +290,16 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 
 - (void)setDisplaySync:(BOOL)enabled { _layer.displaySyncEnabled=enabled; }
 
+#ifdef UR_DESKTOP_SYNC_SAMPLE
+// Sample the attached layer at report time. A request made by the UI may
+// not have taken effect, and a detached layer has no state worth reporting.
+- (NSNumber *)sampleDisplaySync {
+    if (!NSThread.isMainThread || !_link->stats.enabled() || !_layer ||
+        !_surface.window || _surface.layer!=_layer) return nil;
+    return _layer.displaySyncEnabled ? @YES : @NO;
+}
+#endif
+
 - (void)stop {
     _link->stop();
     if (_pulse) dispatch_source_cancel(_pulse);

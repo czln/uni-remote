@@ -115,6 +115,20 @@ UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {
     @autoreleasepool {
         auto stats=endpoint->link->stats.report(endpoint->host);
         if (!stats) return 0;
+#ifdef UR_DESKTOP_SYNC_SAMPLE
+        // Viewer-local metadata only, outside the per-frame and wire paths.
+        if (!endpoint->host && NSThread.isMainThread && endpoint->started &&
+            endpoint->link->status()==ur::running) {
+            NSNumber *state=nil;
+            @try { state=[(URViewer *)endpoint->session sampleDisplaySync]; }
+            @catch(NSException *exception) { /* Keep the rest of the report. */ }
+            if (state) {
+                NSMutableDictionary *sample=[stats mutableCopy];
+                sample[@"displaySync"]=state;
+                stats=sample;
+            }
+        }
+#endif
         NSData *json=[NSJSONSerialization dataWithJSONObject:stats options:0 error:nil];
         if (!json || json.length>(NSUInteger)capacity) return 0;
         memcpy(out,json.bytes,json.length);
@@ -162,7 +176,8 @@ UR_API uint32_t ur_input(Endpoint *endpoint,uint32_t marker) {
     return 0;
 }
 UR_API void ur_sync(Endpoint *endpoint,bool enabled) {
-    if (!endpoint->host && NSThread.isMainThread) [(URViewer*)endpoint->session setDisplaySync:enabled];
+    if (endpoint && !endpoint->host && !endpoint->authentication && NSThread.isMainThread)
+        [(URViewer*)endpoint->session setDisplaySync:enabled];
 }
 UR_API void ur_close(Endpoint *endpoint) {
     if (endpoint) @autoreleasepool {

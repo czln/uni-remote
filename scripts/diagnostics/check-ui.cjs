@@ -161,7 +161,40 @@ async function test(){
     assert(await js('return document.documentElement.scrollWidth<=innerWidth+1'));
     const bad=await importTest('invalid,extra\n1,2');
     assert(!bad[1]);assert.equal(bad[2],good[2]);
+    // An export taken after rollover starts partway through the session.
+    // Verify the first and last retained samples, not just the file parser.
+    const full=serializeCsv(Array.from({length:1800},(_,i)=>({
+      elapsedMs:(41+i)*1000,intervalMs:1000,frames:(41+i)*120,transport:'metal',
+      width:2560,height:1600,drawableWidth:2560,drawableHeight:1600,fps:120,presentFps:120,
+      ageSamples:1189,frameAgeMs:15.5,frameAgeP95Ms:23.5,clockBoundMs:.75,
+      presentIntervalSamples:1188,presentIntervalMs:8.3,presentIntervalP95Ms:8.7,
+      visibleAgeP95Ms:i===0?30.91:i===1799?32.83:31.44,
+      visibleAgeOver50Pct:0,visibleAgeOver100Pct:0,visibleAgeDurationMs:9990, displaySync:i===0?false:i===1799?true:null,
+    })));
+    const rolled=await importTest(full);
+    assert.equal(rolled[0],'custom');assert(rolled[1]);
+    const endpoints=await js(`
+      const slider=$("sample");
+      const rows=[Number(slider.max),$("status").textContent];
+      for (const n of [0,899,1799]) {
+        slider.value=String(n);
+        slider.oninput();
+        rows.push($("time").textContent,$("detail").textContent);
+      }
+      return rows;
+    `);
+    assert.equal(endpoints[0],1799);
+    assert.match(endpoints[1],/^1800 /);
+    assert.notEqual(endpoints[2],endpoints[6]);
+    assert.match(endpoints[3],/垂直同步关/);
+    assert.match(endpoints[5],/垂直同步—/);
+    assert.match(endpoints[7],/垂直同步开/);
+    for (const [i,value] of [[3,/30\.91 ms/],[5,/31\.44 ms/],[7,/32\.83 ms/]]) {
+      assert.match(endpoints[i],value);
+      assert.doesNotMatch(endpoints[i],/NaN|Infinity|undefined/);
+    }
     assert.equal(blocked,0);
+    console.log('PASS: 1800 retained samples and three scrubber positions');
     console.log('PASS: '+count+' offline records at four widths, timeline, P95 feedback and import isolation');
   } finally {win.destroy();}
 }
