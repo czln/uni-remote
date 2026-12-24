@@ -102,6 +102,7 @@
                 <option value="1920x1080">1920 × 1080</option>
                 <option value="2560x1600" selected>2560 × 1600</option>
                 <option value="3024x1964">3024 × 1964</option>
+                <option id="res-near4k" value="3520x1980" hidden disabled>3520 × 1980</option>
                 <option id="res-4k" value="3840x2160">3840 × 2160 · 最高 60 FPS</option>
               </select>
               <svg class="icon"><use href="#i-down"/></svg>
@@ -201,6 +202,14 @@
       <div id="host-virtual" class="session-badge" hidden><span class="mode-badge">独立主屏</span></div>
       <p id="instruction"></p>
       <div id="login-timer" class="login-timer" role="timer" aria-atomic="true" hidden></div>
+      <div id="login-display-options" hidden>
+        <label for="login-display-choice">登录后的独立主屏</label>
+        <p id="login-display-hint" role="status">原设置与现有独立屏不匹配，登录后可能无法使用。可在本次连接中改选已有档位。</p>
+        <div class="select">
+          <select id="login-display-choice" aria-describedby="login-display-hint" disabled></select>
+          <svg class="icon"><use href="#i-down"/></svg>
+        </div>
+      </div>
       <div id="verify" hidden>
         <output id="code"></output>
         <label><input type="checkbox" id="remember">记住此设备，双方勾选后可免确认重连</label>

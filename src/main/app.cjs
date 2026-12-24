@@ -121,7 +121,7 @@ async function boot() {
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
   const pairing=await makePairing({dir,name,platform,nativeVideo:!!native,
-    independentDisplay:!!primary,lockScreen:canAuthenticate});
+    independentDisplay:!!primary,lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'});
   const wc=win.webContents;
   const state={name,platform,version:app.getVersion(),nativeVideo:!!native,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),session:null,error:''};
@@ -223,7 +223,14 @@ async function boot() {
     }
     return {sourceId:source?.id,input,display,virtual:settings.virtual===true};
   }
-  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,canResume:available,onPair:role=>{
+  async function inspectDisplays() {
+    // Read only active Uni Remote mode codes. This helper cannot change
+    // the display arrangement or enumerate apps, windows or device names.
+    if (!canHost() || mode()!=='login') return null;
+    const modes=await machine?.display?.reusable?.();
+    return canHost() && mode()==='login' ? modes : null;
+  }
+  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,canResume:available,onPair:role=>{
     if(role==='host' && available()) {
       if(win.isMinimized()) win.restore();
       win.show();

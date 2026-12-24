@@ -68,8 +68,11 @@ def aligned(frames,echoes,profile,offset=0):
     return stats
 
 
-def matched(folder,offset=0,followup=False):
-    sources=sorted((folder/("mac-echo-followup" if followup else "mac-echo")).glob("*.csv"))
+def matched(folder,offset=0,followup=False,animation=False):
+    if followup and animation:
+        raise ValueError("Select a single experiment")
+    name="mac-echo-animation" if animation else "mac-echo-followup" if followup else "mac-echo"
+    sources=sorted((folder/name).glob("*.csv"))
     if not sources:
         raise ValueError("No paired echoes")
     for path in sources:
@@ -87,9 +90,11 @@ if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("docs",type=Path)
     cli.add_argument("--offset",type=int,choices=(-50,0,50),default=0)
-    cli.add_argument("--followup",action="store_true",help="use the separate 0.4.5 encoder comparisons")
+    group=cli.add_mutually_exclusive_group()
+    group.add_argument("--animation",action="store_true",help="use the 120 Hz Core Animation window series")
+    group.add_argument("--followup",action="store_true",help="use the separate 0.4.5 encoder comparisons")
     config=cli.parse_args()
-    data=list(matched(config.docs,config.offset,config.followup))
+    data=list(matched(config.docs,config.offset,config.followup,config.animation))
     writer=csv.DictWriter(sys.stdout,fieldnames=list(data[0]),lineterminator="\n")
     writer.writeheader()
     writer.writerows(data)

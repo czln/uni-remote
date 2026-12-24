@@ -47,8 +47,9 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,enableStillRecovery,useLocalCursor;
+  let classify,enableStillRecovery,useLocalCursor,openLoginViewer;
   if (version===1) {
+    try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
   }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
@@ -67,11 +68,18 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
     const {width,height,kbps,fps,codec}=format;
     const fd=Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
-    if (login && (version!==1 || fps!==30 || codec!=='H265' || width>1920 || height>1080))
-      throw Error('系统登录视频参数无效。');
+    // An old library opens the viewer as an ordinary desktop. Do not
+    // permit a login session on either end without native isolation.
+    if (authentication && (version!==1 || !openLoginViewer))
+      throw Error('原生组件不支持隔离的登录视频，请更新 Uni Remote。');
+    if (authentication && (authentication!==true || (!viewer && role!=='host') ||
+        fps!==30 || kbps!==40000 || codec!=='H265' || !Number.isInteger(width) ||
+        !Number.isInteger(height) || width<16 || height<16 || width%2 || height%2 ||
+        width>1920 || height>1080)) throw Error('系统登录视频参数无效。');
     const owner=login && lib.func('int ur_login_owner(void *)');
     let pointer=login
       ? lib.func('void *ur_open_login(uint32_t,int,int,void *)')(displayId>>>0,width,height,fd)
+      : authentication ? openLoginViewer(view,width,height,fd)
       : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
     if (!pointer) throw Error('原生视频组件无法启动，请检查显示器。');
     let pipe,poll,timer,pendingReport,ready=false;
@@ -129,7 +137,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       if (viewer && authentication===false) enableStillRecovery?.(pointer);
       start(pointer);
       poll=setInterval(()=>check(),20);
-      const buffer=Buffer.alloc(4096),counters=Buffer.alloc(32);
+      const buffer=authentication?null:Buffer.alloc(4096),counters=authentication?null:Buffer.alloc(32);
       timer=setInterval(()=>{
         check();
         if (!pointer || authentication) return;
@@ -163,7 +171,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       stop,
       loginOwner() {return pointer && login && ready ? owner(pointer) : 0;},
       input(mark=0) {
-        if (!pointer || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
+        if (!pointer || authentication || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
         return input(pointer,mark);
       },
       sync(enabled) { if (pointer && viewer && typeof enabled==='boolean') sync(pointer,enabled); },

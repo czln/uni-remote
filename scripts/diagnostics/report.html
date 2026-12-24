@@ -85,6 +85,9 @@ aside {max-height:650px; overflow:auto; scrollbar-gutter:stable}
 #combined>p {margin-top:10px; max-width:94ch}
 #combined td:nth-child(2),#combined th:nth-child(2) {text-align:left}
 #combined td:nth-child(3) {font-weight:620; color:var(--blue)}
+@media (max-width:940px) {
+  #combined .scroll-table::before {content:"左右滑动表格查看所有耗时"; display:block; font-size:12px; color:var(--muted); padding-bottom:6px}
+}
 .scroll-table {overflow-x:auto; margin-top:18px}
 table {border-collapse:collapse; white-space:nowrap; width:100%; font-size:13px}
 th,td {text-align:right; padding:11px 12px; border-top:1px solid var(--border)}
@@ -222,6 +225,7 @@ td.issue {color:var(--b3)}
         <option value="normal">固定延迟</option>
         <option value="controlled">加入短时停顿</option>
         <option value="repeat" id="combo-repeat" disabled>停顿复测 · 4 轮</option>
+        <option value="swept">错开停顿 · 251 ms</option>
       </select>
     </div>
   </div>
@@ -229,11 +233,12 @@ td.issue {color:var(--b3)}
   <div class="scroll-table" tabindex="0" aria-label="左右滚动查看完整对照表">
     <table aria-label="相同解码和传输条件下的帧率与延迟">
       <thead><tr><th>编码器</th><th>呈现器</th><th>呈现 FPS</th><th>画面 P50</th><th>画面 P95</th>
-      <th>帧间隔 P95</th><th>短停顿后恢复 P95</th><th>长停顿后恢复</th></tr></thead>
+      <th id="combo-held" hidden>含停留 P95</th><th>帧间隔 P95</th><th>短停顿后恢复 P95</th><th>长停顿后恢复</th></tr></thead>
       <tbody id="combo-rows"></tbody>
     </table>
   </div>
-  <p class="note">同一台 M5 Pro 内运行，HEVC 合成画面，共用硬件解码器和机内传输。帧率按去重后的实际呈现时刻统计，时间单位为毫秒。恢复耗时从允许继续传输算到首张新生成的画面呈现。每个组合初测两轮。1600p 120 FPS 的停顿复测另做四轮。表中为所选批次的中位数。没有测网络或真实桌面，无法代表完整开源产品。</p>
+  <p class="note" id="combo-extra" hidden>「含停留」按时间统计，每张画面一直计到下一张出现，画面停住的时段也计算在内。120 FPS 的第三种策略尝试在突发到达时额外等待下一帧，等待预算为 2 ms，仅用于对照，尚未启用。</p>
+  <p class="note">同一台 M5 Pro 内运行，HEVC 合成画面，共用硬件解码器和机内传输。帧率按去重后的实际呈现时刻统计，时间单位为毫秒。恢复耗时从允许继续传输算到首张新生成的画面呈现。每个组合初测两轮。1600p 120 FPS 的停顿复测另做四轮。错开停顿的 60 和 120 FPS 对照分别做四轮和六轮。表中为所选批次的中位数。没有测网络或真实桌面，无法代表完整开源产品。</p>
 </section>
 <details>
   <summary>各项数据如何解读</summary>

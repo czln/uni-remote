@@ -17,7 +17,9 @@ def p95(samples):
     return sorted(samples)[math.ceil(len(samples)*.95)-1]
 
 
-def summarize(frames, fps, controlled=True):
+def summarize(frames, fps, controlled=True, *, every=250000):
+    if every not in (250000,251000):
+        raise ValueError("Unsupported hold interval")
     # Extra frames past 16 seconds are used only to resolve the last recovery.
     if fps not in (60, 120) or not 1 <= len(frames) < 8192:
         raise ValueError("Incomplete trace")
@@ -53,11 +55,11 @@ def summarize(frames, fps, controlled=True):
 
         # Every 250ms except the overlapping block and the opening with
         # only 40ms of availability before the long stall starts.
-        short = [fresh_at(resume) for resume in range(START,END,250000)
+        short = [fresh_at(resume) for resume in range(((START+every-1)//every)*every,END,every)
                  if not 6000000<=resume<=LONG_PAUSE_END]
         result.update(freshP50=statistics.median(short), freshP95=p95(short),
                       freshAfterLong=fresh_at(LONG_PAUSE_END), freshSamples=len(short),
-                      missedNextBlock=sum(d>=185 for d in short))
+                      missedNextBlock=sum(d>=(every-65000)/1000 for d in short))
     return {k:round(v,3) if isinstance(v,float) else v for k,v in result.items()}
 
 

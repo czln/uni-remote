@@ -28,7 +28,8 @@ function fixture({primary=display(),timeoutMs=500,wait,screen,api,restoreTimeout
 
 test('supports each physical mode and promotes a 30 fps request at 60 Hz',async()=>{
   for (const [width,height,fps,scale,hz] of [
-    [1920,1080,30,1,60],[2560,1600,60,2,59.5],[3024,1964,120,2,120.8],[3840,2160,30,2,0]
+    [1920,1080,30,1,60],[2560,1600,60,2,59.5],[3024,1964,120,2,120.8],[3840,2160,30,2,0],
+    [3520,1980,60,2,59.94],[3520,1980,120,2,119.88]
   ]) {
     const settings={width,height,fps};
     const f=fixture({primary:display(101,settings,scale,hz)});
@@ -367,7 +368,7 @@ test('only recognized current virtual modes can be suggested after a blocked dis
   const modes=decodeReusableModes('72\n');
   assert.deepEqual(modes,[{width:2560,height:1600,hz:120},{width:3840,height:2160,hz:60}]);
   assert.deepEqual(decodeReusableModes('12\n'),[modes[0]]);
-  for (const bad of [null,72,'00\n','72','72\r\n','256\n',' A\n','-1\n','1\n2\n'])
+  for (const bad of [null,72,'00\n','72','72\r\n','1024\n','9999\n','0100\n',' A\n','-1\n','1\n2\n'])
     assert.equal(decodeReusableModes(bad),null);
   for (const error of [null,Error('private')]) {
     const f=fixture({api:{open(){return null;},waiting:()=>true,async reusable(){
@@ -383,4 +384,71 @@ test('only recognized current virtual modes can be suggested after a blocked dis
     assert(!f.vd.active);
     assert.deepEqual(f.closed,[]);
   }
+});
+
+test('the fifth probe bit pair preserves every old mask and rejects malformed records',()=>{
+  const {decodeReusableModes}=require('../src/main/mac-console.cjs');
+  const sizes=[[1920,1080],[2560,1600],[3024,1964],[3840,2160],[3520,1980]];
+  for (let mask=0;mask<=1023;mask++) {
+    const expected=[];
+    for (const [i,[width,height]] of sizes.entries()) {
+      if ((mask & (2<<(i*2)))!==0) expected.push({width,height,hz:120});
+      else if ((mask & (1<<(i*2)))!==0) expected.push({width,height,hz:60});
+    }
+    assert.deepEqual(decodeReusableModes(mask+'\n'),expected);
+  }
+  for (const bad of ['1024\n','1023\n\n','1e3\n','0001\n','256','256\r\n',' 512\n','1023.0\n'])
+    assert.equal(decodeReusableModes(bad),null);
+});
+
+test('near-4K reader requires matching HiDPI geometry, supported rates and the selected source',async()=>{
+  const {modeMatches}=require('../src/main/mac-console.cjs');
+  const goal={width:3520,height:1980,fps:120};
+  const d=display(101,goal,2,119.88);
+  const data={id:101,width:3520,height:1980,pointWidth:1760,pointHeight:990,hz:119.88};
+  assert(modeMatches(data,101,d,goal,120));
+  for (const wrong of [{width:3840},{height:1964},{pointWidth:1761},{pointHeight:989},{hz:60},{hz:121}])
+    assert(!modeMatches({...data,...wrong},101,d,goal,120));
+  assert(!modeMatches({...data,pointWidth:3520,pointHeight:1980},101,display(101,goal),goal,120));
+  assert(!modeMatches(data,101,d,goal,60));
+  for (const fps of [30,60,120]) {
+    const target={...goal,fps};
+    const f=fixture({primary:d,api:{hz:()=>120,verify:(id,primary,settings,hz)=>
+      modeMatches(data,id,primary,settings,hz)?{hz:data.hz}:false}});
+    const primary=await f.vd.acquire(target);
+    assert.deepEqual(f.opens,[[3520,1980,Math.max(60,fps)]]);
+    assert.deepEqual(primary.bounds,{width:1760,height:990});
+    const format=resolveFormat(target,primary);
+    assert.deepEqual([format.width,format.height,format.fps],[3520,1980,fps]);
+    assert(f.vd.valid());
+    f.primary=display(101,goal);
+    assert(!f.vd.valid());
+    await f.vd.release();
+    assert.deepEqual(f.closed,[101]);
+  }
+  const wrongRate=fixture({primary:d,api:{hz:()=>60,verify:()=>true}});
+  await assert.rejects(wrongRate.vd.acquire(goal),/刷新率/);
+  assert.deepEqual(wrongRate.closed,[101]);
+  const wrongScale=fixture({primary:display(101,goal),timeoutMs:120});
+  await assert.rejects(wrongScale.vd.acquire(goal),/超时/);
+  assert.deepEqual(wrongScale.closed,[101]);
+});
+
+test('blocked screen suggestions reflect the measured near-4K mode and preserve the old layout',async()=>{
+  const {decodeReusableModes}=require('../src/main/mac-console.cjs');
+  for (const [mask,hz] of [[256,60],[512,120],[768,120]]) {
+    const f=fixture({api:{open:()=>null,waiting:()=>true,reusable:async()=>decodeReusableModes(mask+'\n')}});
+    await assert.rejects(f.vd.acquire(hd),e=>{
+      assert.equal(e.message,'系统仍保留独立主屏，可尝试 3520 × 1980（最高 '+hz+' FPS）。');
+      return true;
+    });
+    assert(!f.vd.active);
+    assert.deepEqual(f.closed,[]);
+  }
+  const f=fixture();
+  await f.vd.acquire(hd);
+  await assert.rejects(f.vd.acquire({width:3520,height:1978,fps:120}),/参数无效/);
+  assert(f.vd.valid());
+  assert.deepEqual(f.closed,[]);
+  await f.vd.release();
 });

@@ -6,6 +6,12 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#ifdef UR_POOL_BENCH
+#if defined(UR_COMPARE) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE) || defined(UR_SUNSHINE_WINDOW) || defined(UR_SYSTEM_LOGIN_ONLY)
+#error "The synthetic pool trial must not be linked to another fixture or login target"
+#endif
+#include <span>
+#endif
 
 namespace ur {
 inline uint64_t nowUS() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000; }
@@ -76,6 +82,12 @@ public:
     Encoder(const Encoder&) = delete;
     Encoder& operator=(const Encoder&) = delete;
     bool open();
+#ifdef UR_POOL_BENCH
+    // Exclusive to the standalone NV12 trial. The stamp array and the
+    // borrowed pool never outlive the calling benchmark and this session.
+    bool configurePoolTrial(unsigned slots, bool describeInput, std::span<uint64_t> stamps);
+    CVPixelBufferPoolRef poolForTrial() const;
+#endif
     // Bound admission by the next source deadline and keep at most two frames
     // inside VT. Never drop a compressed reference frame in isolation.
     bool encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, uint64_t capture, uint64_t deadline);
@@ -91,6 +103,10 @@ private:
 #endif
     struct Reference;
     std::unique_ptr<Reference> reference;
+#endif
+#ifdef UR_POOL_BENCH
+    bool describePoolInput = false;
+    std::span<uint64_t> trialStamps;
 #endif
     StreamFormat format;
     OnFrame callback;

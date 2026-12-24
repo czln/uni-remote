@@ -118,8 +118,9 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     int pair[2];
     assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
     _source=pair[0];
-    assert(mode<=8);
-    mark(mode==8?"PREPARE_4K120":mode?"PREPARE_DISPLAY":"PREPARE");
+    assert(mode<=URLoginModeCount);
+    mark(mode==10?"PREPARE_NEAR120":mode==9?"PREPARE_NEAR60":
+         mode==8?"PREPARE_4K120":mode?"PREPARE_DISPLAY":"PREPARE");
     NSFileHandle *pipe=[[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
     if (_delayed) {
         _delayed=false;

@@ -103,3 +103,22 @@ test('the negotiated mode never leaks to a login, non-viewer, legacy or subseque
   state(desktop,false);move();assert(!hidden());
   state(null);move();assert(!hidden());
 });
+
+test('3520 × 1980 is explicit, native-only, and preserved in a virtual desktop request',async t=>{
+  const {state,get,calls}=await setup(t);
+  state(null);
+  const near=get('res-near4k');
+  assert(!near.hidden && !near.disabled);
+  get('resolution').value='3520x1980';
+  get('fps').value='120';
+  get('resolution').onchange();
+  get('display-virtual').checked=true;
+  get('manual').onsubmit({preventDefault(){}});
+  assert.deepEqual(calls[0][2],{width:3520,height:1980,fps:120,virtual:true,cursorMode:'local'});
+  state(null,false);
+  assert(near.hidden && near.disabled);
+  assert.equal(get('resolution').value,'2560x1600');
+  state(null);
+  assert(!near.hidden && !near.disabled);
+  assert.equal(get('resolution').value,'2560x1600');
+});

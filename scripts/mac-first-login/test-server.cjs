@@ -148,7 +148,7 @@ async function fixture(test,application=false) {
       assert.equal(peer.type,'hello');
       assert.equal(peer.platform,'darwin');
       assert.equal(peer.video,VIDEO_ALPN);
-      for (const k of ['known','lockScreen','loginRequired','firstLogin','independentDisplay']) assert.equal(peer[k],true);
+      for (const k of ['known','lockScreen','loginRequired','firstLogin','independentDisplay','near4k']) assert.equal(peer[k],true);
       const send=payload=>s.write(encode({type:'message',payload}));
       const barrier=async()=>{
         s.write(encode({type:'ping'}));
@@ -282,7 +282,8 @@ async function desktopFixture(host,viewerPin,port,changedIdentity) {
     prepare(native,quality,authentication) {
       requests.push({native,quality,authentication});
       if (!native || authentication) throw Error('Unexpected session type');
-      return {display:{id:1,displayFrequency:120,scaleFactor:2,bounds:{width:1920,height:1080}},
+      const bounds=quality.width===3520 ? {width:1760,height:990} : {width:1920,height:1080};
+      return {display:{id:1,displayFrequency:120,scaleFactor:2,bounds},
         virtual:true,input:{handle(event){inputs.push(event.type);return true;},releaseAll(){return true;}}};
     },
     native({socket,onReady}) {
@@ -300,9 +301,10 @@ async function desktopFixture(host,viewerPin,port,changedIdentity) {
   }};
 }
 
-async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,desktop},outcome) {
+async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,desktop},outcome,nearFps=0) {
   const host='127.0.0.1';
-  const quality={width:3840,height:2160,fps:120,virtual:true};
+  const quality=nearFps ? {width:3520,height:1980,fps:nearFps,virtual:true} :
+    {width:3840,height:2160,fps:120,virtual:true};
   const state={enabled:false,addresses:[],devices:[{host,port,id:hostPin}],session:null,error:''};
   const dials=[],receivers=[],starts=[],phases=[];
   let service,stops=0,resumes=0;
@@ -328,11 +330,13 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     await until(()=>state.session?.phase==='login','first login');
     const loginId=state.session.id;
     assert(state.session.firstLogin && state.session.authentication);
+    assert.equal(dials[0].near4k,true);
     controller.command(loginId,'openLogin');
-    await expect('PREPARE_4K120');
+    await expect(nearFps ? 'PREPARE_NEAR'+nearFps : 'PREPARE_4K120');
     await until(()=>receivers.length===1,'login stream');
     const login=receivers[0];
     assert(login.authentication && login.role==='viewer');
+    assert.deepEqual(login.format,{width:1920,height:1080,fps:30,kbps:40000,codec:'H265'});
     await receiveFrame(login.socket);
     login.onReady();
     controller.command(loginId,'input',reset.event);
@@ -387,6 +391,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     const view=receivers[1];
     assert(!view.authentication && view.role==='viewer');
     assert(dials[2].trustedReconnect && !dials[2].loginRequired && dials[2].peerId===hostPin);
+    if (nearFps) assert.equal(dials[2].near4k,true);
     assert.notEqual(view.socket,login.socket);
     assert.deepEqual(service.requests,[{native:true,quality,authentication:false}]);
     assert.deepEqual(starts,[true,false]);
@@ -402,7 +407,8 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     controller.command(state.session.id,'input',reset.event);
     await until(()=>service.inputs.length,'fresh input receiver');
     assert.deepEqual(service.inputs,['reset']);
-    console.log('PASS independent console signal, real TCP refusal, fresh pinned desktop and preserved quality');
+    console.log('PASS independent console signal, real TCP refusal, fresh pinned desktop and preserved quality',
+      quality.width,quality.height,quality.fps);
   } finally {
     controller.stop();
     await service?.close();
@@ -482,6 +488,7 @@ async function run() {
   await fixture(applicationClient,true);
   for (const outcome of ['resume','changed','cancel','forget'])
     await fixture(ctx=>handoff(ctx,outcome),true);
+  for (const fps of [60,120]) await fixture(ctx=>handoff(ctx,'resume',fps),true);
   await fixture(async({control,unknown,expect,dial,markers,command})=>{
     await control({client:unknown});
     console.log('PASS reject unknown client');
@@ -498,12 +505,21 @@ async function run() {
     first.bye();await first.closed();await expect('CANCELLED');
     console.log('PASS only opted-in pinned peer, firstLogin consent, cancellation');
     for (const invalid of [{authentication:false},{stats:true},{settings:{...start.settings,virtual:true}},
-      {settings:{...start.settings,fps:60}}, {loginDisplay:true}]) {
+      {settings:{...start.settings,fps:60}}, {loginDisplay:true},
+      {loginDisplay:true,loginMode:9},{loginDisplay:true,loginMode:10}]) {
       const c=await control({display:false});
       c.send({...start,...invalid});
       await c.closed();await expect('CANCELLED');
     }
     console.log('PASS reject ordinary desktop, diagnostics and unauthorized display');
+    for (const invalid of [{loginMode:10},{loginDisplay:true,loginMode:11},
+      {loginDisplay:true,loginMode:4294967306},{loginDisplay:true,loginMode:10,stats:true},
+      {loginDisplay:true,loginMode:9,settings:{width:3520,height:1980,fps:60}}]) {
+      const c=await control();
+      c.send({...start,...invalid});
+      await c.closed();await expect('CANCELLED');
+    }
+    console.log('PASS reject unapproved, oversized or malformed near-4K login mode');
     command('D');await expect('DENY_PREPARE');
     const denied=await control();
     denied.send(start);

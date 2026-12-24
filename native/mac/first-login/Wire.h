@@ -1,6 +1,20 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include <cstdint>
+#include <iterator>
+
+// Append-only pairs match LOGIN_MODES in src/main/session.cjs. These size
+// only the explicitly requested headless display, never the login stream.
+inline constexpr int URLoginDisplaySizes[][2]={
+    {1920,1080},{2560,1600},{3024,1964},{3840,2160},{3520,1980}
+};
+inline constexpr uint32_t URLoginModeCount=2*std::size(URLoginDisplaySizes);
+struct URLoginDisplayMode { int width,height,hz; };
+constexpr URLoginDisplayMode URLoginDisplayForMode(uint32_t mode) {
+    if (!mode || mode>URLoginModeCount) return {};
+    const auto &size=URLoginDisplaySizes[(mode-1)/2];
+    return {size[0],size[1],mode%2?60:120};
+}
 
 // Syntax and vocabulary only. The caller must still check the peer, consent,
 // session phase and authorization of every operation, including display use.

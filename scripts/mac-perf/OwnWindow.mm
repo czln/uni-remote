@@ -7,6 +7,10 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef UR_WINDOW_DIAGNOSTIC
+#include "WindowCadence.hpp" // compile-time guard for this experiment
+#endif
+
 @interface URTestPanel : NSPanel
 - (void)displayRefresh:(CADisplayLink *)sender;
 @end
@@ -21,6 +25,31 @@ NSUInteger updates,transactions;
 double startTime, refresh, updateRate, lastRefresh;
 bool requirePrimary;
 constexpr int rowHeight=28, cycle=20*rowHeight;
+#ifdef UR_WINDOW_DIAGNOSTIC
+bool continuous;
+NSString *const scrollKey=@"fixture-scroll";
+
+// The compositor interpolates one repeating animation. A successful setup
+// counts as precisely one commit, regardless of the requested refresh rate.
+bool animateScroll() {
+    CABasicAnimation *scroll=[CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+    scroll.fromValue=@0;
+    scroll.toValue=@(-cycle);
+    scroll.duration=cycle/420.;
+    scroll.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    scroll.repeatCount=HUGE_VALF;
+    const float rate=float(std::min(refresh,120.));
+    scroll.preferredFrameRateRange=CAFrameRateRangeMake(rate,rate,rate);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [rows addAnimation:scroll forKey:scrollKey];
+    [CATransaction commit];
+    [CATransaction flush];
+    if (![rows animationForKey:scrollKey]) return false;
+    ++transactions;
+    return true;
+}
+#endif
 
 // Rasterize the strip once at native backing resolution. The strip repeats
 // exactly at the scroll boundary, including the background of each row.
@@ -90,6 +119,10 @@ void submitScroll(double elapsed) {
 }
 
 void closePanel() {
+#ifdef UR_WINDOW_DIAGNOSTIC
+    if (continuous) [rows removeAnimationForKey:scrollKey];
+    continuous=false;
+#endif
     [displayLink invalidate];
     displayLink=nil;
     [panel orderOut:nil];
@@ -115,6 +148,12 @@ void closePanel() {
 TEST_API uint32_t ur_test_window_open(double *info,uint32_t count) {
     @autoreleasepool {
         if (!NSThread.isMainThread || panel || !info || count!=7) return 0;
+#ifdef UR_WINDOW_DIAGNOSTIC
+        const auto ca=getenv("UR_WINDOW_CA_ANIMATION");
+        if (ca && (std::strcmp(ca,"1") || getenv("UR_WINDOW_DISPLAY_LINK") ||
+                   getenv("UR_WINDOW_OVERSAMPLE") || !getenv("UR_REQUIRE_PRIMARY"))) return 0;
+        continuous=ca!=nullptr;
+#endif
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
@@ -187,6 +226,9 @@ TEST_API uint32_t ur_test_window_open(double *info,uint32_t count) {
         updates=0;
         transactions=0;
         startTime=CACurrentMediaTime();
+#ifdef UR_WINDOW_DIAGNOSTIC
+        if (continuous && !animateScroll()) {closePanel();return 0;}
+#endif
         const char *linkMode=getenv("UR_WINDOW_DISPLAY_LINK");
         if (linkMode && std::strcmp(linkMode,"1")==0) {
             lastRefresh=startTime;
@@ -217,6 +259,9 @@ TEST_API int ur_test_window_tick() {
         // In display-link mode tick only pumps AppKit. A hidden view can
         // legitimately have zero callbacks; never fall back to timer frames.
         if (displayLink) return 0;
+#ifdef UR_WINDOW_DIAGNOSTIC
+        if (continuous) return 0; // No timer fallback or simulated animation ticks.
+#endif
         const double elapsed=CACurrentMediaTime()-startTime;
         const auto n=NSUInteger(elapsed*updateRate)+1;
         if (n>updates) {

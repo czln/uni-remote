@@ -431,6 +431,111 @@ bash scripts/mac-perf/combined/build.sh
 
 归档只保留相对计时 CSV 和受限格式的完成记录，按同一目录内的 `summary.csv` 和 `trials.csv` 核对。解压后从数据包根目录分别执行 `python3 -B scripts/mac-perf/combined/run.py combined/paired --check` 和 `python3 -B scripts/mac-perf/combined/run.py combined/repeat-high --repeat-high --check`。初测 40 轮，复测仅含 1600p120 加停顿的两组，各 4 轮。实验跳过了桌面采集和网络，查看解释与限制时见[同机对照](../../docs/mac-comparison.md)。
 
+## 0.4.6 高分辨率选档和采集复查
+
+### 只读检查现有独立屏幕
+
+`bash scripts/mac-perf/display-modes/build.sh --check` 仅执行模拟数据和链接检查。移除 `--check` 后生成独立的 `work/display-modes/InspectModes`，默认不启动，不打进主应用。在专用测试环境分别传入 `--inspect` 和 `--inspect-duplicates` 可对比默认枚举和包含同分辨率模式的枚举。工具只检查已激活、无镜像及旋转的项目虚拟屏，并对比两次读数。没有其他用途。结果用低位到高位的 60/120 Hz 成对位，按 1920 × 1080、2560 × 1600、3024 × 1964、3840 × 2160、3520 × 1980 排列。
+
+在 Mac mini 上默认检查、包含同分辨率模式、再默认检查，三次 `current` 均为 72、`current2x` 为 64。两次默认检查 `available` 均为 null，`issues` 为 8，表示未列出当前模式。中间一次 `available` 和 `available2x` 都是 73。若返回 null，`observed` 和 `observed2x` 只能用于排查不完整列表。其余错误位 1、2、4 依次为枚举失败、无可用桌面和模式参数缺失。独立屏幕启用与否以主应用实际读回结果为准。
+
+### 双机传输与硬件编码
+
+使用上文同机分项中构建的 `compare` 程序，在 M4 上用同一版 FFmpeg 做高动态 HEVC 测试。分辨率为 3456 × 1944、3520 × 1980、3584 × 2016。输出保存相对计时，不保留码流，`--check` 仅能重算时序和检查亮度 PSNR 范围。
+
+```sh
+python3 -B scripts/mac-perf/compare/near_4k.py "$PWD/work/bench/compare" work/near4k
+python3 -B scripts/mac-perf/compare/near_4k.py --check work/near4k
+```
+
+另在主控执行双机合成源实验。使用本版源码，按前文「两机局域网合成源」新建隔离环境。仅在独立的测试目录运行，保留旧数据。以下命令需 Bash，`UR_DESTINATION` 与 `UR_TEST_DIR` 沿用该节。每轮测试三档，直接生成像素，主屏保持 4K60。第一次采集的第 1–4 轮采用开发中固定码率版本，第 5–8 轮采用 0.4.6 自适应版本。按下列命令在当前源码重跑时须单独记录版本。
+
+```sh
+(
+  set -eu
+  unset UR_WINDOW_CA_ANIMATION UR_WINDOW_PATH_METRICS UR_RETINA UR_REFERENCE_ENCODER
+  export UR_OWN_WINDOW=0 UR_NEAR_4K=1 UR_SECONDS=22 UR_VIEW_SIZE=workspace UR_DEFAULT_SERVICE=0
+  groups=()
+  for i in {1..8}; do
+    case "$i" in 1|4|5|8) motion=1; kind=motion ;; *) motion=0; kind=text ;; esac
+    fixed=0
+    if ((i<=4)); then fixed=1; fi
+    group="near$i-$kind"
+    log="work/bench/$group.log"
+    [[ ! -e "$log" && ! -e "work/bench/$group" ]]
+    UR_RUN="near$i" UR_MOTION="$motion" UR_REVERSE="$((1-i%2))" UR_CONSTANT_TARGET="$fixed" \
+      node scripts/mac-perf/loop-run.cjs --lan > "$log" 2>&1
+    groups+=("$group")
+  done
+  python3 -B scripts/mac-perf/lan-results.py work/bench work/near-live "${groups[@]}"
+)
+```
+
+### 120 Hz 的三种窗口更新方式
+
+第 21–23 节为基于 0.4.5 的独立实验。数据包 `experiments/README.md` 说明如何在各自的临时副本还原三个实验版本与复核逐帧数据。以下复现连续窗口实验。只在专用环境使用已核实的 2560 × 1600、120 Hz 主屏。实验只采集本进程窗口，不操作外部输入。编译与测试须使用同一组程序和校验过的库。命令不会切换主屏。
+
+```sh
+bash scripts/mac-perf/build-local-window.sh --diagnostic
+(
+  set -eu
+  unset UR_WINDOW_DISPLAY_LINK UR_WINDOW_OVERSAMPLE UR_WINDOW_CA_ANIMATION UR_WINDOW_INTERVAL UR_REFERENCE_ENCODER
+  export UR_CONSTANT_TARGET=1
+  take_set() {
+    local group="$1" mode trial=0 file="work/window-diagnostic/cadence$1.jsonl"
+    shift
+    [[ ! -e "$file" ]]
+    for mode in "$@"; do
+      trial=$((trial+1))
+      printf 'Trial %d %s\n' "$trial" "$mode" >> "$file"
+      case "$mode" in
+        displayLink) UR_WINDOW_DISPLAY_LINK=1 work/window-diagnostic/LocalWindow 1600p120 15 ;;
+        caAnimation) UR_WINDOW_CA_ANIMATION=1 work/window-diagnostic/LocalWindow 1600p120 15 ;;
+        timer) work/window-diagnostic/LocalWindow 1600p120 15 ;;
+        *) exit 2 ;;
+      esac >> "$file"
+    done
+    python3 -B scripts/mac-perf/window_cadence.py "$file" "work/window-diagnostic/set$group"
+    python3 -B scripts/mac-perf/window_cadence.py --check "$file" "work/window-diagnostic/set$group"
+  }
+  take_set 1 displayLink caAnimation timer timer caAnimation displayLink
+  take_set 2 caAnimation timer displayLink displayLink timer caAnimation
+  take_set 3 timer displayLink caAnimation caAnimation displayLink timer
+)
+```
+
+### 连续动画走双机连接
+
+另建前文「同窗口采集和编码器对照」环境，确保使用该实验的 `window-host.cjs` 和 `lan-fixture.cjs`。保留 `work/bench/Window.dylib` 和 `work/ref-window/Reference.dylib`，只额外传送诊断版的测试窗口库。加载时按独立路径选择。以下命令需要上文定义的 `fixture_ssh` 与 `measure_window` 函数。测试前确认没有其他会话或性能任务，且现有主屏符合上述要求。测试后独立复核原始显示排列和主屏。若可见性、模式、时钟或原屏恢复有误，应记录失败。
+
+```sh
+(
+  set -euo pipefail
+  COPYFILE_DISABLE=1 tar -cf - work/window-diagnostic/TestWindow.dylib |
+    fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
+  unset UR_NEAR_4K UR_RETINA
+  export UR_OWN_WINDOW=1 UR_REQUIRE_PRIMARY=1 UR_WINDOW_120=1 UR_MOTION=0 UR_DEFAULT_SERVICE=0
+  export UR_VIEW_SIZE=workspace UR_WINDOW_PATH_METRICS=1 UR_WINDOW_CA_ANIMATION=1
+  export UR_WINDOW_INTERVAL=auto UR_WINDOW_OVERSAMPLE=0 UR_WINDOW_DISPLAY_LINK=0
+  export UR_SECONDS=24 UR_CONSTANT_TARGET=1
+  measure_window 82 0 0 1
+  measure_window 83 1 0 1
+  measure_window 84 1 1 1
+  measure_window 85 0 1 1
+  measure_window 86 1 0 1
+  measure_window 87 0 0 1
+  measure_window 88 0 1 1
+  measure_window 89 1 1 1
+  export UR_SECONDS=40 UR_CONSTANT_TARGET=0
+  measure_window 90 0 0 1
+  measure_window 91 0 1 1
+  python3 -B scripts/mac-perf/lan-results.py work/bench work/animation capture{82..91}-window
+)
+python3 -B scripts/mac-perf/echo_windows.py docs --animation | cmp - docs/mac-echo-animation-windows.csv
+```
+
+最后一行只核对已有的独立回显结果。重跑时需使用新目录内的会话 CSV 和对应回显，不能混用既有记录。
+
 ## 0.2.0 独立诊断程序（历史数据复现）
 
 这是独立的诊断程序，用于确定 Mac 上各段的能力上限。日常会话不依赖这个程序。测试应用不注册监听端口，不模拟键鼠，不读取其他应用的窗口。原生时序写入标准错误，编码数据只通过私有管道进入 SSH，不保存图像或视频文件。

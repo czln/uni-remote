@@ -34,7 +34,12 @@ struct Timing {
     uint32_t drawableWidth=0, drawableHeight=0;
 };
 
+// A session's purpose is fixed before its worker queues start. Login has
+// no diagnostic collection, even if a caller mistakenly asks for a report.
+enum class Diagnostics { disabled, desktop };
+
 class Metrics {
+    const Diagnostics mode;
     using Samples = std::vector<double>;
     struct Counts {
         unsigned captured=0, encoded=0, sent=0, received=0, decoded=0, presented=0, skipped=0, coalesced=0;
@@ -44,8 +49,7 @@ class Metrics {
     } count;
     struct Clock { uint64_t time; int64_t offset, roundtrip; };
     std::deque<Clock> clocks;
-    // Only desktop viewers request a report. Authentication keeps the
-    // existing clock calibration cadence, with no diagnostic history.
+    // A reporting desktop viewer opts into the shorter heartbeat interval.
     std::atomic<bool> viewerSampling{false};
     std::vector<std::pair<uint64_t,double>> roundtrips;
     void recordRoundtrip(uint64_t time,int64_t microseconds);
@@ -58,10 +62,12 @@ class Metrics {
     const StreamFormat format;
     int targetKbps;
     uint32_t lastWidth=0, lastHeight=0;
-    uint64_t lastReport=nowUS(), lastPresent=0, total=0;
+    uint64_t lastReport, lastPresent=0, total=0;
     std::optional<int64_t> offset(uint64_t now);
 public:
-    explicit Metrics(StreamFormat format) : format(format),targetKbps(format.kbps) {}
+    explicit Metrics(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)
+        : mode(diagnostics),format(format),targetKbps(format.kbps),lastReport(enabled()?nowUS():0) {}
+    bool enabled() const noexcept { return mode==Diagnostics::desktop; }
     void capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced=false);
     void encode(const Frame& frame);
     void sent(const Packet& packet, uint64_t t);
@@ -75,7 +81,9 @@ public:
     void posted(uint32_t marker);
     uint64_t afterInput(uint64_t sourceTime);
     void sync(uint64_t a,uint64_t b,uint64_t c,uint64_t d);
-    unsigned heartbeatMs() const { return viewerSampling.load(std::memory_order_relaxed) ? 211 : 500; }
+    unsigned heartbeatMs() const {
+        return enabled() && viewerSampling.load(std::memory_order_relaxed) ? 211 : 500;
+    }
     NSDictionary *report(bool host);
 };
 
@@ -86,7 +94,8 @@ class Channel final {
 public:
     const StreamFormat format;
     Metrics stats;
-    explicit Channel(StreamFormat format) : format(format),stats(format) {}
+    explicit Channel(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)
+        : format(format),stats(format,diagnostics) {}
     Channel(const Channel&)=delete;
     Channel& operator=(const Channel&)=delete;
     ~Channel() { if (fd>=0) close(fd); }

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {readFileSync} = require('node:fs');
 const {runInNewContext} = require('node:vm');
-const {build, sampleArchive, attachEchoes, combinationTable} = require('../scripts/diagnostics/build.cjs');
+const {build, sampleArchive, attachEchoes, combinationTable, sweptTable} = require('../scripts/diagnostics/build.cjs');
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
@@ -806,8 +806,19 @@ test('the independent echo experiment is kept separate and allows locating a coi
   const html=build();
   const {samples}=JSON.parse(html.match(/<script id="data" type="application\/json">(.*?)<\/script>/s)[1]);
   const echo=Object.values(samples).filter(rows=>rows.some(r=>r.echoSamples!=null));
-  assert.equal(echo.length,40);
-  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288+32*22);
+  assert.equal(echo.length,60);
+  assert.equal(echo.flat().filter(r=>r.echoSamples!=null).length,288+32*22+16*22+4*38);
+  const ca=Object.fromEntries(Object.entries(samples).filter(([k])=>/^capture(8[2-9]|9[01])-/.test(k)));
+  assert.equal(Object.keys(ca).length,20);
+  const windowReport=loadReport(ca,320);
+  for(const [id,strategy] of [[82,'Uni Remote 编码器，固定'],[86,'Sunshine 编码器，固定'],[90,'Uni Remote 编码器，自适应']]) {
+    windowReport.dataset.value='capture'+id+'-window-1600p120';
+    windowReport.dataset.onchange();
+    assert(windowReport.source.textContent.includes(strategy));
+    assert.match(windowReport.source.textContent,/系统连续动画.*独立回显/);
+    assert.equal(windowReport['round-body'].children.length,10);
+    assert.equal(windowReport['round-medians'].children.length,3);
+  }
   const latest=Object.fromEntries(Object.entries(samples).filter(([k])=>/^capture(6[6-9]|7[0-9]|8[01])-/.test(k)));
   const report=loadReport(latest,320);
   assert.equal(report.dataset.value,'capture66-window-4k60');
@@ -898,4 +909,51 @@ test('the reader keeps initial, single-component and four-trial results separate
   assert.equal(values(0)[7],'—');
   profile.value='none';profile.onchange();
   assert.equal(rows.children.length,0);
+});
+
+test('the 251 ms experiment validates all arms and reports the time-weighted metric separately',()=>{
+  const csv=readFileSync(path.resolve(__dirname,'../docs/mac-swept.csv'),'utf8');
+  const table=sweptTable(csv);
+  assert.equal(table.length,14);
+  assert.equal(table.reduce((n,r)=>n+r.repeats,0),60);
+  const lines=csv.trim().split('\n');
+  const bad=(field,value,index=3)=>{
+    const copy=lines.slice(), cells=copy[index].split(',');
+    cells[lines[0].split(',').indexOf(field)]=value;
+    copy[index]=cells.join(',');
+    return copy.join('\n');
+  };
+  for(const invalid of [lines.slice(0,-1).join('\n'),csv.replace(lines[1],lines[2]),bad('heldP95Ms',''),
+      bad('repeats','4'),bad('heldP99Ms','0.001'),bad('heldOver50Pct','101'),bad('heldOver100Pct','60'),
+      bad('freshP95','2.0',1),bad('holds','14'),bad('encoder','unknown'),bad('ageP50','=1+1')])
+    assert.throws(()=>sweptTable(invalid));
+  const d=loadReport({'capture1-window-4k60':parse(fixtureRows())});
+  const delay=d['combo-delay'],profile=d['combo-profile'],rows=d['combo-rows'];
+  delay.value='swept';delay.onchange();
+  assert.match(d['combo-context'].textContent,/6 轮.*251 ms/);
+  assert(!d['combo-held'].hidden && !d['combo-extra'].hidden);
+  assert.equal(rows.children.length,3);
+  const values=rows.children[2].children.map(c=>c.textContent);
+  assert.deepEqual(values.slice(0,2),['Uni Remote','试验 · 等待 2 ms']);
+  assert.equal(values.length,9);
+  assert(+values[5]>+values[4]);
+  profile.value='4k-60';profile.onchange();
+  assert.equal(rows.children.length,2);
+  assert.match(d['combo-context'].textContent,/4 轮.*2560 × 1440/);
+  delay.value='normal';delay.onchange();
+  assert(d['combo-held'].hidden && d['combo-extra'].hidden);
+  assert.equal(rows.children[0].children.length,8);
+});
+
+test('near-4K fixtures use 16:9 profile validation and preserve the marker boundary',()=>{
+  const raw=readFileSync(path.resolve(__dirname,'../docs/mac-sessions/near2-text-1980p120.csv'),'utf8');
+  const key='near2-text-1980p120';
+  const items=sampleArchive([key+'.csv','near0-text-1980p120.csv','near2-motion-1980p60.csv'],()=>raw);
+  assert.deepEqual(Object.keys(items),[key]);
+  const edited=items[key].map((r,i)=>i===0?{...r,width:3518}:r);
+  assert.throws(()=>sampleArchive([key+'.csv'],()=>schema.serializeCsv(edited)));
+  const d=loadReport(items);
+  d.dataset.value=key;d.dataset.onchange();
+  assert.match(d.source.textContent,/3520 × 1980.*合成.*2582 × 1453.*没有采集主屏/);
+  assert.match(d.meaning.textContent,/计时标记/);
 });

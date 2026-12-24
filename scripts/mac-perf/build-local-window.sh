@@ -2,15 +2,44 @@
 # CPU checks and compile only. Run LocalWindow explicitly on the test Mac.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-[[ $# -eq 0 && $EUID -ne 0 ]] || exit 64
+[[ $EUID -ne 0 && $# -le 1 ]] || exit 64
+diagnostic=0
+if [[ $# -eq 1 ]]; then
+    [[ $1 == --diagnostic ]] || exit 64
+    diagnostic=1
+fi
 umask 077
 ulimit -c 0
 out=work/bench
-host=$out/Window.dylib
-source=$out/TestWindow.dylib
+if (( diagnostic )); then
+    out=work/window-diagnostic
+    [[ ! -L work && ! -L "$out" ]]
+    mkdir -p "$out"
+fi
 [[ ! -L "$out" && ! -L "$out/LocalWindow" ]]
 tmp=$(mktemp -d "$out/local-window.XXXXXX")
 trap '/bin/rm -rf "$tmp"' EXIT
+sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
+if [[ ! -d "$sdk" ]]; then sdk=$(xcrun --sdk macosx --show-sdk-path); fi
+common=(xcrun clang++ -isysroot "$sdk" -std=c++20 -O3 -arch arm64 -mmacosx-version-min=14.4
+    -fobjc-arc -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra -Werror
+    -DUR_WINDOW_FIXTURE -Inative/mac -Wl,-dead_strip)
+host=$out/Window.dylib
+source=$out/TestWindow.dylib
+if (( diagnostic )); then
+    common+=(-DUR_WINDOW_DIAGNOSTIC)
+    # The two diagnostic images never replace ordinary bench or app files.
+    host=$tmp/Window.dylib
+    source=$tmp/TestWindow.dylib
+    dylib=("${common[@]}" -dynamiclib -Wno-deprecated-declarations
+        -framework AppKit -framework Foundation -framework QuartzCore -framework CoreGraphics)
+    "${dylib[@]}" -Wno-unused-parameter -install_name @rpath/Window.dylib \
+        -framework ScreenCaptureKit -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
+        -framework Metal -framework Security native/mac/*.mm -o "$host"
+    "${dylib[@]}" -install_name @rpath/TestWindow.dylib -framework CoreFoundation -framework CoreText \
+        scripts/mac-perf/OwnWindow.mm -o "$source"
+    for file in "$host" "$source"; do codesign --force --sign - --timestamp=none "$file"; done
+fi
 fingerprint() { shasum -a 256 "$1" | cut -d' ' -f1; }
 hostsha=$(fingerprint "$host")
 sourcesha=$(fingerprint "$source")
@@ -26,6 +55,7 @@ for file in "$host" "$source"; do
         exit 1
     fi
     if [[ "$file" == "$host" ]]; then
+        if (( diagnostic )); then grep -qx '_ur_test_window_sample' "$tmp/symbols"; fi
         grep -qx 'getCurrentProcessShareableContentWithCompletionHandler:' "$tmp/names"
         grep -qx 'initWithDesktopIndependentWindow:' "$tmp/names"
         grep -qx '_VTCompressionSessionEncodeFrameWithOutputHandler' "$tmp/symbols"
@@ -34,16 +64,15 @@ for file in "$host" "$source"; do
     else
         for fn in open tick close updates; do grep -qx "_ur_test_window_$fn" "$tmp/symbols"; done
         grep -qx 'UR_REQUIRE_PRIMARY' "$tmp/names"
+        if (( diagnostic )); then
+            grep -qx 'UR_WINDOW_CA_ANIMATION' "$tmp/names"
+            grep -qx 'transform.translation.y' "$tmp/names"
+        fi
         link=0
         if grep -qx 'UR_WINDOW_DISPLAY_LINK' "$tmp/names"; then link=1; fi
     fi
 done
-sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-if [[ ! -d "$sdk" ]]; then sdk=$(xcrun --sdk macosx --show-sdk-path); fi
-cc=(xcrun clang++ -isysroot "$sdk" -std=c++20 -O3 -arch arm64 -mmacosx-version-min=14.4
-    -fobjc-arc -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra -Werror
-    -DUR_WINDOW_FIXTURE -Inative/mac -Wl,-dead_strip
-    scripts/mac-perf/LocalWindow.mm native/mac/Channel.mm -framework Foundation)
+cc=("${common[@]}" scripts/mac-perf/LocalWindow.mm native/mac/Channel.mm -framework Foundation)
 "${cc[@]}" -DUR_LOCAL_WINDOW_CPU -o "$tmp/check"
 nm -uj "$tmp/check" > "$tmp/cpu"
 if grep -E '_dlopen|_socket|_CG(Display|Main|Event)|_VT(Compression|Decompression)|_OBJC_CLASS_\$_(SCStream|NSApplication)' "$tmp/cpu"; then
@@ -64,5 +93,11 @@ fi
 [[ $hostsha == "$(fingerprint "$host")" && $sourcesha == "$(fingerprint "$source")" ]]
 codesign --force --sign - --timestamp=none "$exe"
 codesign --verify --strict "$exe"
+if (( diagnostic )); then
+    for file in Window.dylib TestWindow.dylib; do
+        [[ ! -L "$out/$file" && ! -d "$out/$file" ]]
+    done
+    mv -f "$host" "$source" "$out/"
+fi
 mv -f "$exe" "$out/LocalWindow"
-echo "Ready: $out/LocalWindow 4k60|1600p60|1600p120 [1..50] (UR_WINDOW_DISPLAY_LINK supported=$link)"
+echo "Ready: $out/LocalWindow 4k60|1600p60|1600p120 [1..50] (UR_WINDOW_DISPLAY_LINK supported=$link, diagnostics=$diagnostic)"

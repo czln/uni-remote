@@ -153,7 +153,7 @@ bool screenReady(CGDirectDisplayID display) {
     if (width<16 || height<16 || width>1920 || height>1080) {
         [self finish:ticket];reply(nil,0,0);return;
     }
-    _link=std::make_shared<ur::Channel>(ur::StreamFormat{width,height,30,40000,true});
+    _link=std::make_shared<ur::Channel>(ur::StreamFormat{width,height,30,40000,true},ur::Diagnostics::disabled);
     const int fd=_link->openPair();
     if (fd<0) { [self finish:ticket];reply(nil,0,0);return; }
     NSFileHandle *pipe=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
@@ -167,16 +167,15 @@ bool screenReady(CGDirectDisplayID display) {
     reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
     dispatch_async(dispatch_get_main_queue(),^{
         if (!self->_registered || self->_ending || self->_ticket || !ticket ||
-            ticket<=self->_lastTicket || mode>8 || !permitted()) {reply(nil,0,0);return;}
+            ticket<=self->_lastTicket || mode>URLoginModeCount || !permitted()) {reply(nil,0,0);return;}
         self->_ticket=self->_lastTicket=ticket;
         self->_deadline=ur::nowUS()+120000000ULL;
         self->_display=CGMainDisplayID();
         if (!screenReady(self->_display) && mode && ur_display_headless()) {
             // Pre-create the owner's chosen desktop mode. The screen stream
             // itself is still loginwindow-only with a hard 1080p30 ceiling.
-            constexpr int sizes[][2]={{1920,1080},{2560,1600},{3024,1964},{3840,2160}};
-            const auto &size=sizes[(mode-1)/2];
-            self->_temporary=ur_display_open(size[0],size[1],mode%2?60:120);
+            const auto size=URLoginDisplayForMode(mode);
+            self->_temporary=ur_display_open(size.width,size.height,size.hz);
             self->_display=ur_display_id(self->_temporary);
         }
         [self waitForDisplay:ticket attempts:30 reply:reply];

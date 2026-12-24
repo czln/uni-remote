@@ -1,6 +1,15 @@
 'use strict';
 // Display selection never grants input, capture or device trust. The host
 // repeats its session and permission checks once the chosen mode settles.
+// Append only. Each size owns a 60/120 Hz pair of bits in UniDisplayMode
+// and a corresponding pair of one-based login display mode numbers.
+const DISPLAY_SIZES=Object.freeze([
+  [1920,1080],[2560,1600],[3024,1964],[3840,2160],[3520,1980]
+].map(Object.freeze));
+function supportedSize(width,height) {
+  return DISPLAY_SIZES.some(([w,h])=>w===width && h===height);
+}
+
 function currentPrimary(screen) {
   try {
     const d=screen.getPrimaryDisplay();
@@ -33,7 +42,7 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
   check();
   const mode=loginMode===undefined ? {width:1920,height:1080,fps:60} : loginMode;
   if (!mode || ![60,120].includes(mode.fps) ||
-      ![[1920,1080],[2560,1600],[3024,1964],[3840,2160]].some(([w,h])=>w===mode.width && h===mode.height))
+      !supportedSize(mode.width,mode.height))
     throw Error('独立屏幕模式无效。');
   try {
     return await primary.acquire({width:mode.width,height:mode.height,fps:mode.fps},alive);
@@ -41,4 +50,4 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
     throw Error('锁屏后无法准备系统登录窗口所需的临时显示器。');
   }
 }
-module.exports={selectHostDisplay,currentPrimary};
+module.exports={selectHostDisplay,currentPrimary,DISPLAY_SIZES,supportedSize};

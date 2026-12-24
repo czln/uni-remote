@@ -7,6 +7,22 @@ Encoder::Encoder(StreamFormat f, OnFrame onFrame, OnDrop droppedFrame)
     : format(f), callback(std::move(onFrame)), onDrop(std::move(droppedFrame)) {}
 Encoder::~Encoder() { finish(); }
 
+#ifdef UR_POOL_BENCH
+bool Encoder::configurePoolTrial(unsigned slots, bool describeInput, std::span<uint64_t> stamps) {
+    if (session || !trialStamps.empty() || (slots!=2 && slots!=3) || (!describeInput && slots!=2) ||
+        stamps.empty() || stamps.size()>2048) return false;
+    capacity=dispatch_semaphore_create(slots);
+    if (!capacity) return false;
+    describePoolInput=describeInput;
+    trialStamps=stamps;
+    return true;
+}
+
+CVPixelBufferPoolRef Encoder::poolForTrial() const {
+    return session ? VTCompressionSessionGetPixelBufferPool(session) : nullptr;
+}
+#endif
+
 bool Encoder::open() {
     const auto [w,h,fps,kbps,hevc] = format;
     if (session || w < 16 || h < 16 || w > 3840 || h > 3840 || w%2 || h%2 ||
@@ -21,8 +37,18 @@ bool Encoder::open() {
 #endif
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+#ifdef UR_POOL_BENCH
+    if (trialStamps.empty() || w!=3840 || h!=2160 || fps!=120 || kbps!=100000 || !hevc) return false;
+    NSDictionary *attrs=describePoolInput ?
+        @{(__bridge id)kCVPixelBufferWidthKey:@(w), (__bridge id)kCVPixelBufferHeightKey:@(h),
+          (__bridge id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+          (__bridge id)kCVPixelBufferIOSurfacePropertiesKey:@{}} : nil;
+    if (VTCompressionSessionCreate(NULL,w,h,codec,(__bridge CFDictionaryRef)spec,
+            (__bridge CFDictionaryRef)attrs,NULL,NULL,NULL,&session)) return false;
+#else
     if (VTCompressionSessionCreate(NULL, w,h,codec, (__bridge CFDictionaryRef)spec, NULL,NULL,NULL,NULL,&session))
         return false;
+#endif
     auto set = [&](CFStringRef key, id value) {
         return VTSessionSetProperty(session,key,(__bridge CFTypeRef)value) == noErr;
     };
@@ -100,6 +126,9 @@ bool Encoder::copy(CMSampleBufferRef sample, Frame &frame) {
 
 bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, uint64_t capture, uint64_t deadline) {
     if (!session || error || !buffer || index<=lastInput) return false;
+#ifdef UR_POOL_BENCH
+    if (index>trialStamps.size()) {error=true; return false;}
+#endif
     if (CVPixelBufferGetWidth(buffer) != size_t(format.width) ||
         CVPixelBufferGetHeight(buffer) != size_t(format.height) ||
         CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
@@ -122,6 +151,11 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
     lastInput=index;
     bool key = requireSync.exchange(false);
     NSDictionary *options = key ? @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES} : nil;
+#ifdef UR_POOL_BENCH
+    // Stamp after the semaphore and any keyframe setup, separately from
+    // the admission attempt and the original Frame::submit timestamp.
+    trialStamps[index-1]=nowUS();
+#endif
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         session,buffer, CMTimeMake(counter,timebase), kCMTimeInvalid,
         (__bridge CFDictionaryRef)options,NULL,^(OSStatus status, VTEncodeInfoFlags flags,CMSampleBufferRef sample) {
@@ -150,7 +184,11 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 
 void Encoder::finish() {
     if (!session) return;
+#ifdef UR_POOL_BENCH
+    if (VTCompressionSessionCompleteFrames(session,kCMTimeInvalid)) error=true;
+#else
     VTCompressionSessionCompleteFrames(session,kCMTimeInvalid);
+#endif
     VTCompressionSessionInvalidate(session);
     CFRelease(session);
     session = nullptr;

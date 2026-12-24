@@ -20,7 +20,10 @@ function endpoint(peer,connection) {
 }
 
 function openSource(root) {
-  const test=require('koffi').load(path.join(root,'work/bench/TestWindow.dylib'));
+  const continuous=process.env.UR_WINDOW_CA_ANIMATION==='1';
+  if (continuous && (process.env.UR_WINDOW_DISPLAY_LINK || process.env.UR_WINDOW_OVERSAMPLE ||
+      process.env.UR_REQUIRE_PRIMARY!=='1')) throw Error('Conflicting animation options');
+  const test=require('koffi').load(path.join(root,continuous?'work/window-diagnostic/TestWindow.dylib':'work/bench/TestWindow.dylib'));
   const open=test.func('uint32_t ur_test_window_open(void *,uint32_t)');
   const tick=test.func('int ur_test_window_tick()');
   const close=test.func('void ur_test_window_close()');
@@ -35,7 +38,7 @@ function openSource(root) {
     close();
     throw Error('Cannot confirm native dimensions of the generated AppKit window');
   }
-  const source={width,height,pointWidth,pointHeight,scaleFactor,hz,primary:isPrimary===1};
+  const source={width,height,pointWidth,pointHeight,scaleFactor,hz,primary:isPrimary===1,continuous};
   const display={id,bounds:{width:pointWidth,height:pointHeight},scaleFactor,displayFrequency:hz};
   return {display,source,tick,updates,close};
 }
@@ -77,6 +80,7 @@ async function main() {
   },1000);
   counts.unref();
   function checkSource() {
+    if (source.continuous && Number(window.updates())!==1) throw Error('Continuous scroll was not activated');
     if (window.tick()!==0) throw Error('The generated window or current monitor changed');
   }
   const linked=process.env.UR_WINDOW_DISPLAY_LINK==='1';

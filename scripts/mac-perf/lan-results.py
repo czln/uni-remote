@@ -37,7 +37,8 @@ CAPTURE_SIZES = {"1440p60": (2560, 1440), "4k60": (3840, 2160),
                  "1600p60": (2560, 1600), "1600p120": (2560, 1600)}
 RETINA_SIZES = {"1600p60": (2560, 1600), "1600p120": (2560, 1600),
                 "1964p60": (3024, 1964), "1964p120": (3024, 1964)}
-RUN_NAME = re.compile(r"capture[1-9][0-9]*-window|(?:final|retina)[1-9][0-9]*-(?:motion|text)"
+NEAR_SIZES = {"1440p120": (2560, 1440), "1980p120": (3520, 1980), "4k120": (3840, 2160)}
+RUN_NAME = re.compile(r"capture[1-9][0-9]*-window|(?:final|retina|near)[1-9][0-9]*-(?:motion|text)"
                       r"|real(?:-[a-z0-9]+)*|sustain(?:-[a-z0-9]+)+"
                       r"|replay[1-9][0-9]?-(?:normal|controlled)-(?P<geometry>tall|wide)-(?:uni|sunshine|adaptive)")
 
@@ -234,6 +235,8 @@ def gather(root, groups, out):
             sizes, matrices = CAPTURE_SIZES, (REPLAY_PROFILES[geometry],)
         elif group.startswith("capture"):
             sizes, matrices = CAPTURE_SIZES, CAPTURE_SETS
+        elif group.startswith("near"):
+            sizes, matrices = NEAR_SIZES, (set(NEAR_SIZES),)
         elif group.startswith("retina"):
             sizes, matrices = RETINA_SIZES, (set(RETINA_SIZES),)
         if not profiles or len(profiles) != len(timings):
@@ -246,7 +249,7 @@ def gather(root, groups, out):
             raise ValueError("Unexpected test profiles")
         verified = []
         for profile, ms, details in timings:
-            if (geometry or group.startswith("retina")) and "negotiated" in details:
+            if (geometry or group.startswith(("retina","near"))) and "negotiated" in details:
                 fields = re.findall(r"\b(width|height|fps)['\"]?\s*:\s*(\d+)(?=[\s,}]|$)",
                                     details.partition("negotiated")[-1])
                 expected = dict(width=sizes[profile][0], height=sizes[profile][1],
@@ -258,8 +261,10 @@ def gather(root, groups, out):
                             expected_size=sizes.get(profile), replay=bool(geometry))
             # Large window comparisons must use the actual Metal texture,
             # not just the encoded input. Keep historical rows blank.
-            if group.startswith(("capture", "retina")):
+            if group.startswith(("capture", "retina", "near")):
                 draw = re.findall(r"^Metal drawable " + re.escape(profile) + r" (\d+)x(\d+)$", logfile, re.M)
+                if group.startswith("near") and not draw:
+                    raise ValueError("Missing Metal size for large-window comparison")
                 if draw:
                     stable = list(csv.DictReader(raw.splitlines()))[2:]
                     actual = {(r.get("drawableWidth"), r.get("drawableHeight")) for r in stable}

@@ -247,6 +247,56 @@ static void checkHeaders() {
     assert(!validSample(frame,sizeof frame,false,false));
 }
 
+static void checkDisabledDiagnostics() {
+    constexpr StreamFormat login{1920,1080,30,40000,true};
+    Channel auth(login,Diagnostics::disabled);
+    Metrics separate(login,Diagnostics::disabled);
+    Metrics desktop(login,Diagnostics::desktop);
+    Channel ordinary(login);
+    assert(!auth.stats.enabled() && !separate.enabled());
+    assert(ordinary.stats.enabled() && desktop.enabled());
+    assert(auth.stats.report(false)==nil && auth.stats.heartbeatMs()==500);
+
+    // Give every entry point valid data. Neither side of login may issue a
+    // marker, accumulate samples, or change cadence when polled by mistake.
+    const auto exercise=[](Metrics& m) {
+        for (uint32_t i=1;i<=4;++i) {
+            const auto t=nowUS();
+            const Frame f{.index=i,.display=t-10000,.capture=t-9000,.submit=t-8000,.encoded=t-7000};
+            const Packet p{.kind=video,.seq=i,.display=f.display,.capture=f.capture,
+                           .submit=f.submit,.encoded=f.encoded,.size=512,.input=i};
+            const Timing v{f.capture,t-5000,t-4000,t-3000,i,1920,1080};
+            m.capture(f.display,f.capture,true,true);
+            m.encode(f);
+            m.sent(p,t-6000);
+            m.acknowledged(f.encoded,t-3000);
+            m.targetRate(20000);
+            m.sync(t-4000,t-3000,t-2000,t-1000);
+            m.receive(p,t-6000,v.received);
+            m.decode(v,t-6000);
+            m.present(v,t);
+            m.skip();
+            assert(!m.beginInput());
+            m.posted(i);
+            assert(!m.afterInput(nowUS()));
+            assert(m.report(true)==nil && m.report(false)==nil);
+            assert(!m.enabled() && m.heartbeatMs()==500);
+        }
+    };
+    exercise(auth.stats);
+    exercise(separate);
+
+    // A desktop session with the exact same format starts with clean state.
+    auto row=desktop.report(false);
+    assert([row[@"frames"] isEqual:@0] && [row[@"rttSamples"] isEqual:@0]);
+    assert([row[@"inputPending"] isEqual:@0] && [row[@"presentIntervalSamples"] isEqual:@0]);
+    assert(desktop.heartbeatMs()==211 && desktop.beginInput()==1);
+    ordinary.stats.posted(1);
+    exercise(auth.stats);
+    assert(ordinary.stats.afterInput(nowUS())==1);
+    assert([desktop.report(false)[@"inputPending"] isEqual:@1]);
+}
+
 static void checkMetrics() {
     Metrics m(format);
     uint64_t t=nowUS();
@@ -629,6 +679,7 @@ int main() {
         checkStillSource();
         checkDecodeSlots();
         checkHeaders();
+        checkDisabledDiagnostics();
         checkMetrics();
         checkDistinctPresentations();
         checkInputHistory();

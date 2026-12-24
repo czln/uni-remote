@@ -1,6 +1,6 @@
 'use strict';
 // Exercise the native bridge's role and authentication gates using inert
-// stand-ins only. The login viewer does not have a distinct ur_open call.
+// stand-ins only. A login viewer has a distinct isolated ABI entry.
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
@@ -20,7 +20,7 @@ function launch(role,authentication,legacy=false) {
   const lib={
     func(signature) {
       const name=signature.match(/ur_\w+/)[0];
-      if (legacy && name==='ur_enable_still_recovery') throw Error('older native library');
+      if (legacy && ['ur_enable_still_recovery','ur_open_login_viewer'].includes(name)) throw Error('older native library');
       return ()=>{
         trace.push(name);
         return 1;
@@ -46,13 +46,15 @@ function launch(role,authentication,legacy=false) {
 test('only the explicit non-login viewer enables static recovery before start',()=>{
   const desktop=launch('viewer',false);
   assert.deepEqual(desktop,['ur_version','ur_open','ur_enable_still_recovery','ur_start','ur_close']);
-  for (const mode of [true,undefined,null,0]) {
+  assert.deepEqual(launch('viewer',true),['ur_version','ur_open_login_viewer','ur_start','ur_close']);
+  for (const mode of [undefined,null,0]) {
     assert.deepEqual(launch('viewer',mode),['ur_version','ur_open','ur_start','ur_close']);
   }
   assert.deepEqual(launch('host',true),['ur_version','ur_open_login','ur_start','ur_close']);
   assert.deepEqual(launch('host',false),['ur_version','ur_open','ur_start','ur_close']);
 });
 
-test('launch remains compatible with an older native library',()=>{
+test('older native libraries remain compatible for ordinary desktops only',()=>{
+  for (const role of ['viewer','host']) assert.throws(()=>launch(role,true,true),/隔离的登录视频/);
   assert.deepEqual(launch('viewer',false,true),['ur_version','ur_open','ur_start','ur_close']);
 });

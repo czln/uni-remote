@@ -15,7 +15,7 @@ static bool isPrimary(CGDirectDisplayID display) {
 // A bit per supported width/height and refresh rate. Do not print screen
 // names, identifiers, the layout or information about physical monitors.
 static int reusableModes(void) {
-    static const size_t sizes[][2]={{1920,1080},{2560,1600},{3024,1964},{3840,2160}};
+    static const size_t sizes[][2]={{1920,1080},{2560,1600},{3024,1964},{3840,2160},{3520,1980}};
     CGDirectDisplayID ids[64];
     uint32_t count=0, mask=0;
     if (CGGetActiveDisplayList(64,ids,&count)!=kCGErrorSuccess || count>=64) return 2;
@@ -29,6 +29,8 @@ static int reusableModes(void) {
         for (unsigned j=0;j<sizeof(sizes)/sizeof(*sizes);j++) {
             if (CGDisplayModeGetPixelWidth(mode)!=sizes[j][0] ||
                 CGDisplayModeGetPixelHeight(mode)!=sizes[j][1]) continue;
+            if (sizes[j][0]==3520 && (CGDisplayModeGetWidth(mode)!=1760 ||
+                CGDisplayModeGetHeight(mode)!=990)) continue;
             if (fabs(rate-60)<1) mask|=1u<<(2*j);
             if (fabs(rate-120)<1) mask|=2u<<(2*j);
         }

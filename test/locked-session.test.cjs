@@ -318,10 +318,11 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   });
   async function endpoint(name) {
     const pairing=await makePairing({dir:path.join(dir,name),name,platform:'darwin',
-      timeoutMs:3000,nativeVideo:true,lockScreen:true,independentDisplay:true});
+      timeoutMs:3000,nativeVideo:true,lockScreen:true,independentDisplay:true,displayHints:true});
     const side={state:{devices:[],enabled:true},modes:[],opens:0,stops:0,pairing};
     side.controller=new Controller({
       state:side.state,pairing,update(){},emit(){},onEnd(){},onPair(){},isLocal:ip=>ip===host,
+      inspectDisplays:async()=>[{width:3840,height:2160,hz:60},{width:2560,height:1600,hz:120}],
       prepare(native,settings,authentication,mayCreateLoginDisplay,loginMode) {
         side.modes.push({native,settings,authentication,mayCreateLoginDisplay,loginMode});
         return {virtual:!!settings.virtual,
@@ -374,6 +375,30 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   assert.deepEqual(b.modes.map(m=>m.loginMode),[undefined,desktopMode,undefined]);
   assert.deepEqual(b.modes.map(m=>m.settings),[desktop,login,desktop]);
   for (const s of sides) {assert.equal(s.opens,3);assert.equal(s.stops,2);}
+  // Repeat after a second lock with a display that is not in the host's
+  // current inventory. A signed-in host still makes the final mode check.
+  a.controller.stop();
+  await both(undefined);
+  locked=true;
+  a.controller.connect(host,server.address().port,{width:3520,height:1980,fps:120,virtual:true});
+  await both('login');
+  for (let i=0;i<100 && !a.state.session?.displayOptions;i++) await wait(5);
+  assert.deepEqual(a.state.session.displayOptions?.alternatives?.map(r=>r.code),[4,7]);
+  assert.equal(b.modes.length,3);
+  assert.equal(b.state.session.displayOptions,undefined);
+  a.controller.command(a.state.session.id,'openLogin',7);
+  await both('streaming');
+  assert.equal(b.state.session.authentication,true);
+  assert.deepEqual(b.modes.at(-1).loginMode,{width:3840,height:2160,fps:60});
+  assert.deepEqual(b.modes.at(-1).settings,login);
+  locked=false;
+  b.controller.consoleReady();
+  await both('streaming');
+  assert.deepEqual(b.modes.at(-1).settings,{...desktop,fps:60});
+  assert.deepEqual(b.modes.map(m=>m.authentication),[false,true,false,true,false]);
+  assert.equal(b.state.session.displayOptions,undefined);
+  assert.equal(a.state.session.displayOptions,undefined);
+  assert.equal(a.controller.active.link.displayHints,false);
 });
 
 test('loss of authentication media cannot create a desktop without confirmation',t=>{
@@ -469,15 +494,15 @@ test('a login fallback is a separate capability, never a request for a virtual d
   }
 });
 
-test('the eight login display modes follow the selected desktop, independently of the 1080p30 login stream',async t=>{
-  const sizes=[[1920,1080],[2560,1600],[3024,1964],[3840,2160]];
+test('the ten login display modes follow the selected desktop, independently of the 1080p30 login stream',async t=>{
+  const sizes=[[1920,1080],[2560,1600],[3024,1964],[3840,2160],[3520,1980]];
   for (const [index,[width,height]] of sizes.entries()) {
     for (const fps of [30,60,120]) {
       const request={width,height,fps,virtual:true};
       const mode={width,height,fps:fps===120?120:60};
       const loginMode=index*2+(fps===120?2:1);
       for (const firstLogin of [false,true]) {
-        const viewer=fixture(t,'viewer',{firstLogin},request);
+        const viewer=fixture(t,'viewer',{firstLogin,near4k:index===4},request);
         viewer.command('openLogin');
         assert.deepEqual(viewer.link.sent,[{...authStart,loginDisplay:true,loginMode}]);
         assert.deepEqual(viewer.events[0].body,{
@@ -508,8 +533,95 @@ test('the eight login display modes follow the selected desktop, independently o
   assert.deepEqual(legacy.link.sent,[authReady]);
 });
 
+const near={width:3520,height:1980,fps:120};
+
+test('near-4K is opt-in on native links, including hosts without independent display support',async t=>{
+  const {quality}=require('../src/main/session.cjs');
+  for (const fps of [30,60,120]) {
+    const settings={...near,fps};
+    assert.throws(()=>quality(settings,false),/3520 × 1980/);
+    assert.deepEqual(quality(settings,true),settings);
+    const flags={loginRequired:false,independentDisplay:false};
+    const viewer=fixture(t,'viewer',{...flags,near4k:true},settings);
+    const host=fixture(t,'host',flags);
+    const start={type:'start',settings,stats:true,video:'metal'};
+    assert.deepEqual(viewer.link.sent,[start]);
+    host.link.receive(start);
+    await drain();
+    const format={...settings,kbps:fps===120?100000:60000,codec:'H265'};
+    assert.deepEqual(host.link.sent,[{type:'videoReady',format}]);
+    viewer.link.receive(host.link.sent[0]);
+    assert.deepEqual(viewer.video.format,format);
+    assert.deepEqual(host.video.format,format);
+    assert.equal(viewer.video.authentication,false);
+    const fallback=fixture(t,'host',flags);
+    fallback.link.receive({type:'start',settings});
+    await drain();
+    assert.equal(fallback.state.session,null);
+    assert.equal(fallback.prepared.length,0);
+    assert.equal(fallback.link.opens,0);
+  }
+  for (const bad of [{height:1984},{width:3584},{fps:119}])
+    assert.throws(()=>quality({...near,...bad},true));
+});
+
+test('near-4K rejects legacy and compatibility peers before any login prompt or start',t=>{
+  for (const loginRequired of [false,true]) {
+    for (const flags of [{},{near4k:false},{near4k:1},{near4k:'true'},{near4k:true,nativeVideo:false}]) {
+      const f=fixture(t,'viewer',{...flags,loginRequired},near);
+      assert.equal(f.state.session,null);
+      assert.equal(f.phases.includes('login'),false);
+      assert.equal(f.link.opens,0);
+      assert.deepEqual(f.link.sent,[]);
+      if (!loginRequired || flags.nativeVideo!==false) assert.match(f.state.error,/3520 × 1980/);
+    }
+  }
+  for (const near4k of [undefined,true]) {
+    const f=fixture(t,'viewer',{loginRequired:false,trustedReconnect:false,near4k,
+      authorize(){ this.emit('pair',{code:'12345678',peer:this.peer}); }},near);
+    assert.equal(f.phases.includes('pairing'),near4k===true);
+    assert.deepEqual(f.link.sent,[]);
+  }
+  const f=fixture(t,'viewer',{near4k:true,firstLogin:true},near);
+  assert.equal(f.phase,'login');
+  f.link.near4k=false;
+  f.command('openLogin');
+  assert.equal(f.state.session,null);
+  assert.deepEqual(f.link.sent,[]);
+});
+
+test('near-4K desktop handoff requires a fresh host offer and retains virtual mode',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const settings={...near,virtual:true};
+  for (const firstLogin of [false,true]) {
+    for (const near4k of [undefined,true]) {
+      const f=fixture(t,'viewer',{near4k:true,firstLogin},settings);
+      f.command('openLogin');
+      assert.deepEqual(f.link.sent,[{...authStart,loginDisplay:true,loginMode:10}]);
+      f.link.receive(authReady);
+      f.video.onReady();
+      f.link.receive({type:'consoleReady'});
+      t.mock.timers.tick(500);
+      const next=f.dials[1].link;
+      next.near4k=near4k;
+      next.authorize();
+      if (near4k) {
+        assert.deepEqual(next.sent,[{type:'start',video:'metal',settings,stats:true}]);
+        assert.equal(f.phase,'negotiating');
+        next.receive({type:'videoReady',virtual:true,format:{...near,fps:60,kbps:60000,codec:'H265'}});
+      } else {
+        assert.deepEqual(next.sent,[]);
+        assert.match(f.state.error,/3520 × 1980/);
+      }
+      assert.equal(next.opens,0);
+      assert.equal(f.state.session,null);
+      assert.equal(f.c.pendingResume,null);
+    }
+  }
+});
+
 test('only the host may decode an explicitly opted-in, whitelisted login display mode',async t=>{
-  const invalid=[0,9,-1,1.5,Number.MAX_SAFE_INTEGER,'1',true,false,null,[1],desktopMode];
+  const invalid=[0,11,-1,1.5,Number.MAX_SAFE_INTEGER,'1','9','10',true,false,null,[1],desktopMode];
   for (const [role,flags,msg] of [
     ...invalid.map(loginMode=>['host',{},{...independentAuthStart,loginMode}]),
     ['host',{},{...authStart,loginMode:1}],
@@ -851,4 +963,133 @@ test('cursor preference is stripped for compatibility and malformed values canno
     assert.equal(f.prepared.length,0);
     assert.equal(f.state.session,null);
   }
+});
+
+const hints={near4k:true,displayHints:true};
+const largeRequest={width:3520,height:1980,fps:120,cursorMode:'local',virtual:true};
+const query={type:'queryDisplays'};
+const response={type:'displayChoices',modes:[4,7]};
+const lockedChoice=(t,options={},wanted=largeRequest)=>fixture(t,'viewer',{...hints,...options},wanted);
+
+test('only the settled trusted lock confirmation may query supported independent displays',async t=>{
+  for(const [flags,wanted] of [[{firstLogin:true},largeRequest],[{displayHints:undefined},largeRequest],
+      [{},desktopMode],[{loginRequired:false},largeRequest],[{independentDisplay:false},largeRequest]]) {
+    const f=lockedChoice(t,flags,wanted);
+    assert(!f.link.sent.some(x=>x.type===query.type));
+    assert(!f.state.session?.displayOptions);
+  }
+  for(const [flags,message] of [[{}, {...query,settings:{}}],[{loginRequired:false},query],
+      [{displayHints:undefined},query],[{independentDisplay:false},query]]) {
+    const f=fixture(t,'host',{...hints,...flags});
+    let count=0; f.c.inspectDisplays=()=>{count++;};
+    f.link.receive(message);
+    await drain();
+    assert.equal(count,0);
+    assert.equal(f.state.session,null);
+    assert.equal(f.link.opens,0);
+  }
+});
+
+test('display suggestions send only bounded virtual mode codes once and cannot authorize streaming',async t=>{
+  const f=fixture(t,'host',hints);
+  let n=0;f.c.inspectDisplays=async()=>{
+    n++;
+    return [{width:3840,height:2160,hz:60,ignored:'not sent'},{width:2560,height:1600,hz:120,id:42}];
+  };
+  f.link.receive(query);await drain();
+  assert.equal(n,1);assert.deepEqual(f.link.sent,[response]);
+  assert.equal(f.link.opens,0);assert.equal(f.prepared.length,0);assert.equal(f.phase,'login');
+  f.link.receive(query);await drain();
+  assert.equal(n,1);assert(f.link.closed);
+  for(const v of [null,{},[{}],[{width:3520,height:1980,hz:30}],Array(2).fill({width:1920,height:1080,hz:60})]){
+    const g=fixture(t,'host',hints);g.c.inspectDisplays=()=>v;
+    g.link.receive(query);await drain();
+    assert.deepEqual(g.link.sent,[{...response,modes:[]}]);assert.equal(g.phase,'login');
+  }
+});
+
+test('late inventory cannot affect login, restart the timeout, or cross cancellation',async t=>{
+  for(const act of [f=>f.c.stop(), f=>f.link.receive(independentAuthStart),
+      f=>{f.link.trustedReconnect=false;}]){
+    let resolve;
+    const f=fixture(t,'host',hints);
+    f.c.inspectDisplays=()=>new Promise(r=>{resolve=r;});
+    f.link.receive(query);await drain();act(f);
+    resolve([{width:2560,height:1600,hz:120}]);await drain();
+    assert(!f.link.sent.some(m=>m.type===response.type));
+  }
+  const g=lockedChoice(t);
+  const deadline=g.state.session.loginDeadlineMs;
+  g.command('openLogin',null);
+  g.link.receive(response);
+  assert.equal(g.phase,'negotiating');
+  assert.equal(g.state.session.displayOptions,undefined);
+  assert.equal(g.state.session.loginDeadlineMs,deadline);
+  assert.deepEqual(g.link.sent,[query,{...authStart,loginDisplay:true,loginMode:10}]);
+});
+
+test('a selected reusable mode changes only the new desktop after successful authentication',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for(const [selected,code,size] of [
+    [null,10,largeRequest],
+    [4,4,{...largeRequest,width:2560,height:1600}],
+    [7,7,{...largeRequest,width:3840,height:2160,fps:60}]
+  ]){
+    const f=lockedChoice(t);
+    assert.deepEqual(f.link.sent,[query]);
+    assert(!f.state.session.displayOptions);
+    f.link.receive(response);
+    assert.deepEqual(f.state.session.displayOptions,{
+      requested:{width:3520,height:1980,fps:120},
+      alternatives:[{code:4,width:2560,height:1600,fps:120},{code:7,width:3840,height:2160,fps:60}]});
+    assert.equal(f.phase,'login');
+    f.command('openLogin',selected);
+    assert(!f.state.session.displayOptions);
+    assert.deepEqual(f.link.sent,[query,{...authStart,loginDisplay:true,loginMode:code}]);
+    f.link.receive(authReady);f.video.onReady();
+    f.link.receive({type:'consoleReady'});
+    t.mock.timers.tick(450);
+    const next=f.dials[1].link;
+    next.near4k=true;
+    next.authorize();
+    assert.deepEqual(next.sent[0].settings,size);
+    assert.equal(next.sent[0].stats,true);
+  }
+});
+
+test('suggestions never raise FPS, change the default, or offer a redundant choice',t=>{
+  for(const fps of [30,60,120]) {
+    const f=lockedChoice(t,{}, {...largeRequest,fps});
+    f.link.receive(response);
+    assert.deepEqual(f.state.session.displayOptions.alternatives.map(v=>v.fps),[fps,Math.min(fps,60)]);
+    f.command('openLogin',4);
+    assert.equal(f.link.sent.at(-1).loginMode,fps===120?4:3);
+    const g=lockedChoice(t,{}, {...largeRequest,fps,width:2560,height:1600});
+    g.link.receive(response);
+    assert.equal(g.state.session.displayOptions,undefined);
+  }
+  for (const modes of [[],[10],[4,7,10]]) {
+    const f=lockedChoice(t);f.link.receive({...response,modes});
+    assert.equal(f.state.session.displayOptions,undefined);
+    assert.equal(f.phase,'login');
+  }
+});
+
+test('unknown, repeated, forged and stale choices never start video',t=>{
+  for(const modes of [null,{},[0],[11],['4'],[3,4],[7,4],[4,4],[4.5],[true],[1,3,5,7,9,10]]){
+    const f=lockedChoice(t);f.link.receive({...response,modes});
+    assert.equal(f.state.session,null);assert.equal(f.link.opens,0);
+  }
+  const twice=lockedChoice(t);twice.link.receive(response);twice.link.receive(response);
+  assert.equal(twice.state.session,null);
+  for(const selected of [0,2,3,5,10,11,'7',true,{},[4]]){
+    const f=lockedChoice(t);f.link.receive(response);
+    f.state.session.displayOptions.alternatives.push({code:selected,width:1920,height:1080,fps:60});
+    f.command('openLogin',selected);
+    assert(f.link.closed);assert.deepEqual(f.link.sent,[query]);
+  }
+  const f=lockedChoice(t);f.command('openLogin',4);
+  assert(f.link.closed);
+  const g=lockedChoice(t);g.link.receive(response);g.link.trustedReconnect=false;g.command('openLogin',4);
+  assert(g.link.closed);assert.deepEqual(g.link.sent,[query]);
 });

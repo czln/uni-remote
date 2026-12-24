@@ -17,8 +17,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.4.5-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
-| `dist/Uni-Remote-0.4.5-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-0.4.6-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-0.4.6-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,7 +41,7 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.5-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.6-Windows-x64.zip
 ```
 
 ## 验证范围
@@ -55,8 +55,21 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
 在持有有效开发身份并获授权的构建机上，用 `npm run package -- --mac --sign-development`。该选项要求恰好一个有效 Apple Development 签名身份，仅在本机钥匙串使用签名能力，不导出私钥。签名不可用时构建失败，避免误发临时签名包。同一开发身份及标识的后续版本可维持一致的指定要求。首次切换签名方式、换证或改用 Developer ID 分发时仍可能需要重新授权。
 
 1. 退出旧版，将验证过的新版替换到原来位置。只运行这一份。不要清空用户数据目录，设备配对与系统隐私授权相互独立。
-2. 若系统里开关已开，应用仍显示未获授权，先确认正在运行的副本及版本，在系统设置的录屏和辅助功能中只移除 Uni Remote 的旧条目，再添加当前应用。按系统提示授权并退出重开。也可由用户明确选择[针对指定应用的系统授权重置](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos)。重置会撤销已有选择，应用不会自动执行。
-3. 排查时可运行 `"$HOME/Applications/Uni Remote.app/Contents/MacOS/Uni Remote" --diagnose`。诊断返回版本、分辨率、权限、登录项、预检结果和模块加载情况，不发起配对或采集。在已锁定且录屏授权有效时，另加 `--diagnose-session` 会核对系统窗口的所有者与覆盖状态，仅返回布尔结果。
+2. 若系统开关已开，先核对当前运行的副本及版本，在 Finder 中正常打开并检查应用本身。0.4.6 在同一台机器上直接从 SSH 运行包内可执行文件时，三项许可全为否。经 LaunchServices 正常启动后，录屏、辅助功能和事件投递都为是，实机也解出了锁屏流首帧。不要凭一次从终端运行的诊断就删除授权。
+3. 如需复核，可用下面的命令在 Mac 上正常启动一个隐藏的诊断实例。它使用临时资料，不新建配对或监听网络。只有在已锁定且录屏授权有效时，`--diagnose-session` 才核对系统窗口的所有者与覆盖状态，不读取像素。若正常运行的主应用和同条件诊断均显示未获授权，请先退出并重开。必须重置时由机主在系统设置重新添加当前应用，或明确选择[针对指定应用的系统授权重置](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos)。重置会撤销已有选择，应用不会自动执行。
+
+   ```sh
+   (
+     set -eu
+     umask 077
+     d=$(mktemp -d)
+     /usr/bin/open -n -g -j -W --stdout "$d/check.json" --stderr "$d/diagnostic.log" \
+       "$HOME/Applications/Uni Remote.app" --args "--user-data-dir=$d" --diagnose --diagnose-session
+     /usr/bin/plutil -extract permissions json -o - "$d/check.json"
+     /usr/bin/plutil -extract canPost raw -o - "$d/check.json"
+     /usr/bin/plutil -extract session json -o - "$d/check.json"
+   )
+   ```
 
 4. 主应用安装包不含开机登录服务。[首次登录组件](../scripts/mac-first-login/README.md)有独立的编译、签名、目标账户核对和离线解包检查。该测试包使用本机开发签名的可执行文件，安装容器本身未签名且未公证。未获机主批准前不安装、不注册、不启动。
 5. [登录窗口预检包](../scripts/mac-prelogin/README.md)仅供获准的系统能力测试。应用安装及正常升级均不安装该包，也不会自动注册登录项。

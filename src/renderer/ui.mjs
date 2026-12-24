@@ -29,6 +29,7 @@ export function createUI(actions) {
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
   let pointerImage;
+  let displayOwner, displayKey, displayChoices=[];
 
   // Only the negotiated desktop stream can supply the cursor. Use the
   // same unclamped image bounds as input, including during a captured drag.
@@ -43,6 +44,47 @@ export function createUI(actions) {
   for (const type of ['pointerleave','pointercancel','blur']) video.addEventListener(type,showCursor);
   for (const type of ['blur','resize','pagehide']) window.addEventListener(type,showCursor);
   document.addEventListener('visibilitychange',showCursor);
+
+  // Suggestions arrive asynchronously on a trusted lock-screen connection.
+  // Never replace the home-page preferences or send a choice on change.
+  function selectedDisplay() {
+    const select=$('login-display-choice');
+    return !select.disabled && displayChoices.find(m=>String(m.code)===select.value);
+  }
+
+  function renderDisplayOptions(s,login) {
+    const group=$('login-display-options'), select=$('login-display-choice');
+    const options=login && !s.firstLogin && s.displayOptions;
+    const request=options?.requested, choices=options?.alternatives;
+    const valid=m=>Number.isInteger(m?.width) && m.width>0 && m.width<=3840 &&
+      Number.isInteger(m.height) && m.height>0 && m.height<=2160 && [30,60,120].includes(m.fps);
+    const available=valid(request) && Array.isArray(choices) && choices.length>0 && choices.length<=5 &&
+      choices.every(m=>valid(m) && m.fps<=request.fps && Number.isInteger(m.code) && m.code>=1 && m.code<=10) &&
+      new Set(choices.map(m=>m.code)).size===choices.length;
+    group.hidden=!available;
+    if (!available) {
+      const focused=document.activeElement===select;
+      if (displayKey) select.replaceChildren();
+      select.disabled=true;
+      displayOwner=displayKey=undefined;
+      displayChoices=[];
+      if (login && focused) $('phase').focus({preventScroll:true});
+      return;
+    }
+    const label=m=>m.width+' × '+m.height+' · '+m.fps+' FPS';
+    const owner=JSON.stringify([s.id,s.peer.id,label(request)]);
+    const key=JSON.stringify([owner,choices.map(m=>[m.code,label(m)])]);
+    if (key!==displayKey) {
+      const prior=owner===displayOwner && selectedDisplay();
+      select.replaceChildren(new Option('保留原设置 · '+label(request),''),
+        ...choices.map(m=>new Option('尝试复用 · '+label(m),String(m.code))));
+      select.value=prior && choices.some(m=>m.code===prior.code && label(m)===label(prior)) ? String(prior.code) : '';
+      displayOwner=owner;
+      displayKey=key;
+      displayChoices=choices;
+    }
+    select.disabled=$('open-login').disabled;
+  }
 
   // The main process owns the timeout. Keep its original deadline across
   // confirmation, negotiation and playback, even after a delayed UI tick.
@@ -68,6 +110,7 @@ export function createUI(actions) {
       if (!seconds) {
         target.textContent = '登录已超时，请重新连接';
         $('open-login').disabled = true;
+        $('login-display-choice').disabled = true;
         return;
       }
       const pad = value => String(value).padStart(2,'0');
@@ -96,6 +139,9 @@ export function createUI(actions) {
 
   function updateFrameLimit() {
     const native = state?.nativeVideo === true;
+    const large = $('res-near4k');
+    large.hidden = large.disabled = !native;
+    if (!native && $('resolution').value === '3520x1980') $('resolution').value = '2560x1600';
     $('res-4k').textContent = native ? '3840 × 2160' : '3840 × 2160 · 最高 60 FPS';
     const is4K = !native && $('resolution').value === '3840x2160';
     $('fps-120').disabled = is4K;
@@ -340,6 +386,7 @@ export function createUI(actions) {
       $('remember').checked = false;
       if (!s || authentication) stats();
     }
+    renderDisplayOptions(s, login);
     loginCountdown(s, viewer && known && ['login','negotiating','streaming'].includes(s.phase));
     const titleBar = authentication && viewer ? loginKind+' · Uni Remote' : 'Uni Remote';
     if (document.title !== titleBar) document.title = titleBar;
@@ -464,8 +511,14 @@ export function createUI(actions) {
     const s = state.session;
     if (s?.role !== 'viewer' || s.phase !== 'login' || s.authentication !== true || $('open-login').disabled) return;
     if (!s.peer?.id || !state.trusted?.some(device=>device.id===s.peer.id)) return;
+    if (Number.isSafeInteger(s.loginDeadlineMs) && Date.now()>=s.loginDeadlineMs) {
+      loginCountdown(s,true);
+      return;
+    }
+    const code=selectedDisplay()?.code ?? null;
     $('open-login').disabled = true;
-    call('openLogin', s.id);
+    $('login-display-choice').disabled = true;
+    call('openLogin', s.id, code);
   };
   $('fullscreen').onclick = () => {
     call('fullscreen');

@@ -6,13 +6,48 @@ const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('.
 const {resolveFormat,validateFormat}=require('./native-video.cjs');
 const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
 const DESKTOP_START_MS=30000, DESKTOP_ATTEMPTS=16, MAX_REDIAL_MS=2000;
-const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160]];
+const NEAR_4K=[3520,1980];
+const NEAR_4K_ERROR='3520 × 1980 需要两台 Mac 都支持该原生档位，请更新 Uni Remote 或选择其他分辨率。';
+// Append only. The original display-mode codes 1–8 are already on the wire.
+const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160],NEAR_4K];
 // A one-based, paired 60/120 Hz display-mode table shared with the native
 // boot service. This sizes the fallback display, never the login video.
 const LOGIN_MODES=SIZES.flatMap(([width,height])=>[60,120].map(fps=>({width,height,fps})));
+// Reuse the same append-only mode codes as loginMode. No raw system fields
+// are forwarded. One entry per virtual size reports its highest usable Hz.
+function usableDisplays(probed) {
+  if (!Array.isArray(probed) || probed.length>SIZES.length) return [];
+  const widths=new Set(), codes=[];
+  for (const item of probed) {
+    const code=1+LOGIN_MODES.findIndex(m=>m.width===item?.width && m.height===item?.height && m.fps===item?.hz);
+    if (!code || widths.has(item.width)) return [];
+    widths.add(item.width);
+    codes.push(code);
+  }
+  return codes.sort((a,b)=>a-b);
+}
+
+function displayChoices(codes,request) {
+  if (!Array.isArray(codes) || codes.length>SIZES.length) throw Error('invalid display list');
+  const alternatives=[];
+  let previous=0;
+  for (const code of codes) {
+    if (!Number.isInteger(code) || code<1 || code>LOGIN_MODES.length ||
+        Math.ceil(code/2)<=Math.ceil(previous/2)) throw Error('invalid display mode');
+    const {width,height,fps}=LOGIN_MODES[code-1];
+    alternatives.push({code,width,height,fps:Math.min(request.fps,fps)});
+    previous=code;
+  }
+  if (!alternatives.length || alternatives.some(r=>r.width===request.width &&
+      r.height===request.height && r.fps===request.fps)) return;
+  const {width,height,fps}=request;
+  return {requested:{width,height,fps},alternatives};
+}
+
 function quality(q,native=false) {
   if (!q || !SIZES.some(([w,h]) => w === q.width && h === q.height) ||
       ![30,60,120].includes(q.fps)) throw Error('请选择支持的画质和帧率');
+  if (q.width===NEAR_4K[0] && native!==true) throw Error(NEAR_4K_ERROR);
   if (q.virtual!==undefined && (q.virtual!==true || !native))
     throw Error('独立主屏需要双方使用支持该功能的原生版本。');
   if (q.cursorMode!==undefined && !['local','remote'].includes(q.cursorMode))
@@ -52,8 +87,8 @@ function releaseOnClose(input, resetFailed) {
 // Capture and native input are capabilities of the current, authenticated host session only.
 // A renderer message must carry the local, unguessable session id even after a reconnect.
 class Controller {
-  constructor({pairing, state, update, emit, prepare, onEnd, onPair, native, canResume=()=>true, isLocal = allowed, now = () => performance.now()}) {
-    Object.assign(this,{pairing, state, update, emit, prepare, onEnd, onPair, native, canResume, isLocal, now});
+  constructor({pairing, state, update, emit, prepare, onEnd, onPair, native, inspectDisplays, canResume=()=>true, isLocal = allowed, now = () => performance.now()}) {
+    Object.assign(this,{pairing, state, update, emit, prepare, onEnd, onPair, native, inspectDisplays, canResume, isLocal, now});
     this.pendingResume=null;
   }
   connect(host,port,q) {
@@ -101,7 +136,11 @@ class Controller {
     this.update();
   }
   attach(link,role,host,settings,port,resume) {
-    const requested=settings;
+    let requested=settings;
+    // A capability belongs only to this authenticated connection. In particular
+    // the new desktop host must advertise it again after login.
+    const unsupported=()=>role==='viewer' && requested.width===NEAR_4K[0] &&
+      (link.nativeVideo!==true || link.near4k!==true);
     const id=resume?.nextId || randomUUID();
     const view=resume ? {id,role,host,phase:'handoff',authentication:true,peer:resume.peer,
         ...(resume.firstLogin?{firstLogin:true}:{})}
@@ -156,12 +195,16 @@ class Controller {
     });
     link.on('pair',({code,peer})=>{
       if (resume) return link.close('信任已更改，已取消自动重连。');
+      if (unsupported()) return link.close(NEAR_4K_ERROR);
       show('pairing',peer,code);
       this.onPair(role);
     });
     function authorizeLogin() {
       return link.trustedReconnect===true && link.lockScreen===true && link.nativeVideo===true;
     }
+    const canSuggest=()=>this.active===current && link.ready && view.authentication &&
+      link.loginRequired===true && !link.firstLogin && link.displayHints===true &&
+      link.independentDisplay===true && authorizeLogin();
     const startDeadline=()=>{
       clearTimeout(current.timeout);
       current.timeout=setTimeout(()=>{
@@ -176,6 +219,7 @@ class Controller {
     const startViewer=()=>{
       if (this.active!==current || !link.ready || role!=='viewer' || current.requested) return;
       if (view.authentication && !authorizeLogin()) return link.close('设备信任已失效。');
+      if (unsupported()) return link.close(NEAR_4K_ERROR);
       if (requested.virtual && (!current.native || !link.independentDisplay))
         return link.close('对方不支持独立主屏，请更新应用或选择原主屏。');
       current.requested=true;
@@ -209,6 +253,7 @@ class Controller {
       if (role==='viewer') current.native=!!(this.native && link.nativeVideo);
       if (link.loginRequired) {
         if (!this.native || !authorizeLogin()) return link.close('锁屏连接需要双方已记住的设备。');
+        if (unsupported()) return link.close(NEAR_4K_ERROR);
         view.authentication=true;
         if (link.firstLogin===true) {
           view.firstLogin=true;
@@ -217,8 +262,24 @@ class Controller {
         current.native=true;
         view.loginDeadlineMs=Date.now()+LOGIN_MS;
         current.authDeadline=setTimeout(()=>link.close('系统登录已超时。'),LOGIN_MS);
-        if (role==='viewer') current.openLogin=startViewer;
+        if (role==='viewer') current.openLogin=code=>{
+          if (code!=null) {
+            const option=current.choices?.find(r=>r.code===code);
+            if (!option || !canSuggest() || !requested.virtual || link.near4k!==true)
+              return link.close('所选独立主屏已失效，请重新连接。');
+            requested={...requested,width:option.width,height:option.height,fps:option.fps};
+          }
+          delete view.displayOptions;
+          delete current.choices;
+          startViewer();
+        };
         show('login');
+        // Do not block authentication on a local display query. A new
+        // connection always validates the requested mode from scratch.
+        if (role==='viewer' && requested.virtual && canSuggest() && view.phase==='login' && !current.requested) {
+          current.queryPending=true;
+          link.send({type:'queryDisplays'});
+        }
         return;
       }
       if (role==='viewer') startViewer();
@@ -256,6 +317,34 @@ class Controller {
           msg.loginDisplay!==true || link.independentDisplay!==true)) ||
           msg.settings?.loginMode!==undefined || msg.settings?.loginDisplay!==undefined)
         return fail(Error('未获准创建登录主屏。'));
+      if (msg.type==='queryDisplays') {
+        if (Object.keys(msg).length!==1 || role!=='host' || !canSuggest() || view.phase!=='login' ||
+            current.queried || current.starting) return link.close('独立主屏查询无效。');
+        current.queried=true;
+        const pending=()=>canSuggest() && view.phase==='login' && !current.starting;
+        void Promise.resolve().then(()=>pending()?this.inspectDisplays?.():null)
+          .then(usableDisplays).catch(()=>[]).then(modes=>{
+            if (pending()) link.send({type:'displayChoices',modes});
+          });
+        return;
+      }
+      if (msg.type==='displayChoices') {
+        if (role!=='viewer' || !canSuggest() || !current.queryPending || !requested.virtual ||
+            Object.keys(msg).length!==2) return link.close('独立主屏建议无效。');
+        current.queryPending=false;
+        // A quick confirmation can race the single host reply. Do not
+        // change the chosen mode, restart the deadline or touch the stream.
+        if (current.requested || view.phase!=='login') return;
+        let options;
+        try { options=displayChoices(msg.modes,requested); }
+        catch { return link.close('独立主屏建议无效。'); }
+        if (options) {
+          current.choices=options.alternatives.map(item=>({...item}));
+          view.displayOptions=options;
+          this.update();
+        }
+        return;
+      }
       if (msg.type==='failure') {
         if (typeof msg.message==='string') current.remoteError='对方提示：'+msg.message.slice(0,160);
         return link.close('对方无法建立会话');
@@ -437,7 +526,7 @@ class Controller {
     }
     if (!link.ready || view.phase==='handoff') return;
     if (action==='openLogin' && view.authentication && view.phase==='login' && view.role==='viewer') {
-      c.openLogin?.(); return;
+      c.openLogin?.(payload); return;
     }
     if (c.native && ['mediaReady','signal','watching'].includes(action)) return;
     if (view.role==='host' && action==='mediaReady' && c.input && c.offered && c.gotDescription) {

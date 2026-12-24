@@ -65,8 +65,10 @@ void checkHello() {
     for (NSString *k in @[@"known",@"lockScreen",@"independentDisplay"])
         for (id v in @[@NO,@0,@1,@"true",NSNull.null])
             assert(packet(edit(hello,k,v)).kind==Kind::invalid);
-    for (NSString *k in @[@"loginRequired",@"loginDisplay",@"code",@"peer"])
+    for (NSString *k in @[@"loginRequired",@"loginDisplay",@"loginMode",@"near4k",@"code",@"peer"])
         assert(packet(edit(hello,k,@YES)).kind==Kind::invalid);
+    for (id v in @[@YES,@NO,@1,NSNull.null])
+        assert(packet(edit(edit(hello,@"independentDisplay",@YES),@"near4k",v)).kind==Kind::invalid);
     for (NSString *bad in @[@"", @" ", @"\t",@"a\nb",@"A\u2028B",@"A\u2029B",@"a\u202eb",
                              [@"a" stringByPaddingToLength:129 withString:@"b" startingAtIndex:0]])
         assert(packet(edit(hello,@"name",bad)).kind==Kind::invalid);
@@ -89,21 +91,40 @@ void checkStart() {
     NSDictionary *optIn=edit(start,@"loginDisplay",@YES);
     const auto legacy=message(optIn);
     assert(legacy.kind==Kind::start && legacy.loginDisplay && !legacy.independentDisplay && legacy.loginMode==1);
-    for (uint32_t mode=1;mode<=8;++mode) {
+    constexpr URLoginDisplayMode expected[]={
+        {1920,1080,60},{1920,1080,120},{2560,1600,60},{2560,1600,120},
+        {3024,1964,60},{3024,1964,120},{3840,2160,60},{3840,2160,120},
+        {3520,1980,60},{3520,1980,120}
+    };
+    static_assert(URLoginModeCount==std::size(expected));
+    for (uint32_t mode:{0u,11u,UINT32_MAX}) {
+        const auto size=URLoginDisplayForMode(mode);
+        assert(!size.width && !size.height && !size.hz);
+    }
+    for (uint32_t mode=1;mode<=URLoginModeCount;++mode) {
         NSDictionary *request=edit(optIn,@"loginMode",@(mode));
         const auto d=message(request);
         assert(d.kind==Kind::start && d.loginDisplay && d.loginMode==mode);
+        const auto size=URLoginDisplayForMode(d.loginMode);
+        const auto &want=expected[mode-1];
+        assert(size.width==want.width && size.height==want.height && size.hz==want.hz);
         assert(message(edit(start,@"loginMode",@(mode))).kind==Kind::invalid);
         for (id bad in @[@NO,@0,@1,NSNull.null,@"true"])
             assert(message(edit(request,@"loginDisplay",bad)).kind==Kind::invalid);
         assert(message(edit(request,@"authentication",@NO)).kind==Kind::invalid);
+        assert(message(edit(request,@"stats",@YES)).kind==Kind::invalid);
+        assert(message(edit(request,@"settings",edit(settings,@"fps",@(want.hz)))).kind==Kind::invalid);
+        assert(message(edit(request,@"settings",edit(settings,@"width",@3520))).kind==Kind::invalid);
+        assert(message(edit(request,@"settings",edit(settings,@"height",@1980))).kind==Kind::invalid);
+        assert(message(edit(request,@"near4k",@YES)).kind==Kind::invalid);
         assert(message(edit(request,@"extra",@YES)).kind==Kind::invalid);
     }
-    for (id bad in @[@0,@-1,@9,@1.5,@4294967297LL,@YES,@NO,@"1",NSNull.null,@[@1],@{@"id":@1}])
+    for (id bad in @[@0,@-1,@11,@1.5,@9.5,@4294967297LL,@4294967306LL,@YES,@NO,@"1",@"10",NSNull.null,@[@1],@{@"id":@1}])
         assert(message(edit(optIn,@"loginMode",bad)).kind==Kind::invalid);
     assert(message(edit(optIn,@"settings",edit(settings,@"loginMode",@3))).kind==Kind::invalid);
     assert(message(@{@"type":@"watching",@"loginMode":@1}).kind==Kind::invalid);
-    for (NSString *mode in @[@"1.0",@"1e0",@"18446744073709551617",@"1,\"loginMode\":2"]) {
+    for (NSString *mode in @[@"1.0",@"1e0",@"9e0",@"10.0",@"18446744073709551617",
+                             @"18446744073709551626",@"1,\"loginMode\":2",@"9,\"loginMode\":10"]) {
         NSString *json=[NSString stringWithFormat:@"{\"type\":\"message\",\"payload\":{\"type\":\"start\","
             "\"settings\":{\"width\":1920,\"height\":1080,\"fps\":30},\"stats\":false,"
             "\"authentication\":true,\"video\":\"metal\",\"loginDisplay\":true,\"loginMode\":%@}}",mode];

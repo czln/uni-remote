@@ -16,8 +16,8 @@ from drawable_results import timeline
 
 SHAPES = {"4k":(3840,2160,2560,1440), "1600":(2560,1600,2560,1600)}
 CONDITIONS = ("normal","controlled")
-HEADER = re.compile(r"^COMBINED encoder=(uni|sunshine) renderer=(uni|moonlight) "
-                    r"scenario=(normal|controlled) profile=(1600|4k) fps=(60|120) "
+HEADER = re.compile(r"^COMBINED encoder=(uni|sunshine|burst) renderer=(uni|moonlight) "
+                    r"scenario=(normal|controlled|swept) profile=(1600|4k) fps=(60|120) "
                     r"drawable=([0-9]+)x([0-9]+) decoded=(\d+) frames=(\d+)$", re.M)
 
 
@@ -59,7 +59,8 @@ def records(raw, report, condition):
         raise ValueError("Incomplete trace")
     # Validation here also checks every integer, capture/arrival/decode
     # order, time range, steady coverage, and recovery observation.
-    summarize(data, fps, scenario=="controlled")
+    every=251000 if scenario=="swept" else 250000
+    summarize(data, fps, scenario!="normal",every=every)
     observed=set()
     unique=[]
     for r in data:
@@ -72,7 +73,7 @@ def records(raw, report, condition):
             raise ValueError("Out of order")
         if present!=latest:
             unique.append(r)
-    stats=summarize(unique,fps,scenario=="controlled")
+    stats=summarize(unique,fps,scenario!="normal",every=every)
     counts=timeline(data,fps)
     result=dict(encoder=enc,renderer=renderer,scenario=scenario,profile=shape,fps=fps,width=width,height=height,
                 drawableWidth=w,drawableHeight=h,decoded=decoded,shown=shown,**counts,**stats)

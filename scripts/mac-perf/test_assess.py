@@ -422,6 +422,40 @@ class LanTests(unittest.TestCase):
                     gather(root, [group], root/'bad')
                 self.assertEqual(list((root/'bad/mac-sessions').glob('*.csv')), [])
 
+    def test_near_4k_requires_both_full_profiles_and_confirmed_output_sizes(self):
+        cases={"1440p120":(2560,1440),"1980p120":(3520,1980),"4k120":(3840,2160)}
+        tail=('mediaAckMs','mediaAckP95Ms','targetKbps',*lan["RTT_WINDOW"],*lan["HOST_TIMING"],
+              *lan["INPUT_COUNTS"],*lan["DRAWABLE_SIZE"],'hostLateMs')
+        columns=sorted(lan["ALLOWED"].difference(tail))+list(tail)
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            root=Path(tmp)
+            group="near1-motion"
+            (root/group).mkdir()
+            report=root/(group+".log")
+            log=""
+            for key,(width,height) in cases.items():
+                rows=[]
+                for source in host_session():
+                    row=dict.fromkeys(columns,"")
+                    row.update(source)
+                    row.update(width=width,height=height,drawableWidth=1600,drawableHeight=900)
+                    rows.append(row)
+                (root/group/(key+".csv")).write_text(csv_text(rows))
+                log+=f"Metal drawable {key} 1600x900\n{key} first 357 samples 5\n"
+            report.write_text(log)
+            gather(root,[group],root/"results")
+            with (root/"results/mac-lan.csv").open() as stream:
+                data=list(csv.DictReader(stream))
+            self.assertEqual(len(data),3)
+            self.assertEqual(data[1]["width"],"3520")
+            self.assertEqual(data[1]["drawableHeight"],"900")
+            for wrong in (log.replace("1980p120","1964p120"),log.replace("1600x900","1610x900",1),
+                          log.replace("Metal drawable 1980p120 1600x900\n",""),log+log,
+                          log.replace("first 357 samples 5","first 357 negotiated {fps: 60}",1)):
+                report.write_text(wrong)
+                with self.assertRaises(ValueError):
+                    gather(root,[group],root/"bad")
+
     def test_retina_profiles_validate_pixels_and_run_completeness(self):
         sizes = {'1600p60': (2560, 1600), '1600p120': (2560, 1600),
                  '1964p60': (3024, 1964), '1964p120': (3024, 1964)}

@@ -42,6 +42,9 @@ async function run() {
   const login={id:'locked',role:'viewer',phase:'login',authentication:true,host,
     peer:{...peer,name:'未经本机确认的别名'}};
   const settings={width:3840,height:2160,fps:120,virtual:true};
+  const displayOptions={requested:{width:3520,height:1980,fps:120},alternatives:[
+    {code:4,width:2560,height:1600,fps:120},{code:7,width:3840,height:2160,fps:60}
+  ]};
   const signIn={width:1920,height:1080,fps:30};
   const sample={width:3840,height:2160,fps:119,presentFps:118,transport:'metal',
     frameAgeMs:20,frameAgeP95Ms:28,mbps:90,codec:'H265',frames:118};
@@ -59,7 +62,7 @@ async function run() {
     if (action==='connect') quality=payload.quality;
     if (action==='exportStats') exported=payload;
     if (['firstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
-    calls.push({action,id});
+    calls.push({action,id,...(action==='openLogin'?{choice:payload}:{})});
   }
   ipcMain.on('uni:cmd',sink);
   const count=(action,id)=>calls.filter(c=>c.action===action && (!id || c.id===id)).length;
@@ -122,6 +125,11 @@ async function run() {
     await until(()=>initial>0,'initial state');
     await state(null);
     await verify('$("display-original").checked && !$("display-mode-row").hidden','Physical default');
+    await verify('!$("res-near4k").hidden && !$("res-near4k").disabled','Native 16:9 high-refresh option');
+    await js('$("resolution").value="3520x1980";$("resolution").dispatchEvent(new Event("change"));'+
+      '$("fps").value="120";$("devices").querySelector("button").click();');
+    await flush();
+    assert.deepEqual(quality,{width:3520,height:1980,fps:120,cursorMode:'local'});
     await js('$("resolution").value="3840x2160";$("resolution").dispatchEvent(new Event("change"));'+
       '$("fps").value="120";$("display-virtual").click();$("devices").querySelector("button").click();');
     await flush();
@@ -192,19 +200,21 @@ async function run() {
     await state(null,{firstLogin:prior,trusted:[]});
     await verify('!$("first-login-revoke").disabled && $("first-login-name").textContent.includes("不在信任列表")',
       'Unknown former device can still be removed');
-    await state({...login,id:'first',firstLogin:true,loginDeadlineMs:Date.now()+120000},{loginItem,firstLogin:prior});
+    await state({...login,id:'first',firstLogin:true,displayOptions,loginDeadlineMs:Date.now()+120000},{loginItem,firstLogin:prior});
     await verify('!$("trust").open && $("first-login-revoke").disabled && $("phase").textContent==="Mac 等待首次登录"'+
       ' && $("instruction").textContent.includes("Apple 系统登录窗口") && $("instruction").textContent.includes("停止")'+
       ' && !$("open-login").hidden && !$("login-timer").hidden','Explicit first-login confirmation');
     await fits(['session','cancel','open-login','login-timer']);
+    await verify('$("login-display-options").hidden && $("login-display-choice").disabled','No first-login suggestions');
     await snapshot('ui-first-login');
     await state(null);
     await js('$("manage").click();');
     await verify('$("first-login-row").hidden && !$("first-login-name").textContent','Removed stale first-login state');
     await js('$("trust-close").click();');
 
-    await state({...login,id:'unknown'},{trusted:[]});
+    await state({...login,id:'unknown',displayOptions},{trusted:[]});
     await verify('$("open-login").hidden && $("open-login").disabled && $("stage").hidden','Untrusted login disabled');
+    await verify('$("login-display-options").hidden && $("login-display-choice").disabled','No untrusted suggestions');
     await js('$("open-login").click();');
     await flush();
     assert(count('stop','unknown')>0);
@@ -215,8 +225,43 @@ async function run() {
     await js('$("cancel").focus();$("cancel").click()');
     await flush();
     assert.equal(count('stop','no-time'),1);
-    await state({...login,id:'expired',loginDeadlineMs:Date.now()-1000});
-    await verify('$("login-timer").textContent.includes("超时") && $("open-login").disabled','Expired login');
+    await state({...login,id:'expired',displayOptions,loginDeadlineMs:Date.now()-1000});
+    await verify('$("login-timer").textContent.includes("超时") && $("open-login").disabled'+
+      ' && $("login-display-choice").disabled','Expired login');
+
+    const choice={...login,id:'lock-choice',loginDeadlineMs:Date.now()+120000};
+    await state(choice);
+    await verify('$("login-display-options").hidden && $("login-display-choice").disabled','No premature suggestions');
+    await js('$("cancel").focus();');
+    await state({...choice,displayOptions});
+    await verify('document.activeElement===$("cancel") && !$("login-display-options").hidden'+
+      ' && !$("login-display-choice").disabled && !$("login-display-choice").value'+
+      ' && $("login-display-choice").options.length===3'+
+      ' && $("login-display-choice").options[0].textContent.includes("3520 × 1980 · 120 FPS")'+
+      ' && $("login-display-choice").options[1].textContent.includes("2560 × 1600 · 120 FPS")'+
+      ' && $("login-display-choice").options[2].textContent.includes("3840 × 2160 · 60 FPS")',
+      'Async suggestions retain the initial choice and current focus');
+    await fits(['session','login-timer','login-display-options','login-display-choice','cancel','open-login']);
+    await verify('$("session").scrollHeight<=$("session").clientHeight+1','Smallest confirmation layout fits');
+    await snapshot('ui-login-options');
+    await js('const menu=$("login-display-choice");menu.focus();menu.value="4";menu.dispatchEvent(new Event("change"));');
+    await state({...choice,displayOptions});
+    await verify('document.activeElement===$("login-display-choice") && $("login-display-choice").value==="4"'+
+      ' && $("resolution").value==="3840x2160"','Selection survives repeated state, home preferences unchanged');
+    await js('window.dispatchEvent(new Event("blur"));');
+    await flush();
+    assert.equal(count('openLogin',choice.id),0,'Selection and blur must not confirm');
+    await js('$("open-login").click();$("open-login").click();');
+    await flush();
+    assert.deepEqual(calls.filter(c=>c.action==='openLogin' && c.id===choice.id).map(c=>c.choice),[4]);
+    await verify('$("login-display-choice").disabled && $("open-login").disabled','Only one action may be sent');
+    await state({...choice,displayOptions,phase:'negotiating'});
+    await verify('$("login-display-options").hidden && !$("login-display-choice").options.length','Choice cleared after login');
+    await state({...choice,id:'lock-unchanged',displayOptions});
+    await verify('!$("login-display-choice").value','Unrelated session starts with the requested mode');
+    await js('$("open-login").click();');
+    await flush();
+    assert.deepEqual(calls.filter(c=>c.action==='openLogin' && c.id==='lock-unchanged').map(c=>c.choice),[null]);
 
     login.loginDeadlineMs=Date.now()+120000;
     await state(login);
@@ -230,6 +275,7 @@ async function run() {
     await js('$("open-login").click();$("open-login").click();');
     await flush();
     assert.equal(count('openLogin',login.id),1);
+    assert.equal(calls.find(c=>c.action==='openLogin' && c.id===login.id).choice,null);
     assert.equal(count('approve'),0);
     await state({...login,phase:'negotiating'});
     await safeFocus();

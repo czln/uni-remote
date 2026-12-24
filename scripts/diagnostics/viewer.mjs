@@ -3,7 +3,7 @@
 // Embedded by build.cjs. No network access, storage, dynamic markup or external assets.
 (() => {
   const $ = id => document.getElementById(id);
-  const {schema, runs, session, samples, comparisons, combined=[], repeatHigh=[]} = JSON.parse($('data').textContent);
+  const {schema, runs, session, samples, comparisons, combined=[], repeatHigh=[], swept=[]} = JSON.parse($('data').textContent);
   const element = (tag, content, className) => {
     const e = document.createElement(tag);
     if (content != null) e.textContent = content;
@@ -40,7 +40,7 @@
     parent.append(item);
   }
   const cases = Object.keys(samples);
-  const marker = () => /^(?:final|capture|sustain|retina|replay)/.test(options.value);
+  const marker = () => /^(?:final|capture|sustain|retina|replay|near)/.test(options.value);
   // Capture mode comes from the recorded experiment, never from the filename's
   // target rate or measured FPS. A new round stays unclassified until verified.
   const policies4K = {
@@ -79,6 +79,8 @@
     {ids:[62,65], rate:'自适应', service:'响应式视频', mode:'0.4.4 · 大窗口及独立回显',echo:true}
   ];
   const tests1600 = [
+    ...pairedEcho('系统连续动画',[82,85,87,88],[83,84,86,89]),
+    {ids:[90,91],rate:'自适应',service:'响应式视频',mode:'0.4.5 · 大窗口 · 系统连续动画',clock:'系统连续动画',echo:true},
     ...pairedEcho('显示回调',[70,73],[71,72]),
     ...pairedEcho('定时器',[75,76],[74,77]),
     {ids:[17,18], rate:'固定', service:'普通等级', mode:'自动节奏合并'},
@@ -101,9 +103,9 @@
     const tall = profile.startsWith('1600p');
     const size = profile === 'desktop' ? '普通桌面' :
       profile.replace('1440p','1440p · ').replace('1600p','2560 × 1600 · ')
-        .replace('1964p','3024 × 1964 · ').replace('4k','4K · ') + ' FPS';
+        .replace('1964p','3024 × 1964 · ').replace('1980p','3520 × 1980 · ').replace('4k','4K · ') + ' FPS';
     const capture = key.match(/^capture(\d+)-window-/);
-    const fixture = key.match(/^(?:final|retina)(\d+)-(motion|text)-/);
+    const fixture = key.match(/^(?:final|retina|near)(\d+)-(motion|text)-/);
     const retina = key.startsWith('retina');
     const kind = fixture?.[2] === 'motion' ? '合成高动态' : '合成滚动文字';
     const shortTarget = profile.replace('4k','4K').replace('p','p/');
@@ -136,6 +138,11 @@
         encoder = experiment.reference ? 'Sunshine' : 'Uni Remote';
         policy = [experiment.mode, encoder, experiment.rate + '码率目标', experiment.service].filter(Boolean).join(' · ');
       } else if (!policy && !tall) display = '显示模式未记录';
+    } else if (key.startsWith('near')) {
+      round=Number(fixture[1]);
+      title='0.4.6 · 16∶9 高刷 · '+kind;
+      display='实收 '+size;
+      policy=round<=4?'固定码率目标':'自适应码率目标';
     } else if (retina) {
       round = Number(fixture[1]);
       const trial=fixture[2]==='motion' && [3,4,5,6].includes(round);
@@ -157,7 +164,7 @@
     const label = round ? '第 ' + round + ' 轮' : '';
     const shortPolicy = experiment ? (experiment.reference ? 'Sunshine' : 'Uni') + ' ' + experiment.rate +
       '／' + experiment.service.slice(0,2) + (experiment.mode === '初测' ? ' 初测' : '') : policy || '未记录';
-    const compact = retina ? shortTarget + ' · ' + label + ' · ' + (display || kind) :
+    const compact = key.startsWith('near') ? shortTarget+' · '+label+' · '+policy : retina ? shortTarget + ' · ' + label + ' · ' + (display || kind) :
       capture ? shortTarget + ' · ' + label + ' · ' + shortPolicy : null;
     return {group, label, policy, display, size, compact, experiment, encoder, name:group + (label ? '　·　' + label : '')};
   }
@@ -336,6 +343,10 @@
         $('source').textContent = info.name + '。M5 Pro 单机运行两端，经本机回环 TLS 传输，接收窗口为 920 × 650 点。' +
           timing + (info.reference ? '仅将编码器替换为 Sunshine，其余链路使用 Uni Remote。' : '') +
           '高动态 NV12 合成源跳过桌面采集，采集 FPS 表示合成供帧速率。仅发送计时标记，未投递系统键鼠。';
+      } else if (key.startsWith('near')) {
+        const info=descriptions.get(key);
+        $('source').textContent=info.name+'。'+info.policy+'。Mac mini 以合成 NV12 帧直接供给编码器，经实际局域网传输。'+
+          '末帧由本机 Metal 按 '+pixelSize(last.drawableWidth,last.drawableHeight)+' 绘制。没有采集主屏、创建虚拟屏或发送系统键鼠。';
       } else if (key.startsWith('retina')) {
         const info=descriptions.get(key);
         const output = info.display ? info.display+'，接收窗口为当前工作区，末帧由 Metal 按 '+
@@ -581,6 +592,9 @@
   const examples=new Map();
   for (const [key,label,field] of [
     ['capture66-window-4k60','4K60 · 显示回调'],
+    ['near6-text-1980p120','3520 × 1980 · 自适应文字'],
+    ['near8-motion-1980p120','3520 × 1980 · 自适应高动态','frameAgeP95Ms'],
+    ['near1-motion-1980p120','3520 × 1980 · 固定码率波动','rttMaxMs'],
     ['capture73-window-1600p120','120 FPS · 快速更新'],
     ['capture75-window-1600p120','120 FPS · 采集偏慢','captureFps'],
     ['capture70-window-1600p120','120 FPS · 网络波动','echoMaxMs'],
@@ -705,22 +719,24 @@
     if(!canRepeat && $('combo-delay').value==='repeat') $('combo-delay').value='controlled';
     const delay=$('combo-delay').value || 'normal';
     const repeat=delay==='repeat';
-    const entries=repeat?repeatHigh.slice():combined.filter(r=>r.profile+'-'+r.fps===profile && r.scenario===delay);
+    const shifted=delay==='swept';
+    $('combo-held').hidden=$('combo-extra').hidden=!shifted;
+    const entries=repeat?repeatHigh.slice():(shifted?swept:combined).filter(r=>r.profile+'-'+r.fps===profile && r.scenario===delay);
     const body=$('combo-rows');
     body.replaceChildren();
-    const names={uni:'Uni Remote',sunshine:'Sunshine',moonlight:'Moonlight'};
-    const order=r=>2*Number(r.encoder!=='uni')+Number(r.renderer!=='uni');
+    const names={uni:'Uni Remote',sunshine:'Sunshine',moonlight:'Moonlight',burst:'试验 · 等待 2 ms'};
+    const order=r=>r.renderer==='burst'?4:2*Number(r.encoder!=='uni')+Number(r.renderer!=='uni');
     for(const row of entries.sort((a,b)=>order(a)-order(b))) {
       const tr=element('tr');
       tr.append(element('td',names[row.encoder]),element('td',names[row.renderer]));
-      for(const field of ['presentFps','ageP50','ageP95','intervalP95','freshP95','freshAfterLong'])
+      for(const field of ['presentFps','ageP50','ageP95',...(shifted?['heldP95Ms']:[]),'intervalP95','freshP95','freshAfterLong'])
         tr.append(element('td',format(row[field])));
       body.append(tr);
     }
     const r=entries[0];
-    $('combo-context').textContent=r ? (repeat?'四轮复测。':'两轮初测。')+'实际绘制 '+r.drawableWidth+' × '+r.drawableHeight+
+    $('combo-context').textContent=r ? (shifted?'错开停顿，每组 '+r.repeats+' 轮。':repeat?'四轮复测。':'两轮初测。')+'实际绘制 '+r.drawableWidth+' × '+r.drawableHeight+
       '。双向各至少等待 2 ms。'+(delay!=='normal'?
-      '视频每 250 ms 暂停 65 ms，另有一次 320 ms 的长停顿。':'无额外停顿，恢复时间显示为「—」。') : '暂无可用记录。';
+      '视频每 '+(shifted?251:250)+' ms 暂停 65 ms，另有一次 320 ms 的长停顿。':'无额外停顿，恢复时间显示为「—」。') : '暂无可用记录。';
   }
   $('combo-profile').onchange=showCombination;
   $('combo-delay').onchange=showCombination;

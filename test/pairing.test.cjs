@@ -308,6 +308,9 @@ test('feature negotiation requires both macOS peers, both opt-ins and native vid
     const next=await node('other','兼容测试','darwin',options);
     for (const [from,to] of [[a,next],[next,b]]) {
       const pair=await connect(from,to);
+      assert.equal(pair.client.near4k,video);
+      assert.equal(pair.server.near4k,false);
+      assert.throws(()=>{ pair.client.near4k=false; },TypeError);
       for (const link of [pair.client,pair.server]) {
         assert.equal(link.nativeVideo,video);
         assert.equal(link.independentDisplay,display);
@@ -322,26 +325,31 @@ test('feature negotiation requires both macOS peers, both opt-ins and native vid
 });
 
 test('locked reconnect requires two existing pins, isolates login and tears down video on revoke', {timeout:5000}, async t=>{
-  const {a,b,listen,connect}=await setup(t,macFeatures);
+  const {a,b,listen,connect}=await setup(t,{...macFeatures,displayHints:true});
   const first=await connect();
   await approve(first,true,true);
   for (const link of [first.client,first.server]) {
     assert.equal(link.trustedReconnect,false);
     assert.equal(link.loginRequired,false);
+    assert.equal(link.displayHints,false);
   }
   first.client.close();
   const unlocked=await connect(a,b,'ready');
   for (const link of [unlocked.client,unlocked.server]) {
     assert.equal(link.trustedReconnect,true);
     assert.equal(link.loginRequired,false);
+    assert.equal(link.displayHints,false);
   }
   unlocked.client.close();
 
   const pair=await connect(a,b,'ready',()=>true);
+  assert.equal(pair.client.near4k,true);
+  assert.equal(pair.server.near4k,false);
   for (const link of [pair.client,pair.server]) {
     assert.equal(link.ready,true);
     assert.equal(link.trustedReconnect,true);
     assert.equal(link.loginRequired,true);
+    assert.equal(link.displayHints,true);
     assert.equal(link.firstLogin,false);
     assert.equal(link.lockScreen,true);
     assert.equal(link.approve(true),false);
@@ -475,10 +483,18 @@ test('firstLogin is true only in a host hello after mutual trust and lock suppor
   await once(valid,'ready');
   assert.equal(valid.trustedReconnect,true);
   assert.equal(valid.firstLogin,true);
+  assert.equal(valid.near4k,false);
   assert.equal(valid.loginRequired,true);
   assert.equal(valid.connectionRefused,false);
   assert.throws(()=>{ valid.firstLogin=false; },TypeError);
   valid.close();
+  for (const near4k of [0,1,'true',null,true]) {
+    hello={...firstHello,near4k};
+    const candidate=dial(a);
+    await once(candidate,'ready');
+    assert.equal(candidate.near4k,near4k===true);
+    candidate.close();
+  }
   for (const [viewer,changes] of [[untrusted,{}],[unsupported,{}],[a,{known:false}],
       [a,{video:undefined}],[a,{lockScreen:false}],[a,{platform:'win32'}],
       [a,{loginRequired:false}],[a,{loginRequired:undefined}],
@@ -535,6 +551,7 @@ test('first-login TLS handshake survives a refused desktop port and resumes only
       if (frame.type==='hello') {
         assert.equal(frame.known,true);
         assert.equal(frame.firstLogin,undefined);
+        assert.equal(Object.hasOwn(frame,'near4k'),false);
         return send(firstHello);
       }
       if (frame.type==='ping') return send({type:'pong'});

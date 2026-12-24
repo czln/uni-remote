@@ -210,7 +210,7 @@ bool permitted(LAN local,uint32_t peer) {
         _lastPing=now;
         [self send:@{@"type":@"hello",@"name":@"Mac · 系统登录",@"platform":@"darwin",
             @"known":@YES,@"video":@"uni-remote/video-2",@"lockScreen":@YES,
-            @"independentDisplay":@YES,@"loginRequired":@YES,@"firstLogin":@YES}];
+            @"independentDisplay":@YES,@"near4k":@YES,@"loginRequired":@YES,@"firstLogin":@YES}];
         return;
     }
     if (event.kind==URWireKind::ping) { [self send:@{@"type":@"pong"}];return; }

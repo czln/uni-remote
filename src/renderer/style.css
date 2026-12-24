@@ -189,6 +189,11 @@ input[type=checkbox] {width:15px;height:15px;accent-color:var(--accent)}
 .login-timer {white-space:nowrap;font-size:13px;font-weight:550;font-variant-numeric:tabular-nums}
 #login-timer {margin-top:13px;color:var(--accent)}
 #login-timer.urgent {color:var(--danger)}
+#login-display-options {margin-top:14px;padding:12px 14px 14px;border:1px solid #dce5f3;border-radius:12px;text-align:left;background:#f5f8fd}
+#login-display-options label {font-size:13px;font-weight:600}
+#login-display-hint {margin:4px 0 9px;color:var(--soft);font-size:12px;line-height:1.5}
+#login-display-choice {width:100%;text-overflow:ellipsis}
+#login-display-choice:disabled {cursor:default;opacity:.65}
 #stream-timer {color:#dce8ff}
 #stream-timer.urgent {color:#ffc390}
 #stage.authentication .bar {background:#101e35}

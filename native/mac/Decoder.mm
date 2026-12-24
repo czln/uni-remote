@@ -132,6 +132,8 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
 }
 
 bool Decoder::readFrame(const Packet& p,uint64_t first) {
+    // A login session cannot have a desktop input-timing marker.
+    if (p.input && !link->stats.enabled()) return false;
     if (p.sets[0] && !configure(p)) return false;
     if (!session) return false;
     size_t size=p.size-p.sets[0]-p.sets[1]-p.sets[2];

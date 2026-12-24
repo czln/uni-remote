@@ -14,10 +14,10 @@ const ui=createUI({
   firstLogin:id=>{if (!session) command('firstLogin',id);},
   firstPermissions:()=>{if (!session) command('firstPermissions');},
   approve:remember=>command('approve',remember,session?.id),
-  openLogin:id=>{
+  openLogin:(id,code=null)=>{
     if (session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
     loginRequest=id;
-    command('openLogin',null,id);
+    command('openLogin',code,id);
   },
   stop:()=>command('stop',null,session?.id),
   fullscreen:()=>command('fullscreen'),

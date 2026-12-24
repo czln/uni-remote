@@ -69,7 +69,7 @@ async function identity(dir) {
 }
 
 async function makePairing({ dir, name, platform = process.platform, timeoutMs = 60_000,
-  heartbeatMs = 3000, nativeVideo = false, independentDisplay = false, lockScreen = false }) {
+  heartbeatMs = 3000, nativeVideo = false, independentDisplay = false, lockScreen = false, displayHints = false }) {
   if (!label(name) || !platformSupported(platform)) throw new Error('本机名称或平台无效');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Native key decoders and JSON parsers can include fragments of their
@@ -120,7 +120,7 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     const session = new EventEmitter();
     let state = 'tls';
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
-    let display=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
+    let display=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
     let connected=incoming, connectionRefused=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
@@ -165,6 +165,12 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
       return write({ type: 'hello', name, platform, known: pinnedAtStart,
         video:media ? VIDEO_ALPN : undefined,
+        // Older first-login services require the viewer hello's exact fields.
+        // The new resolution is a host capability, independent of virtual mode.
+        ...(incoming && media && {near4k:true}),
+        // Only advertise the query to an already pinned login controller.
+        // The hello itself never reports a display, resolution or refresh rate.
+        ...(incoming && canSuggest && {displayHints:true}),
         ...(offersDisplay && {independentDisplay:true}),
         ...(offersLogin && {lockScreen:true}),
         ...(incoming && lockedAtStart && {loginRequired:true}) });
@@ -204,6 +210,7 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
       if (state === 'hello' && msg.type === 'hello' && label(msg.name) && platformSupported(msg.platform) &&
           typeof msg.known === 'boolean') {
         negotiated=!!media && msg.platform==='darwin' && msg.video===VIDEO_ALPN;
+        near4k=!incoming && negotiated && msg.near4k===true;
         display=negotiated && offersDisplay && msg.independentDisplay===true;
         login=negotiated && offersLogin && msg.lockScreen===true;
         const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
@@ -219,6 +226,8 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
         trustedReconnect=remembered;
         loginRequired=requiresLogin;
         firstLogin=requiresLogin && !incoming && msg.firstLogin===true;
+        canSuggest=!!(display && trustedReconnect && loginRequired && !firstLogin &&
+          (incoming ? displayHints===true : near4k && msg.displayHints===true));
         peer = Object.freeze({ id: peerId, name: msg.name, platform: msg.platform });
         if (incoming && lockedAtStart) {
           onSession(session,socket.remoteAddress);
@@ -295,6 +304,8 @@ async function makePairing({ dir, name, platform = process.platform, timeoutMs =
     Object.defineProperties(session, {
       nativeVideo: { get: () => negotiated },
       independentDisplay: { get: () => display },
+      near4k: { get: () => near4k },
+      displayHints: { get: () => canSuggest },
       lockScreen: { get: () => login },
       trustedReconnect: { get: () => trustedReconnect },
       loginRequired: { get: () => loginRequired },

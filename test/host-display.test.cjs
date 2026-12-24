@@ -62,3 +62,20 @@ test('a restoration cannot create input for a cancelled login or overwrite a new
   assert.equal(await selectHostDisplay(next.options),display);
   assert.deepEqual(next.requests,[]);
 });
+
+test('near-4K can support a headless login without increasing authentication video limits',async()=>{
+  for (const fps of [60,120]) {
+    const f=fixture();
+    const loginMode={width:3520,height:1980,fps};
+    const request={...f.options,loginMode};
+    await selectHostDisplay(request);
+    assert.deepEqual(f.requests,[loginMode]);
+    assert.deepEqual(request.settings,{width:1920,height:1080,fps:30});
+    await selectHostDisplay({...request,screen:{getPrimaryDisplay:()=>display}});
+    await assert.rejects(selectHostDisplay({...request,mayCreateLoginDisplay:false}),/无可用|没有可用/);
+    await assert.rejects(selectHostDisplay({...request,authentication:false}),/没有可用/);
+    for (const wrong of [{height:1978},{width:3518},{fps:30},{fps:'120'}])
+      await assert.rejects(selectHostDisplay({...request,loginMode:{...loginMode,...wrong}}),/无效/);
+    assert.deepEqual(f.requests,[loginMode]);
+  }
+});

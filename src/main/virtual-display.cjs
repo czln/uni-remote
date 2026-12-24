@@ -1,5 +1,6 @@
 'use strict';
 const {setTimeout:delay}=require('node:timers/promises');
+const {DISPLAY_SIZES,supportedSize}=require('./host-display.cjs');
 
 const CANCEL='虚拟显示器启动已取消';
 const TIMEOUT='等待虚拟显示器生效超时';
@@ -18,6 +19,7 @@ function matches(display,slot) {
   return unsignedId(id)===slot.id && Number.isFinite(k) && k>0 &&
     Number.isFinite(bounds?.width) && Number.isFinite(bounds.height) &&
     bounds.width*k===slot.width && bounds.height*k===slot.height &&
+    (slot.width!==3520 || k===2) &&
     (hz==null || hz===0 || (Number.isFinite(hz) && Math.abs(hz-slot.hz)<=1));
 }
 function call(reason,fn) {
@@ -112,7 +114,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
   }
   async function acquire(settings,alive=()=>true) {
     const {width,height,fps}=settings??{};
-    if (![width,height].every(n=>Number.isInteger(n) && n>0) || ![30,60,120].includes(fps) || typeof alive!=='function')
+    if (!supportedSize(width,height) || ![30,60,120].includes(fps) || typeof alive!=='function')
       throw new DisplayError('虚拟显示器参数无效');
     if (!call(INIT,alive)) throw new DisplayError(CANCEL);
     const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,
@@ -135,7 +137,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
           remaining(slot);
         }
         const hints=[];
-        for (const [w,h] of [[1920,1080],[2560,1600],[3024,1964],[3840,2160]]) {
+        for (const [w,h] of DISPLAY_SIZES) {
           const found=Array.isArray(modes) && modes.find(m=>m?.width===w && m.height===h && [60,120].includes(m.hz));
           if (found) hints.push(w+' × '+h+'（最高 '+found.hz+' FPS）');
         }

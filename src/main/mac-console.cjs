@@ -1,5 +1,6 @@
 'use strict';
 const {execFile} = require('node:child_process');
+const {DISPLAY_SIZES,supportedSize} = require('./host-display.cjs');
 const {promisify} = require('node:util');
 const {setTimeout:wait} = require('node:timers/promises');
 const path = require('node:path');
@@ -19,7 +20,8 @@ function decodeFlags(bits) {
 
 function modeMatches(data,id,display,settings,sourceHz) {
   if (typeof data!=='object' || !data || !display?.bounds || !Number.isInteger(id) || id<=0 || id>0xffffffff) return false;
-  if (![30,60,120].includes(settings?.fps)) return false;
+  if (![30,60,120].includes(settings?.fps) || !supportedSize(settings.width,settings.height)) return false;
+  if (settings.width===3520 && (display.scaleFactor!==2 || data.pointWidth!==1760 || data.pointHeight!==990)) return false;
   const preferred=Math.max(60,settings.fps);
   const expected=sourceHz===undefined ? preferred : sourceHz;
   if (![60,120].includes(expected) || expected<preferred) return false;
@@ -34,9 +36,9 @@ function modeMatches(data,id,display,settings,sourceHz) {
 }
 
 function decodeReusableModes(raw) {
-  if (typeof raw!=='string' || !/^(0|[1-9][0-9]{0,2})\n$/.test(raw) || Number(raw)>255) return null;
+  if (typeof raw!=='string' || !/^(0|[1-9][0-9]{0,3})\n$/.test(raw) || Number(raw)>=2**(2*DISPLAY_SIZES.length)) return null;
   const mask=Number(raw);
-  return [[1920,1080],[2560,1600],[3024,1964],[3840,2160]].flatMap(([width,height],i)=>{
+  return DISPLAY_SIZES.flatMap(([width,height],i)=>{
     const modes=(mask>>(2*i))&3;
     return modes ? [{width,height,hz:modes&2 ? 120:60}] : [];
   });

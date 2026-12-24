@@ -28,7 +28,7 @@ function fixture({version=1,legacy=false,enable=()=>true,adopt=true}={}) {
     return (...args)=>{
       if (name==='ur_version') return version;
       events.push(name);
-      if (name==='ur_open' || name==='ur_open_login') {
+      if (['ur_open','ur_open_login','ur_open_login_viewer'].includes(name)) {
         args.at(-1).writeInt32LE(92);
         return 42;
       }
@@ -67,7 +67,7 @@ test('login, viewer, ambiguous authentication and missing opt-in never suppress 
     const {open,events}=fixture();
     open(opts).stop();
     assert.equal(events.includes('ur_use_local_cursor'),false);
-    assert.equal(events[0],opts.role!=='viewer' && opts.authentication===true?'ur_open_login':'ur_open');
+    assert.equal(events[0],opts.authentication===true?(opts.role==='viewer'?'ur_open_login_viewer':'ur_open_login'):'ur_open');
   }
 });
 
@@ -92,4 +92,19 @@ test('native rejection tears down both ends without starting or forwarding the c
   const {open,events}=fixture({adopt:false});
   assert.throws(()=>open(),/adoption failed/);
   assert.deepEqual(events,['ur_open','close 92','ur_close']);
+});
+
+test('login streams refuse diagnostic markers and non-login media sizes on both ends',()=>{
+  for (const role of ['viewer','host']) {
+    const {open,events}=fixture();
+    const a=open({role,authentication:true});
+    assert.equal(a.input(14),0);
+    assert(!events.includes('ur_input'));
+    a.stop();
+    const format={width:1920,height:1080,fps:30,codec:'H265',kbps:40000};
+    for(const change of [{kbps:60000},{width:1922},{height:1082},{width:0},{height:901},
+        {width:1920.1},{width:NaN},{fps:60},{codec:'H264'}]){
+      assert.throws(()=>open({role,authentication:true,format:{...format,...change}}),/登录视频参数/);
+    }
+  }
 });

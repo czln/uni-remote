@@ -145,7 +145,7 @@ URDecoded URDecodeLine(NSData *line) {
             if (mode) {
                 if (!create || !integerNumber(mode)) return {};
                 const auto n=[mode longLongValue];
-                if (n<1 || n>8) return {};
+                if (n<1 || n>URLoginModeCount) return {};
                 selected=static_cast<uint32_t>(n);
             }
             NSDictionary *q=payload[@"settings"];

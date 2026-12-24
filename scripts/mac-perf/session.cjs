@@ -82,7 +82,7 @@ async function run({host='127.0.0.1',connect=id=>generator(id,host,host),profile
     for (const [name,width,fps,pixelHeight] of profiles) {
       rows=null;
       epoch=null;
-      const setting={width,height:width===3840?2160:width===3024?1964:1600,fps};
+      const setting={width,height:width===3840?2160:width===3520?1980:width===3024?1964:1600,fps};
       const start=performance.now();
       win.moveTop();
       markVisible('connect-'+name);

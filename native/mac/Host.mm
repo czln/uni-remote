@@ -21,6 +21,23 @@ uint64_t displayUS(uint64_t ticks) {
 }
 }
 
+#ifdef UR_WINDOW_DIAGNOSTIC
+#include "../../scripts/mac-perf/WindowCadence.hpp"
+namespace {
+// LocalWindow creates exactly one host and exits. Prevent mixing counters
+// across hosts. Binding and sampling are main-thread-only; SCStream records
+// under the cadence object's short mutex on its serial callback queue.
+bool fixtureBound=false;
+ur::window_test::Cadence fixtureCadence;
+}
+extern "C" __attribute__((visibility("default")))
+bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
+    if (!NSThread.isMainThread || !fixtureBound || !out || capacity!=sizeof(*out)) return false;
+    fixtureCadence.take(*out,ur::nowUS);
+    return out->valid();
+}
+#endif
+
 @interface URHost () <SCStreamDelegate,SCStreamOutput>
 @end
 
@@ -65,6 +82,10 @@ uint64_t displayUS(uint64_t ticks) {
         link->format.fps!=30 || !link->format.hevc) return nil;
 #endif
     if (!(self=[super init])) return nil;
+#ifdef UR_WINDOW_DIAGNOSTIC
+    if (!NSThread.isMainThread || fixtureBound || authentication || !display) return nil;
+    fixtureBound=true;
+#endif
     _link=link;
     _display=display;
     _authentication=authentication;
@@ -275,18 +296,46 @@ uint64_t displayUS(uint64_t ticks) {
 #endif
 
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+#ifdef UR_WINDOW_DIAGNOSTIC
+    using ur::window_test::Status;
+    const auto callback=ur::nowUS();
+    if (!_link->alive() || type!=SCStreamOutputTypeScreen) return;
+    if (!sample || !CMSampleBufferIsValid(sample)) {
+        fixtureCadence.record(Status::other,callback,0,false,false);
+        return;
+    }
+#else
     if (!_link->alive() || type!=SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+#endif
     NSArray *attachments=(__bridge NSArray*)CMSampleBufferGetSampleAttachmentsArray(sample,false);
     NSDictionary *attr=attachments.firstObject;
+#ifdef UR_WINDOW_DIAGNOSTIC
+    NSNumber *statusValue=attr[SCStreamFrameInfoStatus];
+    if (![statusValue isKindOfClass:NSNumber.class]) {
+        fixtureCadence.record(Status::other,callback,0,false,false);
+        return;
+    }
+    const NSInteger status=statusValue.integerValue;
+    if (status!=SCFrameStatusComplete)
+        fixtureCadence.record(status==SCFrameStatusIdle ? Status::idle : Status::other,callback);
+#else
     if (!attr[SCStreamFrameInfoStatus]) return;
     NSInteger status=[attr[SCStreamFrameInfoStatus] integerValue];
+#endif
     if (status==SCFrameStatusStopped || status==SCFrameStatusSuspended) { _link->stop(ur::noCapture); return; }
     if (status!=SCFrameStatusComplete) return;
     // Lock/unlock can arrive between a capture callback and the AppKit
     // notification. Never let the previous screen mode cross that boundary.
     if (![self allowed]) return;
     auto image=CMSampleBufferGetImageBuffer(sample);
+#ifdef UR_WINDOW_DIAGNOSTIC
+    NSNumber *ticks=attr[SCStreamFrameInfoDisplayTime];
+    const uint64_t display=[ticks isKindOfClass:NSNumber.class] ? displayUS(ticks.unsignedLongLongValue) : 0;
+    fixtureCadence.record(Status::complete,callback,display,image!=nullptr);
+    if (image) [self capture:image time:display];
+#else
     if (image) [self capture:image time:displayUS([attr[SCStreamFrameInfoDisplayTime] unsignedLongLongValue])];
+#endif
 }
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error { _link->stop(ur::noCapture); }
 

@@ -24,6 +24,7 @@ static id percentile(const std::vector<double>& sorted,double q) {
     return @(sorted[size_t(ceil(q*sorted.size()))-1]);
 }
 void Metrics::capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.captured++;
     if (skipped) count.skipped++;
@@ -31,12 +32,14 @@ void Metrics::capture(uint64_t display,uint64_t arrival,bool skipped,bool coales
     duration(count.delay,display,arrival);
 }
 void Metrics::encode(const Frame& frame) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.encoded++;
     duration(count.admission,frame.capture,frame.submit);
     duration(count.encode,frame.submit,frame.encoded);
 }
 void Metrics::sent(const Packet& p, uint64_t when) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.sent++;
     count.bytes+=p.size;
@@ -45,10 +48,12 @@ void Metrics::sent(const Packet& p, uint64_t when) {
 // Both endpoints of this interval are on the encoder's monotonic clock.
 // It includes TLS queues and the receiver returning a frame acknowledgement.
 void Metrics::acknowledged(uint64_t encodedUS,uint64_t ackUS) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     duration(count.mediaAck,encodedUS,ackUS);
 }
 void Metrics::targetRate(int kbps) {
+    if (!enabled()) return;
     // Only a successful change to the encoder budget reaches this method.
     // The rate is a gauge, so it survives idle periods and sample resets.
     if (kbps<500 || kbps>format.kbps) return;
@@ -56,6 +61,7 @@ void Metrics::targetRate(int kbps) {
     targetKbps=kbps;
 }
 void Metrics::receive(const Packet& p,uint64_t first,uint64_t last) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.received++;
     count.bytes+=p.size;
@@ -63,12 +69,14 @@ void Metrics::receive(const Packet& p,uint64_t first,uint64_t last) {
     if (auto diff=offset(last)) duration(count.transit,p.encoded+*diff,last);
 }
 void Metrics::decode(Timing t,uint64_t first) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.decoded++;
     duration(count.decode,t.received,t.decoded);
     duration(count.processing,first,t.decoded);
 }
 void Metrics::skip() {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.skipped++;
 }
@@ -76,16 +84,19 @@ void Metrics::skip() {
 // whose capture callback followed local event delivery. This cannot prove
 // an application reacted, and the image could already have been queued.
 uint32_t Metrics::beginInput() {
+    if (!enabled()) return 0;
     std::lock_guard lock(mutex);
     return inputHistory.begin(nowUS());
 }
 void Metrics::posted(uint32_t marker) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     if (!marker || (!marks.empty() && marker<=marks.back().id)) return;
     marks.push_back({marker,nowUS()});
     if (marks.size()>32) marks.pop_front();
 }
 uint64_t Metrics::afterInput(uint64_t sourceTime) {
+    if (!enabled()) return 0;
     std::lock_guard lock(mutex);
     for (auto it=marks.rbegin();it!=marks.rend();++it) {
         if (it->time<=sourceTime && sourceTime-it->time<2000000) return it->id;
@@ -93,6 +104,7 @@ uint64_t Metrics::afterInput(uint64_t sourceTime) {
     return 0;
 }
 void Metrics::present(Timing t,uint64_t when) {
+    if (!enabled()) return;
     std::lock_guard lock(mutex);
     // The same Metal presentation can complete twice, even across reports.
     // Admit each exact local microsecond once for all metrics and markers.
@@ -151,6 +163,7 @@ void Metrics::recordRoundtrip(uint64_t time,int64_t microseconds) {
 // RTT over a short window to reduce queue bias. A large RTT or an expired
 // calibration leaves one-way estimates unavailable, even during playback.
 void Metrics::sync(uint64_t a,uint64_t b,uint64_t c,uint64_t d) {
+    if (!enabled()) return;
     if (!a || d<a || d-a>8000000 || b>INT64_MAX/2 || c<b || c-b>d-a) return;
     int64_t rtt=(d-a)-(c-b);
     std::lock_guard lock(mutex);
@@ -170,6 +183,7 @@ std::optional<int64_t> Metrics::offset(uint64_t now) {
     return best->offset;
 }
 NSDictionary *Metrics::report(bool host) {
+    if (!enabled()) return nil;
     std::lock_guard lock(mutex);
     const uint64_t now=nowUS();
     const double seconds=std::max(0.001,(now-lastReport)/1000000.0);
@@ -196,7 +210,6 @@ NSDictionary *Metrics::report(bool host) {
         for (auto &sample:clocks) minRTT=std::min(minRTT,sample.roundtrip);
         uncertainty=@(minRTT/2000.0);
     }
-    // native-video never asks for a report in the separate login stream.
     // Seed the first desktop report with the standard startup heartbeats.
     if (!viewerSampling.exchange(true,std::memory_order_relaxed)) {
         roundtrips.reserve(maxRoundtrips);

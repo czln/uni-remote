@@ -111,7 +111,15 @@ bool position(const Layout& layout,CGPoint origin) {
     // Never persist a new arrangement across logout or application exit.
     return CGCompleteDisplayConfiguration(transaction,kCGConfigureForAppOnly)==kCGErrorSuccess;
 }
+// The near-4K option is a 2x virtual desktop. A retained 1x mode of the
+// same pixel size would change both the UI scale and the input coordinate space.
+bool matchingPoints(CGDirectDisplayID id,int width) {
+    if (width!=3520) return true;
+    const auto points=CGDisplayBounds(id).size;
+    return points.width==1760 && points.height==990;
+}
 bool dimensions(const Owner& owner) {
+    if (!matchingPoints(owner.target,owner.width)) return false;
     CGDisplayModeRef mode=CGDisplayCopyDisplayMode(owner.target);
     // CoreGraphics may not expose modes created after the first topology
     // query in this process. An independent mode probe must still confirm
@@ -125,6 +133,7 @@ bool dimensions(const Owner& owner) {
     return valid;
 }
 int existingHz(CGDirectDisplayID id,int width,int height) {
+    if (!matchingPoints(id,width)) return 0;
     CGDisplayModeRef mode=CGDisplayCopyDisplayMode(id);
     if (!mode) {
         // A serial only nominates a candidate. The independent probe must
@@ -200,7 +209,8 @@ UR_SCREEN void *ur_display_open(int width,int height,int hz) {
     waiting=false;
     if (occupied || (hz!=60 && hz!=120)) return nullptr;
     if (!((width==1920 && height==1080) || (width==2560 && height==1600) ||
-          (width==3024 && height==1964) || (width==3840 && height==2160))) return nullptr;
+          (width==3024 && height==1964) || (width==3840 && height==2160) ||
+          (width==3520 && height==1980))) return nullptr;
     @autoreleasepool {
         Snapshot before;
         if (!snapshot(before)) return nullptr;

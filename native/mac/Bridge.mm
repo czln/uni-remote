@@ -55,7 +55,9 @@ static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fp
         if (!fd || !NSThread.isMainThread || (view==0)==(display==0) ||
             w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
             (fps!=30 && fps!=60 && fps!=120) || kbps<500 || kbps>160000) return nullptr;
-        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc});
+        if (authentication && (w>1920 || h>1080 || fps!=30 || kbps!=40000 || !hevc)) return nullptr;
+        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc},
+            authentication ? ur::Diagnostics::disabled : ur::Diagnostics::desktop);
         int handle=link->openPair();
         if (handle<0) return nullptr;
         id<URSession> session;
@@ -72,6 +74,10 @@ UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
     return openEndpoint(0,display,w,h,30,40000,true,fd,true);
+}
+// Both ends are classified before any callback can see this channel.
+UR_API Endpoint *ur_open_login_viewer(uintptr_t view,int w,int h,int *fd) {
+    return openEndpoint(view,0,w,h,30,40000,true,fd,true);
 }
 UR_API int ur_login_owner(Endpoint *endpoint) {
     if (!endpoint || !endpoint->host || !NSThread.isMainThread) return 0;
@@ -92,10 +98,9 @@ UR_API bool ur_use_local_cursor(Endpoint *endpoint) {
     return [(URHost *)endpoint->session useLocalCursor];
 }
 #endif
-// Optional additive ABI. A login viewer also uses ur_open, so the JS
-// caller must explicitly opt a desktop viewer in before starting any work.
+// Recovery is a desktop opt-in. Never signal it on a login channel.
 UR_API void ur_enable_still_recovery(Endpoint *endpoint) {
-    if (endpoint && !endpoint->host && NSThread.isMainThread && !endpoint->started)
+    if (endpoint && !endpoint->authentication && !endpoint->host && NSThread.isMainThread && !endpoint->started)
         [(URViewer *)endpoint->session enableStillRecovery];
 }
 UR_API void ur_start(Endpoint *endpoint) {
@@ -106,10 +111,12 @@ UR_API int ur_status(Endpoint *endpoint) {
     return endpoint->link->status();
 }
 UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {
+    if (!endpoint || endpoint->authentication || !out || capacity<=0) return 0;
     @autoreleasepool {
         auto stats=endpoint->link->stats.report(endpoint->host);
+        if (!stats) return 0;
         NSData *json=[NSJSONSerialization dataWithJSONObject:stats options:0 error:nil];
-        if (!json || capacity<=0 || json.length>(NSUInteger)capacity) return 0;
+        if (!json || json.length>(NSUInteger)capacity) return 0;
         memcpy(out,json.bytes,json.length);
         return (int)json.length;
     }
@@ -149,6 +156,7 @@ UR_API void ur_layout(Endpoint *endpoint,double x,double y,double w,double h,dou
     }
 }
 UR_API uint32_t ur_input(Endpoint *endpoint,uint32_t marker) {
+    if (!endpoint || endpoint->authentication) return 0;
     if (!endpoint->host) return endpoint->link->stats.beginInput();
     endpoint->link->stats.posted(marker);
     return 0;

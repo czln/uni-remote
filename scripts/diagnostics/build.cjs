@@ -55,13 +55,14 @@ function sampleArchive(files, readCsv) {
   const samples = {};
   const legacy = /^(?:final[1-9]\d*-(?:motion|text)|real(?:-[a-z0-9]+)?|sustain-[a-z0-9-]+)-((?:4k|1440p)(?:60|120)|desktop)\.csv$/;
   const capture = /^capture[1-9]\d*-window-((?:4k|1440p|1600p)(?:60|120))\.csv$/;
+  const near = /^near[1-9]\d*-(?:motion|text)-(1440p120|1980p120|4k120)\.csv$/;
   const retina = /^retina[1-9]\d*-(?:motion|text)-((?:1600p|1964p)(?:60|120))\.csv$/;
   const replay = /^replay[1-9]\d?-(?:normal|controlled)-(tall|wide)-(?:uni|sunshine|adaptive)-(1600p60|1600p120|1440p60|4k60)\.csv$/;
-  const sizes = {'4k':[3840,2160], '1440p':[2560,1440], '1600p':[2560,1600], '1964p':[3024,1964]};
+  const sizes = {'4k':[3840,2160], '1440p':[2560,1440], '1600p':[2560,1600], '1964p':[3024,1964],'1980p':[3520,1980]};
   for (const file of [...files].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))) {
     const trial = file.match(replay);
     if (trial && (trial[1] === 'tall') !== trial[2].startsWith('1600p')) continue;
-    const checked = trial?.[2] || file.match(retina)?.[1] || file.match(capture)?.[1];
+    const checked = trial?.[2] || file.match(near)?.[1] || file.match(retina)?.[1] || file.match(capture)?.[1];
     const profile = checked || file.match(legacy)?.[1];
     if (!profile || (profile === 'desktop' && !file.startsWith('real'))) continue;
     const data = parseSession(readCsv(file), schema);
@@ -82,7 +83,7 @@ function attachEchoes(raw,samples,followup=false) {
   const [header,...lines]=raw.trim().split(/\r?\n/);
   if (header!=='group,profile,startMs,endMs,presentFps,transitP95Ms,echoSamples,echoOver20Ms,echoMaxMs')
     throw Error('Unknown timing table');
-  const trial=followup ?
+  const trial=followup==='animation' ? /^capture(?:8[2-9]|9[01])-window-1600p(?:60|120)$/ : followup ?
     /^capture(?:(?:6[6-9]|7[89]|8[01])-window-(?:1440p60|4k60)|7[0-7]-window-1600p(?:60|120))$/ :
     /^capture(?:(?:62|65)-window-(?:1440p60|4k60)|(?:63|64)-window-1600p(?:60|120))$/;
   const expected=new Map(Object.keys(samples).filter(k=>trial.test(k)).map(k=>[k,2]));
@@ -148,6 +149,44 @@ function combinationTable(text, followup=false) {
   });
 }
 
+function sweptTable(text) {
+  // This protocol belongs to the offline 251 ms experiment, never to the app.
+  const header='encoder,renderer,scenario,profile,fps,repeats,presentFps,ageP50,ageP95,intervalP95,'+
+    'freshP95,freshAfterLong,heldMeanMs,heldP50Ms,heldP95Ms,heldP99Ms,heldOver50Pct,heldOver100Pct,'+
+    'firstCaptureBeforeMs,firstVisibleAfterMs,holds,merges,timeouts,staleAtOpen';
+  const [actual,...lines]=text.trim().split(/\r?\n/),keys=header.split(',');
+  if(actual!==header || lines.length!==14) throw Error('Incomplete 251 ms experiment');
+  const remaining=new Set();
+  for(const size of ['1600','4k']) {
+    for(const hz of ['60','120'])
+      for(const mode of (hz==='60'?['uni','sunshine']:['uni','sunshine','burst']))
+        remaining.add([mode,'swept',size,hz].join('/'));
+    for(const mode of ['uni','burst']) remaining.add([mode,'normal',size,120].join('/'));
+  }
+  return lines.map(line=>{
+    const values=line.split(',');
+    const [encoder,renderer,scenario,profile,fps]=values;
+    const swept=scenario==='swept',experiment=encoder==='burst';
+    if(values.length!==keys.length || !remaining.delete([encoder,scenario,profile,fps].join('/')) ||
+        renderer!==(encoder==='sunshine'?'moonlight':'uni')) throw Error('Mismatched sweep case');
+    const row={encoder:experiment?'uni':encoder,renderer:experiment?'burst':renderer,scenario,profile,
+      drawableWidth:2560,drawableHeight:profile==='4k'?1440:1600};
+    for(let i=4;i<keys.length;i++) {
+      const k=keys[i],v=values[i];
+      const blank=(!swept && [10,11,18,19,23].includes(i)) || (!experiment && [20,21,22].includes(i));
+      if(blank ? v!=='' : !/^\d{1,5}(?:\.\d{1,10})?$/.test(v) || +v>30000)
+        throw Error('Invalid swept value');
+      row[k]=blank?null:+v;
+    }
+    if(row.repeats!==(swept?(row.fps===120?6:4):2) || !row.presentFps || row.presentFps>row.fps+1 ||
+        row.ageP95<row.ageP50 || row.heldP50Ms>row.heldP95Ms || row.heldP95Ms>row.heldP99Ms ||
+        row.heldOver100Pct>row.heldOver50Pct || row.heldOver50Pct>100 ||
+        (swept && row.staleAtOpen>54) || (experiment && (row.holds<row.merges || row.holds<row.timeouts)))
+      throw Error('Inconsistent swept summary');
+    return row;
+  });
+}
+
 function build() {
   const runs = table('mac-native.csv');
   const frames = table('mac-native-frames.csv');
@@ -160,9 +199,11 @@ function build() {
   const samples = sampleArchive(readdirSync(path.join(root,'docs/mac-sessions')), file=>doc('mac-sessions/'+file));
   attachEchoes(doc('mac-echo-windows.csv'),samples);
   attachEchoes(doc('mac-echo-followup-windows.csv'),samples,true);
+  attachEchoes(doc('mac-echo-animation-windows.csv'),samples,'animation');
   const combined=combinationTable(doc('mac-combined.csv'));
   const repeatHigh=combinationTable(doc('mac-combined-repeat.csv'),true);
-  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons(), combined, repeatHigh}).replaceAll('<', '\\u003c');
+  const swept=sweptTable(doc('mac-swept.csv'));
+  const json = JSON.stringify({schema, runs, session, samples, comparisons:comparisons(), combined, repeatHigh, swept}).replaceAll('<', '\\u003c');
   return read('report.html')
     .replace('<!--DATA-->', () => json)
     .replace('/*PARSE*/', () => read('parse.cjs'))
@@ -175,4 +216,4 @@ if (require.main === module) {
   writeFileSync(file, build());
   console.log(file);
 }
-module.exports = {build, sampleArchive, attachEchoes, combinationTable};
+module.exports = {build, sampleArchive, attachEchoes, combinationTable, sweptTable};

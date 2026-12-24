@@ -60,22 +60,30 @@ async function test(){
         $("combo-profile").value=shape;$("combo-profile").onchange();
         const tallHigh=shape==='1600-120';
         if ($("combo-repeat").disabled===tallHigh) throw Error("Wrong follow-up selector");
-        for (const delay of tallHigh?['normal','controlled','repeat']:['normal','controlled']) {
+        for (const delay of tallHigh?['normal','controlled','repeat','swept']:['normal','controlled','swept']) {
           $("combo-delay").value=delay;$("combo-delay").onchange();
           const rows=$("combo-rows").children;
-          if (rows.length!==(tallHigh && delay!=='repeat'?4:2)) throw Error("Combined case missing");
+          const swept=delay==='swept';
+          if ($("combo-held").hidden===swept || $("combo-extra").hidden===swept) throw Error("Incorrect held-age state");
+          if (rows.length!==(swept?(shape.endsWith('120')?3:2):tallHigh && delay!=='repeat'?4:2)) throw Error("Combined case missing");
           for(const row of rows) {
             const cells=[...row.children].map(c=>c.textContent);
-            if (cells.length!==8 || !cells.slice(2,6).every(c=>Number(c)>0) ||
+            if (cells.length!==(swept?9:8) || !cells.slice(2,6).every(c=>Number(c)>0) ||
                 !cells.slice(6).every(c=>delay==='normal'?c==='—':Number(c)>0))
               throw Error("Bad combined values");
           }
         }
       }
       const presets=[...$("examples").querySelectorAll("button")];
-      if (presets.length!==5) throw Error("Missing shortcuts");
+      if (presets.length!==8) throw Error("Missing shortcuts");
       for (const button of presets) {
         button.click();
+        if (button.textContent.includes('3520 × 1980')) {
+          const expected=button.textContent.includes('固定')?'near1-motion':
+            button.textContent.endsWith('文字')?'near6-text':'near8-motion';
+          if (select.value!==expected+'-1980p120' || !$("source").textContent.includes('没有采集主屏'))
+            throw Error('Wrong 16:9 synthetic source');
+        }
         if(button.getAttribute("aria-pressed")!=="true" || !$("summary").childElementCount)
           throw Error("Wrong quick selection");
       }
