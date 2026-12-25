@@ -263,6 +263,7 @@ NSDictionary *Metrics::report(bool host) {
                  @"captureCoalesced":@(c.coalesced),
                  @"mediaAckMs":average(c.mediaAck),@"mediaAckP95Ms":percentile(c.mediaAck,.95),
                  @"targetKbps":@(target),
+                 // Reflects hardware-accelerated encoding (RequireHardwareAcceleratedVideoEncoder), not MaximizePowerEfficiency.
                  @"powerEfficientEncoder":@YES} mutableCopy];
         if (cpuPct) out[@"hostCpuPct"]=@(*cpuPct);
         return out;
@@ -337,6 +338,7 @@ NSDictionary *Metrics::report(bool host) {
              @"presentIntervalMs":percentile(intervals,.50),@"presentIntervalP95Ms":percentile(intervals,.95),
              @"intervalP99Ms":percentile(intervals,.99),@"freezeMaxMs":freeze ? @(*freeze) : NSNull.null,
              @"presentIntervalMaxMs":percentile(intervals,1.),@"presentIntervalSamples":@(intervals.size()),
+             // Reflects hardware-accelerated decoding (RequireHardwareAcceleratedVideoDecoder), not MaximizePowerEfficiency.
              @"powerEfficientDecoder":@YES,@"rtt":rtt,@"clockBoundMs":uncertainty,
              @"rttP50Ms":percentile(heartbeats,.50),@"rttP95Ms":percentile(heartbeats,.95),
              @"rttMaxMs":percentile(heartbeats,1.),@"rttSamples":@(heartbeats.size()),

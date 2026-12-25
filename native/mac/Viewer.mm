@@ -23,6 +23,28 @@ extern "C" void displayed(uint64_t index,double time);
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { return NO; }
 @end
 
+#ifndef UR_RENDER_COMPARE
+// Derive the ObjC class name from URViewer so synthetic comparison builds
+// that macro-rename URViewer never collide in the process-wide runtime.
+#define UR_DISPLAY_LINK_JOIN_IMPL(a,b) a##b
+#define UR_DISPLAY_LINK_JOIN(a,b) UR_DISPLAY_LINK_JOIN_IMPL(a,b)
+#define URDisplayLinkProxy UR_DISPLAY_LINK_JOIN(URViewer,DisplayLinkProxy)
+
+@interface URDisplayLinkProxy : NSObject
+@property(nonatomic,weak) id target;
+- (instancetype)initWithTarget:(id)target;
+- (void)tick:(CADisplayLink *)link;
+@end
+@implementation URDisplayLinkProxy
+- (instancetype)initWithTarget:(id)target {
+    if (!(self=[super init])) return nil;
+    _target=target;
+    return self;
+}
+- (void)tick:(CADisplayLink *)link {}
+@end
+#endif
+
 namespace {
 // Viewer construction is restricted to the AppKit main thread. Keep only
 // immutable resources across connections, never frames, layers or metrics.
@@ -65,7 +87,13 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     ur::Timing _timing;
     uint64_t _seq;
     dispatch_queue_t _direct;
+    uint64_t _drawCount;
     bool _enqueued,_visible,_retryScheduled;
+#ifndef UR_RENDER_COMPARE
+    CADisplayLink *_promotionLink;
+    float _promotionRate;
+    bool _streaming;
+#endif
 #ifdef UR_FLASH_LAB
     __weak NSWindow *_observedWindow;
     uint32_t _flashVisibilityEpoch;
@@ -101,6 +129,12 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 #endif
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(visibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:view.window];
+#ifndef UR_RENDER_COMPARE
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged:)
+        name:NSWindowDidChangeScreenNotification object:view.window];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged:)
+        name:NSApplicationDidChangeScreenParametersNotification object:nil];
+#endif
     [self layout:NSMakeRect(0,51,view.bounds.size.width,view.bounds.size.height-51) exclude:NSZeroRect];
     return self;
 }
@@ -158,6 +192,12 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 - (void)start {
 #ifdef UR_RENDER_COMPARE
     return; // The renderer-only harness already supplies decoded buffers.
+#else
+    {
+        std::lock_guard lock(_mutex);
+        _streaming=true;
+    }
+    [self syncPromotionLock];
 #endif
     auto link=_link;
     auto global=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
@@ -219,17 +259,74 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     bool visible=false;
     @try { visible=[self flashSurfaceVisible]; }
     @catch (NSException *exception) { visible=false; }
-    std::lock_guard lock(_mutex);
-    if (!_link->alive()) return 0;
-    // Keep every occlusion notification, even a hide/show pair between
-    // polls. Also count transitions observed only by the synchronous check.
-    if (notification || visible!=_visible) _flashVisibilityEpoch+=2u;
-    _visible=visible;
-    if (_visible) [self scheduleLocked:false];
-    return _flashVisibilityEpoch | uint32_t(_visible);
+    uint32_t result=0;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_link->alive()) return 0;
+        // Keep every occlusion notification, even a hide/show pair between
+        // polls. Also count transitions observed only by the synchronous check.
+        if (notification || visible!=_visible) _flashVisibilityEpoch+=2u;
+        _visible=visible;
+        if (_visible) [self scheduleLocked:false];
+        result=_flashVisibilityEpoch | uint32_t(_visible);
+    }
+#ifndef UR_RENDER_COMPARE
+    [self updatePromotionLock];
+#endif
+    return result;
 }
 
 - (uint32_t)flashVisibility { return [self refreshFlashVisibility:NO]; }
+#endif
+
+#ifndef UR_RENDER_COMPARE
+// Purely passive ProMotion 120 Hz refresh hint while a desktop viewer is
+// visible and streaming. Frame submission stays immediate on _direct.
+- (void)updatePromotionLock {
+    if (!NSThread.isMainThread) return;
+    bool active=false;
+    {
+        std::lock_guard lock(_mutex);
+        active=_streaming && _visible && !_login && _link->alive();
+    }
+    if (@available(macOS 14.0, *)) {
+        NSView *view=_parent;
+        NSScreen *screen=(view && _surface.window) ? view.window.screen : nil;
+        const NSInteger maxFps=screen ? screen.maximumFramesPerSecond : 0;
+        if (!active || maxFps<120) {
+            if (_promotionLink && !_promotionLink.paused) _promotionLink.paused=YES;
+            return;
+        }
+        const float rate=std::min(120.f,float(maxFps));
+        if (!_promotionLink) {
+            URDisplayLinkProxy *proxy=[[URDisplayLinkProxy alloc] initWithTarget:self];
+            _promotionLink=[view displayLinkWithTarget:proxy selector:@selector(tick:)];
+            if (!_promotionLink) return;
+            _promotionLink.preferredFrameRateRange=CAFrameRateRangeMake(rate,rate,rate);
+            _promotionRate=rate;
+            [_promotionLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        } else {
+            if (_promotionRate!=rate) {
+                _promotionLink.preferredFrameRateRange=CAFrameRateRangeMake(rate,rate,rate);
+                _promotionRate=rate;
+            }
+            if (_promotionLink.paused) _promotionLink.paused=NO;
+        }
+    }
+}
+
+- (void)syncPromotionLock {
+    if (NSThread.isMainThread) [self updatePromotionLock];
+    else {
+        __weak URViewer *weakSelf=self;
+        dispatch_async(dispatch_get_main_queue(),^{
+            URViewer *viewer=weakSelf;
+            if (viewer) [viewer updatePromotionLock];
+        });
+    }
+}
+
+- (void)screenChanged:(NSNotification*)note { [self syncPromotionLock]; }
 #endif
 
 - (void)visibilityChanged:(NSNotification*)note {
@@ -241,9 +338,14 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     }
 #endif
     NSWindow *window=note.object;
-    std::lock_guard lock(_mutex);
-    _visible=bool(window.occlusionState&NSWindowOcclusionStateVisible);
-    [self scheduleLocked:false];
+    {
+        std::lock_guard lock(_mutex);
+        _visible=bool(window.occlusionState&NSWindowOcclusionStateVisible);
+        [self scheduleLocked:false];
+    }
+#ifndef UR_RENDER_COMPARE
+    [self syncPromotionLock];
+#endif
 }
 
 // Acquire a drawable before choosing an image. If the compositor is busy,
@@ -412,6 +514,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     }];
     [cb presentDrawable:drawable];
     [cb commit];
+    if (++_drawCount%60==0) CVMetalTextureCacheFlush(_cache,0);
 }
 
 - (void)setDisplaySync:(BOOL)enabled { _layer.displaySyncEnabled=enabled; }
@@ -430,9 +533,37 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     _link->stop();
     if (_pulse) dispatch_source_cancel(_pulse);
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    [_surface removeFromSuperview];
+#ifndef UR_RENDER_COMPARE
+    {
+        std::lock_guard lock(_mutex);
+        _streaming=false;
+    }
+    auto teardown=^{
+        if (self->_promotionLink) {
+            [self->_promotionLink invalidate];
+            self->_promotionLink=nil;
+        }
+        [self->_surface removeFromSuperview];
+    };
+    if (NSThread.isMainThread) teardown();
+    else dispatch_async(dispatch_get_main_queue(),teardown);
+#else
+    if (NSThread.isMainThread) [_surface removeFromSuperview];
+    else {
+        URMetalSurface *surface=_surface;
+        dispatch_async(dispatch_get_main_queue(),^{ [surface removeFromSuperview]; });
+    }
+#endif
 }
 - (void)dealloc {
+#ifndef UR_RENDER_COMPARE
+    if (_promotionLink) {
+        CADisplayLink *link=_promotionLink;
+        _promotionLink=nil;
+        if (NSThread.isMainThread) [link invalidate];
+        else dispatch_async(dispatch_get_main_queue(),^{ [link invalidate]; });
+    }
+#endif
     if (_cache) CFRelease(_cache);
 }
 @end

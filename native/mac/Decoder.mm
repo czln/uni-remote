@@ -66,6 +66,7 @@ bool Decoder::configure(const Packet& p) {
     if (VTDecompressionSessionCreate(NULL,fmt,(__bridge CFDictionaryRef)spec,
                                      (__bridge CFDictionaryRef)attrs,NULL,&session)) return false;
     VTSessionSetProperty(session,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
+    (void)VTSessionSetProperty(session,kVTDecompressionPropertyKey_MaximizePowerEfficiency,kCFBooleanFalse);
     return true;
 }
 
@@ -111,7 +112,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
     const bool injected=fault && ((seq==1 && !strcmp(fault,"first")) || (seq==2 && !strcmp(fault,"last")));
 #endif
     OSStatus result=VTDecompressionSessionDecodeFrameWithOutputHandler(session,sample,
-        kVTDecodeFrame_EnableAsynchronousDecompression | kVTDecodeFrame_1xRealTimePlayback,NULL,
+        kVTDecodeFrame_EnableAsynchronousDecompression,NULL,
         ^(OSStatus error,VTDecodeInfoFlags flags,CVImageBufferRef img,CMTime pts,CMTime duration) {
             @autoreleasepool {
                 capacity.release();
