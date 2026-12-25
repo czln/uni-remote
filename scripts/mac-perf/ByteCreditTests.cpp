@@ -12,26 +12,33 @@ using ur::ByteCredit;
 using ur::ConfirmClock;
 
 static void checkBudgetAndHorizonBounds() {
-    // Low and shipping 60/120 FPS bitrates stay within [224 KiB, 608 KiB]
-    // (the exact validated formula kbps * 48000 / 800000 clamps at the 224 KiB floor).
+    // Budget is 48 ms of wire bitrate in bytes (kbps * 48000 / 8000), clamped
+    // to [224 KiB, 608 KiB] = [229,376, 622,592] bytes.
+    ByteCredit zero(60, 0);
+    assert(zero.budget() == 224ULL * 1024);
     ByteCredit low(60, 1000);
     assert(low.budget() == 224ULL * 1024);
     assert(low.horizon() == 53333ULL);
+    ByteCredit belowFloor(60, 38000); // 228,000 < 224 KiB
+    assert(belowFloor.budget() == 224ULL * 1024);
 
-    ByteCredit high60(60, 60000);
-    assert(high60.budget() >= 224ULL * 1024 && high60.budget() <= 608ULL * 1024);
-    assert(high60.budget() == 224ULL * 1024);
-    assert(high60.horizon() == 53333ULL);
+    // Exact linear scaling across shipping 40 / 60 / 100 Mbps tiers.
+    ByteCredit mbps40(60, 40000);
+    assert(mbps40.budget() == 240'000ULL);
+    assert(mbps40.horizon() == 53333ULL);
 
-    ByteCredit high120(120, 100000);
-    assert(high120.budget() >= 224ULL * 1024 && high120.budget() <= 608ULL * 1024);
-    assert(high120.budget() == 224ULL * 1024);
-    assert(high120.horizon() == 36666ULL);
+    ByteCredit mbps60(60, 60000);
+    assert(mbps60.budget() == 360'000ULL);
+    assert(mbps60.horizon() == 53333ULL);
 
-    // Mid-range and ceiling inputs exercise linear scaling and the 608 KiB cap.
-    ByteCredit mid(60, 6'000'000);
-    assert(mid.budget() == 360'000ULL);
-    ByteCredit ceiling(120, 20'000'000);
+    ByteCredit mbps100(120, 100000);
+    assert(mbps100.budget() == 600'000ULL);
+    assert(mbps100.horizon() == 36666ULL);
+
+    // Above 103.77 Mbps clamps cleanly at the 608 KiB ceiling.
+    ByteCredit aboveCeiling(120, 110000);
+    assert(aboveCeiling.budget() == 608ULL * 1024);
+    ByteCredit ceiling(120, 160000);
     assert(ceiling.budget() == 608ULL * 1024);
 
     // Edge FPS inputs clamp horizon to [30ms, 60ms] without divide-by-zero.
@@ -44,7 +51,8 @@ static void checkBudgetAndHorizonBounds() {
 }
 
 static void checkPureAckReleaseNoTimeExpiry() {
-    ByteCredit credit(60, 60000);
+    ByteCredit credit(60, 60000); // 360,000 byte budget
+    assert(credit.budget() == 360'000ULL);
     const uint64_t halfOver = credit.budget() / 2 + 1024;
     const uint64_t t0 = 1'000'000ULL;
     assert(credit.admit(t0));
@@ -69,10 +77,19 @@ static void checkPureAckReleaseNoTimeExpiry() {
     assert(!credit.admit(t0 + 4'000'020'000ULL));
     credit.acknowledged(3, t0 + 4'000'030'000ULL);
     assert(credit.admit(t0 + 4'000'030'000ULL));
+
+    // Exact budget boundary: budget - 1 still admits, reaching budget blocks until ACK.
+    credit.record(4, t0 + 4'000'040'000ULL, credit.budget() - 1);
+    assert(credit.admit(t0 + 4'000'041'000ULL));
+    credit.record(5, t0 + 4'000'042'000ULL, 1);
+    assert(!credit.admit(t0 + 4'000'043'000ULL));
+    assert(!credit.admit(t0 + 9'000'000'000ULL));
+    credit.acknowledged(4, t0 + 9'000'001'000ULL);
+    assert(credit.admit(t0 + 9'000'001'000ULL));
 }
 
 static void checkLargeIdrAdmissionWhenEmpty() {
-    ByteCredit credit(120, 100000); // 608 KiB budget
+    ByteCredit credit(120, 100000); // 600,000 byte budget
     const uint64_t t0 = 5'000'000ULL;
 
     // Empty pipe always admits the next frame (including a giant IDR > budget).
@@ -93,7 +110,7 @@ static void checkLargeIdrAdmissionWhenEmpty() {
 }
 
 static void checkEightFrameSafetyCap() {
-    ByteCredit credit(120, 100000); // 608 KiB budget, maxInflight = 8
+    ByteCredit credit(120, 100000); // 600,000 byte budget, maxInflight = 8
     const uint64_t t0 = 10'000'000ULL;
 
     // 7 tiny delta frames (70 KiB << 608 KiB) remain under cap.

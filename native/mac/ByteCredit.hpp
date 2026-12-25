@@ -33,7 +33,8 @@ class ByteCredit final {
 public:
     ByteCredit(unsigned fps, unsigned kbps)
         : horizonUs(std::clamp<uint64_t>(20000ULL + 2000000ULL / std::max(fps, 1u), 30000ULL, 60000ULL)),
-          budgetBytes(std::clamp<uint64_t>(uint64_t(kbps) * 48000ULL / 800000ULL,
+          // 48 ms of wire bitrate in bytes (kbps * 1000 bits/s * 0.048 s / 8).
+          budgetBytes(std::clamp<uint64_t>(uint64_t(kbps) * 48000ULL / 8000ULL,
                                            224ULL * 1024, 608ULL * 1024)) {}
 
     uint64_t horizon() const noexcept { return horizonUs; }

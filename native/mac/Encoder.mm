@@ -53,7 +53,12 @@ bool Encoder::open() {
         return VTSessionSetProperty(session,key,(__bridge CFTypeRef)value) == noErr;
     };
     // The encoder's pacing hint is deliberately separate from the original
-    // capture clock. Keep the same bit budget per frame as pacing changes.
+    // capture clock. Keep timebase, AverageBitRate and DataRateLimits tied to
+    // speed * fps so the per-frame bit budget and PTS rate control stay intact.
+    // On Apple M4, ave.hevc holds full boost clock for ~3 * ExpectedFrameRate
+    // frames before stepping down P-state (+4.6 to +7.1 ms/frame). Request the
+    // maximum accepted HEVC ExpectedFrameRate (65535) with fallback to
+    // speed * fps on older macOS/encoders while keeping H.264 level 5.2 caps.
     timebase = speed * fps;
     int expected = timebase;
     if (!hevc) {
@@ -66,7 +71,9 @@ bool Encoder::open() {
         !set(kVTCompressionPropertyKey_AllowFrameReordering,@NO) ||
         !set(kVTCompressionPropertyKey_ProfileLevel,(__bridge id)profile) ||
         !set(kVTCompressionPropertyKey_AverageBitRate,@(bitrate)) ||
-        !set(kVTCompressionPropertyKey_ExpectedFrameRate,@(expected)) ||
+        !(hevc ? (set(kVTCompressionPropertyKey_ExpectedFrameRate,@65535) ||
+                  set(kVTCompressionPropertyKey_ExpectedFrameRate,@(expected)))
+               : set(kVTCompressionPropertyKey_ExpectedFrameRate,@(expected))) ||
         !set(kVTCompressionPropertyKey_MaxKeyFrameInterval,@(INT_MAX))) return false;
     if (!low && !set(kVTCompressionPropertyKey_DataRateLimits,@[@(bitrate*3LL/16),@1])) return false;
     if (low && !hevc) set(kVTCompressionPropertyKey_EnableLTR,@NO);

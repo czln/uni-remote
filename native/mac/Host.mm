@@ -24,6 +24,9 @@
 #ifdef UR_FIXTURE
 #include "Pattern.hpp"
 #endif
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+#define UR_DESKTOP_ALLOWED_CACHE
+#endif
 
 namespace {
 uint64_t displayUS(uint64_t ticks) {
@@ -31,6 +34,49 @@ uint64_t displayUS(uint64_t ticks) {
     mach_timebase_info(&ratio);
     return (uint64_t)((__uint128_t)ticks*ratio.numer/ratio.denom/1000);
 }
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+// Process-wide invalidation epoch for desktop _writer [self allowed] checks.
+// Live [self allowed] still runs on every capture callback, authentication
+// frame, and still-frame refresh. Any display reconfiguration, console resign,
+// sleep, screen lock, or screensaver start bumps this epoch immediately so
+// _writer falls back to live CG checks with zero stale window.
+std::atomic<uint64_t> gDesktopAllowedEpoch{1};
+std::atomic<bool> gDesktopGuardReady{false};
+constexpr uint64_t kDesktopAllowedCacheUS=40000;
+
+void desktopDisplayChanged(CGDirectDisplayID,CGDisplayChangeSummaryFlags,void *) {
+    gDesktopAllowedEpoch.fetch_add(1,std::memory_order_release);
+}
+void desktopDistributedChanged(CFNotificationCenterRef,void *,CFNotificationName,const void *,CFDictionaryRef) {
+    gDesktopAllowedEpoch.fetch_add(1,std::memory_order_release);
+}
+void ensureDesktopAllowedGuard() {
+    if (gDesktopGuardReady.load(std::memory_order_acquire)) return;
+    dispatch_block_t install=^{
+        static dispatch_once_t once;
+        dispatch_once(&once,^{
+            if (CGDisplayRegisterReconfigurationCallback(desktopDisplayChanged,nullptr)!=kCGErrorSuccess) return;
+            auto bump=^(NSNotification *) {
+                gDesktopAllowedEpoch.fetch_add(1,std::memory_order_release);
+            };
+            NSNotificationCenter *workspace=NSWorkspace.sharedWorkspace.notificationCenter;
+            for (NSNotificationName name in @[NSWorkspaceSessionDidResignActiveNotification,
+                                              NSWorkspaceWillSleepNotification,
+                                              NSWorkspaceScreensDidSleepNotification]) {
+                [workspace addObserverForName:name object:nil queue:nil usingBlock:bump];
+            }
+            CFNotificationCenterRef distributed=CFNotificationCenterGetDistributedCenter();
+            for (CFStringRef name : {CFSTR("com.apple.screenIsLocked"),CFSTR("com.apple.screensaver.didstart")}) {
+                CFNotificationCenterAddObserver(distributed,nullptr,desktopDistributedChanged,
+                    name,nullptr,CFNotificationSuspensionBehaviorDeliverImmediately);
+            }
+            gDesktopGuardReady.store(true,std::memory_order_release);
+        });
+    };
+    if (NSThread.isMainThread) install();
+    else dispatch_async(dispatch_get_main_queue(),install);
+}
+#endif
 }
 
 #ifdef UR_WINDOW_DIAGNOSTIC
@@ -77,6 +123,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     std::atomic<pid_t> _loginOwner;
     std::atomic<CGWindowID> _loginWindow;
     std::atomic<bool> _modeEnded;
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    std::atomic<uint64_t> _allowedEpoch;
+    std::atomic<uint64_t> _allowedAt;
+#endif
     dispatch_queue_t _queue, _writer;
     SCStream *_stream;
     std::unique_ptr<ur::Encoder> _encoder;
@@ -180,28 +230,68 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
     return !_authentication;
 #else
-    if (_modeEnded.load()) return NO;
+    if (_modeEnded.load(std::memory_order_acquire)) return NO;
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    const uint64_t epoch=!_authentication ? gDesktopAllowedEpoch.load(std::memory_order_acquire) : 0;
+    const uint64_t checkedAt=epoch ? ur::nowUS() : 0;
+#endif
     if (!URCanUseExistingOutput()) {
-        _modeEnded=true;
+        _modeEnded.store(true,std::memory_order_release);
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+        _allowedEpoch.store(0,std::memory_order_release);
+#endif
         _link->stop(ur::noCapture);
         return NO;
     }
 #ifdef UR_WINDOW_PREVIEW
     if (_windowSource) {
         if (_authentication && _link->alive() && preview::checkBoundWindow(*_windowSource)==1)
-            return !_modeEnded.load() && _link->alive();
-        _modeEnded=true;
+            return !_modeEnded.load(std::memory_order_acquire) && _link->alive();
+        _modeEnded.store(true,std::memory_order_release);
         _link->stop(ur::noCapture);
         return NO;
     }
 #endif
     if (!ur_console_matches(_authentication) || CGMainDisplayID()!=_display) {
-        _modeEnded=true;
+        _modeEnded.store(true,std::memory_order_release);
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+        _allowedEpoch.store(0,std::memory_order_release);
+#endif
         _link->stop(ur::noCapture);
         return NO;
     }
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    if (!_authentication && epoch && checkedAt && gDesktopGuardReady.load(std::memory_order_acquire) &&
+        !_modeEnded.load(std::memory_order_acquire) &&
+        gDesktopAllowedEpoch.load(std::memory_order_acquire)==epoch) {
+        _allowedAt.store(checkedAt,std::memory_order_release);
+        _allowedEpoch.store(epoch,std::memory_order_release);
+    }
+#endif
     return YES;
 #endif
+}
+
+- (BOOL)allowedForWriter:(BOOL)refresh {
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    if (!_authentication && !refresh) {
+        if (_modeEnded.load(std::memory_order_acquire) || !_link->alive()) return NO;
+        const uint64_t epoch=gDesktopAllowedEpoch.load(std::memory_order_acquire);
+        if (epoch && gDesktopGuardReady.load(std::memory_order_acquire) &&
+            _allowedEpoch.load(std::memory_order_acquire)==epoch) {
+            const uint64_t verified=_allowedAt.load(std::memory_order_acquire);
+            const uint64_t now=ur::nowUS();
+            if (verified && now>=verified && now-verified<=kDesktopAllowedCacheUS &&
+                !_modeEnded.load(std::memory_order_acquire) && _link->alive() &&
+                gDesktopAllowedEpoch.load(std::memory_order_acquire)==epoch) {
+                return YES;
+            }
+        }
+    }
+#else
+    (void)refresh;
+#endif
+    return [self allowed];
 }
 
 - (pid_t)loginOwnerPID {
@@ -224,6 +314,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 }
 
 - (void)start {
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    if (!_authentication) ensureDesktopAllowedGuard();
+#endif
     if (![self allowed]) { _link->stop(ur::noCapture); return; }
 #ifdef UR_DESKTOP_BYTE_CREDIT
     {
@@ -873,9 +966,11 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 #ifdef UR_DESKTOP_RECOVERY_HOST
     const bool refresh=_refreshAttempt.load()==data->index;
+#else
+    const bool refresh=false;
 #endif
     dispatch_async(_writer,^{
-        if (![self allowed]) return;
+        if (![self allowedForWriter:refresh]) return;
 #ifdef UR_DESKTOP_RECOVERY_HOST
         if (refresh) {
             if (![self mayRefresh]) return;
@@ -965,6 +1060,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 }
 
 - (void)stop {
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    _allowedEpoch.store(0,std::memory_order_release);
+#endif
     _link->stop();
     dispatch_async(_queue,^{
 #ifdef UR_WINDOW_PREVIEW
