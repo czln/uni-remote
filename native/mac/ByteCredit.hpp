@@ -30,12 +30,26 @@ class ByteCredit final {
         }
     }
 
+    static constexpr uint64_t computeHorizon(unsigned fps) noexcept {
+        return std::clamp<uint64_t>(20000ULL + 2000000ULL / std::max(fps, 1u), 30000ULL, 60000ULL);
+    }
+
+    static constexpr uint64_t computeBudget(uint64_t horizon, unsigned kbps) noexcept {
+        // Cover 1.5x VBR burst peak (matching Encoder DataRateLimits = bitrate * 3 / 16)
+        // across horizonUs (20 ms + 2 frame periods):
+        //   bytes = (kbps * 1000 bits/s * 1.5) * (horizonUs * 1e-6 s) / 8
+        //         = kbps * horizonUs * 3 / 16000.
+        // At 4K60 60 Mbps this yields ~600 KB (~3.2 VBR peak frames) instead of 360 KB
+        // (~1.9 peak frames), avoiding false skipCredit drops on clean LAN motion bursts
+        // while keeping 4K120 100 Mbps capped at 608 KiB against stall bufferbloat.
+        return std::clamp<uint64_t>(uint64_t(kbps) * horizon * 3ULL / 16000ULL,
+                                    224ULL * 1024, 608ULL * 1024);
+    }
+
 public:
     ByteCredit(unsigned fps, unsigned kbps)
-        : horizonUs(std::clamp<uint64_t>(20000ULL + 2000000ULL / std::max(fps, 1u), 30000ULL, 60000ULL)),
-          // 48 ms of wire bitrate in bytes (kbps * 1000 bits/s * 0.048 s / 8).
-          budgetBytes(std::clamp<uint64_t>(uint64_t(kbps) * 48000ULL / 8000ULL,
-                                           224ULL * 1024, 608ULL * 1024)) {}
+        : horizonUs(computeHorizon(fps)),
+          budgetBytes(computeBudget(horizonUs, kbps)) {}
 
     uint64_t horizon() const noexcept { return horizonUs; }
     uint64_t budget() const noexcept { return budgetBytes; }

@@ -12,30 +12,34 @@ using ur::ByteCredit;
 using ur::ConfirmClock;
 
 static void checkBudgetAndHorizonBounds() {
-    // Budget is 48 ms of wire bitrate in bytes (kbps * 48000 / 8000), clamped
-    // to [224 KiB, 608 KiB] = [229,376, 622,592] bytes.
+    // Budget covers 1.5x VBR peak across horizonUs (20 ms + 2 frame periods):
+    // kbps * horizonUs * 3 / 16000, clamped to [224 KiB, 608 KiB] = [229,376, 622,592] bytes.
     ByteCredit zero(60, 0);
     assert(zero.budget() == 224ULL * 1024);
     ByteCredit low(60, 1000);
     assert(low.budget() == 224ULL * 1024);
     assert(low.horizon() == 53333ULL);
-    ByteCredit belowFloor(60, 38000); // 228,000 < 224 KiB
+    ByteCredit belowFloor(60, 22000); // 219,998 < 224 KiB
     assert(belowFloor.budget() == 224ULL * 1024);
 
-    // Exact linear scaling across shipping 40 / 60 / 100 Mbps tiers.
+    // Exact scaling across shipping 40 / 60 / 100 Mbps tiers.
     ByteCredit mbps40(60, 40000);
-    assert(mbps40.budget() == 240'000ULL);
     assert(mbps40.horizon() == 53333ULL);
+    assert(mbps40.budget() == 399'997ULL);
 
     ByteCredit mbps60(60, 60000);
-    assert(mbps60.budget() == 360'000ULL);
     assert(mbps60.horizon() == 53333ULL);
+    assert(mbps60.budget() == 599'996ULL);
 
+    ByteCredit mbps60_120fps(120, 60000);
+    assert(mbps60_120fps.horizon() == 36666ULL);
+    assert(mbps60_120fps.budget() == 412'492ULL);
+
+    // 4K120 @ 100 Mbps (687,487) clamps cleanly at the proven 608 KiB stall ceiling.
     ByteCredit mbps100(120, 100000);
-    assert(mbps100.budget() == 600'000ULL);
     assert(mbps100.horizon() == 36666ULL);
+    assert(mbps100.budget() == 608ULL * 1024);
 
-    // Above 103.77 Mbps clamps cleanly at the 608 KiB ceiling.
     ByteCredit aboveCeiling(120, 110000);
     assert(aboveCeiling.budget() == 608ULL * 1024);
     ByteCredit ceiling(120, 160000);
@@ -44,47 +48,58 @@ static void checkBudgetAndHorizonBounds() {
     // Edge FPS inputs clamp horizon to [30ms, 60ms] without divide-by-zero.
     ByteCredit fps0(0, 60000);
     assert(fps0.horizon() == 60000ULL);
+    assert(fps0.budget() == 608ULL * 1024);
     ByteCredit fps30(30, 40000);
     assert(fps30.horizon() == 60000ULL);
+    assert(fps30.budget() == 450'000ULL);
     ByteCredit fps1000(1000, 60000);
     assert(fps1000.horizon() == 30000ULL);
+    assert(fps1000.budget() == 337'500ULL);
 }
 
 static void checkPureAckReleaseNoTimeExpiry() {
-    ByteCredit credit(60, 60000); // 360,000 byte budget
-    assert(credit.budget() == 360'000ULL);
+    ByteCredit credit(60, 60000); // 599,996 byte budget (~600 KB)
+    assert(credit.budget() == 599'996ULL);
     const uint64_t halfOver = credit.budget() / 2 + 1024;
     const uint64_t t0 = 1'000'000ULL;
     assert(credit.admit(t0));
 
-    // Record two frames whose sum exceeds budgetBytes.
-    credit.record(1, t0, halfOver);
+    // A normal 4K60 60-80 Mbps VBR burst (two 200 KB frames overlapping within
+    // a 10-13 ms LAN ACK window = 400 KB) must stay admitted without skipCredit.
+    credit.record(1, t0, 200'000ULL);
     assert(credit.admit(t0 + 1000));
-    credit.record(2, t0 + 16667, halfOver);
-    assert(!credit.admit(t0 + 20000));
+    credit.record(2, t0 + 16667, 200'000ULL);
+    assert(credit.admit(t0 + 17000));
+    credit.acknowledged(2, t0 + 25000);
+
+    // Record two frames whose sum exceeds budgetBytes.
+    credit.record(3, t0 + 30000, halfOver);
+    assert(credit.admit(t0 + 31000));
+    credit.record(4, t0 + 46667, halfOver);
+    assert(!credit.admit(t0 + 50000));
 
     // Critical invariant: TCP frames MUST NEVER time-expire into kernel bufferbloat.
     for (uint64_t deltaUs : {50'000ULL, 100'000ULL, 500'000ULL, 5'000'000ULL, 3'600'000'000ULL}) {
-        assert(!credit.admit(t0 + deltaUs));
+        assert(!credit.admit(t0 + 50000 + deltaUs));
     }
 
     // Only an ACK releases credit.
-    credit.acknowledged(1, t0 + 4'000'000'000ULL);
+    credit.acknowledged(3, t0 + 4'000'000'000ULL);
     assert(credit.admit(t0 + 4'000'000'000ULL));
 
     // Cumulative ACK clears multiple frames at once.
-    credit.record(3, t0 + 4'000'010'000ULL, halfOver);
+    credit.record(5, t0 + 4'000'010'000ULL, halfOver);
     assert(!credit.admit(t0 + 4'000'020'000ULL));
-    credit.acknowledged(3, t0 + 4'000'030'000ULL);
+    credit.acknowledged(5, t0 + 4'000'030'000ULL);
     assert(credit.admit(t0 + 4'000'030'000ULL));
 
     // Exact budget boundary: budget - 1 still admits, reaching budget blocks until ACK.
-    credit.record(4, t0 + 4'000'040'000ULL, credit.budget() - 1);
+    credit.record(6, t0 + 4'000'040'000ULL, credit.budget() - 1);
     assert(credit.admit(t0 + 4'000'041'000ULL));
-    credit.record(5, t0 + 4'000'042'000ULL, 1);
+    credit.record(7, t0 + 4'000'042'000ULL, 1);
     assert(!credit.admit(t0 + 4'000'043'000ULL));
     assert(!credit.admit(t0 + 9'000'000'000ULL));
-    credit.acknowledged(4, t0 + 9'000'001'000ULL);
+    credit.acknowledged(6, t0 + 9'000'001'000ULL);
     assert(credit.admit(t0 + 9'000'001'000ULL));
 }
 

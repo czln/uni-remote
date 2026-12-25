@@ -118,6 +118,26 @@
 - **进程内原生 TLS 1.3 直连**：彻底消除双端 `AF_UNIX` socketpair 与 Electron 主线程中继，`assemblyMs` 从 `0.74–1.03 ms` 压至 **`0.01–0.07 ms`**，主控端 CPU 下降 **4.4–7.2 个百分点**（`24.5% → 17.3%–20.1%`），干净网络下 RTT 仅高出裸 TCP `0.15 ms`。
 - **2 帧流水 vs 1 帧零排队**：4K120 下 `1 帧零排队` 将 `encodeMs` 从 **`17.95 → 11.06 ms`（-6.89 ms / -38%）**、`encodeP95` 从 **`18.58 → 13.52 ms`**、端到端 `frameAgeMs` 再降 **`6.0 ms`**、`inputFrameMs` 再降 **`3.9–5.5 ms`**（即使在 74 ms AWDL 扫描期也低至 **`34.2 ms`**，较基线 `48.6 ms` 降低 **`14.4 ms`**）；代价比清晰透明：2 帧流水吞吐高出约 `+15–17 FPS`（适合高动态流畅优先），1 帧零排队延迟更极致（适合操作跟手优先）。
 
+### 4.3 macOS AirDrop / `awdl0` 帧率波动对照与 `ByteCredit` 突发裕度修复
+
+在 4K 60Hz（60 Mbps H.265、Direct TLS 直连、窗口模式 `2040×1148`、HUD 开启）的真机日常交互排查中，采集到一组「仅切换客户端 MacBook AirDrop 开关」的对照样本（已脱敏归档至 [mac-awdl-airdrop-on.csv](file:///Users/czln/code/uni-remote/docs/mac-awdl-airdrop-on.csv) 与 [mac-awdl-airdrop-off.csv](file:///Users/czln/code/uni-remote/docs/mac-awdl-airdrop-off.csv)）：
+
+| 窗口模式稳态指标（`2040×1148`） | AirDrop 开（`s=3.5–28.5`, 26s） | AirDrop 关（`s=2.6–24.6`, 23s） | 变化 |
+| --- | :---: | :---: | :---: |
+| 客户端呈现丢帧 `dropped` | **93 帧**（3.58 帧/秒） | **0 帧**（0.00 帧/秒） | **清零** |
+| 解码 `fps` / 呈现 `presentFps` | 58.27 / **54.73** | 59.40 / **59.40**（中位 **59.91**） | 完全对齐 |
+| `videoRttMaxMs`（均值 / 峰值） | 41.7 / **78.8 ms** | **6.1 / 9.7 ms** | 70ms 断流消失 |
+| `mediaAckP95Ms` | 63.8 ms（峰 75.7） | **9.2 ms**（峰 12.9） | **-86%** |
+| `transitP95Ms` | 55.8 ms（峰 68.0） | **6.6 ms**（峰 10.8） | **-88%** |
+| `freezeMaxMs` | 86.9 ms（峰 100.0） | **28.0 ms**（峰 36.0） | 无卡顿 |
+| `frameAgeP95Ms`（中位） | 86.7 ms | **37.4 ms** | **-57%** |
+| `inputFrameP95Ms`（中位） | 107.8 ms | **43.9 ms** | **-59%** |
+| `visibleAgeOver100Pct` | 6.8% | **0.00%** | 清零 |
+
+**结论与修复**：
+1. **AirDrop / `awdl0` 是「解码稳 60、呈现低 4 帧」的直接主因**：AirDrop 开启时 macOS 无线网卡每 ~1–1.5 s 离信道扫描 ~70–80 ms，期间 4–5 帧在 TCP 侧攒成一批并在射频恢复的 `<1 ms` 内集中抵达、连续解码完成（`decF` 仍计 60），但渲染器在 `displaySync = false` 下主动覆盖同刷新周期内的旧帧（避免画面变慢动作），窗口合成较高的 `renderMs`（`7.1–9.2 ms`）进一步放大了 drawable 竞争。关闭 AirDrop 后客户端 23 秒连续 `dropped = 0`。
+2. **`ByteCredit` 1.5× VBR 峰值裕度修复**（[ByteCredit.hpp](file:///Users/czln/code/uni-remote/native/mac/ByteCredit.hpp)、[ByteCreditTests.cpp](file:///Users/czln/code/uni-remote/scripts/mac-perf/ByteCreditTests.cpp)）：在关闭 AirDrop 后的干净 Wi-Fi 样本中，唯一剩余的 14 帧波动全部来自 49–79 Mbps 高动态滚动时的 Host 端 `skipCredit`。原因是 [Encoder.mm](file:///Users/czln/code/uni-remote/native/mac/Encoder.mm#L92) 允许 `1.5×` 瞬时 VBR 峰值（60 Mbps 档峰值 90 Mbps），而旧 `ByteCredit` 仅按 `48 ms × 平均码率 = 360 KB` 计算预算（60 FPS 下仅 `1.92` 峰值帧，低于单帧/双帧正常 VBR 突发）。现已将预算对齐至 `horizonUs (20 ms + 2 帧周期) × 1.5× 码率`（即 `kbps * horizonUs * 3 / 16000`，仍限幅 `[224 KiB, 608 KiB]`）：4K60 60 Mbps 提升至 `~600 KB`（`~3.2` 峰值帧）、40 Mbps 提升至 `~400 KB`，而 4K120 100 Mbps 维持原 `608 KiB` 抗缓冲膨胀上限，保留严格 ACK 回收与 `maxInflight = 8` 不变。
+
 ---
 
 ## 5. 剩余硬件/系统下限与后续演进方向
