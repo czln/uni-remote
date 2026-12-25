@@ -50,7 +50,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
@@ -58,6 +58,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
     try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
     try {useSingleSlotEncoder=lib.func('bool ur_use_single_slot_encoder(void *)');} catch {}
+    try {
+      openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');
+      openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');
+    } catch { openDirectHost=openDirectViewer=undefined; }
   }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
@@ -79,24 +83,55 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       enableTrial=lib.func('bool ur_flash_enable(void *,uint32_t)');
     } catch { /* An ordinary build deliberately omits experimental symbols. */ }
   }
-  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode})=>{
+  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode})=>{
     const viewer=role==='viewer';
+    const directMode=directTls!==undefined;
+    const wipeDirect=()=>{
+      if (!directMode || !directTls) return;
+      if (Buffer.isBuffer(directTls.rawKey)) directTls.rawKey.fill(0);
+      if (Buffer.isBuffer(directTls.proof)) directTls.proof.fill(0);
+    };
+    if (directMode) {
+      const validDirect=directTls && typeof directTls==='object' &&
+        typeof directTls.localAddress==='string' && typeof directTls.remoteAddress==='string' &&
+        Buffer.isBuffer(directTls.certDer) && directTls.certDer.length>0 && directTls.certDer.length<=16384 &&
+        Buffer.isBuffer(directTls.rawKey) && directTls.rawKey.length===97 &&
+        Buffer.isBuffer(directTls.peerPin) && directTls.peerPin.length===32 &&
+        Buffer.isBuffer(directTls.proof) && directTls.proof.length===32;
+      if (!validDirect || authentication!==false || trialMode!==undefined || !launch.directTls ||
+          (role!=='host' && role!=='viewer') || socket!==undefined ||
+          (viewer && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))) {
+        wipeDirect();
+        throw Error('当前视频会话不支持进程内原生直连传输。');
+      }
+    }
     if (latestFrame===true && (role!=='host' || authentication!==false || !launch.latestFrame ||
-        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265'))
+        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265')) {
+      wipeDirect();
       throw Error('当前视频会话不支持最新帧策略。');
-    if (encoderSlots!==undefined && encoderSlots!==1 && encoderSlots!==2)
+    }
+    if (encoderSlots!==undefined && encoderSlots!==1 && encoderSlots!==2) {
+      wipeDirect();
       throw Error('当前视频会话不支持此编码流水模式。');
+    }
     if (encoderSlots===1 && (role!=='host' || authentication!==false || !launch.singleSlotEncoder ||
-        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265'))
+        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265')) {
+      wipeDirect();
       throw Error('当前视频会话不支持单帧零排队编码。');
+    }
     if (trialMode!==undefined && (authentication!==false || !enableTrial ||
-        !Number.isInteger(trialMode) || trialMode<0 || trialMode>3))
+        !Number.isInteger(trialMode) || trialMode<0 || trialMode>3)) {
+      wipeDirect();
       throw Error('当前端点不能参与桌面对照。');
+    }
     const requestCursor=role==='host' && authentication===false && localCursor===true;
-    if (requestCursor && !launch.localCursor) throw Error('此原生组件不支持本机指针。');
+    if (requestCursor && !launch.localCursor) {
+      wipeDirect();
+      throw Error('此原生组件不支持本机指针。');
+    }
     const view=viewer ? win.getNativeWindowHandle().readBigUInt64LE() : 0n;
     const {width,height,kbps,fps,codec}=format;
-    const fd=Buffer.alloc(4,0xff);
+    const fd=directMode ? null : Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
     // An old library opens the viewer as an ordinary desktop. Do not
     // permit a login session on either end without native isolation.
@@ -110,10 +145,35 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         width>1920 || height>1080)) throw Error('系统登录视频参数无效。');
     const owner=login && lib.func('int ur_login_owner(void *)');
     const confirm=login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
-    let pointer=login
-      ? lib.func('void *ur_open_login(uint32_t,int,int,void *)')(displayId>>>0,width,height,fd)
-      : authentication ? openLoginViewer(view,width,height,fd)
-      : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
+    let pointer, boundPort=0;
+    if (directMode) {
+      try {
+        if (viewer) {
+          pointer=openDirectViewer(view,width,height,fps,kbps,codec==='H265',
+            directTls.localAddress,directTls.remoteAddress,directPort,
+            directTls.certDer,directTls.certDer.length,
+            directTls.rawKey,directTls.rawKey.length,
+            directTls.peerPin,directTls.proof);
+        } else {
+          const outPort=Buffer.alloc(2);
+          pointer=openDirectHost(displayId>>>0,width,height,fps,kbps,codec==='H265',
+            directTls.localAddress,directTls.remoteAddress,
+            directTls.certDer,directTls.certDer.length,
+            directTls.rawKey,directTls.rawKey.length,
+            directTls.peerPin,directTls.proof,outPort);
+          if (pointer) boundPort=outPort.readUInt16LE(0);
+        }
+      } finally { wipeDirect(); }
+      if (pointer && !viewer && (boundPort<1024 || boundPort>65535)) {
+        close(pointer);
+        pointer=null;
+      }
+    } else {
+      pointer=login
+        ? lib.func('void *ur_open_login(uint32_t,int,int,void *)')(displayId>>>0,width,height,fd)
+        : authentication ? openLoginViewer(view,width,height,fd)
+        : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
+    }
     if (!pointer) throw Error('原生视频组件无法启动，请检查显示器。');
     let pipe,poll,timer,pendingReport,relay,ready=false;
     const loginViewer=viewer && authentication===true;
@@ -138,7 +198,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
             socket.unpipe(pipe);
             pipe.unpipe(socket);
           } finally {pipe.destroy();}
-        } else {
+        } else if (fd) {
           // The native socketpair has two owners. If construction failed,
           // Node never took responsibility for the returned descriptor.
           try {require('node:fs').closeSync(fd.readInt32LE());} catch {}
@@ -165,10 +225,12 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       }
     }
     try {
-      pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false,
-        highWaterMark:MEDIA_HIGH_WATER_MARK});
-      pipe.on('error',()=>check(true));
-      pipe.once('close',()=>check(true));
+      if (!directMode) {
+        pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false,
+          highWaterMark:MEDIA_HIGH_WATER_MARK});
+        pipe.on('error',()=>check(true));
+        pipe.once('close',()=>check(true));
+      }
       if (trialMode!==undefined && !enableTrial(pointer,trialMode))
         throw Error('当前端点未能启用对照。');
       if (latestFrame===true && useLatestFrame(pointer)!==true)
@@ -183,25 +245,34 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         try {enabled=useLocalCursor(pointer)===true;} catch {}
         if (!enabled) throw Error('无法启用本机指针，请重新连接。');
       }
-      const raw=socket._handle?.fd;
-      const applied=!!(classify && Number.isInteger(raw) && raw>=0 && classify(raw));
-      onServiceClass?.(applied);
-      const counters=authentication || viewer ? null : Buffer.alloc(32);
+      let counters=null;
       function readBuffered() {
         // Reacquire the optional descriptor every time. Never retain the
         // descriptor or turn an unavailable TCP measurement into zero.
-        if (!pointer || !counters || socket.destroyed) return;
+        if (directMode || !pointer || !counters || !socket || socket.destroyed) return;
         try {
           const fd=socket._handle?.fd;
           if (Number.isInteger(fd) && fd>=0 && tcp(fd,counters))
             return Number(counters.readBigUInt64LE(24));
         } catch { /* Native counters are optional. */ }
       }
-      if (version===1 && authentication===false && trialMode===undefined &&
-          (viewer || role==='host') && socket.encrypted===true) {
-        relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe,socket,readBuffered});
+      if (directMode) {
+        onServiceClass?.(true);
+        if (version===1 && authentication===false && trialMode===undefined &&
+            (viewer || role==='host')) {
+          relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe:null,socket:{}});
+        }
+      } else {
+        const raw=socket._handle?.fd;
+        const applied=!!(classify && Number.isInteger(raw) && raw>=0 && classify(raw));
+        onServiceClass?.(applied);
+        counters=authentication || viewer ? null : Buffer.alloc(32);
+        if (version===1 && authentication===false && trialMode===undefined &&
+            (viewer || role==='host') && socket.encrypted===true) {
+          relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe,socket,readBuffered});
+        }
+        socket.pipe(pipe).pipe(socket);
       }
-      socket.pipe(pipe).pipe(socket);
       if (!viewer && !authentication && Number.isFinite(sourceHz) && sourceHz>0)
         lib.func('void ur_source_hz(void *, double)')(pointer,sourceHz);
       // This also guards the pre-login and ordinary lock-screen viewers.
@@ -237,6 +308,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     }
     return {
       stop,
+      ...(directMode ? {directTls:true,...(!viewer?{directPort:boundPort}:{})} : {}),
       ...(trialMode===undefined?{}:{
         visibility() {
           return viewer && pointer ? visibilityTrial(pointer) : 0;
@@ -282,6 +354,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   }});
   Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
   Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
+  Object.defineProperty(launch,'directTls',{value:typeof openDirectHost==='function' && typeof openDirectViewer==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideo(win,packaged) {

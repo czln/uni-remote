@@ -1,7 +1,9 @@
 #include "Endpoints.hpp"
+#include "DirectTls.hpp"
 #ifdef UR_WINDOW_PREVIEW
 #include "preview/Lease.h"
 #endif
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netinet/tcp_fsm.h>
@@ -79,6 +81,72 @@ static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fp
 UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd) {
     return openEndpoint(view,display,w,h,fps,kbps,hevc,fd,false);
 }
+#if defined(UR_DIRECT_TLS) && defined(UR_WINDOW_PREVIEW)
+static bool parseIPv4HostOrder(const char *ip,uint32_t &out) {
+    if (!ip || !*ip) return false;
+    in_addr addr{};
+    if (inet_pton(AF_INET,ip,&addr)!=1) return false;
+    out=ntohl(addr.s_addr);
+    return true;
+}
+
+// Desktop-only in-process mutual TLS 1.3 media endpoints (zero socketpair).
+// Login/authentication sessions never use this path.
+UR_API Endpoint *ur_open_direct_host(uint32_t display,int w,int h,int fps,int kbps,bool hevc,
+                                     const char *localIP,const char *remoteIP,
+                                     const uint8_t *certDer,uint32_t certLen,
+                                     const uint8_t *rawKey,uint32_t rawKeyLen,
+                                     const uint8_t *peerPin,const uint8_t *proof,
+                                     uint16_t *boundPort) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !display || !boundPort ||
+            w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
+            (fps!=30 && fps!=60 && fps!=120) || kbps<500 || kbps>160000 ||
+            !certDer || !certLen || certLen>16384 || !rawKey || rawKeyLen!=97 ||
+            !peerPin || !proof) return nullptr;
+        ur::DirectTlsConfig cfg{};
+        if (!parseIPv4HostOrder(localIP,cfg.localIPv4) || !parseIPv4HostOrder(remoteIP,cfg.remoteIPv4))
+            return nullptr;
+        cfg.port=0;
+        cfg.certDer=certDer; cfg.certLen=certLen;
+        cfg.rawKey=rawKey; cfg.rawKeyLen=rawKeyLen;
+        cfg.peerPin=peerPin; cfg.proof=proof;
+        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc},ur::Diagnostics::desktop);
+        uint16_t port=0;
+        if (!link->openDirectHost(cfg,&port) || port<1024) return nullptr;
+        URHost *session=[[URHost alloc] initWithLink:link display:display authentication:false];
+        if (!session) { link->stop(); return nullptr; }
+        *boundPort=port;
+        return new Endpoint{link,session,true,false};
+    }
+}
+
+UR_API Endpoint *ur_open_direct_viewer(uintptr_t view,int w,int h,int fps,int kbps,bool hevc,
+                                       const char *localIP,const char *remoteIP,uint16_t port,
+                                       const uint8_t *certDer,uint32_t certLen,
+                                       const uint8_t *rawKey,uint32_t rawKeyLen,
+                                       const uint8_t *peerPin,const uint8_t *proof) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !view || port<1024 ||
+            w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
+            (fps!=30 && fps!=60 && fps!=120) || kbps<500 || kbps>160000 ||
+            !certDer || !certLen || certLen>16384 || !rawKey || rawKeyLen!=97 ||
+            !peerPin || !proof) return nullptr;
+        ur::DirectTlsConfig cfg{};
+        if (!parseIPv4HostOrder(localIP,cfg.localIPv4) || !parseIPv4HostOrder(remoteIP,cfg.remoteIPv4))
+            return nullptr;
+        cfg.port=port;
+        cfg.certDer=certDer; cfg.certLen=certLen;
+        cfg.rawKey=rawKey; cfg.rawKeyLen=rawKeyLen;
+        cfg.peerPin=peerPin; cfg.proof=proof;
+        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc},ur::Diagnostics::desktop);
+        if (!link->openDirectViewer(cfg)) return nullptr;
+        URViewer *session=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)view];
+        if (!session) { link->stop(); return nullptr; }
+        return new Endpoint{link,session,false,false};
+    }
+}
+#endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
 #ifdef UR_WINDOW_PREVIEW

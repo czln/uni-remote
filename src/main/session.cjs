@@ -297,8 +297,12 @@ class Controller {
         current.trial=requested.trial;
         startDeadline();
       }
+      const wantDirectTls=current.native && !view.authentication && !current.trial &&
+        this.native?.directTls===true && typeof link.directMediaMaterial==='function';
+      if (wantDirectTls) current.directTlsRequested=true;
       link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
-        ...(current.trial?{trial:current.trial}:{}),...(current.native?{video:'metal'}:{})});
+        ...(current.trial?{trial:current.trial}:{}),...(current.native?{video:'metal'}:{}),
+        ...(wantDirectTls?{directTls:true}:{})});
       this.emit('begin',{id,role,settings,...auth,...(current.native?{native:true}:{})});
     };
     link.on('ready',()=>{
@@ -402,6 +406,14 @@ class Controller {
             view.authentication || link.loginRequired || settings?.encoderSlots!==1 ||
             msg.encoderSlots!==1 || ![60,120].includes(msg.format?.fps))))
         return fail(Error('未协商编码流水模式。'));
+      if ((msg.directTls!==undefined && (role!=='host' || msg.type!=='start' ||
+            msg.video!=='metal' || view.authentication || link.loginRequired ||
+            msg.trial!==undefined || msg.directTls!==true)) ||
+          (msg.directPort!==undefined && (role!=='viewer' || msg.type!=='videoReady' ||
+            !current.native || !current.requested || current.gotDescription || current.trial ||
+            view.authentication || link.loginRequired || current.directTlsRequested!==true ||
+            !Number.isInteger(msg.directPort) || msg.directPort<1024 || msg.directPort>65535)))
+        return fail(Error('未协商原生直连传输。'));
       // Login always has a local pointer. A separate desktop exchange must
       // explicitly confirm which end draws it, including after a handoff.
       if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
@@ -472,46 +484,53 @@ class Controller {
         if (role==='host' && current.consoleAnnounced && msg.type==='consoleConfirmed') this.stop();
         return; // Discard in-flight input and media messages from the old surface.
       }
-      const startNative=(format,display,cursorMode,latestFrame,encoderSlots)=>{
+      const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort)=>{
         const alive=()=>this.active===current && link.ready;
+        const makeOptions=extra=>({role,format,
+          ...(latestFrame?{latestFrame:true}:{}),
+          ...(encoderSlots===1?{encoderSlots:1}:{}),
+          ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
+          displayId:display?.id,sourceHz:display?.displayFrequency,authentication:!!view.authentication,
+          ...extra,
+          onError:error=>{
+            if (!alive()) return;
+            if (role==='viewer' && view.authentication && error?.message===LOGIN_FRAME_UNAVAILABLE) {
+              if (!current.mediaReady) return this.stop(LOGIN_FRAME_UNAVAILABLE);
+              return this.endLoginMedia(true);
+            }
+            if (view.authentication && current.mediaReady) this.endLoginMedia();
+            else fail(error);
+          },
+          onReady:()=>{
+            if (!alive() || current.mediaReady || view.phase!=='negotiating') return;
+            if (view.authentication && !loginVisible(current.video))
+              return this.stop(LOGIN_FRAME_UNAVAILABLE);
+            current.mediaReady=true;
+            if (role==='viewer' && !view.authentication && !current.trial) link.sampleDesktopRtt?.();
+            if (current.manualLogin) {
+              if (!this.liveLogin(current)) return this.stop('登录授权已失效。');
+              // The preview is ready. Keep the original two-minute limit,
+              // but do not use the first-frame deadline for user consent.
+              clearTimeout(current.timeout);
+            } else if (role==='viewer') link.send({type:'watching'});
+            if (role==='viewer' || current.watching) {
+              clearTimeout(current.timeout);
+              show('streaming');
+            }
+          },
+          onSample:sample=>{
+            if (!alive() || view.authentication || view.phase!=='streaming') return;
+            if (role==='host') this.command(id,'hostStats',sample);
+            else this.emit('nativeStats',{id,sample});
+          }});
+        if (directTls) {
+          current.video=this.native(makeOptions({directTls,...(directPort?{directPort}:{})}));
+          return current.video?.directPort;
+        }
         const opened=link.openVideo(socket=>{
           if (!alive()) return socket.destroy();
           try {
-            const options={role,format,
-              ...(latestFrame?{latestFrame:true}:{}),
-              ...(encoderSlots===1?{encoderSlots:1}:{}),
-              ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
-              displayId:display?.id,sourceHz:display?.displayFrequency,socket,authentication:!!view.authentication,onError:error=>{
-                if (!alive()) return;
-                if (role==='viewer' && view.authentication && error?.message===LOGIN_FRAME_UNAVAILABLE) {
-                  if (!current.mediaReady) return this.stop(LOGIN_FRAME_UNAVAILABLE);
-                  return this.endLoginMedia(true);
-                }
-                if (view.authentication && current.mediaReady) this.endLoginMedia();
-                else fail(error);
-              },
-              onReady:()=>{
-                if (!alive() || current.mediaReady || view.phase!=='negotiating') return;
-                if (view.authentication && !loginVisible(current.video))
-                  return this.stop(LOGIN_FRAME_UNAVAILABLE);
-                current.mediaReady=true;
-                if (role==='viewer' && !view.authentication && !current.trial) link.sampleDesktopRtt?.();
-                if (current.manualLogin) {
-                  if (!this.liveLogin(current)) return this.stop('登录授权已失效。');
-                  // The preview is ready. Keep the original two-minute limit,
-                  // but do not use the first-frame deadline for user consent.
-                  clearTimeout(current.timeout);
-                } else if (role==='viewer') link.send({type:'watching'});
-                if (role==='viewer' || current.watching) {
-                  clearTimeout(current.timeout);
-                  show('streaming');
-                }
-              },
-              onSample:sample=>{
-                if (!alive() || view.authentication || view.phase!=='streaming') return;
-                if (role==='host') this.command(id,'hostStats',sample);
-                else this.emit('nativeStats',{id,sample});
-              }};
+            const options=makeOptions({socket});
             if (current.trial) {
               const authorized=()=>alive() && !view.authentication && !link.loginRequired &&
                 this.trialAllowed?.(role,link)===true;
@@ -540,11 +559,18 @@ class Controller {
           if (settings.virtual && (format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps))
             throw Error('独立主屏没有达到请求的显示模式。');
           current.gotDescription=true;
+          const directPort=msg.directPort;
+          let directMaterial;
+          if (directPort!==undefined) {
+            directMaterial=link.directMediaMaterial?.();
+            if (!directMaterial) throw Error('无法获取原生直连凭证。');
+          }
           view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{}),
             ...(msg.latestFrame?{latestFrame:true}:{}),
             ...(msg.encoderSlots===1?{encoderSlots:1}:{}),
+            ...(directPort!==undefined?{directTls:true}:{}),
             ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
-          startNative(format);
+          startNative(format,undefined,undefined,undefined,undefined,directMaterial,directPort);
         } catch (error) { fail(error); }
         return;
       }
@@ -597,11 +623,17 @@ class Controller {
               !view.authentication && !current.trial && [60,120].includes(format.fps);
             const encoderSlots=settings.encoderSlots===1 && this.native.singleSlotEncoder===true &&
               !view.authentication && !current.trial && [60,120].includes(format.fps) ? 1 : undefined;
-            startNative(format,source.display,cursorMode,latestFrame,encoderSlots);
+            const directMaterial=msg.directTls===true && this.native.directTls===true &&
+              !view.authentication && !current.trial && typeof link.directMediaMaterial==='function'
+              ? link.directMediaMaterial() : null;
+            const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial);
+            if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
+              throw Error('原生直连端口无效。');
             if (this.active!==current || !link.ready) return;
             link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
               ...(latestFrame?{latestFrame:true}:{}),
               ...(encoderSlots===1?{encoderSlots:1}:{}),
+              ...(directMaterial?{directPort}:{}),
               ...(current.trial?{trial:current.trial}:{}),
               ...(cursorMode?{cursorMode}:{}),
               ...(view.authentication?{authentication:true}:{})});
