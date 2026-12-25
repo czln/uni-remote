@@ -1,5 +1,6 @@
 #include "Channel.hpp"
 #include "VisibleAge.hpp"
+#include <mach/mach.h>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -130,6 +131,7 @@ void Metrics::present(Timing t,uint64_t when) {
             t.drawableWidth<=uint32_t(format.width) && t.drawableHeight<=uint32_t(format.height);
         lastWidth=measured ? t.drawableWidth : 0;
         lastHeight=measured ? t.drawableHeight : 0;
+        if (!count.newPresentation) count.previousPresentation=lastPresent;
         count.newPresentation=true;
         presentationTimes.push_back(when);
         lastPresent=when;
@@ -201,12 +203,44 @@ std::optional<int64_t> Metrics::offset(uint64_t now) {
     if (best==clocks.end() || best->roundtrip>40000) return std::nullopt;
     return best->offset;
 }
+static std::optional<uint64_t> taskCpuUS() {
+    mach_task_basic_info_data_t basic{};
+    mach_msg_type_number_t basicCount=MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(),MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&basic),&basicCount)!=KERN_SUCCESS)
+        return std::nullopt;
+    task_thread_times_info_data_t live{};
+    mach_msg_type_number_t liveCount=TASK_THREAD_TIMES_INFO_COUNT;
+    if (task_info(mach_task_self(),TASK_THREAD_TIMES_INFO,
+                  reinterpret_cast<task_info_t>(&live),&liveCount)!=KERN_SUCCESS)
+        return std::nullopt;
+    const auto toUS=[](time_value_t t) -> std::optional<uint64_t> {
+        if (t.seconds<0 || t.microseconds<0) return std::nullopt;
+        return uint64_t(t.seconds)*1000000ULL+uint64_t(t.microseconds);
+    };
+    const auto bu=toUS(basic.user_time), bs=toUS(basic.system_time);
+    const auto lu=toUS(live.user_time), ls=toUS(live.system_time);
+    if (!bu || !bs || !lu || !ls) return std::nullopt;
+    return *bu+*bs+*lu+*ls;
+}
+
 NSDictionary *Metrics::report(bool host) {
     if (!enabled()) return nil;
     std::unique_lock lock(mutex);
     const uint64_t now=nowUS();
     const double seconds=std::max(0.001,(now-lastReport)/1000000.0);
     lastReport=now;
+    std::optional<double> cpuPct;
+    if (const auto cpuNow=taskCpuUS()) {
+        if (lastCpu && now>lastCpu->wallUS) {
+            const uint64_t wallUS=now-lastCpu->wallUS;
+            if (wallUS>=1000 && wallUS<=60000000 && *cpuNow>=lastCpu->cpuUS) {
+                const double pct=double(*cpuNow-lastCpu->cpuUS)*100.0/double(wallUS);
+                if (std::isfinite(pct)) cpuPct=std::clamp(pct,0.0,6400.0);
+            }
+        }
+        lastCpu=CpuBaseline{now,*cpuNow};
+    }
     Counts c=std::move(count);
     count=Counts{};
     const double mbps=c.bytes*8.0/1000000.0/seconds;
@@ -217,7 +251,8 @@ NSDictionary *Metrics::report(bool host) {
         std::sort(c.mediaAck.begin(),c.mediaAck.end());
         std::sort(c.encode.begin(),c.encode.end());
         std::sort(c.queue.begin(),c.queue.end());
-        return @{@"hostIntervalMs":seconds<=60 ? @(seconds*1000) : NSNull.null,
+        NSMutableDictionary *out=[@{
+                 @"hostIntervalMs":seconds<=60 ? @(seconds*1000) : NSNull.null,
                  @"captureFps":@(c.captured/seconds),@"encodeFps":@(c.encoded/seconds),
                  @"sendFps":@(c.sent/seconds),@"sendMbps":@(mbps),
                  @"encodeMs":average(c.encode),@"packetQueueMs":average(c.queue),
@@ -228,7 +263,9 @@ NSDictionary *Metrics::report(bool host) {
                  @"captureCoalesced":@(c.coalesced),
                  @"mediaAckMs":average(c.mediaAck),@"mediaAckP95Ms":percentile(c.mediaAck,.95),
                  @"targetKbps":@(target),
-                 @"powerEfficientEncoder":@YES};
+                 @"powerEfficientEncoder":@YES} mutableCopy];
+        if (cpuPct) out[@"hostCpuPct"]=@(*cpuPct);
+        return out;
     }
     id uncertainty=NSNull.null, rtt=NSNull.null;
     const bool calibrated=offset(now).has_value();
@@ -262,7 +299,7 @@ NSDictionary *Metrics::report(bool host) {
     std::vector<uint64_t> times;
     if (c.presented && calibrated && !ages.empty() && ages.back().first+1500000>=now)
         measured.assign(ages.begin(),ages.end());
-    if (c.newPresentation && latest+presentationGapUS>=now && presentationTimes.size()>1)
+    if (c.newPresentation)
         times.assign(presentationTimes.begin(),presentationTimes.end());
     while (!ages.empty() && ages.front().first<cutoff) ages.pop_front();
     while (!presentationTimes.empty() && presentationTimes.front()<cutoff) presentationTimes.pop_front();
@@ -276,8 +313,11 @@ NSDictionary *Metrics::report(bool host) {
     std::sort(c.ackWait.begin(),c.ackWait.end());
     std::sort(c.transit.begin(),c.transit.end());
     std::sort(c.age.begin(),c.age.end());
+    // An overflowed snapshot cannot prove adjacency at the left boundary.
+    const auto freeze=c.newPresentation && c.presented<=times.size()
+        ? longestClosedGapMs(times,c.previousPresentation) : std::nullopt;
     Samples intervals;
-    if (times.size()>1) {
+    if (times.size()>1 && latest+presentationGapUS>=now) {
         intervals.reserve(times.size()-1);
         for (size_t i=times.size()-1;i>0;--i) {
             const auto delta=times[i]-times[i-1];
@@ -288,13 +328,14 @@ NSDictionary *Metrics::report(bool host) {
     }
     const auto visible=!c.age.empty() && !intervals.empty()
         ? visibleAge(times,measured,now) : std::nullopt;
-    return @{@"intervalMs":@(seconds*1000),@"width":@(format.width),@"height":@(format.height),
+    NSMutableDictionary *out=[@{@"intervalMs":@(seconds*1000),@"width":@(format.width),@"height":@(format.height),
              @"drawableWidth":width ? @(width) : NSNull.null,
              @"drawableHeight":height ? @(height) : NSNull.null,
              @"codec":format.hevc?@"H265":@"H264",@"transport":@"metal",
              @"receiveFps":@(c.received/seconds),@"fps":@(c.decoded/seconds),
              @"presentFps":@(c.presented/seconds),@"mbps":@(mbps),@"frames":@(frames),
              @"presentIntervalMs":percentile(intervals,.50),@"presentIntervalP95Ms":percentile(intervals,.95),
+             @"intervalP99Ms":percentile(intervals,.99),@"freezeMaxMs":freeze ? @(*freeze) : NSNull.null,
              @"presentIntervalMaxMs":percentile(intervals,1.),@"presentIntervalSamples":@(intervals.size()),
              @"powerEfficientDecoder":@YES,@"rtt":rtt,@"clockBoundMs":uncertainty,
              @"rttP50Ms":percentile(heartbeats,.50),@"rttP95Ms":percentile(heartbeats,.95),
@@ -302,18 +343,23 @@ NSDictionary *Metrics::report(bool host) {
              @"videoRttMaxMs":c.maxRttUS ? @(*c.maxRttUS/1000.) : NSNull.null,
              @"ackWaitP95Ms":percentile(c.ackWait,.95),
              @"inputFrameMs":percentile(input,.50),@"inputFrameP95Ms":percentile(input,.95),
+             @"inputFrameP99Ms":percentile(input,.99),
              @"inputSamples":@(input.size()),@"inputMatched10s":@(markers.matched),
              @"inputSuperseded10s":@(markers.superseded),@"inputExpired10s":@(markers.expired),
              @"inputPending":@(markers.pending),
              @"ageSamples":@(c.age.size()),@"dropped":@(c.skipped()),
              @"lastFrameAgoMs":latest && now>=latest ? @((now-latest)/1000.0) : NSNull.null,
              @"frameAgeMs":percentile(c.age,.50),@"frameAgeP95Ms":percentile(c.age,.95),
+             @"visibleAgeP50Ms":visible ? @(visible->p50Ms) : NSNull.null,
              @"visibleAgeP95Ms":visible ? @(visible->p95Ms) : NSNull.null,
+             @"visibleAgeP99Ms":visible ? @(visible->p99Ms) : NSNull.null,
              @"visibleAgeOver50Pct":visible ? @(visible->over50Pct) : NSNull.null,
              @"visibleAgeOver100Pct":visible ? @(visible->over100Pct) : NSNull.null,
              @"visibleAgeDurationMs":visible ? @(visible->durationMs) : NSNull.null,
              @"presentWaitMs":average(c.present),@"renderMs":average(c.gpu),@"transitMs":average(c.transit),
              @"transitP95Ms":percentile(c.transit,.95),
-             @"assemblyMs":average(c.assembly),@"decodeMs":average(c.decode),@"processingMs":average(c.processing)};
+             @"assemblyMs":average(c.assembly),@"decodeMs":average(c.decode),@"processingMs":average(c.processing)} mutableCopy];
+    if (cpuPct) out[@"viewerCpuPct"]=@(*cpuPct);
+    return out;
 }
 }

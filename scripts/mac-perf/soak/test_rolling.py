@@ -1,4 +1,4 @@
-"""Synthetic 76-, 77- and 94-column exports. No live system, session or network dependencies."""
+"""Offline snapshots in historical and current export formats."""
 import csv
 from pathlib import Path
 from runpy import run_path
@@ -149,16 +149,20 @@ class RollingTests(unittest.TestCase):
         current = R["LAN"]["FLOW_COLUMNS"]
         legacy = R["COLUMNS"]
         sync = R["LAN"]["SYNC_COLUMNS"]
-        for a, b in ((current, legacy), (legacy, current), (current, sync), (sync, legacy), (legacy, sync)):
+        native = R["LAN"]["NATIVE_COLUMNS"]
+        for a, b in ((current, legacy), (legacy, current), (current, sync), (sync, legacy), (legacy, sync),
+                     (native, current), (current, native)):
             store(self.root, 30, self.records[:30], a)
             store(self.root, 300, self.records[:300], b)
             with self.assertRaises(ValueError):
                 R["reconcile"](self.root)
 
     def test_flow_export_backfill_only_replaces_host_fields(self):
-        columns = R["LAN"]["FLOW_COLUMNS"]
-        host = R["HOST_FIELDS"].union(R["LAN"]["HOST_FLOW"])
-        records = [dict.fromkeys(columns, "") | row | {"skipEncoder": "0", "ackWaitP95Ms": "0.5"}
+        columns = R["LAN"]["NATIVE_COLUMNS"]
+        host = R["HOST_FIELDS"].union(R["LAN"]["HOST_EXTENSIONS"])
+        records = [dict.fromkeys(columns, "") | row | {"skipEncoder": "0", "ackWaitP95Ms": "0.5",
+                                                       "hostCpuPct": "115.2", "viewerCpuPct": "22.5",
+                                                       "freezeMaxMs": "31.8"}
                    for row in self.records]
         for end in R["REPORTS"]:
             rows = records[max(0, end-1800):end]

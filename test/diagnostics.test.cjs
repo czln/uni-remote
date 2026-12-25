@@ -8,6 +8,7 @@ const {build, sampleArchive, attachEchoes, attachLoops, combinationTable, sweptT
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
+const nativeKeys = ['hostCpuPct','viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs'];
 const flowKeys = ['skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
   'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
   'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount'];
@@ -78,8 +79,8 @@ test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()
   assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
   assert(rows.every(r=>r.hostLateMs===null));
   const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
-  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync,'+flowKeys.join(','));
-  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','.repeat(6+flowKeys.length)));
+  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync,'+[...flowKeys,...nativeKeys].join(','));
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','.repeat(6+flowKeys.length+nativeKeys.length)));
 });
 
 test('0.4.7 exports retain visible age and leave the new synchronization reading unknown',()=>{
@@ -95,7 +96,7 @@ test('0.4.7 exports retain visible age and leave the new synchronization reading
   const rows=parse(oldHeader+'\n'+oldLine);
   assert.equal(rows[0].displaySync,null);
   assert.equal(rows[0].visibleAgeDurationMs,996.25);
-  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+','.repeat(1+flowKeys.length)+'\r\n');
+  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+','.repeat(1+flowKeys.length+nativeKeys.length)+'\r\n');
   assert.throws(()=>parse(oldHeader+'\n'+oldLine+',false'),/采样格式无效/);
   assert.throws(()=>parse(header+'\n'+oldLine),/采样格式无效/);
 });
@@ -105,12 +106,38 @@ test('77-column exports preserve their last flag and cannot supply a partial att
   const lines=schema.serializeCsv(rows).trimEnd().split('\r\n');
   const prefix=n=>lines.map(line=>line.split(',').slice(0,n).join(',')).join('\n');
   assert.equal(lines[0].split(',')[76],'displaySync');
-  assert.deepEqual(lines[0].split(',').slice(77),flowKeys);
+  assert.deepEqual(lines[0].split(',').slice(77,94),flowKeys);
   const legacy=parse(prefix(77));
   assert.deepEqual(legacy.map(r=>r.displaySync),[true,false,null]);
   assert(legacy.every(row=>flowKeys.every(key=>row[key]===null)));
   for (let n=78;n<94;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
   assert.throws(()=>parse(prefix(94).replace('skipOther,skipCredit','skipCredit,skipOther')),/列名不匹配/);
+});
+
+test('94-column v13 exports stay readable and native tail/CPU fields validate bounds and Metal transport',()=>{
+  const native={elapsedMs:0,transport:'metal',controlRttCount:0};
+  const [header,line]=schema.serializeCsv([native]).split('\r\n');
+  const columns=header.split(','), base=line.split(',');
+  assert.deepEqual(columns.slice(94),nativeKeys);
+  const prefix=n=>[columns,base].map(row=>row.slice(0,n).join(',')).join('\n');
+  const [old]=parse(prefix(94));
+  assert.equal(old.controlRttCount,0);
+  assert(nativeKeys.every(key=>old[key]===null));
+  for (let n=95;n<columns.length;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
+  for (const key of nativeKeys) {
+    const max=key.endsWith('CpuPct')?6400:60000;
+    const at=columns.indexOf(key);
+    const read=(value,transport='metal')=>{
+      const cells=base.slice();
+      cells[at]=value;
+      cells[columns.indexOf('transport')]=transport;
+      return parse(header+'\n'+cells.join(','))[0];
+    };
+    for (const value of [0,0.125,max]) assert.equal(read(value)[key],value,key);
+    for (const bad of [max+1,-1,'0.0','true','NaN','Infinity','@x'])
+      assert.throws(()=>read(bad),/采样格式无效/,key);
+    for (const type of ['webrtc','']) assert.throws(()=>read(0,type),/采样格式无效/,key);
+  }
 });
 
 test('flow fields retain zeros and validate their type and range through offline import',()=>{
@@ -167,7 +194,7 @@ test('late samples require precise whole milliseconds and a complete native host
   ]);
   assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
   const [header,line]=encoded.split('\r\n');
-  assert.equal(header.split(',').length,94);
+  assert.equal(header.split(',').length,101);
   const edit=(key,value)=>{
     const cells=line.split(',');
     cells[header.split(',').indexOf(key)]=value;

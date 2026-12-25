@@ -155,8 +155,8 @@ test('Controller forwards only probe marks, drains terminal stdout after media E
     assert(!JSON.stringify(info).includes(id) && !JSON.stringify(info).includes(o.host));
     const rows=samples.trimEnd().split('\r\n');
     assert.equal(rows.length,13);
-    assert.equal(CSV_COLUMNS.length,94);
-    assert.equal(CSV_COLUMNS.at(-1),'controlRttCount');
+    assert.equal(CSV_COLUMNS.length,101);
+    assert.equal(CSV_COLUMNS.at(-1),'freezeMaxMs');
     for (const data of rows.slice(1)) {
       const fields=data.split(',');
       assert.equal(fields.length,CSV_COLUMNS.length);

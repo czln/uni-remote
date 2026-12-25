@@ -27,6 +27,10 @@ const FLOW_FIELDS = [
   ['hostLoopLagMaxMs','被控调度延误','本期被控端主进程 25 ms 定时器最大超时。'],
   ['viewerLoopLagMaxMs','主控调度延误','本期主控端主进程 25 ms 定时器最大超时。'],
   ['controlRttCount','控制样本','本期收到的控制心跳回复数，没有回复时不沿用上一次的峰值。'],
+  ['freezeMaxMs','最长冻结','本期最长单次画面停顿（冻结）时长。'],
+  ['intervalP99Ms','帧间隔 P99','近 10 秒内相邻两帧实际呈现间隔的第 99 百分位。'],
+  ['hostCpuPct','被控 CPU','本期被控端进程 CPU 占用率（多核可超过 100%）。'],
+  ['viewerCpuPct','主控 CPU','本期主控端进程 CPU 占用率（多核可超过 100%）。'],
 ];
 
 const LIMITATION_INFO = {
@@ -51,7 +55,8 @@ const NUMERIC_KEYS = [
   'hostIntervalMs','hostSampleAgeMs','hostSampleId',
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
-  'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
+  'visibleAgeP50Ms','visibleAgeP95Ms','visibleAgeP99Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
+  'inputFrameP99Ms',
   ...FLOW_FIELDS.map(([key])=>key), 'controlRttAgeMs',
 ];
 
@@ -109,6 +114,10 @@ function fmtLoss(v) {
   if (v == null) return '—';
   const decimals = v > 0 && v < 0.1 ? 2 : 1;
   return v.toFixed(decimals) + '%';
+}
+
+function fmtPct(v) {
+  return v == null ? '—' : v.toFixed(1) + '%';
 }
 
 function visiblePercent(v) {
@@ -822,7 +831,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   function renderEmpty() {
     refs.flow.hidden=true;
     refs.flowSummary.textContent='本期跳帧与传输明细';
-    for (const {val} of refs.flowCells) setText(val,'—',true);
+    for (const {cell,val} of refs.flowCells) { setText(val,'—',true); setTone(cell,''); }
     if (!hud || !refs.statusText) return;
     refs.statusText.textContent = '等待统计';
     setTone(refs.statusPill, '');
@@ -1075,6 +1084,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
         const skip=key.startsWith('skip');
         if (skip && value>0) cause.push([label,value]);
         const text=value==null ? '—' : key==='tcpPeakBufferedBytes' ? fmtMs(value/1024)+' KiB' :
+          key.endsWith('Pct') ? fmtPct(value) :
           key.endsWith('Ms') ? fmtMsUnit(value) : fmtCount(value);
         setText(val,text,value==null);
         setTone(cell,(skip && value>0) || (key.endsWith('Ms') && value>=40) ? 'warn' : '');

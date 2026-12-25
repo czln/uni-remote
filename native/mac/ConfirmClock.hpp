@@ -24,7 +24,7 @@ public:
         return result;
     }
 private:
-    std::array<Entry,16> window{};
+    std::array<Entry,64> window{};
     std::mutex mutex;
 };
 }

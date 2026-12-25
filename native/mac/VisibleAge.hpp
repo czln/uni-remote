@@ -13,7 +13,23 @@ namespace ur {
 inline constexpr uint64_t presentationGapUS=500000, presentationWindowUS=10000000;
 struct VisibleAge {
     double p95Ms,over50Pct,over100Pct,durationMs;
+    double p50Ms=0,p99Ms=0;
 };
+
+// Only gaps closed by a new presentation in this report count. The anchor
+// can predate the rolling history after a long static desktop. A reordered
+// callback may split a gap, so measure the sorted snapshot, not arrival order.
+inline std::optional<double> longestClosedGapMs(std::span<const uint64_t> times,
+        uint64_t previous) {
+    uint64_t longest=0;
+    auto it=std::upper_bound(times.begin(),times.end(),previous);
+    for (;it!=times.end();++it) {
+        if (previous) longest=std::max(longest,*it-previous);
+        previous=*it;
+    }
+    if (!longest || longest>60000000) return std::nullopt;
+    return longest/1000.;
+}
 
 // Both snapshots are sorted by distinct presentation microseconds. Calibrated
 // ages (ms) are a subset, so join by timestamp, never by position. Only a
@@ -50,13 +66,18 @@ inline std::optional<VisibleAge> visibleAge(std::span<const uint64_t> times,
     // endpoints the cumulative visible duration grows at 'active' us/us.
     // Interpolate in that segment, keeping the percentile target integral.
     std::sort(edges.begin(),edges.end(),[](Edge a,Edge b){return a.age<b.age;});
+    constexpr uint64_t ranks[]={50,95,99};
+    double values[3]{};
+    size_t rank=0;
     uint64_t cumulative=0,active=0;
     uint32_t previous=0;
     for (const auto& edge:edges) {
         const auto next=cumulative+active*(edge.age-previous);
-        if (active && 100*next>=95*total) {
-            const double p95=previous+(95*total-100*cumulative)/(100.*active);
-            return VisibleAge{p95/1000.,100.*over50/total,100.*over100/total,total/1000.};
+        while (active && 100*next>=ranks[rank]*total) {
+            values[rank]=(previous+(ranks[rank]*total-100*cumulative)/(100.*active))/1000.;
+            if (++rank==3)
+                return VisibleAge{values[1],100.*over50/total,100.*over100/total,total/1000.,
+                                  values[0],values[2]};
         }
         cumulative=next;
         previous=edge.age;

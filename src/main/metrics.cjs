@@ -12,6 +12,14 @@ const VIEWER_FLOW_LIMITS = Object.freeze({
   ackWaitP95Ms:60000, videoRttMaxMs:60000, viewerLoopLagMaxMs:60000,
   controlRttMaxMs:60000, controlRttAgeMs:60000, controlRttCount:1000
 });
+// Native desktop latency tails and process CPU sampling (Metal sessions only).
+const HOST_NATIVE_BOUNDS = Object.freeze({
+  hostCpuPct:[0,6400]
+});
+const VIEWER_NATIVE_LIMITS = Object.freeze({
+  viewerCpuPct:6400, intervalP99Ms:60000, visibleAgeP50Ms:60000,
+  visibleAgeP99Ms:60000, inputFrameP99Ms:60000, freezeMaxMs:60000
+});
 
 const METRIC_KEYS = Object.freeze([
   'elapsedMs', 'intervalMs', 'ageSamples',
@@ -62,6 +70,8 @@ const METRIC_KEYS = Object.freeze([
   'displaySync',
   ...Object.keys(HOST_FLOW_BOUNDS),
   ...Object.keys(VIEWER_FLOW_LIMITS),
+  ...Object.keys(HOST_NATIVE_BOUNDS),
+  ...Object.keys(VIEWER_NATIVE_LIMITS),
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -79,6 +89,7 @@ const HOST_STATS_KEYS = Object.freeze([
   // Age and late arrival are measured by the viewer and never accepted from a peer.
   'hostIntervalMs','hostSampleId',
   ...Object.keys(HOST_FLOW_BOUNDS),
+  ...Object.keys(HOST_NATIVE_BOUNDS),
 ]);
 
 const CODECS = Object.freeze(['H264', 'H265', 'VP8', 'VP9', 'AV1']);
@@ -113,6 +124,7 @@ const HOST_STATS_BOUNDS = Object.freeze({
   hostIntervalMs:[1,60000],
   hostSampleId:[1,Number.MAX_SAFE_INTEGER],
   ...HOST_FLOW_BOUNDS,
+  ...HOST_NATIVE_BOUNDS,
 });
 
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -212,9 +224,14 @@ function sanitizeMetrics(input) {
       const n=finiteInRange(value,0,VIEWER_FLOW_LIMITS[key]);
       if (n===null || (key==='controlRttCount' && !Number.isInteger(n))) return null;
       out[key]=n;
-    } else if (hasOwn.call(HOST_FLOW_BOUNDS,key) ||
+    } else if (hasOwn.call(VIEWER_NATIVE_LIMITS,key)) {
+      const n=finiteInRange(value,0,VIEWER_NATIVE_LIMITS[key]);
+      if (out.transport!=='metal' || n===null) return null;
+      out[key]=n;
+    } else if (hasOwn.call(HOST_NATIVE_BOUNDS,key) || hasOwn.call(HOST_FLOW_BOUNDS,key) ||
                key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
                key==='targetKbps' || key==='hostIntervalMs' || key==='hostSampleId') {
+      if (hasOwn.call(HOST_NATIVE_BOUNDS,key) && out.transport!=='metal') return null;
       const num=hostNumber(key,value);
       if (num===null) return null;
       out[key]=num;

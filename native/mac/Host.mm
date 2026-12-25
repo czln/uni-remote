@@ -16,6 +16,11 @@
 #define UR_DESKTOP_RECOVERY_HOST
 #include "StillFrame.hpp"
 #endif
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && \
+    !defined(UR_COMPARE) && !defined(UR_RENDER_COMPARE)
+#define UR_DESKTOP_BYTE_CREDIT
+#include "ByteCredit.hpp"
+#endif
 #ifdef UR_FIXTURE
 #include "Pattern.hpp"
 #endif
@@ -78,6 +83,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     ur::CaptureSlot _latest;
     ur::CapturePacer _pacer;
     ur::ConfirmClock _confirm;
+#ifdef UR_DESKTOP_BYTE_CREDIT
+    std::unique_ptr<ur::ByteCredit> _byteCredit;
+#endif
 #ifdef UR_DESKTOP_LATEST_FRAME
     bool _tailWake;
 #endif
@@ -217,6 +225,17 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 
 - (void)start {
     if (![self allowed]) { _link->stop(ur::noCapture); return; }
+#ifdef UR_DESKTOP_BYTE_CREDIT
+    {
+        const auto& f=_link->format;
+        bool eligible=!_authentication && f.hevc && (f.fps==60 || f.fps==120);
+#ifdef UR_FLASH_LAB
+        if (_link->trial) eligible=false;
+#endif
+        if (eligible && !_byteCredit)
+            _byteCredit=std::make_unique<ur::ByteCredit>(unsigned(f.fps),unsigned(f.kbps));
+    }
+#endif
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ [self feedback]; });
     dispatch_async(_queue,^{
         if (!self->_link->alive()) return;
@@ -680,13 +699,23 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // frames. Keep at most one fresh unencoded image while awaiting credit.
     const uint64_t bound=_link->format.fps>60 ? 5 : 3;
     const auto acknowledged=_acked.load(),encoded=_encoded.load();
-    bool allowed=encoded-acknowledged<bound;
+    bool baseAllowed=encoded-acknowledged<bound;
+#ifdef UR_DESKTOP_BYTE_CREDIT
+    if (_byteCredit) baseAllowed=_byteCredit->admit(tick);
+#endif
+    bool allowed=baseAllowed;
 #ifdef UR_FLASH_LAB
     auto trial=_link->trial.get();
 #endif
 #ifdef UR_DESKTOP_LATEST_FRAME
     auto fresh=_link->freshness.get();
-    if (fresh) {
+    if (fresh && (
+#ifdef UR_DESKTOP_BYTE_CREDIT
+        !_byteCredit || baseAllowed
+#else
+        true
+#endif
+    )) {
 #ifdef UR_FLASH_LAB
         const auto before=fresh->stats();
 #endif
@@ -704,7 +733,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
         // Revisit the final candidate when the extra restriction expires,
         // even if no capture, ACK or heartbeat arrives in the meantime.
-        if (!allowed && encoded-acknowledged<bound && !_tailWake) {
+        if (!allowed && baseAllowed && !_tailWake) {
             const auto wait=ur::flash::Freshness::tailDelayUS(_link->format.fps,tick,_arrival);
             if (wait) {
                 _tailWake=true;
@@ -722,7 +751,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!allowed) {
         // Use the snapshot that made the admission decision. An ACK can
         // arrive on the feedback thread before this candidate is replaced.
-        _sourceWait.blocked(encoded-acknowledged>=bound ? ur::SkipCause::credit : ur::SkipCause::latest);
+        _sourceWait.blocked(!baseAllowed ? ur::SkipCause::credit : ur::SkipCause::latest);
 #ifdef UR_ADMISSION_ACTIVE
         if (_admissionTimer) _encoder->creditBlocked();
 #endif
@@ -839,6 +868,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     }
 #endif
     if (!_authentication) _confirm.remember(p.seq,p.encoded,p.size,data->index);
+#ifdef UR_DESKTOP_BYTE_CREDIT
+    if (_byteCredit) _byteCredit->record(p.seq,ur::nowUS(),sizeof(p)+p.size);
+#endif
 #ifdef UR_DESKTOP_RECOVERY_HOST
     const bool refresh=_refreshAttempt.load()==data->index;
 #endif
@@ -885,6 +917,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
         if (p.kind==ur::ack && p.seq>_acked && p.seq<=_encoded) {
             blocked=0;
+#ifdef UR_DESKTOP_BYTE_CREDIT
+            if (_byteCredit) _byteCredit->acknowledged(p.seq,now);
+#endif
             const auto stamp=_authentication ? std::optional<ur::ConfirmClock::Entry>{} : _confirm.take(p.seq,now);
             _acked=p.seq;
             if (stamp) _link->stats.acknowledged(stamp->encoded,now);

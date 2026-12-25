@@ -292,6 +292,9 @@ static void checkDisabledDiagnostics() {
     auto row=desktop.report(false);
     assert([row[@"frames"] isEqual:@0] && [row[@"rttSamples"] isEqual:@0]);
     assert([row[@"inputPending"] isEqual:@0] && [row[@"presentIntervalSamples"] isEqual:@0]);
+    for (NSString *key in @[@"inputFrameP99Ms",@"intervalP99Ms",@"freezeMaxMs",
+                            @"visibleAgeP50Ms",@"visibleAgeP99Ms"])
+        assert(row[key]==NSNull.null);
     assert(desktop.heartbeatMs()==211 && desktop.beginInput()==1);
     ordinary.stats.posted(1);
     exercise(auth.stats);
@@ -337,7 +340,9 @@ static void checkMetrics() {
     assert([result[@"inputMatched10s"] isEqual:@1] && [result[@"inputPending"] isEqual:@0]);
     assert([result[@"inputSuperseded10s"] isEqual:@0] && [result[@"inputExpired10s"] isEqual:@0]);
     assert([result[@"inputFrameMs"] doubleValue]>1);
-    assert(viewer.report(false)[@"inputFrameMs"]==NSNull.null);
+    assert([result[@"inputFrameP99Ms"] isEqual:result[@"inputFrameMs"]]);
+    auto quiet=viewer.report(false);
+    assert(quiet[@"inputFrameMs"]==NSNull.null && quiet[@"inputFrameP99Ms"]==NSNull.null);
 }
 
 static void checkDistinctPresentations() {
@@ -613,6 +618,7 @@ static void checkPresentIntervals() {
     const auto empty=[](NSDictionary *row) {
         assert(row[@"presentIntervalMs"]==NSNull.null);
         assert(row[@"presentIntervalP95Ms"]==NSNull.null);
+        assert(row[@"intervalP99Ms"]==NSNull.null);
         assert(row[@"presentIntervalMaxMs"]==NSNull.null);
         assert([row[@"presentIntervalSamples"] isEqual:@0]);
     };
@@ -640,10 +646,26 @@ static void checkPresentIntervals() {
     auto row=visible.report(false);
     assert([row[@"presentIntervalMs"] doubleValue]==10.);
     assert([row[@"presentIntervalP95Ms"] doubleValue]==19.);
+    assert([row[@"intervalP99Ms"] doubleValue]==20.);
+    assert([row[@"freezeMaxMs"] doubleValue]==20.);
     assert([row[@"presentIntervalMaxMs"] doubleValue]==20.);
     assert([row[@"presentIntervalSamples"] unsignedIntValue]==20);
     assert(row[@"frameAgeMs"]==NSNull.null);
     empty(visible.report(false));
+
+    Metrics percentiles(format);
+    when=end-5050000;
+    percentiles.present({},when);
+    for (unsigned ms=1;ms<=100;++ms) {
+        when+=ms*1000;
+        percentiles.present({},when);
+    }
+    row=percentiles.report(false);
+    assert([row[@"presentIntervalSamples"] isEqual:@100]);
+    assert([row[@"presentIntervalP95Ms"] isEqual:@95]);
+    assert([row[@"intervalP99Ms"] isEqual:@99]);
+    assert([row[@"presentIntervalMaxMs"] isEqual:@100]);
+    assert([row[@"freezeMaxMs"] isEqual:@100]);
 
     Metrics order(format);
     order.present({},end-30000);
@@ -655,11 +677,13 @@ static void checkPresentIntervals() {
     assert([row[@"presentIntervalSamples"] unsignedIntValue]==2);
     assert([row[@"presentIntervalMs"] doubleValue]==10.);
     assert([row[@"presentIntervalMaxMs"] doubleValue]==20.);
+    assert([row[@"freezeMaxMs"] doubleValue]==20.); // Split by the late callback.
     order.present({},end);
     order.present({},end-20000);
     row=order.report(false);
     empty(row);
     assert([row[@"frames"] isEqual:@3] && [row[@"presentFps"] isEqual:@0]);
+    assert(row[@"freezeMaxMs"]==NSNull.null);
 
     Metrics gap(format);
     gap.present({},end-1025001);
@@ -669,11 +693,40 @@ static void checkPresentIntervals() {
     row=gap.report(false);
     assert([row[@"presentIntervalSamples"] unsignedIntValue]==1);
     assert([row[@"presentIntervalMs"] doubleValue]==25.);
+    assert([row[@"freezeMaxMs"] doubleValue]==500.001);
+
+    // A still desktop can span reports. Charge the hold once when it
+    // closes, then keep the short new interval separate from the old one.
+    Metrics quiet(format);
+    quiet.present({},end-2070000);
+    assert(quiet.report(false)[@"freezeMaxMs"]==NSNull.null);
+    assert(quiet.report(false)[@"freezeMaxMs"]==NSNull.null);
+    quiet.present({},end-70000);
+    row=quiet.report(false);
+    assert([row[@"freezeMaxMs"] doubleValue]==2000.);
+    empty(row);
+    quiet.present({},end-10000);
+    quiet.present({},end-60000); // out of order, splits 60 into 10 and 50
+    row=quiet.report(false);
+    assert([row[@"freezeMaxMs"] doubleValue]==50.);
+    quiet.present({},end);
+    row=quiet.report(false);
+    assert([row[@"freezeMaxMs"] doubleValue]==10.);
+    assert([row[@"presentIntervalMaxMs"] doubleValue]==50.);
+    quiet.present({},end-5000); // older than last period's newest frame
+    assert(quiet.report(false)[@"freezeMaxMs"]==NSNull.null);
+    const std::array<uint64_t,2> afterIdle{61000000,61004000};
+    assert(longestClosedGapMs(afterIdle,1000000)==60000.);
+    assert(!longestClosedGapMs(afterIdle,999999));
+    assert(!longestClosedGapMs(afterIdle,61004000));
+    assert(longestClosedGapMs(afterIdle,0)==4.);
 
     Metrics stale(format);
     stale.present({},end-900000);
     stale.present({},end-800000);
-    empty(stale.report(false));
+    row=stale.report(false);
+    empty(row);
+    assert([row[@"freezeMaxMs"] doubleValue]==100.);
     Metrics rolling(format);
     for (int i=24;i>=0;i--) rolling.present({},end-i*500000);
     row=rolling.report(false);
@@ -681,7 +734,9 @@ static void checkPresentIntervals() {
     assert([row[@"presentIntervalMs"] doubleValue]==500.);
     Metrics bounded(format);
     for (int i=3000;i>=0;i--) bounded.present({},end-i*1000);
-    assert([bounded.report(false)[@"presentIntervalSamples"] unsignedIntValue]==2048);
+    row=bounded.report(false);
+    assert([row[@"presentIntervalSamples"] unsignedIntValue]==2048);
+    assert(row[@"freezeMaxMs"]==NSNull.null); // The full interval set overflowed.
     bounded.present({},end-2900000); // Same timestamp whose entry was evicted.
     row=bounded.report(false);
     assert([row[@"frames"] isEqual:@3001] && [row[@"presentFps"] isEqual:@0]);
@@ -704,12 +759,17 @@ static void checkVisibleAge() {
     // The 95th percentile is exactly the left endpoint of a plateau.
     auto h=measure({0,95000,100000},{{0,5},{95000,130}},100000);
     assert(h && h->durationMs==100 && h->p95Ms==100 && h->over50Pct==55 && h->over100Pct==5);
+    assert(h->p50Ms==55 && h->p99Ms==134);
     // Overlaps, exact ties, sub-millisecond data, and two inclusive limits.
     h=measure({0,10000,30000},{{0,5},{10000,3}},30000);
     assert(h && h->durationMs==30 && h->p95Ms==21.5);
+    close(h->p50Ms,11.5);
+    close(h->p99Ms,22.7);
     h=measure({0,1,2},{{0,.001},{1,.001}},2);
     assert(h && h->durationMs==.002);
     close(h->p95Ms,.00195);
+    close(h->p50Ms,.0015);
+    close(h->p99Ms,.00199);
     h=measure({0,500000},{{0,10000}},1000000);
     assert(h && h->p95Ms==10475 && h->over50Pct==100 && h->over100Pct==100);
 
@@ -723,6 +783,7 @@ static void checkVisibleAge() {
     for (unsigned i=200000;i<=10100000;i+=100000) times.push_back(i);
     h=measure(times,{{0,10}},10100000);
     assert(h && h->durationMs==100 && h->p95Ms==205);
+    assert(h->p50Ms==160 && h->p99Ms==209);
     times.clear();
     std::vector<Age> ages;
     for (uint64_t i=0;i<=1200;i++) {
@@ -734,7 +795,7 @@ static void checkVisibleAge() {
     close(h->p95Ms,20.+9500./1200);
 
     const auto empty=[](NSDictionary *row) {
-        for (NSString *key in @[@"visibleAgeP95Ms",@"visibleAgeDurationMs",
+        for (NSString *key in @[@"visibleAgeP50Ms",@"visibleAgeP95Ms",@"visibleAgeP99Ms",@"visibleAgeDurationMs",
                                 @"visibleAgeOver50Pct",@"visibleAgeOver100Pct"])
             assert(row[key]==NSNull.null);
     };
@@ -752,6 +813,8 @@ static void checkVisibleAge() {
     assert([row[@"frameAgeP95Ms"] isEqual:@200] && [row[@"ageSamples"] isEqual:@3]);
     assert([row[@"presentIntervalSamples"] isEqual:@2]);
     assert([row[@"visibleAgeDurationMs"] isEqual:@120] && [row[@"visibleAgeP95Ms"] isEqual:@134]);
+    assert([row[@"visibleAgeP50Ms"] isEqual:@80]);
+    close([row[@"visibleAgeP99Ms"] doubleValue],138.8);
     assert([row[@"visibleAgeOver50Pct"] isEqual:@75]);
     close([row[@"visibleAgeOver100Pct"] doubleValue],100./3);
     auto json=[NSJSONSerialization dataWithJSONObject:row options:0 error:nullptr];
@@ -759,7 +822,9 @@ static void checkVisibleAge() {
     empty(m.report(false)); // No new frames, even when the history is fresh.
     m.present({.capture=end-220000},end-150000);
     empty(m.report(false)); // Only a late callback, no advance.
-    assert(!m.report(true)[@"visibleAgeP95Ms"]);
+    auto host=m.report(true);
+    assert(!host[@"visibleAgeP50Ms"] && !host[@"visibleAgeP95Ms"] && !host[@"visibleAgeP99Ms"]);
+    assert(!host[@"freezeMaxMs"] && !host[@"intervalP99Ms"] && !host[@"inputFrameP99Ms"]);
 
     Metrics cold(format);
     cold.present({.capture=end-140000},end-130000);

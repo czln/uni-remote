@@ -12,8 +12,10 @@ function parseSession(text, schema) {
     skipAdmission:65535,skipCodec:65535,tcpPeakBufferedBytes:0xffffffff,controlRttCount:1000};
   const flowTimes = {packetQueueP95Ms:30000,encodeP95Ms:30000,hostLoopLagMaxMs:30000,relayBlockedMs:30000,
     ackWaitP95Ms:60000,videoRttMaxMs:60000,viewerLoopLagMaxMs:60000,controlRttMaxMs:60000,controlRttAgeMs:60000};
+  const nativeStart = CSV_COLUMNS.indexOf('hostCpuPct');
   const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
     Number.isSafeInteger(source) && size <= source;
+  const v13 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('controlRttCount')+1);
   const v12 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('displaySync')+1);
   const v11 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('visibleAgeDurationMs')+1);
   const v10 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('hostLateMs')+1);
@@ -31,6 +33,7 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v13.join(',') ? v13
     : header === v12.join(',') ? v12
     : header === v11.join(',') ? v11
     : header === v10.join(',') ? v10
@@ -78,6 +81,14 @@ function parseSession(text, schema) {
         if (Object.hasOwn(inputCounts,key) && (!Number.isInteger(number) || number > inputCounts[key])) fail();
         if (Object.hasOwn(flowCounts,key) && (!Number.isInteger(number) || number > flowCounts[key])) fail();
         if (Object.hasOwn(flowTimes,key) && number > flowTimes[key]) fail();
+        if (nativeStart >= 0 && i >= nativeStart) {
+          if (row.transport !== 'metal') fail();
+          if (key.endsWith('Ms')) {
+            if (number > 60000) fail();
+          } else if (key.endsWith('CpuPct')) {
+            if (number > 6400) fail();
+          } else fail();
+        }
         if (key === 'rttSamples' && (!Number.isInteger(number) || number > 64)) fail();
         if (key.startsWith('rtt') && key.endsWith('Ms') && number > 8000) fail();
         if (key === 'hostIntervalMs' && (number < 1 || number > 60000)) fail();

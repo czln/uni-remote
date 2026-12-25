@@ -33,7 +33,9 @@ function sample(i) {
     skipOther:0,skipCredit:0,skipLatest:0,skipEncoder:0,skipAdmission:0,skipCodec:0,
     packetQueueP95Ms:0.047,encodeP95Ms:11.92,hostLoopLagMaxMs:1.55,relayBlockedMs:12.34,
     tcpPeakBufferedBytes:115000,ackWaitP95Ms:0.16,videoRttMaxMs:7.15,viewerLoopLagMaxMs:1.91,
-    controlRttMaxMs:6.73,controlRttAgeMs:87.1,controlRttCount:5
+    controlRttMaxMs:6.73,controlRttAgeMs:87.1,controlRttCount:5,
+    hostCpuPct:107.25,viewerCpuPct:37.8,intervalP99Ms:17.28,visibleAgeP50Ms:31.4,
+    visibleAgeP99Ms:62.85,inputFrameP99Ms:64.2,freezeMaxMs:0
   };
 }
 

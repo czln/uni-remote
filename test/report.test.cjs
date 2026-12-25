@@ -15,7 +15,8 @@ const {
 const FLOW_COLUMNS=[
   'skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
   'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
-  'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount'
+  'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount',
+  'hostCpuPct','viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs'
 ];
 
 const EXPECTED_COLUMNS = [
@@ -219,6 +220,9 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
   assert.equal(active.hostLateMs,null);
+  const v13=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('controlRttCount')+1));
+  assert.equal(v13[0].length,94);
+  assert.deepEqual(parseSession(v13.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
   const v12=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('displaySync')+1));
   assert.equal(v12[0].length,77);
   assert.deepEqual(parseSession(v12.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
@@ -268,7 +272,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6,v7,v8,v9,v10,v11,v12].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8,v9,v10,v11,v12,v13].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }
@@ -430,6 +434,20 @@ test('transport measurements round-trip in chunks and remain missing in 77-colum
   assert.equal(old.displaySync,false);
   assert.equal(old.captureDropped,15);
   for (const key of FLOW_COLUMNS) assert.equal(old[key],null,key);
+});
+
+test('latency tail and CPU metrics survive chunking while 94-column v13 reports stay readable',async()=>{
+  const rows=Array.from({length:5},(_,i)=>makeFullRow({
+    elapsedMs:1000*(i+1),hostSampleId:i+1,
+    hostCpuPct:119.5,viewerCpuPct:40.375,intervalP99Ms:112.35,visibleAgeP50Ms:45.5,
+    visibleAgeP99Ms:125,inputFrameP99Ms:188.2,freezeMaxMs:102.5,controlRttCount:7
+  }));
+  const csv=await schema.serializeCsvChunks([rows.slice(0,3),rows.slice(3)]);
+  assert.deepEqual(parseSession(csv,schema),rows);
+  const prior=splitCsvLines(csv).map(line=>line.split(',').slice(0,94).join(',')).join('\n');
+  const [old]=parseSession(prior,schema);
+  assert.equal(old.controlRttCount,7);
+  for (const key of EXPECTED_COLUMNS.slice(94)) assert.equal(old[key],null,key);
 });
 
 test('export and import require both drawable axes and matching source bounds',()=>{

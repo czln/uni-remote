@@ -100,7 +100,7 @@ def validate(r, previous):
         check(max(int(r[k]) for k in ("captureDropped", "captureCoalesced")) <= 65535)
         check(int(r["targetKbps"]) <= 60000 and int(r["hostSampleAgeMs"]) <= 2500)
     else:
-        check(not any(r.get(k) for k in HOST_FIELDS.union(LAN["HOST_FLOW"])))
+        check(not any(r.get(k) for k in HOST_FIELDS.union(LAN["HOST_EXTENSIONS"])))
     for count, keys in SNAPSHOTS.items():
         n = int(r[count])
         check(n <= 2048 and all(bool(r[k]) == bool(n) for k in keys))
@@ -120,7 +120,7 @@ def validate(r, previous):
 def backfill(old, base, fixed, successor):
     # history.mjs can replace only the previous *empty* host slot. All local
     # values, including viewer-measured time and control RTT, must stay exact.
-    host = HOST_FIELDS.union(LAN["HOST_FLOW"])
+    host = HOST_FIELDS.union(LAN["HOST_EXTENSIONS"])
     check(not any(old.get(k) for k in host))
     check(all(old[k] == fixed[k] for k in old if k not in host))
     check(fixed["hostLateMs"] and int(base["hostSampleId"])+1 == int(fixed["hostSampleId"])

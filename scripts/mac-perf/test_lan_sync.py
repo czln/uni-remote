@@ -21,6 +21,21 @@ def sample(names=columns, value="", transport="metal", **extra):
 
 
 class DisplaySyncTests(unittest.TestCase):
+    def test_native_extension_requires_metal_transport_and_complete_layout(self):
+        native = lan["NATIVE_COLUMNS"]
+        self.assertEqual((len(native), native[:94]), (101, lan["FLOW_COLUMNS"]))
+        for broken in (native[:-1], native[:-2]+native[-2:][::-1], native[:93]+native[94:]):
+            with self.assertRaises(ValueError):
+                next(checked_rows(sample(broken)))
+        for key, maximum in lan["NATIVE_LIMITS"].items():
+            self.assertEqual(next(checked_rows(sample(native, **{key: maximum})))[key], str(maximum))
+            self.assertEqual(next(checked_rows(sample(native, **{key: "0.25"})))[key], "0.25")
+            for bad in (maximum+1, "-1", "=1", "NaN"):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    next(checked_rows(sample(native, **{key: bad})))
+            with self.assertRaises(ValueError):
+                next(checked_rows(sample(native, **{key: "0", "transport": "webrtc"})))
+
     def test_flow_extension_accepts_exact_layout_and_valid_bounded_values(self):
         current = lan["FLOW_COLUMNS"]
         self.assertEqual((len(current), current[:77]), (94, columns))

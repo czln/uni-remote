@@ -48,8 +48,14 @@ VIEWER_FLOW = ("ackWaitP95Ms", "videoRttMaxMs", "viewerLoopLagMaxMs", "controlRt
 FLOW_COLUMNS = SYNC_COLUMNS + HOST_FLOW + VIEWER_FLOW
 FLOW_LIMITS = {**dict.fromkeys(SKIP_REASONS, 65535), **dict.fromkeys(HOST_FLOW[len(SKIP_REASONS):-1], 30000),
                **dict.fromkeys(VIEWER_FLOW, 60000), "tcpPeakBufferedBytes": 0xffffffff, "controlRttCount": 1000}
-VIEWER_SCHEMAS = (VIEWER_COLUMNS, SYNC_COLUMNS, FLOW_COLUMNS)
-FULL_EXPORTS = (LATE_COLUMNS, ALLOWED, set(SYNC_COLUMNS), set(FLOW_COLUMNS))
+HOST_NATIVE = ("hostCpuPct",)
+VIEWER_NATIVE = ("viewerCpuPct", "intervalP99Ms", "visibleAgeP50Ms", "visibleAgeP99Ms",
+                 "inputFrameP99Ms", "freezeMaxMs")
+HOST_EXTENSIONS = HOST_FLOW + HOST_NATIVE
+NATIVE_COLUMNS = FLOW_COLUMNS + HOST_NATIVE + VIEWER_NATIVE
+NATIVE_LIMITS = {key: 60000 if key.endswith("Ms") else 6400 for key in HOST_NATIVE + VIEWER_NATIVE}
+VIEWER_SCHEMAS = (VIEWER_COLUMNS, SYNC_COLUMNS, FLOW_COLUMNS, NATIVE_COLUMNS)
+FULL_EXPORTS = (LATE_COLUMNS, ALLOWED, set(SYNC_COLUMNS), set(FLOW_COLUMNS), set(NATIVE_COLUMNS))
 COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId", "hostLateMs",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
 COUNTS.update((*SKIP_REASONS, "tcpPeakBufferedBytes", "controlRttCount"))
@@ -73,7 +79,7 @@ def checked_rows(raw, *, replay=False):
     # Preserve older exports but reject partial, duplicated or reordered extensions.
     # Leave the reader's keys intact so missing and explicit false stay distinct.
     if "displaySync" in names:
-        if tuple(names) not in (SYNC_COLUMNS, FLOW_COLUMNS):
+        if tuple(names) not in VIEWER_SCHEMAS[1:]:
             raise ValueError("Invalid display synchronization schema")
         names = names[:len(VIEWER_COLUMNS)]
     # A loopback transport without an OS TCP handle has no packet counters.
@@ -126,6 +132,8 @@ def checked_rows(raw, *, replay=False):
                 raise ValueError("Invalid input counter")
             elif key in FLOW_LIMITS and float(value) > FLOW_LIMITS[key]:
                 raise ValueError("Invalid flow measurement")
+            elif key in NATIVE_LIMITS and (row["transport"] != "metal" or float(value) > NATIVE_LIMITS[key]):
+                raise ValueError("Invalid native measurement")
             elif key == "hostIntervalMs" and not 1 <= float(value) <= 60000:
                 raise ValueError("Invalid host interval")
             elif key == "hostSampleAgeMs" and float(value) > 2500:

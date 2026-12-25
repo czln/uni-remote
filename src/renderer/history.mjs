@@ -45,7 +45,9 @@ export function createHistory(now = () => performance.now()) {
       const host=Object.create(null);
       for (const key of Object.keys(sample)) {
         if (key!=='displaySync' && key!=='transport' && !key.startsWith('controlRtt') &&
-            !['videoRttMaxMs','viewerLoopLagMaxMs','ackWaitP95Ms'].includes(key)) host[key]=sample[key];
+            !['videoRttMaxMs','viewerLoopLagMaxMs','ackWaitP95Ms','viewerCpuPct',
+              'intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs']
+              .includes(key)) host[key]=sample[key];
       }
       const id=host.hostSampleId;
       if (id!=null && (!Number.isSafeInteger(id) || id<=lastHostId)) return;

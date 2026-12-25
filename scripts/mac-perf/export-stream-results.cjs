@@ -110,13 +110,13 @@ function describe(trials) {
     rolling10s:metrics(rolling,['frameAgeP95Ms','presentIntervalP95Ms','presentIntervalMaxMs'])
   };
 }
-function summary(order,items,columns=94) {
-  assert([72,76,77,94].includes(columns));
+function summary(order,items,columns=101) {
+  assert([72,76,77,94,101].includes(columns));
   assert(validOrder(order) && Array.isArray(items) && items.length===order.length);
   const bytes=items[0].bytes;
   // Bytes are deterministic for the fixed 1,800-row pressure fixtures.
   // A label edit cannot turn a legacy trace into the current workload.
-  const expectedBytes = {72:719578,76:780807,77:790719,94:915163};
+  const expectedBytes = {72:719578,76:780807,77:790719,94:915163,101:980061};
   assert.equal(bytes,expectedBytes[columns]);
   items.forEach((t,i)=>validate(t,order[i],bytes));
   const {drawableWidth,drawableHeight}=items[0].video[2];

@@ -67,6 +67,7 @@ class Metrics {
         }
         uint64_t bytes=0;
         bool newPresentation=false;
+        uint64_t previousPresentation=0;
         std::optional<int64_t> maxRttUS;
         Samples delay, admission, encode, queue, mediaAck, ackWait, decode, processing, assembly, present, gpu, age, transit;
     } count;
@@ -86,6 +87,8 @@ class Metrics {
     int targetKbps;
     uint32_t lastWidth=0, lastHeight=0;
     uint64_t lastReport, lastPresent=0, total=0;
+    struct CpuBaseline { uint64_t wallUS, cpuUS; };
+    std::optional<CpuBaseline> lastCpu;
     std::optional<int64_t> offset(uint64_t now);
 public:
     explicit Metrics(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)

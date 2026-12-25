@@ -23,7 +23,14 @@ const viewerFlow={
   ackWaitP95Ms:60000, videoRttMaxMs:60000, viewerLoopLagMaxMs:60000,
   controlRttMaxMs:60000, controlRttAgeMs:60000, controlRttCount:1000
 };
-const missingFlow=Object.fromEntries(Object.keys(hostFlow).map(key=>[key,null]));
+const hostNative={
+  hostCpuPct:151.25
+};
+const viewerNative={
+  viewerCpuPct:35.5, intervalP99Ms:42.75, visibleAgeP50Ms:42.5,
+  visibleAgeP99Ms:91.1, inputFrameP99Ms:117.5, freezeMaxMs:80
+};
+const missingFlow=Object.fromEntries(Object.keys({...hostFlow,...hostNative}).map(key=>[key,null]));
 
 test('shared metric schema defines the exact flat keys and null defaults', () => {
   const expected = [
@@ -48,6 +55,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
   'displaySync',
   ...Object.keys(hostFlow), ...Object.keys(viewerFlow),
+  ...Object.keys(hostNative), ...Object.keys(viewerNative),
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -58,6 +66,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'hostIntervalMs','hostSampleId',
   ...Object.keys(hostFlow),
+  ...Object.keys(hostNative),
   ]);
   assert.deepEqual([...CODECS], ['H264', 'H265', 'VP8', 'VP9', 'AV1']);
   assert.deepEqual([...LIMITATIONS], ['none', 'cpu', 'bandwidth', 'other']);
@@ -208,6 +217,26 @@ test('only the viewer can report ACK admission, local stalls and control-channel
   assert.deepEqual(sanitizeHostStats(sample),sanitizeHostStats(hostFlow));
   const all=sanitizeMetrics({...hostFlow,...viewerFlow});
   for (const [key,value] of Object.entries({...hostFlow,...viewerFlow})) assert.equal(all[key],value,key);
+});
+
+test('native latency tail and CPU metrics require Metal transport and isolate viewer fields from peer reports',()=>{
+  assert.equal(sanitizeHostStats(viewerNative),null);
+  const withViewer={...hostNative};
+  for (const key of Object.keys(viewerNative)) Object.defineProperty(withViewer,key,{
+    enumerable:true,get(){assert.fail('peer tried to override '+key);}
+  });
+  assert.deepEqual(sanitizeHostStats(withViewer),sanitizeHostStats(hostNative));
+  for (const [key,value] of Object.entries({...hostNative,...viewerNative})) {
+    const max=key.endsWith('CpuPct')?6400:60000;
+    const cleanSample=sample=>sanitizeMetrics({transport:'metal',...sample});
+    for (const clean of Object.hasOwn(hostNative,key)?[cleanSample,sanitizeHostStats]:[cleanSample]) {
+      for (const n of [0,value,max,null,undefined]) assert.equal(clean({sendFps:50,[key]:n})[key],n??null,key);
+      for (const bad of [max+1,Infinity,NaN,-1,'0',false,{},'@x'])
+        assert.equal(clean({[key]:bad}),null,key);
+    }
+    assert.equal(sanitizeMetrics({transport:'webrtc',[key]:value}),null,key);
+    assert.equal(sanitizeMetrics({[key]:value}),null,key);
+  }
 });
 
 test('host report identity and duration are bounded metadata, with age assigned only by the viewer', () => {
