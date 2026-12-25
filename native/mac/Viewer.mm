@@ -1,5 +1,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#include <algorithm>
+#include <cmath>
 #include "Decoder.hpp"
 #include "Endpoints.hpp"
 #ifdef UR_FLASH_LAB
@@ -88,7 +90,9 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     uint64_t _seq;
     dispatch_queue_t _direct;
     uint64_t _drawCount;
-    bool _enqueued,_visible,_retryScheduled;
+    bool _enqueued,_visible,_retryScheduled,_fullscreenFill;
+    NSRect _lastRect,_lastHole;
+    bool _hasLayout;
 #ifndef UR_RENDER_COMPARE
     CADisplayLink *_promotionLink;
     float _promotionRate;
@@ -117,6 +121,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     _layer.displaySyncEnabled=NO;
     _layer.framebufferOnly=YES;
     _layer.opaque=YES;
+    _layer.wantsExtendedDynamicRangeContent=NO;
     _layer.maximumDrawableCount=2;
     _direct=dispatch_queue_create("local.uniremote.present",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
@@ -129,6 +134,10 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 #endif
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(visibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:view.window];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(fullScreenChanged:)
+        name:NSWindowDidEnterFullScreenNotification object:view.window];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(fullScreenChanged:)
+        name:NSWindowDidExitFullScreenNotification object:view.window];
 #ifndef UR_RENDER_COMPARE
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged:)
         name:NSWindowDidChangeScreenNotification object:view.window];
@@ -142,7 +151,50 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {
     NSView *parent=_parent;
     if (!parent || !parent.window || !_link->alive() || NSIsEmptyRect(rect)) return;
+    _lastRect=rect;
+    _lastHole=hole;
+    _hasLayout=true;
     const auto f=_link->format;
+    const NSRect bounds=parent.bounds;
+    const CGFloat scale=parent.window.backingScaleFactor;
+    // Exclusive fullscreen Direct-to-Display scanout: cover 100% of the
+    // native display surface with an unmasked opaque framebuffer-only Metal
+    // layer sized to exact native display pixels. Never alter login surfaces.
+    const bool directFullscreen=!_login && NSIsEmptyRect(hole) &&
+        (parent.window.styleMask & NSWindowStyleMaskFullScreen)!=0 &&
+        !NSIsEmptyRect(bounds) &&
+        rect.origin.x<=0.5 && rect.origin.y<=0.5 &&
+        rect.size.width>=bounds.size.width-1.0 &&
+        rect.size.height>=bounds.size.height-1.0;
+    if (directFullscreen) {
+        const CGSize nativeSize=CGSizeMake(std::max<CGFloat>(1,std::round(bounds.size.width*scale)),
+                                           std::max<CGFloat>(1,std::round(bounds.size.height*scale)));
+        bool changed=false;
+        {
+            std::lock_guard lock(_mutex);
+            changed=!_fullscreenFill;
+            _fullscreenFill=true;
+        }
+        if (changed || !NSEqualRects(_surface.frame,bounds) || _layer.mask!=nil ||
+            !_layer.opaque || !_layer.framebufferOnly || _layer.wantsExtendedDynamicRangeContent ||
+            _layer.contentsScale!=scale || !CGSizeEqualToSize(_layer.drawableSize,nativeSize)) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (!NSEqualRects(_surface.frame,bounds)) _surface.frame=bounds;
+            if (_layer.mask!=nil) _layer.mask=nil;
+            if (!_layer.opaque) _layer.opaque=YES;
+            if (!_layer.framebufferOnly) _layer.framebufferOnly=YES;
+            if (_layer.wantsExtendedDynamicRangeContent) _layer.wantsExtendedDynamicRangeContent=NO;
+            if (_layer.contentsScale!=scale) _layer.contentsScale=scale;
+            if (!CGSizeEqualToSize(_layer.drawableSize,nativeSize)) _layer.drawableSize=nativeSize;
+            [CATransaction commit];
+        }
+        return;
+    }
+    {
+        std::lock_guard lock(_mutex);
+        _fullscreenFill=false;
+    }
     const CGFloat k=std::min(rect.size.width/f.width,rect.size.height/f.height);
     NSRect image=NSMakeRect(NSMidX(rect)-f.width*k/2,NSMidY(rect)-f.height*k/2,f.width*k,f.height*k);
     // The HUD can straddle a letterbox. Keep its original rounded corners
@@ -153,11 +205,10 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
         hole.origin.x-=image.origin.x;
         hole.origin.y=NSMaxY(image)-NSMaxY(hole);
     }
-    if (!parent.isFlipped) image.origin.y=parent.bounds.size.height-NSMaxY(image);
+    if (!parent.isFlipped) image.origin.y=bounds.size.height-NSMaxY(image);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _surface.frame=image;
-    const CGFloat scale=parent.window.backingScaleFactor;
     _layer.contentsScale=scale;
     // Render at the visible physical size, bounded by the negotiated frame.
     _layer.drawableSize=CGSizeMake(std::min<CGFloat>(f.width,ceil(image.size.width*scale)),
@@ -176,10 +227,29 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     [CATransaction commit];
 }
 
+- (void)fullScreenChanged:(NSNotification*)note {
+    if (!NSThread.isMainThread || !_hasLayout || _login) return;
+    NSView *parent=_parent;
+    if (!parent || !parent.window || !_link->alive()) return;
+    NSRect rect=_lastRect;
+    if ((parent.window.styleMask & NSWindowStyleMaskFullScreen)==0) {
+        {
+            std::lock_guard lock(_mutex);
+            _fullscreenFill=false;
+        }
+        rect=NSIntersectionRect(rect,parent.bounds);
+    }
+    if (!NSIsEmptyRect(rect)) [self layout:rect exclude:_lastHole];
+}
+
 - (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
 
 // Called only by the login viewer bridge, before workers start.
-- (void)requireLoginSurface { _login.emplace(); }
+- (void)requireLoginSurface {
+    std::lock_guard lock(_mutex);
+    _fullscreenFill=false;
+    _login.emplace();
+}
 
 - (BOOL)loginVisible {
     if (!NSThread.isMainThread || !_login || !_surface.window || _surface.layer!=_layer ||
@@ -326,7 +396,14 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     }
 }
 
-- (void)screenChanged:(NSNotification*)note { [self syncPromotionLock]; }
+- (void)screenChanged:(NSNotification*)note {
+    [self syncPromotionLock];
+    if (NSThread.isMainThread && _hasLayout && !_login) {
+        NSView *parent=_parent;
+        if (parent && parent.window && (parent.window.styleMask & NSWindowStyleMaskFullScreen)!=0)
+            [self layout:_lastRect exclude:_lastHole];
+    }
+}
 #endif
 
 - (void)visibilityChanged:(NSNotification*)note {
@@ -415,6 +492,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     ur::Image image;
     ur::Timing stamp;
     uint64_t seq;
+    bool fullscreenFill=false;
     auto link=_link;
     {
         std::unique_lock lock(_mutex);
@@ -424,6 +502,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
         image=std::move(_latest);
         stamp=_timing;
         seq=_seq;
+        fullscreenFill=_fullscreenFill;
     }
     auto raw=image.get();
     CVMetalTextureRef y=nullptr,uv=nullptr;
@@ -440,7 +519,33 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     pass.colorAttachments[0].texture=output;
     stamp.drawableWidth=uint32_t(output.width);
     stamp.drawableHeight=uint32_t(output.height);
-    pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    // Re-compute the aspect-preserving viewport against this exact drawable
+    // texture so mid-resize drawables never draw out-of-bounds and pointer
+    // mapping matches pointer.mjs mapPoint() identically.
+    bool letterbox=false;
+    MTLViewport viewport={0.0,0.0,0.0,0.0,0.0,1.0};
+    if (fullscreenFill && output.width>0 && output.height>0) {
+        const auto f=link->format;
+        if (f.width>0 && f.height>0) {
+            const double ow=double(output.width);
+            const double oh=double(output.height);
+            const double k=std::min(ow/f.width,oh/f.height);
+            const double vw=std::min(ow,f.width*k);
+            const double vh=std::min(oh,f.height*k);
+            const double vx=std::max(0.0,(ow-vw)*0.5);
+            const double vy=std::max(0.0,(oh-vh)*0.5);
+            if (vw<ow-0.5 || vh<oh-0.5) {
+                letterbox=true;
+                viewport=MTLViewport{vx,vy,vw,vh,0.0,1.0};
+            }
+        }
+    }
+    if (letterbox) {
+        pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor=MTLClearColorMake(0.0,0.0,0.0,1.0);
+    } else {
+        pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    }
     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
     if (!enc || !make(&y,0,MTLPixelFormatR8Unorm) || !make(&uv,1,MTLPixelFormatRG8Unorm)) {
@@ -450,6 +555,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
         link->stop(ur::noRenderer);
         return;
     }
+    if (letterbox) [enc setViewport:viewport];
     [enc setRenderPipelineState:_pipeline];
     [enc setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
     [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
