@@ -50,6 +50,9 @@ bool Channel::adoptReceiver() {
 #else
 int Channel::openPair() {
     int pair[2];
+#ifdef UR_DIRECT_TLS
+    if (direct) return -1;
+#endif
     if (fd>=0 || socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return -1;
     int yes=1, buffer=256*1024;
     struct timeval timeout={2,0}, silence={8,0};
@@ -73,12 +76,27 @@ void Channel::stop(int reason) {
     int old=state.load();
     while (old==waiting || old==running) {
         if (state.compare_exchange_weak(old,reason)) {
+#ifdef UR_DIRECT_TLS
+            if (direct) direct->stop(reason);
+#endif
             if (fd>=0) shutdown(fd,SHUT_RDWR);
             break;
         }
     }
 }
 bool Channel::read(void *data,size_t length) {
+#ifdef UR_DIRECT_TLS
+    if (direct) {
+        if (!alive()) return false;
+        if (!length) return true;
+        int reason=ioError;
+        if (!direct->read(data,length,&reason)) {
+            stop(reason);
+            return false;
+        }
+        return alive();
+    }
+#endif
     uint8_t *dst=static_cast<uint8_t*>(data);
     while (length && alive()) {
         ssize_t n=::read(fd,dst,length);
@@ -122,6 +140,17 @@ bool Channel::send(Packet p,const uint8_t *bytes) {
     std::lock_guard lock(writeLock);
     if (p.kind==ping) p.seq=nowUS();
     if (p.kind==pong) p.capture=nowUS();
+#ifdef UR_DIRECT_TLS
+    if (direct) {
+        if (!alive()) return false;
+        const size_t payloadLen=bytes ? p.size : 0;
+        if (!direct->send(&p,sizeof p,bytes,payloadLen)) {
+            stop(ioError);
+            return false;
+        }
+        return alive();
+    }
+#endif
     struct iovec vec[]={{&p,sizeof p},{const_cast<uint8_t*>(bytes),p.size}};
     int count=bytes ? 2:1, index=0;
     while (alive() && index<count) {

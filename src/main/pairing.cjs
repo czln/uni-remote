@@ -3,16 +3,76 @@
 const { EventEmitter } = require('node:events');
 const { createHash, createPrivateKey, randomUUID, X509Certificate } = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const tls = require('node:tls');
 const selfsigned = require('selfsigned');
 
 const {mediaTransport,VIDEO_ALPN} = require('./media-tls.cjs');
 const ALPN = 'uni-remote/1';
+const DIRECT_MEDIA_EXPORTER = 'EXPORTER-UniRemote-DirectMedia-v1';
 const MAX_FRAME = 256 * 1024;
 const platformSupported = value => value === 'darwin' || value === 'win32';
 const ID = /^[0-9a-f]{64}$/;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function normalizeIPv4(address) {
+  if (typeof address !== 'string') return null;
+  const raw = /^::ffff:/i.test(address) ? address.slice(7) : address;
+  return net.isIPv4(raw) ? raw : null;
+}
+
+function isPrivateIPv4(address) {
+  return /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.)/.test(address);
+}
+
+function directAddresses(localRaw, remoteRaw) {
+  const localAddress = normalizeIPv4(localRaw);
+  const remoteAddress = normalizeIPv4(remoteRaw);
+  if (!localAddress || !remoteAddress) return null;
+  const bothPrivate = isPrivateIPv4(localAddress) && isPrivateIPv4(remoteAddress);
+  const bothLoopback = localAddress === '127.0.0.1' && remoteAddress === '127.0.0.1';
+  if (!bothPrivate && !bothLoopback) return null;
+  return { localAddress, remoteAddress };
+}
+
+function extractP256DirectIdentity(certPem, keyPem) {
+  let cert, jwk;
+  try {
+    cert = new X509Certificate(certPem);
+    if (cert.publicKey.asymmetricKeyType !== 'ec' ||
+        cert.publicKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
+      return null;
+    }
+    const priv = createPrivateKey(keyPem);
+    if (priv.asymmetricKeyType !== 'ec') return null;
+    jwk = priv.export({ format: 'jwk' });
+  } catch {
+    return null;
+  }
+  if (jwk?.kty !== 'EC' || jwk.crv !== 'P-256' ||
+      typeof jwk.x !== 'string' || typeof jwk.y !== 'string' || typeof jwk.d !== 'string') {
+    return null;
+  }
+  const x = Buffer.from(jwk.x, 'base64url');
+  const y = Buffer.from(jwk.y, 'base64url');
+  const d = Buffer.from(jwk.d, 'base64url');
+  try {
+    if (x.length !== 32 || y.length !== 32 || d.length !== 32 || !d.some(b => b !== 0)) {
+      return null;
+    }
+    const rawKey = Buffer.alloc(97);
+    rawKey[0] = 0x04;
+    x.copy(rawKey, 1);
+    y.copy(rawKey, 33);
+    d.copy(rawKey, 65);
+    return { certDer: Buffer.from(cert.raw), rawKey };
+  } finally {
+    x.fill(0);
+    y.fill(0);
+    d.fill(0);
+  }
+}
 
 // Local-only explanations. Socket messages contain endpoints and can include
 // TLS data. Never forward them, and don't infer the peer's lock or trust state.
@@ -431,6 +491,43 @@ async function makePairing(config) {
     };
     session.send = payload => state === 'ready' && object(payload) && write({ type: 'message', payload });
     session.close = reason => stop(typeof reason === 'string' && reason ? reason : '已结束连接');
+    session.directMediaMaterial = () => {
+      if (state !== 'ready' || loginRequired || firstLogin || !peerId || !ID.test(peerId) || peerId === id) {
+        return null;
+      }
+      if (viewer && !viewer.valid()) return null;
+      if (incoming && !sameConsole()) return null;
+      if (socket.destroyed || typeof socket.exportKeyingMaterial !== 'function') return null;
+      const addresses = directAddresses(socket.localAddress, socket.remoteAddress);
+      if (!addresses) return null;
+      const identityMaterial = extractP256DirectIdentity(cert, key);
+      if (!identityMaterial) return null;
+      let proof;
+      try {
+        proof = socket.exportKeyingMaterial(32, DIRECT_MEDIA_EXPORTER, Buffer.alloc(0));
+      } catch {
+        identityMaterial.rawKey.fill(0);
+        return null;
+      }
+      if (!Buffer.isBuffer(proof) || proof.length !== 32 || !proof.some(b => b !== 0)) {
+        identityMaterial.rawKey.fill(0);
+        return null;
+      }
+      const peerPin = Buffer.from(peerId, 'hex');
+      if (peerPin.length !== 32 || !peerPin.some(b => b !== 0)) {
+        identityMaterial.rawKey.fill(0);
+        proof.fill(0);
+        return null;
+      }
+      return {
+        localAddress: addresses.localAddress,
+        remoteAddress: addresses.remoteAddress,
+        certDer: identityMaterial.certDer,
+        rawKey: identityMaterial.rawKey,
+        peerPin,
+        proof,
+      };
+    };
     sessions.add(session);
     timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : '连接或配对超时'), timeoutMs);
     socket.setNoDelay(true);

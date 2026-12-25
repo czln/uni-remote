@@ -1,6 +1,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include "Encoder.hpp"
+#include "DirectTls.hpp"
 #include "InputHistory.hpp"
 #include "SourceSkip.hpp"
 #include <array>
@@ -117,6 +118,9 @@ public:
 
 class Channel final {
     int fd=-1;
+#ifdef UR_DIRECT_TLS
+    std::shared_ptr<DirectTls> direct;
+#endif
     std::mutex writeLock;
     std::atomic<int> state{waiting};
 public:
@@ -134,12 +138,22 @@ public:
         : format(format),stats(format,diagnostics) {}
     Channel(const Channel&)=delete;
     Channel& operator=(const Channel&)=delete;
-    ~Channel() { if (fd>=0) close(fd); }
+    ~Channel() {
+#ifdef UR_DIRECT_TLS
+        if (direct) direct->stop(stopped);
+#endif
+        if (fd>=0) close(fd);
+    }
 #ifdef UR_LAN_RECEIVER
     // Benchmark child only. Inherit the unnamed stream from its TLS parent.
     bool adoptReceiver();
 #else
     int openPair();
+#endif
+#ifdef UR_DIRECT_TLS
+    bool openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort);
+    bool openDirectViewer(const DirectTlsConfig &cfg);
+    bool isDirectTls() const noexcept { return direct != nullptr; }
 #endif
     bool alive() const { int value=state.load(); return value==running || value==waiting; }
     int status() const { return state.load(); }
