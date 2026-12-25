@@ -45,6 +45,15 @@ static void transitions() {
     assert(state.advance(Phase::proof,9));
     assert(state.advance(Phase::starting,10));
     assert(state.advance(Phase::offered,11));
+    // Visual confirmation may take longer than a negotiation step. It
+    // still requires heartbeats and shares the original session deadline.
+    auto waiting=state;
+    assert(waiting.alive(11999) && !waiting.alive(12000));
+    assert(!waiting.advance(Phase::leaving,12));
+    for (unsigned i=10000;i<=110000;i+=10000) assert(waiting.heard(i));
+    auto timedOut=waiting;
+    assert(waiting.advance(Phase::viewing,119999) && !waiting.alive(120000));
+    assert(!timedOut.advance(Phase::viewing,120000));
     assert(state.advance(Phase::viewing,12));
     assert(!state.advance(Phase::confirmed,13));
     for (unsigned i=10000;i<=110000;i+=10000) assert(state.heard(i));

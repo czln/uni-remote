@@ -21,12 +21,22 @@ static id percentile(const std::vector<double>& sorted,double q) {
     if (sorted.empty()) return NSNull.null;
     return @(sorted[size_t(ceil(q*sorted.size()))-1]);
 }
-void Metrics::capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced) {
+void Metrics::Counts::skip(SkipCause cause) {
+    switch (cause) {
+        case SkipCause::credit:    ++skipCredit; break;
+        case SkipCause::latest:    ++skipLatest; break;
+        case SkipCause::encoder:   ++skipEncoder; break;
+        case SkipCause::admission: ++skipAdmission; break;
+        case SkipCause::codec:     ++skipCodec; break;
+        case SkipCause::other:     ++skipOther; break;
+    }
+}
+void Metrics::capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced,SkipCause cause) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.captured++;
-    if (skipped) count.skipped++;
     if (coalesced) count.coalesced++;
+    else if (skipped) count.skip(cause);
     duration(count.delay,display,arrival);
 }
 void Metrics::encode(const Frame& frame) {
@@ -66,6 +76,13 @@ void Metrics::receive(const Packet& p,uint64_t first,uint64_t last) {
     duration(count.assembly,first,last);
     if (auto diff=offset(last)) duration(count.transit,p.encoded+*diff,last);
 }
+// The viewer has validated the received frame, acquired a decoder slot and
+// written credit to the local relay. This interval excludes the return path.
+void Metrics::ackSent(uint64_t arrivalUS,uint64_t writtenUS) {
+    if (!enabled()) return;
+    std::lock_guard lock(mutex);
+    duration(count.ackWait,arrivalUS,writtenUS);
+}
 void Metrics::decode(Timing t,uint64_t first) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
@@ -73,10 +90,10 @@ void Metrics::decode(Timing t,uint64_t first) {
     duration(count.decode,t.received,t.decoded);
     duration(count.processing,first,t.decoded);
 }
-void Metrics::skip() {
+void Metrics::skip(SkipCause cause) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    count.skipped++;
+    count.skip(cause);
 }
 // Time at most one event every 100 ms. Match the first presented frame
 // whose capture callback followed local event delivery. This cannot prove
@@ -165,6 +182,10 @@ void Metrics::sync(uint64_t a,uint64_t b,uint64_t c,uint64_t d) {
     if (!a || d<a || d-a>8000000 || b>INT64_MAX/2 || c<b || c-b>d-a) return;
     int64_t rtt=(d-a)-(c-b);
     std::lock_guard lock(mutex);
+    // Independent of the rolling heartbeat history. A quiet interval with
+    // no replies must not inherit a previous spike or seed it a second time.
+    if (roundtrips.empty() || d>=roundtrips.back().first)
+        count.maxRttUS=std::max(count.maxRttUS.value_or(0),rtt);
     if (viewerSampling.load(std::memory_order_relaxed)) recordRoundtrip(d,rtt);
     // Keep slow returns for diagnostics up to the channel timeout while
     // preserving the existing one-second calibration admission limit.
@@ -194,11 +215,16 @@ NSDictionary *Metrics::report(bool host) {
         const int target=targetKbps;
         lock.unlock();
         std::sort(c.mediaAck.begin(),c.mediaAck.end());
+        std::sort(c.encode.begin(),c.encode.end());
+        std::sort(c.queue.begin(),c.queue.end());
         return @{@"hostIntervalMs":seconds<=60 ? @(seconds*1000) : NSNull.null,
                  @"captureFps":@(c.captured/seconds),@"encodeFps":@(c.encoded/seconds),
                  @"sendFps":@(c.sent/seconds),@"sendMbps":@(mbps),
                  @"encodeMs":average(c.encode),@"packetQueueMs":average(c.queue),
-                 @"captureMs":average(c.delay),@"captureQueueMs":average(c.admission),@"captureDropped":@(c.skipped),
+                 @"encodeP95Ms":percentile(c.encode,.95),@"packetQueueP95Ms":percentile(c.queue,.95),
+                 @"captureMs":average(c.delay),@"captureQueueMs":average(c.admission),@"captureDropped":@(c.skipped()),
+                 @"skipOther":@(c.skipOther),@"skipCredit":@(c.skipCredit),@"skipLatest":@(c.skipLatest),
+                 @"skipEncoder":@(c.skipEncoder),@"skipAdmission":@(c.skipAdmission),@"skipCodec":@(c.skipCodec),
                  @"captureCoalesced":@(c.coalesced),
                  @"mediaAckMs":average(c.mediaAck),@"mediaAckP95Ms":percentile(c.mediaAck,.95),
                  @"targetKbps":@(target),
@@ -247,6 +273,7 @@ NSDictionary *Metrics::report(bool host) {
     for (const auto &entry:measured)
         if (entry.first>=cutoff) c.age.push_back(entry.second);
     std::sort(heartbeats.begin(),heartbeats.end());
+    std::sort(c.ackWait.begin(),c.ackWait.end());
     std::sort(c.transit.begin(),c.transit.end());
     std::sort(c.age.begin(),c.age.end());
     Samples intervals;
@@ -272,11 +299,13 @@ NSDictionary *Metrics::report(bool host) {
              @"powerEfficientDecoder":@YES,@"rtt":rtt,@"clockBoundMs":uncertainty,
              @"rttP50Ms":percentile(heartbeats,.50),@"rttP95Ms":percentile(heartbeats,.95),
              @"rttMaxMs":percentile(heartbeats,1.),@"rttSamples":@(heartbeats.size()),
+             @"videoRttMaxMs":c.maxRttUS ? @(*c.maxRttUS/1000.) : NSNull.null,
+             @"ackWaitP95Ms":percentile(c.ackWait,.95),
              @"inputFrameMs":percentile(input,.50),@"inputFrameP95Ms":percentile(input,.95),
              @"inputSamples":@(input.size()),@"inputMatched10s":@(markers.matched),
              @"inputSuperseded10s":@(markers.superseded),@"inputExpired10s":@(markers.expired),
              @"inputPending":@(markers.pending),
-             @"ageSamples":@(c.age.size()),@"dropped":@(c.skipped),
+             @"ageSamples":@(c.age.size()),@"dropped":@(c.skipped()),
              @"lastFrameAgoMs":latest && now>=latest ? @((now-latest)/1000.0) : NSNull.null,
              @"frameAgeMs":percentile(c.age,.50),@"frameAgeP95Ms":percentile(c.age,.95),
              @"visibleAgeP95Ms":visible ? @(visible->p95Ms) : NSNull.null,

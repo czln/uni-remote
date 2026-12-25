@@ -22,6 +22,7 @@ const hello={type:'hello',name:'Fixture',platform:'darwin',known:true,video:VIDE
   lockScreen:true,independentDisplay:true};
 const start={type:'start',settings:{width:1920,height:1080,fps:30},
   authentication:true,stats:false,video:'metal'};
+const confirmedWatching={type:'watching',loginControl:true};
 const reset={type:'input',event:{type:'reset'}};
 const move={type:'input',event:{type:'move',x:.25,y:.75}};
 const encode=o=>JSON.stringify(o)+'\n';
@@ -171,10 +172,10 @@ async function fixture(test,application=false) {
         s.write(encode({type:'ping'}));
         assert.deepEqual(await next(),{type:'pong'});
       };
-      const prepare=async(display=false)=>{
+      const prepare=async(display=false,width=1920)=>{
         send({...start,...(display?{loginDisplay:true}:{})});
         assert.deepEqual(await next(),{type:'message',payload:{type:'videoReady',authentication:true,
-          format:{width:1920,height:1080,fps:30,kbps:40000,codec:'H265'}}});
+          format:{width,height:1080,fps:30,kbps:40000,codec:'H265'}}});
         await expect(display?'PREPARE_DISPLAY':'PREPARE');
         await barrier();
         assert.equal(markers.length,0,'stream started before media proof');
@@ -213,6 +214,17 @@ async function fixture(test,application=false) {
   }
 }
 
+function confirmLoginPreview(controller,state,id) {
+  assert.equal(state.session.id,id);
+  assert.equal(state.session.phase,'streaming');
+  assert.equal(state.session.loginControl,false);
+  // A visible preview alone cannot forward input. The first accepted event
+  // in both controller scenarios below must still be RESET.
+  controller.command(id,'input',move.event);
+  controller.command(id,'confirmLoginSurface',null);
+  assert.equal(state.session.loginControl,true);
+}
+
 async function applicationClient({pairing,hostPin,port,expect,command,receiveFrame,markers}) {
   const host='127.0.0.1';
   const state={enabled:false,addresses:[],devices:[{host,port,id:hostPin}],session:null,error:''};
@@ -221,12 +233,13 @@ async function applicationClient({pairing,hostPin,port,expect,command,receiveFra
   // No real endpoint, decoder, screen or keyboard. Test only the application
   // state machine and the encrypted wire up to the fixed marker packet.
   const controller=new Controller({state,pairing,isLocal:ip=>ip===host,canResume:()=>false,
+    manualLoginConfirmation:true,
     update:()=>phases.push(state.session?.phase),emit:(type)=>events.push(type),
     onPair:()=>events.push('unexpected pairing'),onEnd(){},
     prepare(){throw Error('The observer cannot host');},
     native(options){
       receiver=options;
-      return {stop(){stops++;},input(){events.push('unexpected input timing');}};
+      return {loginVisible:()=>true,stop(){stops++;},input(){events.push('unexpected input timing');}};
     }});
   const connect=()=>controller.connect(host,port,{width:3840,height:2160,fps:120,virtual:true});
   async function prompt() {
@@ -257,7 +270,7 @@ async function applicationClient({pairing,hostPin,port,expect,command,receiveFra
     assert.equal(state.session.phase,'negotiating');
     controller.command(id,'input',move.event);
     receiver.onReady();
-    assert.equal(state.session.phase,'streaming');
+    confirmLoginPreview(controller,state,id);
     receiver.onSample({frames:1});
     controller.command(id,'input',reset.event);
     controller.command(id,'input',move.event);
@@ -334,13 +347,14 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     return link;
   };
   const controller=new Controller({state,pairing,isLocal:ip=>ip===host,...(valid && {canResume:valid}),
+    manualLoginConfirmation:true,
     update:()=>phases.push(state.session?.phase),
     emit:(type,payload)=>{if(type==='begin') starts.push(payload.authentication===true);},
     onPair:()=>phases.push('pairing'),onEnd:(_role,flags)=>{if(flags?.resuming)resumes++;},
     prepare(){throw Error('Viewer only');},
     native(options) {
       receivers.push(options);
-      return {stop(){stops++;},input(){return 0;}};
+      return {loginVisible:()=>options.authentication===true,stop(){stops++;},input(){return 0;}};
     }});
   try {
     controller.connect(host,port,quality);
@@ -356,6 +370,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     assert.deepEqual(login.format,{width:1920,height:1080,fps:30,kbps:40000,codec:'H265'});
     await receiveFrame(login.socket);
     login.onReady();
+    confirmLoginPreview(controller,state,loginId);
     controller.command(loginId,'input',reset.event);
     await expect('RESET');
 
@@ -466,7 +481,7 @@ async function delayedStartup({control,command,expect,receiveFrame}) {
         empty();
         command('Y');await expect('START_YES');
         await receiveFrame(video,{staged:true,fill});
-        session.send({type:'watching'});
+        session.send(confirmedWatching);
         session.send(reset);
         await expect('RESET');
         session.bye();
@@ -503,7 +518,61 @@ async function delayedStartup({control,command,expect,receiveFrame}) {
   console.log('PASS revocation overrides delayed affirmative startup before any media escapes');
 }
 
+// The anonymous XPC variant also sends one HEVC test card through the
+// production relay. No capture API, display or system input is linked.
+async function previewRoundTrip({control,expect,command},mode) {
+  command(mode);await expect('PREVIEW');
+  const session=await control();
+  await session.prepare(false,mode==='W'?1920:1728);
+  const video=await session.connectMedia();
+  if (mode==='M') {
+    let received=0;
+    video.on('data',data=>{received+=data.length;});
+    video.resume();
+    await expect('PREVIEW_CHANGED');
+    await session.closed();await expect('CLOSED');
+    await until(()=>video.closed,'changed window closes preview');
+    assert.equal(received+video.readableLength,0);
+    command('R');await expect('REVOKED');
+    console.log('PASS replacement between HEVC encode and first write releases no frame');
+    return;
+  }
+  await expect('START');
+  await until(()=>video.readableLength>=72 || video.closed,'synthetic HEVC header');
+  const header=video.read(72);
+  assert(header && header.readUInt32LE(0)===0x31565255 && header.readUInt32LE(4)===1);
+  assert.equal(header.readBigUInt64LE(8),1n);
+  assert.equal(header.readBigUInt64LE(64),0n);
+  const size=header.readUInt32LE(60);
+  assert(size>0 && size<=65536-72);
+  await until(()=>video.readableLength>=size || video.closed,'synthetic HEVC frame');
+  const body=video.read(size);
+  assert(body && body.length===size);
+  // The test-only parent pipe carries the exact received bytes to the
+  // decoder. It rejects anything different from its own just-encoded frame.
+  command(Buffer.concat([Buffer.from('F'),header,body]));
+  await expect('PREVIEW_ONLY');
+  const ack=Buffer.alloc(72);
+  ack.writeUInt32LE(0x31565255,0);
+  ack.writeUInt32LE(2,4);
+  ack.writeBigUInt64LE(1n,8);
+  video.write(ack);
+  await expect('ACK');
+  session.send(confirmedWatching);
+  await session.barrier();
+  session.send(move); // Only the mock surface receives this request.
+  await expect('PREVIEW_BLOCKED');
+  await until(()=>video.closed,'preview must not grant control');
+  session.bye();await session.closed();await expect('CLOSED');
+  command('R');await expect('REVOKED');
+  console.log('PASS synthetic source, XPC fd, HEVC over pinned TLS, verified decode, no input',
+    mode==='W'?'window only 1920x1080':'existing secondary 1728x1080');
+}
+
 async function run() {
+  if (process.argv[3]==='--anonymous-xpc') {
+    for (const mode of ['W','P','M']) await fixture(context=>previewRoundTrip(context,mode));
+  }
   await fixture(delayedStartup);
   await fixture(applicationClient,true);
   for (const outcome of ['resume','changed','cancel','forget'])
@@ -550,7 +619,7 @@ async function run() {
     const again=await control();
     await again.prepare();
     const held=await again.open();
-    again.send({type:'watching'});await again.barrier();
+    again.send(confirmedWatching);await again.barrier();
     command('I');await expect('DENY_INPUT');
     again.send(reset);
     await expect('INPUT_REFUSED');
@@ -581,10 +650,17 @@ async function run() {
     early.send(reset);
     await early.closed();await expect('CLOSED');
     console.log('PASS no input before watching');
+    const legacy=await control();
+    await legacy.prepare();
+    const preview=await legacy.open();
+    legacy.send({type:'watching'});
+    await legacy.closed();await expect('CLOSED');
+    await until(()=>preview.closed,'unconfirmed login preview');
+    console.log('PASS legacy watching cannot confirm a login surface');
     const c=await control();
     await c.prepare(true);
     const media=await c.open();
-    c.send({type:'watching'});
+    c.send(confirmedWatching);
     c.send(move);c.send(reset);
     await expect('MOVE');await expect('RESET');
     c.bye();await c.closed();await expect('CLOSED');
@@ -593,7 +669,7 @@ async function run() {
     const last=await control();
     await last.prepare();
     const active=await last.open();
-    last.send({type:'watching'});await last.barrier();
+    last.send(confirmedWatching);await last.barrier();
     command('R');await expect('REVOKED');
     last.send(reset);
     await last.closed();await expect('CLOSED');
@@ -624,7 +700,7 @@ async function run() {
     const c=await control();
     await c.prepare();
     const video=await c.open();
-    c.send({type:'watching'});await c.barrier();
+    c.send(confirmedWatching);await c.barrier();
     command('G');await expect('GONE');
     await until(()=>video.closed,'pending transition teardown');
     command('X');await expect('REVOKED');
@@ -635,7 +711,7 @@ async function run() {
     const c=await control();
     await c.prepare();
     const video=await c.open();
-    c.send({type:'watching'});await c.barrier();
+    c.send(confirmedWatching);await c.barrier();
     command('G');await expect('GONE');
     await until(()=>video.closed,'surface teardown');
     // With no independent ownership signal, a disappearing surface cannot

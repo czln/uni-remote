@@ -1,5 +1,18 @@
 'use strict';
 
+// Append-only CSV extension. Host fields also cross the control channel,
+// but its peer must never set the viewer's measurements or sample counts.
+const HOST_FLOW_BOUNDS = Object.freeze({
+  skipOther:[0,65535], skipCredit:[0,65535], skipLatest:[0,65535],
+  skipEncoder:[0,65535], skipAdmission:[0,65535], skipCodec:[0,65535],
+  packetQueueP95Ms:[0,30000], encodeP95Ms:[0,30000], hostLoopLagMaxMs:[0,30000],
+  relayBlockedMs:[0,30000], tcpPeakBufferedBytes:[0,0xffffffff]
+});
+const VIEWER_FLOW_LIMITS = Object.freeze({
+  ackWaitP95Ms:60000, videoRttMaxMs:60000, viewerLoopLagMaxMs:60000,
+  controlRttMaxMs:60000, controlRttAgeMs:60000, controlRttCount:1000
+});
+
 const METRIC_KEYS = Object.freeze([
   'elapsedMs', 'intervalMs', 'ageSamples',
   'width',
@@ -47,6 +60,8 @@ const METRIC_KEYS = Object.freeze([
   'hostLateMs',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
   'displaySync',
+  ...Object.keys(HOST_FLOW_BOUNDS),
+  ...Object.keys(VIEWER_FLOW_LIMITS),
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -63,6 +78,7 @@ const HOST_STATS_KEYS = Object.freeze([
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   // Age and late arrival are measured by the viewer and never accepted from a peer.
   'hostIntervalMs','hostSampleId',
+  ...Object.keys(HOST_FLOW_BOUNDS),
 ]);
 
 const CODECS = Object.freeze(['H264', 'H265', 'VP8', 'VP9', 'AV1']);
@@ -96,6 +112,7 @@ const HOST_STATS_BOUNDS = Object.freeze({
   targetKbps:[500,160000],
   hostIntervalMs:[1,60000],
   hostSampleId:[1,Number.MAX_SAFE_INTEGER],
+  ...HOST_FLOW_BOUNDS,
 });
 
 const hasOwn = Object.prototype.hasOwnProperty;
@@ -122,7 +139,8 @@ function emptyMetrics() {
 function hostNumber(key,value) {
   const [min,max] = HOST_STATS_BOUNDS[key];
   const n = finiteInRange(value,min,max);
-  const integral = key.startsWith('tcp') || key==='captureCoalesced' || key==='targetKbps' || key==='hostSampleId';
+  const integral = key.startsWith('tcp') || key.startsWith('skip') ||
+    key==='captureCoalesced' || key==='targetKbps' || key==='hostSampleId';
   return integral && !Number.isSafeInteger(n) ? null : n;
 }
 
@@ -190,7 +208,12 @@ function sanitizeMetrics(input) {
       const n=finiteInRange(value,0,INPUT_COUNT_LIMITS[key]);
       if (!Number.isInteger(n)) return null;
       out[key]=n;
-    } else if (key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
+    } else if (hasOwn.call(VIEWER_FLOW_LIMITS,key)) {
+      const n=finiteInRange(value,0,VIEWER_FLOW_LIMITS[key]);
+      if (n===null || (key==='controlRttCount' && !Number.isInteger(n))) return null;
+      out[key]=n;
+    } else if (hasOwn.call(HOST_FLOW_BOUNDS,key) ||
+               key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
                key==='targetKbps' || key==='hostIntervalMs' || key==='hostSampleId') {
       const num=hostNumber(key,value);
       if (num===null) return null;

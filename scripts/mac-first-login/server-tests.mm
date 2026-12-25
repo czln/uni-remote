@@ -6,6 +6,10 @@
 #import "Server.h"
 #import "Enrollment.h"
 #import "Wire.h"
+#if UR_TEST_ANONYMOUS_XPC
+#import "../mac-login-proof/AnonymousSurface.h"
+#include "../mac-login-proof/RelayCard.hpp"
+#endif
 #include "../Channel.hpp"
 #include <cassert>
 #include <cstring>
@@ -50,6 +54,11 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 @end
 
 @interface FixtureSurface : NSObject<URFirstSurface>
+#if UR_TEST_ANONYMOUS_XPC
+- (void)planPreview:(preview::Strategy)strategy replace:(BOOL)replace;
+- (void)checkPreview;
+#endif
+- (void)finish;
 - (void)disconnect;
 - (void)holdNext;
 - (void)finishHeld;
@@ -62,11 +71,26 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 @implementation FixtureSurface {
     uint64_t _current,_closed;
     int _source;
-    bool _started,_delayed,_denyPrepare,_denyInput;
+    bool _started,_delayed,_denyPrepare,_denyInput,_ending;
     dispatch_block_t _held;
     bool _deferStart;
     NSMutableArray *_starts;
+#if UR_TEST_ANONYMOUS_XPC
+    std::optional<preview::RelayCard> _card;
+#endif
 }
+
+#if UR_TEST_ANONYMOUS_XPC
+- (void)planPreview:(preview::Strategy)strategy replace:(BOOL)replace {
+    assert(!_current && !_card);
+    _card.emplace(strategy,replace);
+    mark("PREVIEW");
+}
+- (void)checkPreview {
+    assert(_current && _started && _card && _card->verifyReturnedBytes(3,_current));
+    mark("PREVIEW_ONLY");
+}
+#endif
 
 - (void)denyNextPrepare {
     assert(!_current && !_held && !_delayed);
@@ -122,6 +146,15 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     mark(mode==10?"PREPARE_NEAR120":mode==9?"PREPARE_NEAR60":
          mode==8?"PREPARE_4K120":mode?"PREPARE_DISPLAY":"PREPARE");
     NSFileHandle *pipe=[[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
+#if UR_TEST_ANONYMOUS_XPC
+    if (_card) {
+        assert(mode==0 && !_delayed);
+        const auto dimensions=_card->prepare(session);
+        assert(dimensions.width && dimensions.height);
+        reply(pipe,dimensions.width,dimensions.height);
+        return;
+    }
+#endif
     if (_delayed) {
         _delayed=false;
         _held=^{ reply(pipe,1920,1080); };
@@ -131,16 +164,26 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 - (void)start:(uint64_t)session reply:(void (^)(BOOL))reply {
     assert(_current==session && !_started);
     _started=true;
-    // A syntactically valid transport packet with 32 fixed marker bytes.
-    // There is no actual image and the test viewer never decodes the body.
-    ur::Packet header{.kind=ur::video,.seq=1,.capture=10,.submit=20,.encoded=30,
-                      .sets={4,4,4},.size=32};
-    uint8_t bytes[sizeof(header)+32];
-    memcpy(bytes,&header,sizeof(header));
-    // A second queued response gets a different body so that mistakenly
-    // replaying a cancelled session's bytes cannot pass the positive test.
-    memset(bytes+sizeof(header),_starts.count?0xa5:0x5a,32);
-    assert(send(_source,bytes,sizeof(bytes),MSG_NOSIGNAL)==sizeof(bytes));
+#if UR_TEST_ANONYMOUS_XPC
+    if (_card) {
+        using Send=preview::RelayCard::Send;
+        const auto result=_card->sendFrame(_source,session);
+        if (result==Send::blocked) { mark("PREVIEW_CHANGED");reply(NO);return; }
+        assert(result==Send::sent);
+    } else
+#endif
+    {
+        // A syntactically valid transport packet with 32 fixed marker bytes.
+        // There is no actual image and the test viewer never decodes the body.
+        ur::Packet header{.kind=ur::video,.seq=1,.capture=10,.submit=20,.encoded=30,
+                          .sets={4,4,4},.size=32};
+        uint8_t bytes[sizeof(header)+32];
+        memcpy(bytes,&header,sizeof(header));
+        // A second queued response gets a different body so that mistakenly
+        // replaying a cancelled session's bytes cannot pass the positive test.
+        memset(bytes+sizeof(header),_starts.count?0xa5:0x5a,32);
+        assert(send(_source,bytes,sizeof(bytes),MSG_NOSIGNAL)==sizeof(bytes));
+    }
     if (_deferStart) {
         _deferStart=false;
         if (!_starts) _starts=[NSMutableArray array];
@@ -167,6 +210,9 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 - (void)input:(uint64_t)session action:(uint32_t)action key:(uint32_t)key
             x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
     assert(_current==session && _started && !key);
+#if UR_TEST_ANONYMOUS_XPC
+    if (_card) { mark("PREVIEW_BLOCKED");reply(NO);return; }
+#endif
     if (_denyInput) {
         _denyInput=false;
         mark("INPUT_REFUSED");
@@ -183,13 +229,25 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     reply(YES);
 }
 
+// A close sent by the server during shutdown is one-way. Do not terminate
+// the fixture before the simulated agent has processed it and closed its fd.
+- (void)finish {
+    dispatch_assert_queue(dispatch_get_main_queue());
+    if (_current) { _ending=true;return; }
+    mark("END");
+    exit(0);
+}
 - (void)disconnect {
     if (!_current) return;
     shutdown(_source,SHUT_RDWR);
     close(_source);
     _current=0;
+#if UR_TEST_ANONYMOUS_XPC
+    _card.reset();
+#endif
     _started=false;
     _denyInput=false;
+    if (_ending) [self finish];
 }
 - (void)close:(uint64_t)session {
     assert(session>_closed && (!_current || _current==session));
@@ -208,8 +266,15 @@ int main(int argc,char **) {
         assert([input isKindOfClass:NSDictionary.class] && input.count==3);
         UREnrollment *grant=[[UREnrollment alloc] initWithFixture:input];
         FixtureSurface *surface=[FixtureSurface new];
-        URFirstServer *server=[[URFirstServer alloc] initWithAccess:grant surface:surface
-            ended:^{ mark("END");exit(0); }];
+#if UR_TEST_ANONYMOUS_XPC
+        static URAnonymousSurface *bridge;
+        bridge=[URAnonymousSurface new];
+        id<URFirstSurface> remote=[bridge connect:surface];
+#else
+        id<URFirstSurface> remote=surface;
+#endif
+        URFirstServer *server=[[URFirstServer alloc] initWithAccess:grant surface:remote
+            ended:^{ [surface finish]; }];
         assert(server);
         static dispatch_source_t commands;
         commands=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,3,0,dispatch_get_main_queue());
@@ -217,6 +282,11 @@ int main(int argc,char **) {
             char event;
             if (read(3,&event,1)!=1) exit(65);
             if (event=='R') [grant revoke];
+#if UR_TEST_ANONYMOUS_XPC
+            else if (event=='W') [surface planPreview:preview::Strategy::singleWindow replace:NO];
+            else if (event=='P'||event=='M') [surface planPreview:preview::Strategy::existingOutput replace:event=='M'];
+            else if (event=='F') [surface checkPreview];
+#endif
             else if (event=='X') {
                 // Publish both changes in a single main queue callback.
                 fixtureConsoleOwner=true;
@@ -240,9 +310,16 @@ int main(int argc,char **) {
                 [surface finishStart:YES];
             }
             else if (event=='G') {
-                [server surfaceGone];
-                [surface disconnect];
-                mark("GONE");
+                dispatch_block_t gone=^{
+                    [server surfaceGone];
+                    [surface disconnect];
+                    mark("GONE");
+                };
+#if UR_TEST_ANONYMOUS_XPC
+                [bridge invalidateAgent:gone];
+#else
+                gone();
+#endif
             } else exit(66);
         });
         dispatch_resume(commands);

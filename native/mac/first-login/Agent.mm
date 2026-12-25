@@ -1,12 +1,14 @@
 // System LoginWindow only. This agent has no network code or device keys.
 // It never creates a desktop capture filter and never authenticates a user.
-#ifndef UR_SYSTEM_LOGIN_ONLY
+#if !defined(UR_SYSTEM_LOGIN_ONLY) || !defined(UR_WINDOW_PREVIEW)
 #error "Build this program only with UR_SYSTEM_LOGIN_ONLY"
 #endif
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include "Console.h"
-#include "Display.h"
+#include "OutputPower.h"
+#include "preview/MacWindow.h"
+#include "preview/Headless.h"
 #include "Endpoints.hpp"
 #include "LoginInput.hpp"
 #include "PeerCode.h"
@@ -59,8 +61,22 @@ int showPermissions(bool preflightOnly) {
 }
 
 bool screenReady(CGDirectDisplayID display) {
-    return display && CGMainDisplayID()==display && CGDisplayIsOnline(display) &&
-        CGDisplayIsActive(display) && !CGDisplayIsInMirrorSet(display) && !CGRectIsEmpty(CGDisplayBounds(display));
+    return display && CGDisplayIsOnline(display) &&
+        CGDisplayIsActive(display) && !CGDisplayIsAsleep(display) &&
+        !CGDisplayIsInMirrorSet(display) && !CGRectIsEmpty(CGDisplayBounds(display));
+}
+
+// Never change the display layout while the system owns authentication.
+// If the current main output cannot be used, require one active output,
+// independently of which displays ScreenCaptureKit chooses to enumerate.
+CGDirectDisplayID loginOutput() {
+    const auto main=CGMainDisplayID();
+    if (screenReady(main)) return main;
+    CGDirectDisplayID active[2]{};
+    uint32_t count=0;
+    if (CGGetActiveDisplayList(2,active,&count)!=kCGErrorSuccess || count!=1 ||
+        !screenReady(active[0])) return 0;
+    return active[0];
 }
 }
 
@@ -71,8 +87,10 @@ bool screenReady(CGDirectDisplayID display) {
 @implementation URLoginAgent {
     NSXPCConnection *_connection;
     uint64_t _ticket,_lastTicket,_deadline;
-    bool _registered,_playing,_ending;
-    void *_temporary;
+    bool _registered,_playing,_ending,_confirmed;
+    void (^_pending)(NSFileHandle *,uint32_t,uint32_t);
+    preview::LoginOutput _headless;
+    unsigned _windowRetries;
     CGDirectDisplayID _display;
     CGRect _bounds;
     ur::Link _link;
@@ -83,14 +101,16 @@ bool screenReady(CGDirectDisplayID display) {
 
 - (BOOL)valid:(uint64_t)ticket {
     return !_ending && _registered && ticket && ticket==_ticket &&
-        ur::nowUS()<_deadline && permitted();
+        ur::nowUS()<_deadline && permitted() &&
+        ((_pending && _headless.live() && !_display) ||
+         ((!_headless.live() || _headless.matches(_display)) && URCanUseExistingOutput()));
 }
 
 - (BOOL)send:(URAction)action key:(uint32_t)key x:(double)x y:(double)y
     shift:(bool)shift drag:(bool)drag {
     // Revalidate the specific signed system target immediately before delivery.
     // A disappearing surface cannot redirect an event to the user desktop.
-    if (!_host || !permitted() || !screenReady(_display) ||
+    if (!_host || !_confirmed || !permitted() || !URCanUseExistingOutput() || !_display || _display!=loginOutput() ||
         !CGRectEqualToRect(_bounds,CGDisplayBounds(_display))) return NO;
     CGEventRef event=nullptr;
     if (action==URAction::keyDown || action==URAction::keyUp) {
@@ -107,23 +127,30 @@ bool screenReady(CGDirectDisplayID display) {
     if (!event) return NO;
     CGEventSetFlags(event,shift?kCGEventFlagMaskShift:0);
     const pid_t target=[_host loginOwnerPID];
-    if (target>1) CGEventPostToPid(target,event);
+    const bool deliver=target>1 && (!_headless.live() || _headless.matches(_display)) && URCanUseExistingOutput();
+    if (deliver) CGEventPostToPid(target,event);
     CFRelease(event);
-    return target>1;
+    return deliver;
 }
 
 - (void)finish:(uint64_t)ticket {
     if (!ticket || _ticket!=ticket) return;
     _ticket=0;_playing=false;
-    _input.reset([self](URAction type,uint32_t key,double x,double y,bool shift,bool drag) {
+    auto pending=_pending;
+    _pending=nil;
+    if (!permitted() || !URCanUseExistingOutput() || (_headless.live() && !_headless.matches(_display)))
+        _input.clear();
+    else _input.reset([self](URAction type,uint32_t key,double x,double y,bool shift,bool drag) {
         return [self send:type key:key x:x y:y shift:shift drag:drag];
     });
+    _confirmed=false;
     [_host stop];
     _host=nil;
     if (_link) _link->stop();
     _link.reset();
     _display=0;_bounds=CGRectZero;
-    if (_temporary) { ur_display_retire(_temporary);_temporary=nullptr; }
+    _headless.stop();
+    if (pending) pending(nil,0,0);
 }
 
 - (void)end {
@@ -135,57 +162,99 @@ bool screenReady(CGDirectDisplayID display) {
     [NSApp terminate:nil];
 }
 
-- (void)waitForDisplay:(uint64_t)ticket attempts:(int)attempts
-     reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
-    if (![self valid:ticket]) { [self finish:ticket];reply(nil,0,0);return; }
-    const int status=_temporary?ur_display_promote(_temporary):1;
-    if (status<0 || !attempts) { [self finish:ticket];reply(nil,0,0);return; }
-    if (status==0 || !screenReady(_display)) {
+- (void)bindWindow:(uint64_t)ticket inventory:(SCShareableContent *)inventory {
+    if (ticket!=_ticket || !_pending) return;
+    if (!inventory || ![self valid:ticket]) return [self finish:ticket];
+    const auto display=loginOutput();
+    if (!display || (_headless.live() && !_headless.matches(display))) return [self finish:ticket];
+    const auto strategy=display==CGMainDisplayID() ? preview::Strategy::currentMain :
+                                                   preview::Strategy::existingOutput;
+    const auto choice=preview::observe(preview::Role::loginWindow,inventory,strategy);
+    if (!choice.source && choice.reason==preview::Reason::noWindow &&
+        _headless.live() && _windowRetries<10) {
+        ++_windowRetries;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-            [self waitForDisplay:ticket attempts:attempts-1 reply:reply];
+            if (self->_ticket==ticket && self->_pending) [self selectOutput:ticket attempts:0];
         });
         return;
     }
-    _bounds=CGDisplayBounds(_display);
-    const auto w=_bounds.size.width,h=_bounds.size.height;
-    const auto scale=std::min(1920./w,1080./h);
-    const int width=2*int(w*scale/2), height=2*int(h*scale/2);
-    if (width<16 || height<16 || width>1920 || height>1080) {
-        [self finish:ticket];reply(nil,0,0);return;
-    }
-    _link=std::make_shared<ur::Channel>(ur::StreamFormat{width,height,30,40000,true},ur::Diagnostics::disabled);
+    if (!choice.source || !choice.source->output || choice.source->output->id!=display ||
+        preview::checkBoundWindow(*choice.source)!=1) return [self finish:ticket];
+    const auto bounds=choice.source->window.bounds;
+    const auto size=preview::previewSize(bounds);
+    if (!size || bounds.x!=std::trunc(bounds.x) || bounds.y!=std::trunc(bounds.y) ||
+        bounds.w!=std::trunc(bounds.w) || bounds.h!=std::trunc(bounds.h))
+        return [self finish:ticket];
+    _display=display;
+    _bounds=CGRectMake(bounds.x,bounds.y,bounds.w,bounds.h);
+    if (loginOutput()!=display || !CGRectEqualToRect(_bounds,CGDisplayBounds(display)))
+        return [self finish:ticket];
+    _link=std::make_shared<ur::Channel>(
+        ur::StreamFormat{size->width,size->height,30,40000,true},ur::Diagnostics::disabled);
     const int fd=_link->openPair();
-    if (fd<0) { [self finish:ticket];reply(nil,0,0);return; }
+    if (fd<0) return [self finish:ticket];
     NSFileHandle *pipe=[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
-    if (!pipe) { ::close(fd);[self finish:ticket];reply(nil,0,0);return; }
-    _host=[[URHost alloc] initWithLink:_link display:_display authentication:YES];
-    if (!_host) { [self finish:ticket];reply(nil,0,0);return; }
-    reply(pipe,width,height);
+    if (!pipe) { ::close(fd);return [self finish:ticket]; }
+    _host=[[URHost alloc] initWithLink:_link previewSource:*choice.source];
+    if (!_host || ![self valid:ticket]) return [self finish:ticket];
+    auto reply=_pending;
+    _pending=nil;
+    reply(pipe,size->width,size->height);
+}
+
+- (void)selectOutput:(uint64_t)ticket attempts:(int)attempts {
+    if (![self valid:ticket] || !_pending) return [self finish:ticket];
+    if (_headless.live()) {
+        const int result=_headless.state();
+        if (result<0 || (!result && attempts<=0)) return [self finish:ticket];
+        if (!result) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self selectOutput:ticket attempts:attempts-1];
+            });
+            return;
+        }
+    }
+    if (!URCanUseExistingOutput()) return [self finish:ticket];
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *inventory,NSError *error) {
+            dispatch_async(dispatch_get_main_queue(),^{
+                [self bindWindow:ticket inventory:error ? nil : inventory];
+            });
+        }];
 }
 
 - (void)prepare:(uint64_t)ticket displayMode:(uint32_t)mode
     reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
     dispatch_async(dispatch_get_main_queue(),^{
+        // A mode never authorizes changes to an existing display. A fresh
+        // output requires an explicit request AND a positively bare console.
         if (!self->_registered || self->_ending || self->_ticket || !ticket ||
             ticket<=self->_lastTicket || mode>URLoginModeCount || !permitted()) {reply(nil,0,0);return;}
         self->_ticket=self->_lastTicket=ticket;
+        self->_windowRetries=0;
         self->_deadline=ur::nowUS()+120000000ULL;
-        self->_display=CGMainDisplayID();
-        if (!screenReady(self->_display) && mode && ur_display_headless()) {
-            // Pre-create the owner's chosen desktop mode. The screen stream
-            // itself is still loginwindow-only with a hard 1080p30 ceiling.
-            const auto size=URLoginDisplayForMode(mode);
-            self->_temporary=ur_display_open(size.width,size.height,size.hz);
-            self->_display=ur_display_id(self->_temporary);
-        }
-        [self waitForDisplay:ticket attempts:30 reply:reply];
+        self->_pending=[reply copy];
+        // Finish below the broker's 7.5 s preparation timeout, even if the
+        // OS never returns an inventory. A late callback cannot bind a new ticket.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if (self->_ticket==ticket && self->_pending) [self finish:ticket];
+        });
+        if (!URCanUseExistingOutput()) {
+            const auto requested=URLoginDisplayForMode(mode);
+            if (!mode || !self->_headless.start(requested.width,requested.height,requested.hz))
+                return [self finish:ticket];
+        } else if (mode && !URCanChangeLayout()) return [self finish:ticket];
+        [self selectOutput:ticket attempts:40];
     });
 }
 
 - (void)start:(uint64_t)ticket reply:(void (^)(BOOL))reply {
     dispatch_async(dispatch_get_main_queue(),^{
         if (![self valid:ticket] || self->_playing || !self->_host || !self->_link ||
-            !screenReady(self->_display)) { reply(NO);return; }
+            !self->_display || self->_display!=loginOutput() ||
+            !CGRectEqualToRect(self->_bounds,CGDisplayBounds(self->_display))) {
+            [self finish:ticket];reply(NO);return;
+        }
         self->_playing=true;
         [self->_host start];
         reply(YES);
@@ -196,9 +265,16 @@ bool screenReady(CGDirectDisplayID display) {
     x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
     dispatch_async(dispatch_get_main_queue(),^{
         if (![self valid:ticket] || !self->_playing || !self->_link ||
-            self->_link->status()!=ur::running || ![self->_host loginOwnerPID]) { reply(NO);return; }
+            self->_link->status()!=ur::running || !self->_host) { reply(NO);return; }
+        // Only the registered broker can call this endpoint. It requires
+        // the viewer's explicit watching confirmation before forwarding input.
+        // A reset or malformed event cannot confirm a new surface.
         bool ok=self->_input.handle(URAction(action),key,x,y,[self](URAction type,uint32_t k,double u,double v,bool shift,bool drag) {
-            return [self send:type key:k x:u y:v shift:shift drag:drag];
+            if (!self->_confirmed) {
+                if (![self->_host confirmLoginSurface]) return false;
+                self->_confirmed=true;
+            }
+            return bool([self send:type key:k x:u y:v shift:shift drag:drag]);
         });
         if (!ok) [self finish:ticket];
         reply(ok);

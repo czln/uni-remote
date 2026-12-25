@@ -1,4 +1,7 @@
 #include "Endpoints.hpp"
+#ifdef UR_WINDOW_PREVIEW
+#include "preview/Lease.h"
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netinet/tcp_fsm.h>
@@ -61,7 +64,11 @@ static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fp
         int handle=link->openPair();
         if (handle<0) return nullptr;
         id<URSession> session;
-        if (view) session=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)view];
+        if (view) {
+            URViewer *viewer=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)view];
+            if (authentication) [viewer requireLoginSurface];
+            session=viewer;
+        }
         else session=[[URHost alloc] initWithLink:link display:display authentication:authentication];
         if (!session) { close(handle); return nullptr; }
         *fd=handle;
@@ -73,15 +80,51 @@ UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int
 }
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
+#ifdef UR_WINDOW_PREVIEW
+    if (!display) {
+        @autoreleasepool {
+            if (!NSThread.isMainThread) return nullptr;
+            const auto source=preview::takePreparedWindow(w,h);
+            if (!source || !fd) return nullptr;
+            auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,30,40000,true},
+                                                     ur::Diagnostics::disabled);
+            auto session=[[URHost alloc] initWithLink:link previewSource:*source];
+            if (!session) return nullptr;
+            const int handle=link->openPair();
+            if (handle<0) return nullptr;
+            *fd=handle;
+            return new Endpoint{link,session,true,true};
+        }
+    }
+#endif
     return openEndpoint(0,display,w,h,30,40000,true,fd,true);
 }
 // Both ends are classified before any callback can see this channel.
 UR_API Endpoint *ur_open_login_viewer(uintptr_t view,int w,int h,int *fd) {
     return openEndpoint(view,0,w,h,30,40000,true,fd,true);
 }
+UR_API bool ur_login_visible(Endpoint *endpoint) {
+    if (!NSThread.isMainThread || !endpoint || !endpoint->started || !endpoint->authentication ||
+        endpoint->host || endpoint->link->status()!=ur::running) return false;
+    return [(URViewer *)endpoint->session loginVisible];
+}
 UR_API int ur_login_owner(Endpoint *endpoint) {
     if (!endpoint || !endpoint->host || !NSThread.isMainThread) return 0;
     return [(URHost *)endpoint->session loginOwnerPID];
+}
+#ifdef UR_WINDOW_PREVIEW
+UR_API bool ur_confirm_login_window(Endpoint *endpoint) {
+    return NSThread.isMainThread && endpoint && endpoint->started && endpoint->host &&
+        endpoint->authentication && endpoint->link->status()==ur::running &&
+        [(URHost *)endpoint->session confirmLoginSurface];
+}
+#endif
+// A host that predates the native capture guard must not infer visibility
+// from a controller's "watching" message. Key releases need the separate
+// ownership check even after this predicate becomes false.
+UR_API bool ur_login_source_ready(Endpoint *endpoint) {
+    return NSThread.isMainThread && endpoint && endpoint->started && endpoint->host &&
+        endpoint->authentication && endpoint->link->status()==ur::running;
 }
 #endif
 // Set once on the main thread, before dispatching capture work. The value
@@ -98,6 +141,19 @@ UR_API bool ur_use_local_cursor(Endpoint *endpoint) {
     return [(URHost *)endpoint->session useLocalCursor];
 }
 #endif
+#ifdef UR_DESKTOP_LATEST_FRAME
+UR_API bool ur_use_latest_frame(Endpoint *ep) {
+    if (!NSThread.isMainThread || !ep || !ep->host || ep->authentication || ep->started ||
+        !ep->link->stats.enabled() || ep->link->status()!=ur::waiting || ep->link->freshness) return false;
+#ifdef UR_FLASH_LAB
+    if (ep->link->trial) return false;
+#endif
+    const auto& f=ep->link->format;
+    if (!f.hevc || (f.fps!=60 && f.fps!=120)) return false;
+    ep->link->freshness=std::make_unique<ur::flash::Freshness>();
+    return true;
+}
+#endif
 // Recovery is a desktop opt-in. Never signal it on a login channel.
 UR_API void ur_enable_still_recovery(Endpoint *endpoint) {
     if (endpoint && !endpoint->authentication && !endpoint->host && NSThread.isMainThread && !endpoint->started)
@@ -107,7 +163,54 @@ UR_API void ur_start(Endpoint *endpoint) {
     endpoint->started=true;
     @autoreleasepool { [endpoint->session start]; }
 }
+#ifdef UR_FLASH_LAB
+UR_API bool ur_flash_enable(Endpoint *ep,uint32_t mode) {
+    if (!ep || ep->started || ep->authentication || !NSThread.isMainThread ||
+        !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness || mode>3) return false;
+    const auto& f=ep->link->format;
+    if (f.width!=3840 || f.height!=2160 || !f.hevc || (f.fps!=60 && f.fps!=120)) return false;
+    ep->link->trial=std::make_unique<ur::flash::Trial>(mode);
+    if (ep->host && ep->link->trial->latest())
+        ep->link->freshness=std::make_unique<ur::flash::Freshness>();
+    return true;
+}
+UR_API uint32_t ur_flash_visibility(Endpoint *ep) {
+    // Check while waiting for the first drawable, too. A running channel
+    // already implies at least one valid Metal presentation on this viewer.
+    if (!NSThread.isMainThread || !ep || ep->host || ep->authentication ||
+        !ep->link->trial || !ep->link->alive()) return 0;
+    @autoreleasepool {
+        @try { return [(URViewer *)ep->session flashVisibility]; }
+        @catch (NSException *exception) { return 0; }
+    }
+}
+UR_API void ur_flash_mark(Endpoint *ep,uint32_t id) {
+    if (ep && ep->started && !ep->host && !ep->authentication && ep->link->trial && id)
+        ep->link->trial->stats.mark(id);
+}
+UR_API void ur_flash_reset(Endpoint *ep) {
+    if (ep && !ep->authentication && ep->link->trial) ep->link->trial->stats.reset();
+}
+UR_API int ur_flash_report(Endpoint *ep,void *out,int cap) {
+    if (!ep || ep->authentication || !ep->link->trial || !out || cap<1 || cap>65536) return 0;
+    @autoreleasepool {
+        NSDictionary *summary=ep->link->trial->stats.report();
+        NSData *bytes=[NSJSONSerialization dataWithJSONObject:summary options:0 error:nil];
+        if (!bytes || bytes.length>NSUInteger(cap)) return 0;
+        memcpy(out,bytes.bytes,bytes.length);
+        return int(bytes.length);
+    }
+}
+#endif
 UR_API int ur_status(Endpoint *endpoint) {
+#ifdef UR_FLASH_LAB
+    // The JS trial visibility monitor starts only after the first actual
+    // presentation. Use its existing startup poll to recover a missed
+    // occlusion notification without forcing any window to the front.
+    if (NSThread.isMainThread && endpoint->started && !endpoint->host && !endpoint->authentication &&
+        endpoint->link->trial && endpoint->link->status()==ur::waiting)
+        (void)ur_flash_visibility(endpoint);
+#endif
     return endpoint->link->status();
 }
 UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {

@@ -32,6 +32,13 @@ class Decoder final {
     VTDecompressionSessionRef session=nullptr;
     CMVideoFormatDescriptionRef desc=nullptr;
     DecodeSlots capacity;
+#ifdef UR_FLASH_LAB
+    std::mutex canvasMutex;
+    uint64_t canvasSeq=0;
+    Image canvas;
+    void decoded(Image image,Timing timing,uint64_t seq,uint64_t first,bool patchFrame);
+    bool readPatch(const Packet& p,uint64_t first);
+#endif
     bool configure(const Packet &p);
     bool readFrame(const Packet &p,uint64_t first);
     bool accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_t bytes);

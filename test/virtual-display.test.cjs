@@ -47,6 +47,158 @@ test('supports each physical mode and promotes a 30 fps request at 60 Hz',async(
   }
 });
 
+function leaseFixture(extra={}) {
+  const handle={private:'NEVER-SERIALIZE'},events=[];
+  const f=fixture({api:{
+    sleepingPrimary:()=>true,
+    sleepSnapshot(id){events.push(['snapshot',id]);return handle;},
+    openChecked(h,...args){assert.equal(h,handle);events.push(['open',...args]);return {id:101};},
+    closeSleepSnapshot(h){assert.equal(h,handle);events.push(['release']);},
+    ...extra
+  }});
+  return Object.assign(f,{handle,events});
+}
+test('a sleep snapshot is single-use, remains private and outlives a power-only transition',async()=>{
+  const f=leaseFixture();
+  const lease=f.vd.sleepLease(-2147483647);
+  assert.deepEqual(JSON.parse(JSON.stringify(lease)),{id:-2147483647});
+  assert.equal(f.vd.ownsSleepLease(lease,0x80000001),true);
+  assert.equal(f.vd.ownsSleepLease({...lease},lease.id),false);
+  assert.equal(f.vd.sleepLease(lease.id),null);
+  assert.equal(f.vd.sleepingPrimary(lease.id),false);
+  await assert.rejects(f.vd.acquire(hd),/取消/);
+  f.api.sleepingPrimary=()=>false;
+  assert.equal(await lease.acquire(hd,()=>true),f.primary);
+  await assert.rejects(lease.acquire(hd,()=>true),/取消/);
+  lease.release();lease.release();
+  assert.deepEqual(f.events,[['snapshot',0x80000001],['open',1920,1080,60],['release']]);
+  assert.deepEqual(f.opens,[]);
+  assert(f.vd.valid());
+  await f.vd.release();
+  assert.deepEqual(f.closed,[101]);
+});
+
+test('sleep reservations reject missing bindings, unsupported modes, expiration and cross-session reuse',async()=>{
+  for (const key of ['sleepSnapshot','openChecked','closeSleepSnapshot']) {
+    const f=leaseFixture({[key]:undefined});
+    assert(!f.vd.supportsSleepLease);
+    assert.equal(f.vd.sleepLease(13),null);
+    assert.deepEqual(f.events,[]);
+  }
+  for (const v of [null,0,undefined,'13',-1,0x100000000])
+    assert.equal(leaseFixture().vd.sleepLease(v),null);
+  assert.equal(leaseFixture({sleepingPrimary:()=>false}).vd.sleepLease(13),null);
+  assert.equal(leaseFixture({sleepSnapshot:()=>null}).vd.sleepLease(13),null);
+  for (const mode of ['expired','invalid','closed','cancelled','failed']) {
+    const f=leaseFixture();
+    const first=f.vd.sleepLease(13);
+    if (mode==='expired') f.time=500;
+    if (mode==='closed') first.release();
+    if (mode==='failed') f.api.openChecked=()=>null;
+    await assert.rejects(first.acquire(mode==='invalid'?{...hd,fps:10}:hd,()=>mode!=='cancelled'));
+    await f.vd.release();
+    const next=f.vd.sleepLease(13);
+    first.release();
+    assert(!f.vd.ownsSleepLease(first,13));
+    assert(f.vd.ownsSleepLease(next,13));
+    await assert.rejects(first.acquire(hd,()=>true));
+    next.release();
+    assert.deepEqual(f.events,[['snapshot',13],['release'],['snapshot',13],['release']]);
+    assert.deepEqual(f.opens,[]);
+  }
+});
+
+test('native snapshot and checked open unwind once under synchronous cancellation',async()=>{
+  for (const step of ['snapshot','open','release']) {
+    const events=[];
+    const f=leaseFixture({
+      sleepSnapshot(){events.push('snapshot');if(step==='snapshot') f.vd.release();return {id:13};},
+      openChecked(){events.push('open');f.vd.release();events.push('returned');return {id:101};},
+      closeSleepSnapshot(){events.push('release');if(step==='release') f.vd.release();}
+    });
+    const lease=f.vd.sleepLease(13);
+    if (step==='snapshot') assert.equal(lease,null);
+    else if (step==='open') await assert.rejects(lease.acquire(hd,()=>true),/取消/);
+    else lease.release();
+    await f.vd.release();
+    assert.deepEqual(events,step==='open'?['snapshot','open','returned','release']:['snapshot','release']);
+    assert.deepEqual(f.closed,step==='open'?[101]:[]);
+    assert.deepEqual(f.opens,[]);
+  }
+});
+
+test('releasing a checked lease while independent verification is pending retires that display',async()=>{
+  const pending=Promise.withResolvers(),entered=Promise.withResolvers();
+  const f=leaseFixture({verify:()=>{entered.resolve();return pending.promise;}});
+  const lease=f.vd.sleepLease(13);
+  const cancelled=assert.rejects(lease.acquire(hd,()=>true),/取消/);
+  await entered.promise;
+  lease.release();
+  await cancelled;
+  pending.resolve(true);
+  assert.deepEqual(f.closed,[101]);
+  assert(!f.vd.valid());
+  assert.deepEqual(f.events,[['snapshot',13],['open',1920,1080,60],['release']]);
+});
+
+test('sleeping login opens only the checked ID and uses normal verification and restoration',async()=>{
+  const probes=[],attempts=[],verified=[],restored=[];
+  const f=fixture({api:{
+    sleepingPrimary(id){probes.push(id);return true;},
+    openSleeping(...args){attempts.push(args);return {id:101};},
+    verify(id,d,q,hz){verified.push([id,d,q,hz]);return true;},
+    close(p){f.closed.push(p.id);return 23;},
+    restored(token){restored.push(token);return 1;}
+  }});
+  const expected=-2147483647,asUnsigned=0x80000001;
+  assert.equal(f.vd.sleepingPrimary(expected),true);
+  assert.equal(await f.vd.acquireSleeping(expected,hd,()=>true),f.primary);
+  assert.deepEqual(probes,[asUnsigned,asUnsigned]);
+  assert.deepEqual(attempts,[[asUnsigned,1920,1080,60]]);
+  assert.equal(f.reads,3);
+  assert.deepEqual(verified,[[101,f.primary,hd,60]]);
+  await assert.rejects(f.vd.acquireSleeping(expected,hd,()=>true),/已改变/);
+  assert.equal(f.vd.valid(),true);
+  assert.deepEqual(f.closed,[]);
+  const pending=f.vd.release();
+  assert.equal(f.vd.sleepingPrimary(expected),false);
+  assert.equal(await pending,true);
+  assert.deepEqual(f.closed,[101]);
+  assert.deepEqual(restored,[23]);
+  assert.deepEqual(f.opens,[]);
+});
+
+test('sleeping login rejects missing, stale, invalid, or cancelled routes without ordinary open',async()=>{
+  for (const overrides of [
+    {sleepingPrimary:undefined},{sleepingPrimary:()=>false},{sleepingPrimary:()=>1},
+    {openSleeping:undefined},{openSleeping:()=>null},{openSleeping:()=>{throw Error('private');}}
+  ]) {
+    const f=fixture({api:{sleepingPrimary:()=>true,openSleeping:()=>({id:101}),...overrides}});
+    await assert.rejects(f.vd.acquireSleeping(13,hd,()=>true),e=>!e.message.includes('private'));
+    assert.deepEqual(f.opens,[]);
+    assert.deepEqual(f.closed,[]);
+  }
+  let sleeping=true;
+  const f=fixture({api:{sleepingPrimary:()=>sleeping,openSleeping:()=>({id:101})}});
+  for (const id of [null,undefined,0,-1,'13',0x100000000]) {
+    await assert.rejects(f.vd.acquireSleeping(id,hd,()=>true));
+  }
+  await assert.rejects(f.vd.acquireSleeping(13,hd,()=>false),/取消/);
+  assert.equal(f.vd.sleepingPrimary(13),true);
+  sleeping=false;
+  await assert.rejects(f.vd.acquireSleeping(13,hd,()=>true),/已改变/);
+  assert.deepEqual(f.opens,[]);
+  assert.deepEqual(f.closed,[]);
+});
+
+test('a late sleeping-login native return cannot retain an abandoned display',async()=>{
+  const f=fixture({api:{sleepingPrimary:()=>true,openSleeping(){f.vd.release();return {id:101};}}});
+  await assert.rejects(f.vd.acquireSleeping(13,hd,()=>true),/取消/);
+  assert.deepEqual(f.closed,[101]);
+  assert.deepEqual(f.opens,[]);
+  assert.equal(f.vd.active,false);
+});
+
 test('converts signed native and Chromium IDs to the same unsigned ID',async()=>{
   for (const [native,electron] of [[0x80000001,-2147483647],[-2147483647,0x80000001],[0x80000001n,-2147483647]]) {
     const f=fixture({primary:display(electron),api:{id:()=>native,verify:async(id,d,settings)=>{
@@ -95,6 +247,21 @@ test('a single deadline covers promotion, primary lag and failed independent ver
     const f=fixture({...config,timeoutMs:125});
     await assert.rejects(f.vd.acquire(hd),/超时/);
     assert.equal(f.time,125);
+    assert.deepEqual(f.closed,[101]);
+    assert.equal(f.vd.active,false);
+  }
+});
+
+test('reports the last unconfirmed display step and retires each failed lease exactly once',async()=>{
+  for(const [config,pattern] of [
+    [{api:{promote:()=>0}},/macOS.*主屏超时/],
+    [{api:{promote:()=>-2}},/已接受.*原布局没有变化/],
+    [{primary:display(8)},/读取新主屏超时/],
+    [{api:{verify:async()=>false}},/核对.*刷新率超时/],
+    [{api:{verify:async()=>new Promise(()=>{})}},/核对.*刷新率超时/]
+  ]) {
+    const f=fixture({...config,timeoutMs:130});
+    await assert.rejects(f.vd.acquire(hd),pattern);
     assert.deepEqual(f.closed,[101]);
     assert.equal(f.vd.active,false);
   }
@@ -363,7 +530,7 @@ test('an incompatible residual is reported without requesting an additional scre
 });
 
 test('a matching borrowed 120 Hz source keeps the requested 30 or 60 FPS transport',async()=>{
-  for (const fps of [30,60]) for (const electronHz of [0,120]) {
+  for (const fps of [30,60]) for (const electronHz of [0,119,120]) {
     const goal={width:2560,height:1600,fps};
     const f=fixture({primary:display(101,goal,2,electronHz),api:{
       hz(p){assert.equal(p.id,101);return 120;},
@@ -378,12 +545,14 @@ test('a matching borrowed 120 Hz source keeps the requested 30 or 60 FPS transpo
     const source=await f.vd.acquire({...goal,hz:30,sourceHz:30});
     assert.deepEqual(f.opens,[[2560,1600,60]]);
     assert.equal(source.displayFrequency,electronHz||119.88);
+    assert.equal(f.vd.verifiedHz,119.88);
     assert.equal(f.primary.displayFrequency,electronHz);
     assert.equal(resolveFormat(goal,source).fps,fps);
     assert.equal(f.vd.valid(),true);
     f.primary=display(101,goal,2,60);
     assert.equal(f.vd.valid(),false);
     await f.vd.release();
+    assert.equal(f.vd.verifiedHz,undefined);
   }
 });
 

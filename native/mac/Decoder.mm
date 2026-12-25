@@ -74,6 +74,13 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
     if (CMBlockBufferGetDataPointer(block,0,NULL,NULL,&data) || !link->read(data,bytes)) return false;
     const auto arrival=nowUS();
     if (!validSample((uint8_t*)data,bytes,link->format.hevc,p.sets[0]!=0)) return false;
+#ifdef UR_FLASH_LAB
+    if (auto t=link->trial.get()) {
+        t->stats.count("received");
+        t->stats.count("bytes",p.size+sizeof(p));
+        t->stats.sample("assemblyMs",(arrival-first)/1000.0);
+    }
+#endif
     if (still) still->received(p.seq);
     link->stats.receive(p,first,arrival);
     CMSampleBufferRef sample=nullptr;
@@ -91,6 +98,11 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
         CFRelease(sample);
         return false;
     }
+    if (link->stats.enabled()
+#ifdef UR_FLASH_LAB
+        && !link->trial
+#endif
+    ) link->stats.ackSent(arrival,nowUS());
     const uint64_t captured=p.capture, seq=p.seq, marker=p.input;
 #if defined(UR_FIXTURE) && !defined(UR_SUNSHINE_WINDOW)
     // Simulate the callback only after VT actually consumed the input.
@@ -110,6 +122,9 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
                 missed=missed || injected;
 #endif
                 if (missed) {
+#ifdef UR_FLASH_LAB
+                    if (link->trial) link->trial->stats.count("decoderDropped");
+#endif
                     if (still) still->finished(seq,false,nowUS());
                     link->stats.skip();
                     return;
@@ -120,6 +135,12 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
                     link->stop(noDecoder); return;
                 }
                 Timing timing{captured,arrival,nowUS(),0,marker};
+#ifdef UR_FLASH_LAB
+                if (link->trial) {
+                    decoded(Image(CVPixelBufferRetain(img),CVPixelBufferRelease),timing,seq,first,false);
+                    return;
+                }
+#endif
                 if (still) still->finished(seq,true,timing.decoded);
                 link->stats.decode(timing,first);
                 display(Image(CVPixelBufferRetain(img),CVPixelBufferRelease),timing,seq);
@@ -145,6 +166,55 @@ bool Decoder::readFrame(const Packet& p,uint64_t first) {
     return result;
 }
 
+#ifdef UR_FLASH_LAB
+void Decoder::decoded(Image image,Timing timing,uint64_t seq,uint64_t first,bool patchFrame) {
+    auto& run=*link->trial;
+    run.stats.count("decoded");
+    run.stats.sample(patchFrame?"patchDecodeMs":"hevcDecodeMs",(timing.decoded-timing.received)/1000.0);
+    if (still) still->finished(seq,true,timing.decoded);
+    link->stats.decode(timing,first);
+    bool advance=false;
+    if (run.patches()) {
+        std::lock_guard lock(canvasMutex);
+        if (seq>canvasSeq) {
+            canvas=image;
+            canvasSeq=seq;
+            advance=true;
+        }
+    }
+    display(std::move(image),timing,seq);
+    if (advance) link->send({.kind=canvasReady,.seq=seq});
+}
+
+bool Decoder::readPatch(const Packet& p,uint64_t first) {
+    // Channel::header has validated all lengths, timestamps and the explicit
+    // predecessor before allocating. Never read an unacknowledged base.
+    if (!link->trial || !link->trial->patches() || !session || p.size>flash::maxTilePayload) return false;
+    Image base;
+    {
+        std::lock_guard lock(canvasMutex);
+        if (!canvas || canvasSeq+1!=p.seq) return false;
+        base=canvas;
+    }
+    std::vector<uint8_t> payload(p.size);
+    if (!link->read(payload.data(),payload.size())) return false;
+    const auto arrival=nowUS();
+    auto& stats=link->trial->stats;
+    stats.count("received");
+    stats.count("patches");
+    stats.count("bytes",p.size+sizeof(p));
+    stats.sample("assemblyMs",(arrival-first)/1000.0);
+    if (still) still->received(p.seq);
+    link->stats.receive(p,first,arrival);
+    Image output(flash::decodeTiles(base.get(),payload.data(),payload.size()),CVPixelBufferRelease);
+    if (!output || !link->alive()) return false;
+    Timing timing{p.capture,arrival,nowUS(),0,0};
+    if (!link->send({.kind=ack,.seq=p.seq})) return false;
+    decoded(std::move(output),timing,p.seq,first,true);
+    return true;
+}
+#endif
+
 void Decoder::run() {
     Packet p;
     uint64_t next=1, epoch=0;
@@ -155,6 +225,12 @@ void Decoder::run() {
         if (++messages>512) { link->stop(badMessage); return; }
         if (p.kind==pong) {
             link->stats.sync(p.seq,p.display,p.capture,first);
+#ifdef UR_FLASH_LAB
+            if (link->trial) link->trial->stats.sync(p.seq,p.display,p.capture,first);
+        } else if (p.kind==patch && p.seq==next && link->trial && link->trial->patches()) {
+            ++next;
+            if (!readPatch(p,first)) {link->stop(badMessage);return;}
+#endif
         } else if (p.validFrame(next++,link->format.hevc)) {
             if (!readFrame(p,first)) { link->stop(noDecoder); return; }
         } else { link->stop(badMessage); return; }

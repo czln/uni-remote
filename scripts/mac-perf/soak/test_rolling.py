@@ -1,4 +1,4 @@
-"""Synthetic 76- and 77-column exports. No live system, session or network dependencies."""
+"""Synthetic 76-, 77- and 94-column exports. No live system, session or network dependencies."""
 import csv
 from pathlib import Path
 from runpy import run_path
@@ -146,13 +146,30 @@ class RollingTests(unittest.TestCase):
         self.assertEqual(sum(r["tailBackfills"] for r in exports), 1)
 
     def test_schema_cannot_change_between_snapshots(self):
-        current = R["LAN"]["SYNC_COLUMNS"]
+        current = R["LAN"]["FLOW_COLUMNS"]
         legacy = R["COLUMNS"]
-        for a, b in ((current, legacy), (legacy, current)):
+        sync = R["LAN"]["SYNC_COLUMNS"]
+        for a, b in ((current, legacy), (legacy, current), (current, sync), (sync, legacy), (legacy, sync)):
             store(self.root, 30, self.records[:30], a)
             store(self.root, 300, self.records[:300], b)
             with self.assertRaises(ValueError):
                 R["reconcile"](self.root)
+
+    def test_flow_export_backfill_only_replaces_host_fields(self):
+        columns = R["LAN"]["FLOW_COLUMNS"]
+        host = R["HOST_FIELDS"].union(R["LAN"]["HOST_FLOW"])
+        records = [dict.fromkeys(columns, "") | row | {"skipEncoder": "0", "ackWaitP95Ms": "0.5"}
+                   for row in self.records]
+        for end in R["REPORTS"]:
+            rows = records[max(0, end-1800):end]
+            if end == 300:
+                rows[-1] = {**rows[-1], **dict.fromkeys(host, "")}
+            store(self.root, end, rows, columns)
+        timeline, _ = R["reconcile"](self.root)
+        self.assertEqual(timeline, records)
+        stale = {**timeline[299], **dict.fromkeys(host, ""), "ackWaitP95Ms": "1"}
+        with self.assertRaises(ValueError):
+            R["backfill"](stale, *timeline[298:301])
 
     def test_hotspots_and_missing_host_are_in_bucket_units(self):
         rows = [r.copy() for r in self.records]

@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include "../OutputPower.h"
 
 static bool isPrimary(CGDirectDisplayID display) {
     return display == CGMainDisplayID() && CGDisplayIsOnline(display)
@@ -40,6 +41,16 @@ static int reusableModes(void) {
 }
 
 int main(int argc, const char *argv[]) {
+    if (argc==2 && !strcmp(argv[1],"--output-policy")) {
+        const enum UROutputState state=URReadOutputState();
+        const enum URExternalState sink=URReadExternalState();
+        const bool layout=URCanChangeLayout();
+        const bool bare=URBareConsole();
+        if (state!=URReadOutputState() || sink!=URReadExternalState() || bare!=URBareConsole()) return 2;
+        return printf("{\"state\":%d,\"external\":%d,\"canCapture\":%s,\"canChangeLayout\":%s,\"bare\":%s}\n",
+                      (int)state,(int)sink,state==UROutputReady?"true":"false",layout?"true":"false",bare?"true":"false")<0 ||
+               fflush(stdout)!=0 ? 3 : 0;
+    }
     if (argc==2 && !strcmp(argv[1],"--reusable")) return reusableModes();
     if (argc != 2 || argv[1][0] < '1' || argv[1][0] > '9') return 64;
     uint32_t display = 0;

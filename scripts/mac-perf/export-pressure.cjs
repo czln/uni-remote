@@ -29,7 +29,11 @@ function sample(i) {
     hostSampleAgeMs:i%37?72:965, hostSampleId:id, inputMatched10s:8, inputSuperseded10s:0,
     inputExpired10s:0, inputPending:1, drawableWidth:2582, drawableHeight:1453, hostLateMs:i%37?null:35,
     visibleAgeP95Ms:41.79,visibleAgeOver50Pct:1.426,visibleAgeOver100Pct:0.1,
-    visibleAgeDurationMs:Math.min(id,10)*991.67, displaySync:i%600>=300
+    visibleAgeDurationMs:Math.min(id,10)*991.67, displaySync:i%600>=300,
+    skipOther:0,skipCredit:0,skipLatest:0,skipEncoder:0,skipAdmission:0,skipCodec:0,
+    packetQueueP95Ms:0.047,encodeP95Ms:11.92,hostLoopLagMaxMs:1.55,relayBlockedMs:12.34,
+    tcpPeakBufferedBytes:115000,ackWaitP95Ms:0.16,videoRttMaxMs:7.15,viewerLoopLagMaxMs:1.91,
+    controlRttMaxMs:6.73,controlRttAgeMs:87.1,controlRttCount:5
   };
 }
 

@@ -28,6 +28,7 @@
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6"/></symbol>
+    <symbol id="i-contract" viewBox="0 0 24 24"><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></symbol>
     <symbol id="i-end" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
     <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
@@ -79,15 +80,34 @@
     <main>
       <header class="row">
         <h1>远程连接</h1>
-        <span class="status" id="lan"><span class="dot"></span><span id="lan-status">检查局域网</span></span>
+        <div class="home-tools">
+          <span class="status" id="lan" role="status"><span class="dot"></span><span id="lan-status">检查局域网</span></span>
+          <button type="button" id="home-exit-fullscreen" class="secondary" title="退出全屏 (Esc)" aria-keyshortcuts="Escape" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-contract"/></svg>退出全屏
+          </button>
+        </div>
       </header>
-      <form class="manual" id="manual">
+      <form class="manual" id="manual" novalidate>
         <label class="endpoint">
           <svg class="icon"><use href="#i-network"/></svg>
-          <input id="host" aria-label="目标电脑局域网 IP 地址" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口" required>
+          <input id="host" aria-label="目标电脑局域网 IP 地址" aria-describedby="connect-error" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口" required>
         </label>
         <button class="primary" id="connect" type="submit">连接<svg class="icon"><use href="#i-right"/></svg></button>
       </form>
+      <p id="connect-error" role="alert" aria-atomic="true"></p>
+      <section id="flash-lab" hidden aria-label="独立主屏性能对照">
+        <div class="row">
+          <strong>4K 独立主屏对照</strong>
+          <select id="flash-plan" aria-label="对照方案">
+            <option value="pilot">快速检查 · 约 2 分钟</option>
+            <option value="full">交错对照 · 约 9 分钟</option>
+            <option value="codec">编码对照 · 约 6 分钟</option>
+            <option value="network">传输对照 · 约 5 分钟</option>
+          </select>
+          <button type="button" class="secondary" id="flash-start">开始对照</button>
+        </div>
+        <p>仅连接已配对的 <span id="flash-peer"></span>。登录后暂停桌面键鼠，只保存性能数字。请保持窗口可见，被遮挡时会等待并重测。可随时断开。</p>
+      </section>
       <div class="row list-heading">
         <h2>附近的设备 <span id="device-count">0</span></h2>
         <button type="button" id="refresh"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
@@ -95,6 +115,7 @@
       <div id="devices" hidden></div>
       <div id="empty">
         <img src="./devices.svg" width="310" height="141" alt="">
+        <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
         <h2 id="empty-title">正在寻找附近的设备</h2>
         <p id="empty-desc">在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。</p>
       </div>
@@ -131,12 +152,16 @@
               <label class="segment"><input type="radio" id="display-original" name="display-mode" value="original" checked><span>原主屏</span></label>
               <label class="segment"><input type="radio" id="display-virtual" name="display-mode" value="virtual"><span>独立主屏</span></label>
             </div>
-            <label class="cursor-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
+            <label class="video-choice" id="latest-frame-choice" title="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+              <input type="checkbox" id="latest-frame" aria-description="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+              最新帧策略
+            </label>
+            <label class="video-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
               <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
               本机指针
             </label>
           </div>
-          <p id="display-mode-hint" class="display-mode-hint">「独立主屏」按所选尺寸创建或复用虚拟屏。断开后会请求 macOS 恢复原布局。</p>
+          <p id="display-mode-hint" class="display-mode-hint">无屏 Mac 可选「独立主屏」。接有外屏时不切换布局，外屏休眠时会停止连接。</p>
         </div>
       </footer>
     </main>
@@ -179,10 +204,14 @@
   <section id="stage" aria-label="远程桌面" hidden>
     <header class="bar">
       <div class="peer">
+        <span id="flash-progress" class="mode-badge" role="status" hidden></span>
         <span id="viewer-login" class="login-badge" title="登录时仅显示本机鼠标指针" hidden><svg class="icon"><use href="#i-shield"/></svg><span id="login-kind">macOS 系统登录</span></span>
         <span class="dot"></span><strong class="truncate" id="viewer-name"></strong>
         <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控 Mac 的虚拟主屏" hidden>独立主屏</span>
       </div>
+      <span id="login-input-hint" class="login-input-hint" hidden>黑屏或仅有壁纸时，请勿输入密码</span>
+      <button type="button" id="confirm-login-surface" class="primary" aria-describedby="login-input-hint" hidden disabled>已看到登录界面，启用键鼠</button>
+      <span id="login-control-on" role="status" hidden>键鼠已启用 · 请点按登录画面</span>
       <span id="stream-timer" class="login-timer" role="timer" aria-atomic="true" hidden></span>
       <div class="metrics" id="session-metrics" aria-label="实际接收统计">
         <span id="size-stat" title="实际分辨率"></span>
@@ -193,7 +222,7 @@
         <span id="loss-stat" title="丢包率"></span>
       </div>
       <button type="button" id="perf-toggle" class="perf-toggle" aria-pressed="false" aria-controls="perf-hud" title="显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)"><svg class="icon"><use href="#i-activity"/></svg><span>性能</span></button>
-      <button type="button" id="fullscreen" class="square" title="切换全屏" aria-label="切换全屏"><svg class="icon"><use href="#i-expand"/></svg></button>
+      <button type="button" id="fullscreen" class="square" title="进入全屏" aria-label="进入全屏"><svg class="icon" aria-hidden="true"><use id="fullscreen-icon" href="#i-expand"/></svg></button>
       <button type="button" id="end" class="danger"><svg class="icon"><use href="#i-end"/></svg>断开</button>
     </header>
     <video id="remote-video" tabindex="0" aria-label="远程桌面，点按以输入" autoplay muted playsinline disablepictureinpicture></video>

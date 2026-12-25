@@ -47,13 +47,33 @@ NSDictionary *sample(Endpoint& endpoint) {
 - (void)stop {}
 @end
 
+static void testLatestFrame() {
+    assert(!ur_use_latest_frame(nullptr));
+    for (int fps : {30,60,120}) {
+        auto channel=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,fps,60000,true});
+        Endpoint desktop{channel,[URHost new],true,false};
+        Endpoint login{channel,[URHost new],true,true};
+        Endpoint viewer{channel,[URViewer new],false,false};
+        assert(!ur_use_latest_frame(&viewer) && !ur_use_latest_frame(&login));
+        std::thread wrongThread([&]{assert(!ur_use_latest_frame(&desktop));});
+        wrongThread.join();
+        assert(!channel->freshness);
+        assert(ur_use_latest_frame(&desktop)==(fps!=30));
+        assert(bool(channel->freshness)==(fps!=30));
+        assert(!ur_use_latest_frame(&desktop));
+    }
+    std::puts("PASS opt-in latest frame host and login isolation");
+}
+
 int main() {
     @autoreleasepool {
+        testLatestFrame();
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
         Endpoint viewer{link,[URViewer new],false,false};
         Endpoint host{link,[URHost new],true,false};
         ur_start(&viewer);
         ur_start(&host);
+        assert(!ur_use_latest_frame(&host) && !link->freshness);
         assert(!sample(viewer)[@"displaySync"]); // waiting for first presentation
         link->ready();
         Endpoint unopened{link,viewer.session,false,false};

@@ -101,6 +101,17 @@ bool Channel::header(Packet &p) {
         return false;
     }
 #endif
+#ifdef UR_FLASH_LAB
+    if (p.kind==patch) {
+      if (trial && trial->patches() && p.magic==Packet{}.magic &&
+        p.size>=16 && p.size<=flash::maxTilePayload && p.seq>1 &&
+        (uint64_t(p.sets[0])|(uint64_t(p.sets[1])<<32))==p.seq-1 && !p.sets[2] &&
+        p.capture && p.submit>=p.capture && p.encoded>=p.submit &&
+        p.encoded-p.capture<30000000 && (!p.display || p.display<=p.capture) && !p.input) return true;
+      stop(badMessage);
+      return false;
+    }
+#endif
     if (p.magic!=Packet{}.magic || (p.kind!=video && (p.size || p.sets[0] || p.sets[1] || p.sets[2]))) {
         stop(badMessage);
         return false;

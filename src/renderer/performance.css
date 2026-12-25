@@ -64,6 +64,16 @@
 .perf-hud::-webkit-scrollbar-track {
   background: transparent;
 }
+.perf-flow {
+  color: #cbd9ed;
+  flex: none;
+  font-size: 11px;
+}
+.perf-flow summary {
+  padding: 4px 2px;
+  cursor: pointer;
+}
+.perf-flow[open] summary { color: #f3f7ff; margin-bottom: 3px; }
 
 .perf-head {
   display: flex;

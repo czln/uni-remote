@@ -156,7 +156,8 @@ URDecoded URDecodeLine(NSData *line) {
                 return {};
             return {.kind=URWireKind::start,.loginDisplay=create,.loginMode=selected};
         }
-        if (payload.count==1 && [@"watching" isEqual:type]) return {URWireKind::watching};
+        if (payload.count==2 && [@"watching" isEqual:type] && flag(payload[@"loginControl"],true))
+            return {URWireKind::watching};
         if (payload.count==1 && [@"consoleConfirmed" isEqual:type]) return {URWireKind::confirmed};
         if (payload.count==2 && [@"input" isEqual:type]) return input(payload[@"event"]);
         return {};

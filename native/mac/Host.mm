@@ -2,9 +2,16 @@
 #include <mach/mach_time.h>
 #include "Endpoints.hpp"
 #include "Console.h"
+#include "OutputPower.h"
 #include "CaptureRate.hpp"
 #include "ConfirmClock.hpp"
 #include "AdaptiveRate.hpp"
+#ifdef UR_WINDOW_PREVIEW
+#include "preview/MacWindow.h"
+#endif
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+#include "LoginVisibility.hpp"
+#endif
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_SUNSHINE_WINDOW)
 #define UR_DESKTOP_RECOVERY_HOST
 #include "StillFrame.hpp"
@@ -39,16 +46,29 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 
 @interface URHost () <SCStreamDelegate,SCStreamOutput>
+#ifndef UR_FIXTURE
+- (void)installFilter:(SCContentFilter *)filter configuration:(SCStreamConfiguration *)config;
+#endif
 @end
 
 @implementation URHost {
     ur::Link _link;
     CGDirectDisplayID _display;
     bool _authentication;
+#ifdef UR_WINDOW_PREVIEW
+    // Immutable once init returns. The capture queue and writer independently
+    // revalidate this exact binding, including the current console and TCC.
+    std::optional<preview::Source> _windowSource;
+    bool _controlConfirmed; // main thread only
+    dispatch_source_t _windowGuard;
+#endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
     bool _localCursor;
 #endif
     unsigned _loginRetries;
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+    ur::LoginCaptureGuard _loginCapture;
+#endif
     std::atomic<pid_t> _loginOwner;
     std::atomic<CGWindowID> _loginWindow;
     std::atomic<bool> _modeEnded;
@@ -58,6 +78,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     ur::CaptureSlot _latest;
     ur::CapturePacer _pacer;
     ur::ConfirmClock _confirm;
+#ifdef UR_DESKTOP_LATEST_FRAME
+    bool _tailWake;
+#endif
+#ifdef UR_FLASH_LAB
+    ur::flash::PatchSource _patches;
+    bool _patchLeaseArmed;
+#endif
     ur::AdaptiveRate _rate;
 #ifdef UR_DESKTOP_RECOVERY_HOST
     ur::StillSource _still;
@@ -66,7 +93,8 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     std::atomic<uint64_t> _refreshAttempt;
 #endif
     bool _adaptive;
-    bool _waitForFrameTime, _pendingWake;
+    ur::SourceSkip _sourceWait;
+    bool _pendingWake;
     uint64_t _displayTime,_arrival,_sourceID;
     std::atomic<uint64_t> _encoded,_acked,_lastOutput;
     bool _retry;
@@ -114,11 +142,51 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 }
 #endif
 
+#ifdef UR_WINDOW_PREVIEW
+- (instancetype)initWithLink:(ur::Link)link previewSource:(const preview::Source&)source {
+#ifdef UR_SYSTEM_LOGIN_ONLY
+    constexpr auto role=preview::Role::loginWindow;
+    if (!source.output || !source.output->id || !ur_console_matches(true)) return nil;
+#else
+    constexpr auto role=preview::Role::lockedAqua;
+#endif
+    if (!NSThread.isMainThread || !link || link->stats.enabled() ||
+        source.role!=role || preview::checkBoundWindow(source)!=1) return nil;
+    const auto format=link->format;
+    if (!format.hevc || format.fps!=30 || format.kbps!=40000 ||
+        preview::previewSize(source.window.bounds)!=preview::Size{format.width,format.height}) return nil;
+    if ((self=[self initWithLink:link display:(source.output ? source.output->id : 0)
+                   authentication:true])) _windowSource=source;
+    return self;
+}
+- (BOOL)confirmLoginSurface {
+    if (!NSThread.isMainThread || !_authentication || !_windowSource ||
+        _link->status()!=ur::running || ![self allowed] || !ur_console_matches(true) ||
+        !CGPreflightPostEventAccess()) return NO;
+    _controlConfirmed=true;
+    return YES;
+}
+#endif
+
 - (BOOL)allowed {
 #if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
     return !_authentication;
 #else
     if (_modeEnded.load()) return NO;
+    if (!URCanUseExistingOutput()) {
+        _modeEnded=true;
+        _link->stop(ur::noCapture);
+        return NO;
+    }
+#ifdef UR_WINDOW_PREVIEW
+    if (_windowSource) {
+        if (_authentication && _link->alive() && preview::checkBoundWindow(*_windowSource)==1)
+            return !_modeEnded.load() && _link->alive();
+        _modeEnded=true;
+        _link->stop(ur::noCapture);
+        return NO;
+    }
+#endif
     if (!ur_console_matches(_authentication) || CGMainDisplayID()!=_display) {
         _modeEnded=true;
         _link->stop(ur::noCapture);
@@ -132,6 +200,15 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
     return 0;
 #else
+#ifdef UR_WINDOW_PREVIEW
+    if (_windowSource) {
+        // Never redirect an event to the desktop, another PID or a new window.
+        if (!NSThread.isMainThread || !_controlConfirmed || !_authentication ||
+            _modeEnded.load() || !ur_console_matches(true) || !CGPreflightPostEventAccess() ||
+            preview::checkBoundWindow(*_windowSource)!=1) return 0;
+        return _windowSource->window.pid;
+    }
+#endif
     const pid_t pid=_loginOwner.load();
     if (!_authentication || _modeEnded || !ur_login_target(pid,_loginWindow.load(),_display)) return 0;
     return pid;
@@ -144,6 +221,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     dispatch_async(_queue,^{
         if (!self->_link->alive()) return;
         __weak URHost *weakSelf=self;
+        if (self->_authentication && ![self allowed]) return;
         self->_encoder=std::make_unique<ur::Encoder>(self->_link->format,[weakSelf](ur::Frame&& frame) {
             URHost *host=weakSelf;
             if (host) [host writeFrame:std::move(frame)];
@@ -218,6 +296,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:done];
         } else self->_link->stop(ur::noCapture);
 #else
+        if (![self allowed]) return;
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:done];
 #endif
 #endif
@@ -251,6 +330,27 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (void)configure:(SCShareableContent*)content {
     if (!_link->alive()) return;
     auto format=_link->format;
+#ifdef UR_WINDOW_PREVIEW
+    if (_windowSource) {
+        if (![self allowed]) return;
+        SCStreamConfiguration *config=nil;
+        SCContentFilter *filter=preview::restrictedFilter(content,*_windowSource,&config);
+        if (!filter || !config || config.width!=size_t(format.width) ||
+            config.height!=size_t(format.height) || ![self allowed]) {
+            _link->stop(ur::noCapture);return;
+        }
+        // A stationary login window may emit no more samples. Revoke its
+        // channel on changes even if neither the reader nor writer wakes.
+        __weak URHost *weakSelf=self;
+        _windowGuard=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,_queue);
+        if (!_windowGuard) { _link->stop(ur::noCapture);return; }
+        dispatch_source_set_timer(_windowGuard,DISPATCH_TIME_NOW,150*NSEC_PER_MSEC,5*NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(_windowGuard,^{ [weakSelf allowed]; });
+        dispatch_resume(_windowGuard);
+        [self installFilter:filter configuration:config];
+        return;
+    }
+#endif
 #ifdef UR_WINDOW_FIXTURE
     SCWindow *source=nil;
     for (SCWindow *window in content.windows) {
@@ -268,6 +368,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (![self allowed]) { _link->stop(ur::noCapture); return; }
     SCContentFilter *filter=nil;
     if (_authentication) {
+        if (!CGDisplayIsActive(_display) || CGDisplayIsAsleep(_display)) {
+            [self awaitLoginWindow];
+            return;
+        }
         pid_t pid=0;
         CGWindowID target=0;
         filter=ur_login_filter(content,source,&pid,&target);
@@ -296,13 +400,16 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // not hide it on the host or change input routing or permissions.
     config.showsCursor=!_authentication && !_localCursor;
 #endif
-    if (@available(macOS 14.2,*)) config.includeChildWindows=NO;
+    if (@available(macOS 14.2,*)) config.includeChildWindows=_authentication;
     config.capturesAudio=NO;
     config.shouldBeOpaque=YES;
     config.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     config.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     config.colorSpaceName=kCGColorSpaceITUR_709;
     config.queueDepth=5;
+#ifdef UR_DESKTOP_LATEST_FRAME
+    if (_link->freshness) config.queueDepth=4;
+#endif
     // SCStream should never repeat a static desktop just to meet a target.
     // A 120 Hz source sampled at 60 also needs a single pacing clock.
     // Keep the system limit on unknown modes and on the login surface.
@@ -315,6 +422,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         config.minimumFrameInterval=value ? CMTimeMake(value,format.fps*100) : kCMTimeZero;
     }
 #endif
+    [self installFilter:filter configuration:config];
+}
+
+- (void)installFilter:(SCContentFilter *)filter configuration:(SCStreamConfiguration *)config {
     _stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
     NSError *error=nil;
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:_queue error:&error]) {
@@ -322,6 +433,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         return;
     }
     auto link=_link;
+    if (![self allowed]) return;
     [_stream startCaptureWithCompletionHandler:^(NSError *failure) {
         if (failure) link->stop(ur::noCapture);
     }];
@@ -356,11 +468,33 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     NSInteger status=[attr[SCStreamFrameInfoStatus] integerValue];
 #endif
     if (status==SCFrameStatusStopped || status==SCFrameStatusSuspended) { _link->stop(ur::noCapture); return; }
-    if (status!=SCFrameStatusComplete) return;
+    if (status!=SCFrameStatusComplete && !(_authentication && status==SCFrameStatusBlank)) return;
     // Lock/unlock can arrive between a capture callback and the AppKit
     // notification. Never let the previous screen mode cross that boundary.
     if (![self allowed]) return;
-    auto image=CMSampleBufferGetImageBuffer(sample);
+    auto image=status==SCFrameStatusComplete ? CMSampleBufferGetImageBuffer(sample) : nullptr;
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+    if (_authentication) {
+        // A "complete" SCK frame can still be solid black. Neither that
+        // frame nor an explicit Blank may enter CaptureSlot or the encoder.
+        using Action=ur::LoginCaptureGuard::Action;
+        const auto action=_loginCapture.observe(ur::loginDetail(image));
+        if (action!=Action::encode) {
+            if (action==Action::stop) _link->stop(ur::blankLogin);
+            if (action==Action::startDeadline) {
+                // A static surface can send one blank followed only by idle.
+                // No capture, frame or sample is retained by the timer.
+                __weak URHost *weakSelf=self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),_queue,^{
+                    URHost *host=weakSelf;
+                    if (host && host->_link->alive() && host->_loginCapture.expire())
+                        host->_link->stop(ur::blankLogin);
+                });
+            }
+            return;
+        }
+    }
+#endif
 #ifdef UR_WINDOW_DIAGNOSTIC
     NSNumber *ticks=attr[SCStreamFrameInfoDisplayTime];
     const uint64_t display=[ticks isKindOfClass:NSNumber.class] ? displayUS(ticks.unsignedLongLongValue) : 0;
@@ -379,19 +513,34 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     _arrival=now;
     ++_sourceID;
     _pacer.observed(now);
-    const bool combined=_waitForFrameTime && _latest.pending();
-    _link->stats.capture(_displayTime,now,_latest.pending() && !combined,combined);
-    _latest.replace(image,combined);
+#ifdef UR_FLASH_LAB
+    if (auto trial=_link->trial.get()) {
+        trial->stats.count("captured");
+        if (_latest.pending()) trial->stats.count("replaced");
+        if (_displayTime) trial->stats.sample("captureMs",(now-_displayTime)/1000.0);
+    }
+#endif
+    const auto previous=_sourceWait.replace(_latest.pending());
+    _link->stats.capture(_displayTime,now,previous.skipped,previous.coalesced,previous.cause);
+    _latest.replace(image,previous.coalesced);
     [self pump];
 }
 - (void)dropped:(uint64_t)index {
     if (!_encoder || !_link->alive()) return;
+#ifdef UR_FLASH_LAB
+    if (_link->trial) {
+        _link->trial->stats.count("codecDropped");
+        _patches.expire(index);
+    }
+#endif
     const auto result=_latest.drop(index);
     if (result==ur::CaptureSlot::Drop::retry) {
         _encoder->sync();
         [self pump];
     } else {
-        _link->stats.skip();
+        // A retry is still the same capture. Count only an unrecoverable
+        // asynchronous codec drop, even if another slot is now blocked.
+        _link->stats.skip(ur::SkipCause::codec);
         if (result==ur::CaptureSlot::Drop::exhausted) _link->stop(ur::noEncoder);
     }
 }
@@ -401,7 +550,12 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (void)armStillLease {
     if (_leaseArmed || !_latest.get() || _latest.pending()) return;
     const auto remaining=ur::StillSource::remaining(_arrival,ur::nowUS());
-    if (!remaining || !_link->alive()) { _latest.complete(_latest.index()); return; }
+    if (!remaining || !_link->alive()) {
+#ifdef UR_FLASH_LAB
+        if (_link->trial) _patches.expire(_latest.index());
+#endif
+        _latest.complete(_latest.index()); return;
+    }
     _leaseArmed=true;
     __weak URHost *weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,remaining*1000),_queue,^{
@@ -430,7 +584,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     const auto index=_latest.get() && !_latest.pending() ? _latest.index() : 0;
     const auto now=ur::nowUS();
     const auto action=_still.heartbeat(pulse,_encoded.load(),_acked.load(),index,_arrival,now);
-    if (action==ur::StillSource::Action::release) { _latest.complete(index); return; }
+    if (action==ur::StillSource::Action::release) {
+#ifdef UR_FLASH_LAB
+        _patches.expire(index);
+#endif
+        _latest.complete(index);
+        return;
+    }
     if (action==ur::StillSource::Action::defer) {
         // Keep one validated header, never the source, on this queue. A
         // newer request shares the deadline. The callback must go through
@@ -453,13 +613,41 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // One nonblocking submission. Move the only reference out of the slot
     // even on failure, with no warm-cache lease for another decoder retry.
     auto image=_latest.takeForRefresh(index);
+#ifdef UR_FLASH_LAB
+    _patches.expire(index);
+#endif
     if (!image || ![self mayRefresh] || !ur::StillSource::remaining(_arrival,ur::nowUS())) return;
     _refreshAttempt=_latest.index();
     _encoder->sync();
     if (!_encoder->encode(image.get(),_latest.index(),_displayTime,_arrival,0)) {
         _link->stats.skip();
         if (_encoder->failed()) _link->stop(ur::noEncoder);
+        return;
     }
+#ifdef UR_DESKTOP_LATEST_FRAME
+    if (_link->freshness) _link->freshness->accepted();
+#endif
+#ifdef UR_FLASH_LAB
+    if (auto trial=_link->trial.get()) trial->stats.count("stillRepairs");
+#endif
+}
+#endif
+
+#ifdef UR_FLASH_LAB
+// One weak timer bounds the independent patch reference even when a peer
+// has already released the still-frame slot or did not negotiate repairs.
+- (void)armPatchLease {
+    if (_patchLeaseArmed) return;
+    const uint64_t delay=_patches.reap(ur::nowUS());
+    if (!delay) return;
+    _patchLeaseArmed=true;
+    __weak URHost *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay*1000),_queue,^{
+        URHost *host=weakSelf;
+        if (!host) return;
+        host->_patchLeaseArmed=false;
+        [host armPatchLease];
+    });
 }
 #endif
 
@@ -477,7 +665,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!_latest.pending()) return;
     const uint64_t tick=ur::nowUS();
     const auto delay=_pacer.delayUS(tick);
-    _waitForFrameTime=delay!=0;
+    _sourceWait.beginAttempt(delay!=0);
     if (delay) {
         if (!_pendingWake) {
             _pendingWake=true;
@@ -491,13 +679,92 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // A stalled connection must not accumulate hundreds of milliseconds of
     // frames. Keep at most one fresh unencoded image while awaiting credit.
     const uint64_t bound=_link->format.fps>60 ? 5 : 3;
-    if (_encoded.load()-_acked.load()>=bound) {
+    const auto acknowledged=_acked.load(),encoded=_encoded.load();
+    bool allowed=encoded-acknowledged<bound;
+#ifdef UR_FLASH_LAB
+    auto trial=_link->trial.get();
+#endif
+#ifdef UR_DESKTOP_LATEST_FRAME
+    auto fresh=_link->freshness.get();
+    if (fresh) {
+#ifdef UR_FLASH_LAB
+        const auto before=fresh->stats();
+#endif
+        allowed=fresh->allow(_link->format.fps,tick,_sourceID,_arrival,encoded,acknowledged,_encoder->drops());
+#ifdef UR_FLASH_LAB
+        if (trial) {
+            const auto after=fresh->stats();
+            if (after.blocked>before.blocked) trial->stats.count("creditBlockedCandidates");
+            if (after.replaced>before.replaced) trial->stats.count("creditReplaced");
+            if (after.extraBlocked>before.extraBlocked) trial->stats.count("extraBlocked");
+            if (after.vtBlocked>before.vtBlocked) trial->stats.count("vtBlocked");
+            if (after.pressureEntries>before.pressureEntries) trial->stats.count("pressureEntries");
+            if (after.staleReplaced>before.staleReplaced) trial->stats.count("staleReplaced");
+        }
+#endif
+        // Revisit the final candidate when the extra restriction expires,
+        // even if no capture, ACK or heartbeat arrives in the meantime.
+        if (!allowed && encoded-acknowledged<bound && !_tailWake) {
+            const auto wait=ur::flash::Freshness::tailDelayUS(_link->format.fps,tick,_arrival);
+            if (wait) {
+                _tailWake=true;
+                __weak URHost *weakSelf=self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,wait*1000),_queue,^{
+                    URHost *host=weakSelf;
+                    if (!host) return;
+                    host->_tailWake=false;
+                    [host pump];
+                });
+            }
+        }
+    }
+#endif
+    if (!allowed) {
+        // Use the snapshot that made the admission decision. An ACK can
+        // arrive on the feedback thread before this candidate is replaced.
+        _sourceWait.blocked(encoded-acknowledged>=bound ? ur::SkipCause::credit : ur::SkipCause::latest);
 #ifdef UR_ADMISSION_ACTIVE
         if (_admissionTimer) _encoder->creditBlocked();
 #endif
         return;
     }
-    if (_encoder->encode(_latest.get(),_latest.index(),_displayTime,_arrival,_arrival+1000000/_link->format.fps)) {
+    bool direct=false;
+#ifdef UR_FLASH_LAB
+    if (trial && trial->patches() && encoded==acknowledged) {
+        ur::Frame frame;
+        frame.index=_latest.index();frame.display=_displayTime;frame.capture=_arrival;
+        if (_patches.prepare(*trial,frame,_latest.get(),encoded,_link->format.fps)) {
+            // No outstanding HEVC output may race this insertion. Both
+            // peers leave their VT references alone, modifying only the
+            // separate receiver canvas. The next HEVC frame replaces it.
+            if (![self allowed] || _encoded.load()!=encoded || trial->decoded.load()!=encoded) return;
+            frame.isPatch=true;
+            [self writeFrame:std::move(frame)];
+            direct=true;
+        }
+    }
+#endif
+    if (direct || _encoder->encode(_latest.get(),_latest.index(),_displayTime,_arrival,_arrival+1000000/_link->format.fps)) {
+#ifdef UR_DESKTOP_LATEST_FRAME
+        if (fresh) {
+#ifdef UR_FLASH_LAB
+            const auto before=fresh->stats().tailAllowed;
+#endif
+            fresh->accepted();
+#ifdef UR_FLASH_LAB
+            if (trial && fresh->stats().tailAllowed>before) trial->stats.count("tailAllowed");
+#endif
+        }
+#endif
+#ifdef UR_FLASH_LAB
+        if (trial) {
+            trial->stats.sample("unacked",double(encoded-acknowledged));
+            if (trial->patches()) {
+                _patches.submitted(_latest.get(),_latest.index(),_arrival+ur::stillLeaseUS);
+                [self armPatchLease];
+            }
+        }
+#endif
         _latest.accept();
         _pacer.accepted(tick);
 #ifdef UR_DESKTOP_RECOVERY_HOST
@@ -505,6 +772,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 #ifdef UR_ADMISSION_ACTIVE
     } else if (const auto at=_encoder->admissionDeadline()) {
+        _sourceWait.blocked(ur::SkipCause::admission);
         // A newer source can still call pump immediately. An early, stale
         // or displaced wake always rechecks the live candidate and credit.
         const auto now=ur::nowUS();
@@ -513,11 +781,17 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     } else if (_encoder->waitingOnCapacity()) {
+        _sourceWait.blocked(ur::SkipCause::encoder);
         // Only capacity waits replace the 1 ms retry. A delayed wake comes
         // back through the normal pacing, credit, liveness and error checks.
         return;
 #endif
-    } else if (!_retry) {
+    } else {
+        // The non-wake path uses a bounded semaphore wait. With a valid
+        // pending slot, a live encoder and no admission deferral, a busy
+        // semaphore is its only nonfatal refusal, even on a queued retry.
+        if (!_encoder->failed()) _sourceWait.blocked(ur::SkipCause::encoder);
+        if (_retry) return;
         _retry=true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_MSEC),_queue,^{
             self->_retry=false;
@@ -541,6 +815,29 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     p.submit=data->submit; p.encoded=data->encoded;
     memcpy(p.sets,data->sets,sizeof p.sets);
     p.size=(uint32_t)data->bytes.size();
+#ifdef UR_FLASH_LAB
+    if (auto trial=link->trial.get()) {
+        if (data->isPatch) {
+            if (!trial->patches() || p.seq<2 || trial->decoded.load()!=p.seq-1) {
+                link->stop(ur::badMessage);return;
+            }
+            p.kind=ur::patch;
+            p.sets[0]=uint32_t(p.seq-1);p.sets[1]=uint32_t((p.seq-1)>>32);
+            trial->stats.count("patches");trial->stats.count("patchBytes",p.size);
+        } else {
+            trial->stats.count("hevc");
+            trial->stats.sample("hevcMs",(p.encoded-p.submit)/1000.0);
+            if (p.sets[0]) trial->stats.count("keyframes");
+            if (trial->patches()) {
+                const auto elapsed=p.encoded-p.submit;
+                const auto bytes=p.size;
+                dispatch_async(_queue,^{self->_patches.estimateCodec(elapsed,bytes);});
+            }
+        }
+        trial->stats.sample("admissionMs",(p.submit-p.capture)/1000.0);
+        trial->published=p.seq;
+    }
+#endif
     if (!_authentication) _confirm.remember(p.seq,p.encoded,p.size,data->index);
 #ifdef UR_DESKTOP_RECOVERY_HOST
     const bool refresh=_refreshAttempt.load()==data->index;
@@ -555,6 +852,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         }
 #endif
         if (link->send(p,data->bytes.data())) {
+#ifdef UR_FLASH_LAB
+            if (auto trial=link->trial.get()) {
+                trial->stats.count("sent");
+                trial->stats.count("bytes",sizeof(p)+p.size);
+                trial->stats.sample("writeMs",(ur::nowUS()-p.encoded)/1000.0);
+            }
+#endif
             link->stats.sent(p,ur::nowUS());
             link->ready();
         }
@@ -572,12 +876,32 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         else if (now-blocked>8000000) { _link->stop(ur::stalled); return; }
         if (now-epoch>1000000) { epoch=now; count=0; }
         if (++count>512) { _link->stop(ur::badMessage); return; }
+#ifdef UR_FLASH_LAB
+        if (p.kind==ur::canvasReady && _link->trial && _link->trial->patches() &&
+            p.seq && p.seq<=_acked && !p.display && !p.capture && !p.submit && !p.encoded && !p.input) {
+            if (p.seq>_link->trial->decoded.load()) _link->trial->decoded=p.seq;
+            continue;
+        }
+#endif
         if (p.kind==ur::ack && p.seq>_acked && p.seq<=_encoded) {
             blocked=0;
             const auto stamp=_authentication ? std::optional<ur::ConfirmClock::Entry>{} : _confirm.take(p.seq,now);
             _acked=p.seq;
             if (stamp) _link->stats.acknowledged(stamp->encoded,now);
             dispatch_async(_queue,^{
+#ifdef UR_DESKTOP_LATEST_FRAME
+                if (stamp && self->_link->freshness) self->_link->freshness->ack(now,now-stamp->encoded);
+#endif
+#ifdef UR_FLASH_LAB
+                if (stamp && self->_link->trial) {
+                    auto trial=self->_link->trial.get();
+                    trial->stats.sample("ackMs",(now-stamp->encoded)/1000.0);
+                    if (trial->patches()) {
+                        self->_patches.acknowledge(stamp->seq,stamp->source);
+                        self->_patches.estimateDelivery(now-stamp->encoded,stamp->bytes);
+                    }
+                }
+#endif
 #ifdef UR_DESKTOP_RECOVERY_HOST
                 if (stamp) self->_still.ack(stamp->seq,stamp->source);
 #endif
@@ -608,6 +932,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (void)stop {
     _link->stop();
     dispatch_async(_queue,^{
+#ifdef UR_WINDOW_PREVIEW
+        if (self->_windowGuard) dispatch_source_cancel(self->_windowGuard);
+        self->_windowGuard=nil;
+#endif
 #ifdef UR_ADMISSION_ACTIVE
         if (self->_admissionTimer) dispatch_source_cancel(self->_admissionTimer);
         self->_admissionTimer=nil;
@@ -627,6 +955,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         self->_deferredPulse={};
 #endif
         self->_latest={};
+#ifdef UR_FLASH_LAB
+        self->_patches.clear();
+#endif
         self->_encoder.reset();
     });
 }

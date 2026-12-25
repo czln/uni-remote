@@ -54,8 +54,21 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize } = {}) {
-  const native = platform === 'darwin' ? createMac(ffi,loginOwner) : platform === 'win32' ? createWindows(ffi) : null;
+function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize, loginSurface, outputReady } = {}) {
+  if (platform==='darwin' && typeof outputReady!=='function') throw Error('无法核实显示状态，已禁止键鼠输入。');
+  if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
+      displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error('登录窗口不可用。');
+  let frozen=false;
+  // Latch the first unsafe sample for this session. A later disconnect
+  // retry must not replay key releases into a newly active console.
+  function canPost() {
+    if (frozen) return false;
+    if (outputReady) {
+      try {frozen=outputReady()!==true;} catch {frozen=true;}
+    }
+    return !frozen;
+  }
+  const native = platform === 'darwin' ? createMac(ffi,loginOwner,canPost) : platform === 'win32' ? createWindows(ffi) : null;
   if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
   const held = new Set();
   const buttons = new Set();
@@ -85,6 +98,12 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
   }
 
   function releaseAll() {
+    // Button up and modifier changes can wake a sleeping output, too.
+    if (!canPost()) {
+      buttons.clear();held.clear();point=undefined;dx=dy=0;
+      native.reset();
+      return true;
+    }
     // Use the last known target even if a monitor was just removed. Try all
     // releases on disconnect regardless of any single native failure.
     let ok = true;
@@ -105,6 +124,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
   function handle(event) {
     if (!valid(event)) return false;
     if (event.type === 'reset') return releaseAll();
+    if (frozen) throw Error('显示输出已暂停，已停止键鼠输入。');
     if (authorize && !authorize()) throw Error('系统状态已改变，输入已停止。');
     if (loginOwner) {
       if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
@@ -114,7 +134,9 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
     }
     // A hot-plug may change the primary monitor between environment checks.
     // Only reset/release is still safe before a new capture is negotiated.
-    const display = screen.getPrimaryDisplay();
+    // Only a native-verified login window can supply non-primary coordinates.
+    // The owner is checked again at the point of event delivery.
+    const display = loginSurface || screen.getPrimaryDisplay();
     if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
       throw new Error('主显示器不可用，请重新连接显示器后重试');
     }
@@ -141,7 +163,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
     }
     return true;
   }
-  return { handle, releaseAll };
+  return { handle, releaseAll, freeze(){frozen=true;releaseAll();} };
 }
 
 module.exports = { createInput };

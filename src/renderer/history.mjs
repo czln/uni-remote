@@ -32,7 +32,7 @@ function fitsGap(rows, older, newer, t, start, local) {
 export function createHistory(now = () => performance.now()) {
   const rows = [], pending = [];
   const start = now();
-  let ping, correction, lastHostId=0;
+  let ping, correction, lastHostId=0, pingCount=0, pingMax=0;
   return {
     host(sample) {
       // Host and viewer tick independently. A late report can arrive right
@@ -44,7 +44,8 @@ export function createHistory(now = () => performance.now()) {
       // state and transport authoritative on both merge and late backfill.
       const host=Object.create(null);
       for (const key of Object.keys(sample)) {
-        if (key!=='displaySync' && key!=='transport') host[key]=sample[key];
+        if (key!=='displaySync' && key!=='transport' && !key.startsWith('controlRtt') &&
+            !['videoRttMaxMs','viewerLoopLagMaxMs','ackWaitP95Ms'].includes(key)) host[key]=sample[key];
       }
       const id=host.hostSampleId;
       if (id!=null && (!Number.isSafeInteger(id) || id<=lastHostId)) return;
@@ -53,7 +54,10 @@ export function createHistory(now = () => performance.now()) {
       if (pending.length>2) pending.shift();
     },
     ping(ms) {
-      if (Number.isFinite(ms) && ms >= 0) ping = {ms, at:now()};
+      if (!Number.isFinite(ms) || ms<0 || ms>60000) return;
+      ping={ms,at:now()};
+      pingMax=Math.max(pingMax,ms);
+      pingCount++;
     },
     push(local) {
       const t = now();
@@ -76,6 +80,15 @@ export function createHistory(now = () => performance.now()) {
       const row = {...local, ...next?.sample,
         ...(next ? {hostSampleAgeMs:Math.round(t-next.at)} : {}),
         controlRtt:ping?.ms ?? null, elapsedMs:Math.max(0, Math.round(t - start))};
+      // A previous ping can still describe the last control response. Never
+      // count it as a reply in this interval, or repeat its peak in a gap.
+      if (row.transport==='metal') {
+        row.controlRttAgeMs=ping ? Math.round(t-ping.at) : null;
+        row.controlRttCount=ping ? pingCount : 0;
+        row.controlRttMaxMs=ping && pingCount ? pingMax : null;
+        if (!pingCount) row.controlRtt=null;
+      }
+      pingMax=pingCount=0;
       if (row.transport!=='metal' || typeof row.displaySync!=='boolean') delete row.displaySync;
       rows.push(Object.freeze(row));
       if (rows.length > MAX_SAMPLES) rows.shift();
@@ -83,6 +96,6 @@ export function createHistory(now = () => performance.now()) {
     },
     correction() { return correction; },
     snapshot() { return rows.slice(); },
-    clear() { rows.length = pending.length = 0; lastHostId=0; ping=correction=undefined; }
+    clear() { rows.length = pending.length = 0; lastHostId=pingCount=pingMax=0; ping=correction=undefined; }
   };
 }

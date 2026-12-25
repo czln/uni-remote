@@ -8,6 +8,9 @@ const {build, sampleArchive, attachEchoes, attachLoops, combinationTable, sweptT
 const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
+const flowKeys = ['skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
+  'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
+  'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount'];
 const csv = schema.serializeCsv([
   {elapsedMs: 0, frames: 1, codec: 'H264', powerEfficientEncoder: false},
   {elapsedMs: 1234, fps: 0, loss: 0, rtt: 1e-7, limitation: 'none', powerEfficientDecoder: true},
@@ -75,8 +78,8 @@ test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()
   assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
   assert(rows.every(r=>r.hostLateMs===null));
   const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
-  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync');
-  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+',,,,,,'));
+  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync,'+flowKeys.join(','));
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','.repeat(6+flowKeys.length)));
 });
 
 test('0.4.7 exports retain visible age and leave the new synchronization reading unknown',()=>{
@@ -84,17 +87,52 @@ test('0.4.7 exports retain visible age and leave the new synchronization reading
     ageSamples:120,presentIntervalSamples:119,visibleAgeP95Ms:32.31,
     visibleAgeOver50Pct:0.3,visibleAgeOver100Pct:0,visibleAgeDurationMs:996.25};
   const [header,line]=schema.serializeCsv([measured]).split('\r\n');
-  assert.match(header,/,visibleAgeDurationMs,displaySync$/);
-  const oldHeader=header.slice(0,header.lastIndexOf(','));
-  const oldLine=line.slice(0,-1);
+  assert.match(header,/,visibleAgeDurationMs,displaySync,/);
+  const oldHeader=header.split(',').slice(0,76).join(',');
+  const oldLine=line.split(',').slice(0,76).join(',');
   assert.equal(oldHeader.split(',').length,76);
   assert.match(oldLine,/,996\.25$/);
   const rows=parse(oldHeader+'\n'+oldLine);
   assert.equal(rows[0].displaySync,null);
   assert.equal(rows[0].visibleAgeDurationMs,996.25);
-  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+',\r\n');
+  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+','.repeat(1+flowKeys.length)+'\r\n');
   assert.throws(()=>parse(oldHeader+'\n'+oldLine+',false'),/采样格式无效/);
   assert.throws(()=>parse(header+'\n'+oldLine),/采样格式无效/);
+});
+
+test('77-column exports preserve their last flag and cannot supply a partial attribution group',()=>{
+  const rows=[true,false,null].map((displaySync,elapsedMs)=>({elapsedMs,transport:'metal',displaySync}));
+  const lines=schema.serializeCsv(rows).trimEnd().split('\r\n');
+  const prefix=n=>lines.map(line=>line.split(',').slice(0,n).join(',')).join('\n');
+  assert.equal(lines[0].split(',')[76],'displaySync');
+  assert.deepEqual(lines[0].split(',').slice(77),flowKeys);
+  const legacy=parse(prefix(77));
+  assert.deepEqual(legacy.map(r=>r.displaySync),[true,false,null]);
+  assert(legacy.every(row=>flowKeys.every(key=>row[key]===null)));
+  for (let n=78;n<94;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
+  assert.throws(()=>parse(prefix(94).replace('skipOther,skipCredit','skipCredit,skipOther')),/列名不匹配/);
+});
+
+test('flow fields retain zeros and validate their type and range through offline import',()=>{
+  const maxima=[65535,65535,65535,65535,65535,65535,30000,30000,30000,30000,
+    0xffffffff,60000,60000,60000,60000,60000,1000];
+  const native={elapsedMs:0,transport:'metal'};
+  const fixture=Object.fromEntries(flowKeys.map((k,i)=>[k,maxima[i]]));
+  const text=schema.serializeCsv([{...native,...fixture},{...native,controlRttCount:0,skipCredit:0}]);
+  const rows=parse(text);
+  assert.equal(schema.serializeCsv(rows),text);
+  assert.equal(rows[1].skipCredit,0);
+  assert.equal(rows[1].skipLatest,null);
+  assert.equal(rows[1].controlRttCount,0);
+  const [header,line]=text.split('\r\n');
+  for (const [key,max] of Object.entries(fixture)) {
+    const cells=line.split(',');
+    const index=header.split(',').indexOf(key);
+    for (const value of [String(max+1),'-1','true','=1','NaN',...(!key.endsWith('Ms')?['1.5']:[])]) {
+      cells[index]=value;
+      assert.throws(()=>parse(header+'\n'+cells.join(',')),/采样格式无效/,key);
+    }
+  }
 });
 
 test('display synchronization accepts only exact boolean readbacks on native viewer rows',()=>{
@@ -104,10 +142,12 @@ test('display synchronization accepts only exact boolean readbacks on native vie
   assert.deepEqual(parse(encoded).map(r=>r.displaySync),[true,false,null,null]);
   assert.equal(schema.serializeCsv(parse(encoded)),encoded);
   const [header,first,second]=encoded.split('\r\n');
-  assert.match(first,/,true$/);
-  assert.match(second,/,false$/);
+  assert.equal(first.split(',')[76],'true');
+  assert.equal(second.split(',')[76],'false');
   for (const illegal of ['1','0','TRUE','False','on','null',' true','false ','true,','<img>','=1']) {
-    assert.throws(()=>parse(header+'\n'+first.slice(0,-4)+illegal),/采样格式无效/);
+    const cells=first.split(',');
+    cells[76]=illegal;
+    assert.throws(()=>parse(header+'\n'+cells.join(',')),/采样格式无效/);
   }
   for (const t of ['webrtc','']) {
     for (const line of [first,second]) {
@@ -127,7 +167,7 @@ test('late samples require precise whole milliseconds and a complete native host
   ]);
   assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
   const [header,line]=encoded.split('\r\n');
-  assert.equal(header.split(',').length,77);
+  assert.equal(header.split(',').length,94);
   const edit=(key,value)=>{
     const cells=line.split(',');
     cells[header.split(',').indexOf(key)]=value;
@@ -327,10 +367,10 @@ test('the imported timeline shows each Metal sync reading without forward fillin
     dom.sample.valueAsNumber=i; dom.sample.oninput();
     assert.equal(getSync(),value);
   }
-  await upload(text.replace(',true\r\n',',1\r\n'));
+  await upload(text.replace(',true,',',1,'));
   assert.equal(dom.err.hidden,false);
   assert.equal(getSync(),'开');
-  const legacy=text.trimEnd().split(/\r?\n/).map(line=>line.slice(0,line.lastIndexOf(','))).join('\n');
+  const legacy=text.trimEnd().split(/\r?\n/).map(line=>line.split(',').slice(0,76).join(',')).join('\n');
   await upload(legacy);
   assert.equal(dom.err.hidden,true);
   assert.equal(getSync(),'—');

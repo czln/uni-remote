@@ -35,7 +35,9 @@ public:
     bool advance(Phase next,uint64_t now) {
         if (!alive(now) || unsigned(next)!=unsigned(phase)+1) return false;
         phase=next;
-        if (phase==Phase::consent || phase==Phase::viewing) step=limit;
+        // Consent and visual confirmation are human steps. Both share the
+        // original limit and idle watchdog, without extending either.
+        if (phase==Phase::consent || phase==Phase::offered || phase==Phase::viewing) step=limit;
         else if (phase==Phase::leaving) step=now+6500;
         else if (phase==Phase::confirmed) step=now+1000;
         else step=now+7500;

@@ -31,7 +31,12 @@ void checkEnvelopes() {
     assert(decode(ping).kind==Kind::ping);
     assert(decode(@"{\"type\":\"pong\"}").kind==Kind::pong);
     assert(decode(@"{\"type\":\"bye\"}").kind==Kind::bye);
-    assert(message(@{@"type":@"watching"}).kind==Kind::watching);
+    NSDictionary *watching=@{@"type":@"watching",@"loginControl":@YES};
+    assert(message(watching).kind==Kind::watching);
+    assert(message(@{@"type":@"watching"}).kind==Kind::invalid);
+    for (id bad in @[@NO,@0,@1,@"true",NSNull.null])
+        assert(message(edit(watching,@"loginControl",bad)).kind==Kind::invalid);
+    assert(message(edit(watching,@"extra",@YES)).kind==Kind::invalid);
     assert(message(@{@"type":@"consoleConfirmed"}).kind==Kind::confirmed);
     for (NSString *t in @[@"bye",@"ping",@"pong",@"approve",@"pair",@"confirmed",@"consoleReady",
                          @"hostStats",@"failure",@"signal",@"videoReady",@"reset"])
@@ -39,8 +44,9 @@ void checkEnvelopes() {
     for (NSString *s in @[@"", @"null",@"{}",@"[]",@"{\"type\":\"ping\",}",@"{\"type\":true}",
          @"{\"type\":\"ping\",\"extra\":null}",@"{\"type\":\"ping\"}\r",@"{\"type\":\"ping\"}\n",
          @"{\"type\":\"ping\",\"type\":\"pong\"}",@"{\"ty\\u0070e\":\"bye\",\"type\":\"ping\"}",
-         @"{\"type\":\"message\",\"payload\":{\"type\":\"watching\",\"type\":\"watching\"}}",
-         @"{\"type\":\"message\",\"payload\":{\"type\":\"watching\"},\"loginRequired\":true}",
+         @"{\"type\":\"message\",\"payload\":{\"type\":\"watching\",\"type\":\"watching\",\"loginControl\":true}}",
+         @"{\"type\":\"message\",\"payload\":{\"type\":\"watching\",\"loginControl\":true,\"loginControl\":true}}",
+         @"{\"type\":\"message\",\"payload\":{\"type\":\"watching\",\"loginControl\":true},\"loginRequired\":true}",
          @"{\"type\":\"message\",\"payload\":[]}",@"{\"type\":\"message\",\"payload\":null}",
          @"{\"type\":\"ping\"}{\"type\":\"ping\"}",@"{\"type\":\"ping\"/* comment */}",
          @"{\"type\":\"ping\", \"a\":{\"b\":{\"c\":{}}}}"])

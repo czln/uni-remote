@@ -72,6 +72,16 @@ export function pressureHint(history) {
     (s[key]>0 && valid(s[rate]) && s[rate]>0 && s[key]>=s[rate]*.05));
   if (sustained(s=>valid(s.fps) && s.fps>=5 && valid(s.presentFps) && s.presentFps<=.5))
     return '已解码但持续未呈现';
+  // Count replaced images, never wakeups or stale cumulative TCP totals.
+  // The final gate identifies where each frame was held, not why the
+  // downstream connection slowed down.
+  const dominant=key=>s=>valid(s.hostSampleAgeMs) && s.hostSampleAgeMs<=500 &&
+    valid(s.captureDropped) && s.captureDropped>=2 && Number.isSafeInteger(s[key]) &&
+    s[key]<=s.captureDropped && s[key]*2>s.captureDropped;
+  if (sustained(dominant('skipCredit'))) return '多数跳帧发生在等待整帧确认时';
+  if (sustained(dominant('skipLatest'))) return '多数跳帧来自最新帧策略限流';
+  if (sustained(dominant('skipEncoder'))) return '多数跳帧发生在等待编码空位时';
+  if (sustained(dominant('skipAdmission'))) return '多数跳帧发生在延后提交时';
   if (retries(samples)) return '近期多次重传且帧确认耗时偏高';
   if (slowPath(samples)) return '传输与帧确认 P95 多次达到 40 ms';
   if (sustained(skips('captureDropped','captureFps'))) return '采集到编码持续丢帧';

@@ -97,7 +97,8 @@ const required=['intervalMs','width','height','drawableWidth','drawableHeight','
 const optional=['presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','rtt','clockBoundMs',
   'rttP50Ms','rttP95Ms','rttMaxMs','inputFrameMs','inputFrameP95Ms','lastFrameAgoMs','frameAgeMs',
   'frameAgeP95Ms','visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
-  'presentWaitMs','renderMs','transitMs','transitP95Ms','assemblyMs','decodeMs','processingMs'];
+  'presentWaitMs','renderMs','transitMs','transitP95Ms','assemblyMs','decodeMs','processingMs',
+  'ackWaitP95Ms','videoRttMaxMs'];
 const fields=new Set([...required,...optional,'codec','transport','powerEfficientDecoder']);
 function sample(o,json) {
   // The native emitter uses unescaped, unique field names in a flat object.

@@ -1,6 +1,6 @@
 'use strict';
 const {setTimeout:delay}=require('node:timers/promises');
-const {DISPLAY_SIZES,supportedSize}=require('./host-display.cjs');
+const {DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE}=require('./host-display.cjs');
 
 const CANCEL='虚拟显示器启动已取消';
 const TIMEOUT='等待虚拟显示器生效超时';
@@ -35,7 +35,9 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
   if (typeof now!=='function' || typeof wait!=='function' || typeof onRestoreError!=='function' ||
       !Number.isFinite(timeoutMs) || timeoutMs<0 || !Number.isFinite(restoreTimeoutMs) || restoreTimeoutMs<0)
     throw new DisplayError('虚拟显示器参数无效');
-  let current=null,restoring=null;
+  let current=null,restoring=null,reservation=null;
+  const supportsSleepLease=['sleepingPrimary','sleepSnapshot','openChecked','closeSleepSnapshot']
+    .every(key=>typeof api[key]==='function');
 
   // Report only local diagnostics. Cleanup must not throw into the session
   // teardown path, even if the window has already closed.
@@ -86,7 +88,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     if (slot!==current) throw new DisplayError(CANCEL);
     if (!slot.alive() || slot!==current) throw new DisplayError(CANCEL);
     const ms=slot.deadline-now();
-    if (!Number.isFinite(ms) || ms<=0) throw new DisplayError(TIMEOUT);
+    if (!Number.isFinite(ms) || ms<=0) throw new DisplayError(slot.timeoutReason || TIMEOUT);
     return ms;
   }
   function read(slot) {
@@ -104,7 +106,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     let timer;
     const interrupted=new Promise((_,reject)=>{
       slot.cancel=()=>reject(new DisplayError(CANCEL));
-      timer=setTimeout(()=>reject(new DisplayError(TIMEOUT)),Math.ceil(ms));
+      timer=setTimeout(()=>reject(new DisplayError(slot.timeoutReason || TIMEOUT)),Math.ceil(ms));
     });
     try {
       const probe=Promise.resolve().then(()=>{
@@ -117,25 +119,104 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       slot.cancel=null;
     }
   }
-  async function acquire(settings,alive=()=>true) {
+  function sleepingPrimary(id) {
+    const expected=unsignedId(id);
+    return !!expected && expected!==0xffffffff && !current && !restoring && !reservation &&
+      typeof api.openSleeping==='function' &&
+      call(INIT,()=>api.sleepingPrimary?.(expected))===true && !current && !restoring && !reservation;
+  }
+
+  function ownsSleepLease(lease,id) {
+    const r=reservation;
+    return !!r && !!lease && r.lease===lease && !r.released && !r.used &&
+      !current && !restoring && r.expected===unsignedId(id) && now()<r.deadline;
+  }
+  // A single-use capability for one checked transition from a sleeping TV.
+  // Only closures see the native snapshot. The new display has its own
+  // lifetime and outlives release of the snapshot once acquisition succeeds.
+  function sleepLease(id) {
+    const expected=unsignedId(id);
+    if (!supportsSleepLease || !expected || expected===0xffffffff ||
+        current || restoring || reservation) return null;
+    const r=reservation={expected,used:false,released:false,busy:true};
+    const dispose=api.closeSleepSnapshot;
+    function release() {
+      if (reservation!==r) return;
+      r.released=true;
+      if (r.busy) return;
+      r.busy=true;
+      try {
+        if (current?.reservation===r && !current.ready) close(current);
+        if (r.handle) dispose.call(api,r.handle);
+      } catch {warn(UNCONFIRMED);}
+      finally {
+        r.handle=null;
+        reservation=null;
+      }
+    }
+    try {
+      r.deadline=now()+timeoutMs;
+      if (api.sleepingPrimary(expected)!==true || r.released) return null;
+      r.handle=api.sleepSnapshot(expected);
+      if (!r.handle || r.released || current || restoring) return null;
+      r.lease=Object.freeze({id,release,async acquire(settings,alive) {
+        if (!ownsSleepLease(r.lease,id)) throw new DisplayError(CANCEL);
+        r.used=true;
+        return acquireSlot(settings,alive,expected,r);
+      }});
+      return r.lease;
+    } catch {return null;}
+    finally {
+      r.busy=false;
+      if (r.released || !r.lease) release();
+    }
+  }
+
+  async function acquireSleeping(id,settings,alive) {
+    if (typeof alive!=='function' || !call(INIT,alive)) throw new DisplayError(CANCEL);
+    if (!sleepingPrimary(id)) throw new DisplayError('休眠主屏状态已改变');
+    return acquireSlot(settings,alive,unsignedId(id));
+  }
+
+  async function acquireSlot(settings,alive,expected,grant=null) {
     const {width,height,fps}=settings??{};
     if (!supportedSize(width,height) || ![30,60,120].includes(fps) || typeof alive!=='function')
       throw new DisplayError('虚拟显示器参数无效');
     if (!call(INIT,alive)) throw new DisplayError(CANCEL);
-    const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,
+    const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,reservation:grant,
       deadline:call(INIT,now)+timeoutMs};
+    // Only a regular desktop request may retire a previous lease. An
+    // independent login must leave new or still-retiring owners untouched.
+    if (grant!==reservation || (expected && (current || restoring))) throw new DisplayError(CANCEL);
     const previous=current;
     current=slot;
     close(previous);
     try {
       const previousRelease=restoring;
-      if (previousRelease) await withinDeadline(slot,()=>previousRelease);
+      if (previousRelease) {
+        slot.timeoutReason=DISPLAY_FAILURE.restore;
+        await withinDeadline(slot,()=>previousRelease);
+        slot.timeoutReason=undefined;
+      }
       remaining(slot);
       const create='无法创建虚拟显示器';
-      slot.pointer=call(create,()=>api.open(width,height,slot.hz));
+      if (grant) {
+        if (now()>=grant.deadline || grant.released || grant!==reservation) throw new DisplayError(CANCEL);
+        // A re-entrant cancellation must not free an in-use snapshot.
+        grant.busy=true;
+        try {slot.pointer=call(create,()=>api.openChecked(grant.handle,width,height,slot.hz));}
+        finally {
+          grant.busy=false;
+          if (grant.released) grant.lease.release();
+        }
+      } else {
+        slot.pointer=call(create,()=>expected
+          ? api.openSleeping(expected,width,height,slot.hz)
+          : api.open(width,height,slot.hz));
+      }
       remaining(slot);
       if (!slot.pointer) {
-        if (!call(create,()=>api.waiting?.())) throw new DisplayError(create);
+        if (expected || !call(create,()=>api.waiting?.())) throw new DisplayError(create);
         let modes;
         if (api.reusable) {
           try {modes=await withinDeadline(slot,()=>api.reusable());} catch {}
@@ -151,7 +232,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       const identity='无法获取虚拟显示器标识';
       slot.id=unsignedId(call(identity,()=>api.id(slot.pointer)));
       remaining(slot);
-      if (!slot.id) throw new DisplayError(identity);
+      if (!slot.id || slot.id===expected) throw new DisplayError(identity);
       // The host may borrow an existing 120 Hz monitor for a 30/60 FPS
       // stream. Never accept a peer-provided refresh override or downgrade.
       if (api.hz!==undefined) {
@@ -163,31 +244,42 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
         slot.hz=selected;
       }
       let promoted=false,lastScale=0;
+      slot.timeoutReason=DISPLAY_FAILURE.promote;
       while (true) {
         remaining(slot);
         if (!promoted) {
           const reason='无法将虚拟显示器设为主显示器';
           const result=call(reason,()=>api.promote(slot.pointer));
           remaining(slot);
+          if (result===-2) throw new DisplayError(DISPLAY_FAILURE.unchanged);
           if (result!==0 && result!==1) throw new DisplayError(reason);
           promoted=result===1;
+          if (promoted) slot.timeoutReason=DISPLAY_FAILURE.readback;
         }
         if (promoted) {
           let primary=read(slot);
+          if (!primary) slot.timeoutReason=DISPLAY_FAILURE.readback;
           remaining(slot);
           const scale=primary?.scaleFactor??0;
           if (primary && scale===lastScale) {
             // Verify the pixel and point geometry in a fresh process. The
             // primary can change during that await, even if the ID is reused.
             if (api.verify!==undefined) {
+              slot.timeoutReason=DISPLAY_FAILURE.verify;
               const result=await withinDeadline(slot,()=>api.verify(slot.id,primary,slot.settings,slot.hz));
               remaining(slot);
               // Older adapters return a boolean after checking the mode.
               // Newer ones also return its measured (possibly fractional) Hz.
               const hz=result===true ? slot.hz : result?.hz;
-              primary=Number.isFinite(hz) && Math.abs(hz-slot.hz)<1 ? read(slot) : null;
+              if (Number.isFinite(hz) && Math.abs(hz-slot.hz)<1) {
+                slot.timeoutReason=DISPLAY_FAILURE.readback;
+                primary=read(slot);
+              } else primary=null;
               remaining(slot);
-              if (primary && !primary.displayFrequency) primary={...primary,displayFrequency:hz};
+              if (primary) {
+                slot.verifiedHz=hz;
+                if (!primary.displayFrequency) primary={...primary,displayFrequency:hz};
+              }
             }
             if (primary?.scaleFactor===scale) {
               slot.scale=scale;
@@ -212,7 +304,17 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     try {return !!slot?.ready && read(slot)?.scaleFactor===slot.scale;}
     catch {return false;}
   }
-  return {acquire,headless:()=>!current && !restoring && api.headless?.()===true,release:()=>close(current)??Promise.resolve(true),valid,
+  return {acquire:(settings,alive=()=>true)=>acquireSlot(settings,alive),sleepingPrimary,acquireSleeping,
+    sleepLease,supportsSleepLease,ownsSleepLease,
+    headless:()=>!current && !restoring && !reservation && api.headless?.()===true,
+    release(){
+      if (reservation) {
+        if (reservation.lease) reservation.lease.release();
+        else reservation.released=true;
+      }
+      return close(current)??Promise.resolve(true);
+    },valid,
+    get verifiedHz(){return current?.ready ? current.verifiedHz : undefined;},
     get active(){return !!current?.ready;},get restoring(){return restoring;}};
 }
 

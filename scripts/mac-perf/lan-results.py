@@ -42,10 +42,17 @@ VIEWER_COLUMNS = tuple(("elapsedMs intervalMs ageSamples width height fps captur
     FEEDBACK + RTT_WINDOW + HOST_TIMING + tuple(INPUT_COUNTS) +
     DRAWABLE_SIZE + ("hostLateMs",) + VISIBLE_AGE)
 SYNC_COLUMNS = VIEWER_COLUMNS + ("displaySync",)
-VIEWER_SCHEMAS = (VIEWER_COLUMNS, SYNC_COLUMNS)
-FULL_EXPORTS = (LATE_COLUMNS, ALLOWED, set(SYNC_COLUMNS))
+SKIP_REASONS = ("skipOther", "skipCredit", "skipLatest", "skipEncoder", "skipAdmission", "skipCodec")
+HOST_FLOW = SKIP_REASONS + ("packetQueueP95Ms", "encodeP95Ms", "hostLoopLagMaxMs", "relayBlockedMs", "tcpPeakBufferedBytes")
+VIEWER_FLOW = ("ackWaitP95Ms", "videoRttMaxMs", "viewerLoopLagMaxMs", "controlRttMaxMs", "controlRttAgeMs", "controlRttCount")
+FLOW_COLUMNS = SYNC_COLUMNS + HOST_FLOW + VIEWER_FLOW
+FLOW_LIMITS = {**dict.fromkeys(SKIP_REASONS, 65535), **dict.fromkeys(HOST_FLOW[len(SKIP_REASONS):-1], 30000),
+               **dict.fromkeys(VIEWER_FLOW, 60000), "tcpPeakBufferedBytes": 0xffffffff, "controlRttCount": 1000}
+VIEWER_SCHEMAS = (VIEWER_COLUMNS, SYNC_COLUMNS, FLOW_COLUMNS)
+FULL_EXPORTS = (LATE_COLUMNS, ALLOWED, set(SYNC_COLUMNS), set(FLOW_COLUMNS))
 COUNTS = set(INPUT_COUNTS) | set(DRAWABLE_SIZE) | {"frames", "dropped", "ageSamples", "inputSamples", "width", "height", "targetKbps", "rttSamples", "hostSampleId", "hostLateMs",
           "tcpPackets", "tcpRetransmits", "tcpRetransmitBytes", "tcpBufferedBytes", "captureDropped", "captureCoalesced", "presentIntervalSamples"}
+COUNTS.update((*SKIP_REASONS, "tcpPeakBufferedBytes", "controlRttCount"))
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+\-]?[0-9]+)?")
 PROFILES = {"1440p60", "1440p120", "4k60", "4k120"}
 REPLAY_PROFILES = {"wide": {"1440p60", "4k60"}, "tall": {"1600p60", "1600p120"}}
@@ -63,12 +70,12 @@ RUN_NAME = re.compile(r"capture[1-9][0-9]*-window|(?:final|retina|near)[1-9][0-9
 def checked_rows(raw, *, replay=False):
     reader = csv.DictReader(raw.splitlines())
     names = reader.fieldnames or []
-    # Only the complete current schema may contain this final viewer field.
+    # Preserve older exports but reject partial, duplicated or reordered extensions.
     # Leave the reader's keys intact so missing and explicit false stay distinct.
     if "displaySync" in names:
-        if tuple(names) != SYNC_COLUMNS:
+        if tuple(names) not in (SYNC_COLUMNS, FLOW_COLUMNS):
             raise ValueError("Invalid display synchronization schema")
-        names = names[:-1]
+        names = names[:len(VIEWER_COLUMNS)]
     # A loopback transport without an OS TCP handle has no packet counters.
     required = REQUIRED
     if replay and not any(k in names for k in (*TCP_COUNTS, "tcpBufferedBytes")):
@@ -117,6 +124,8 @@ def checked_rows(raw, *, replay=False):
                 raise ValueError("Invalid RTT sample")
             elif key in INPUT_COUNTS and int(value) > INPUT_COUNTS[key]:
                 raise ValueError("Invalid input counter")
+            elif key in FLOW_LIMITS and float(value) > FLOW_LIMITS[key]:
+                raise ValueError("Invalid flow measurement")
             elif key == "hostIntervalMs" and not 1 <= float(value) <= 60000:
                 raise ValueError("Invalid host interval")
             elif key == "hostSampleAgeMs" and float(value) > 2500:

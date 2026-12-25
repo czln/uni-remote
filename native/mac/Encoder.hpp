@@ -37,6 +37,9 @@ struct Frame {
     // Parameter sets precede the length-prefixed access unit, only at a sync frame.
     uint32_t sets[3] = {};
     std::vector<uint8_t> bytes;
+#ifdef UR_FLASH_LAB
+    bool isPatch=false;
+#endif
 };
 using OnFrame = std::function<void(Frame&&)>;
 using OnDrop = std::function<void(uint64_t)>;

@@ -9,6 +9,7 @@ const { once } = require('node:events');
 const { setImmediate, setTimeout: sleep } = require('node:timers/promises');
 const { makePairing } = require('../src/main/pairing.cjs');
 const { Controller } = require('../src/main/session.cjs');
+const emptyHostStats = Object.fromEntries(require('../src/main/metrics.cjs').HOST_STATS_KEYS.map(key=>[key,null]));
 test('4K negotiates at most 60 fps, preserving lower frame rates and smaller high-refresh modes',()=>{
   const select=require('../src/main/session.cjs').quality;
   assert.deepEqual(select({width:3840,height:2160,fps:120}),{width:3840,height:2160,fps:60});
@@ -389,6 +390,7 @@ test('hostStats forwards allowlisted samples while streaming, strips extras, and
   await negotiate(viewer, host);
 
   const sample = {
+    ...emptyHostStats,
     captureFps: 60,
     encodeFps: 59.5,
     sendFps: 59.5,
@@ -421,6 +423,7 @@ test('hostStats forwards allowlisted samples while streaming, strips extras, and
   assert.deepEqual(viewer.eventsOf('hostStats')[1], {
     id: viewer.id,
     sample: {
+      ...emptyHostStats,
       captureFps: 120,
       encodeFps: null,
       sendFps: null,

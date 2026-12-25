@@ -13,6 +13,25 @@ const MAX_FRAME = 256 * 1024;
 const platformSupported = value => value === 'darwin' || value === 'win32';
 const ID = /^[0-9a-f]{64}$/;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Local-only explanations. Socket messages contain endpoints and can include
+// TLS data. Never forward them, and don't infer the peer's lock or trust state.
+function dialFailure(code, platform) {
+  switch (code) {
+    case 'ECONNREFUSED':
+      return '对方拒绝了连接。请核对端口，并确认对方已开启「允许被控」。';
+    case 'ETIMEDOUT':
+      return '连接超时。请核对地址，确认对方已唤醒且与你在同一局域网。';
+    case 'EACCES': case 'EPERM': case 'EHOSTUNREACH': case 'ENETUNREACH': case 'EHOSTDOWN':
+      return (platform==='darwin'
+        ? '无法访问目标。请检查网络，并在本机「隐私与安全性 → 本地网络」中确认已允许 Uni Remote。'
+        : '无法访问目标。请检查局域网连接及防火墙设置。') + '（'+code+'）';
+    case 'ECONNRESET':
+      return '连接在建立时被重置。请核对对方地址与端口，再重新连接。';
+    default:
+      return '未能建立网络连接。请检查目标地址、端口和本机网络设置。';
+  }
+}
 const label = value => typeof value === 'string' && value.length <= 128 &&
   value.trim().length > 0 && !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(value);
 
@@ -165,7 +184,7 @@ async function makePairing(config) {
   const offersDisplay = !!media && independentDisplay === true;
   const offersLogin = !!media && lockScreen === true;
 
-  function makeSession(socket, incoming, expectedId, onSession, isLocked, lockedAtStart = false) {
+  function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port}) {
     const session = new EventEmitter();
     let state = 'tls';
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
@@ -226,17 +245,26 @@ async function makePairing(config) {
         ...(incoming && lockedAtStart && {loginRequired:true}) });
     }
 
+    function ping() {
+      if (state!=='ready') return;
+      if (pendingPing !== undefined) {
+        if (performance.now() - pendingPing >= heartbeatMs * 3) stop('连接心跳超时', false);
+        return;
+      }
+      pendingPing = performance.now();
+      write({ type: 'ping' });
+    }
+    // Reuse the authenticated control socket. One outstanding ping and the
+    // original liveness deadline apply regardless of the sampling interval.
+    session.sampleDesktopRtt=()=>{
+      if (state!=='ready' || incoming || !negotiated || loginRequired || firstLogin || heartbeatMs<=137) return;
+      clearInterval(heartbeat);
+      heartbeat=setInterval(ping,137);
+    };
     function authorize() {
       state = 'ready';
       clearTimeout(timer);
-      heartbeat = setInterval(() => {
-        if (pendingPing !== undefined) {
-          if (performance.now() - pendingPing >= heartbeatMs * 3) stop('连接心跳超时', false);
-          return;
-        }
-        pendingPing = performance.now();
-        write({ type: 'ping' });
-      }, heartbeatMs);
+      heartbeat = setInterval(ping,heartbeatMs);
       session.emit('ready', peer);
     }
 
@@ -395,7 +423,7 @@ async function makePairing(config) {
     session.send = payload => state === 'ready' && object(payload) && write({ type: 'message', payload });
     session.close = reason => stop(typeof reason === 'string' && reason ? reason : '已结束连接');
     sessions.add(session);
-    timer = setTimeout(() => stop('连接或配对超时'), timeoutMs);
+    timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : '连接或配对超时'), timeoutMs);
     socket.setNoDelay(true);
     if (!incoming) socket.once('connect',()=>{connected=true;});
     function disconnected(reason) {
@@ -405,13 +433,35 @@ async function makePairing(config) {
       stop(checkIdentity?'对方未回应。请核对当前主控身份，锁屏登录需双方都记住对方。':reason,false);
     }
     socket.on('error',error=>{
+      if (state==='closed' || state==='checkingPath') return;
       // Only a TCP refusal before even reaching TLS can indicate that the
       // user's desktop agent has not started yet. Never trust a peer string.
       if (state==='tls' && !connected && error?.code==='ECONNREFUSED' && error.syscall==='connect')
         connectionRefused=true;
+      if (!incoming && state==='tls') {
+        if (connected) return disconnected('已连到目标端口，但安全连接未建立。请核对端口、两端版本及系统时间。');
+        const code=error?.syscall==='connect' ? error.code : null;
+        const fallback=dialFailure(code,platform);
+        if (!config.localPath || platform!=='darwin' || !['EACCES','EPERM','EHOSTUNREACH','ENETUNREACH','EHOSTDOWN'].includes(code))
+          return disconnected(fallback);
+        // Only diagnose the failed, user-selected endpoint. No discovery,
+        // automatic retries, routing changes, or permission changes.
+        state='checkingPath';
+        clearTimeout(timer);
+        timer=setTimeout(()=>disconnected(fallback),Math.min(1500,timeoutMs));
+        Promise.resolve().then(()=>state==='checkingPath' ? config.localPath(host,port) : 0).then(result=>{
+          if (state!=='checkingPath') return;
+          if (result===2) config.onLocalNetworkDenied?.();
+          const reason=result===2 ? 'macOS 阻止了本地网络访问。请在「系统设置 → 隐私与安全性 → 本地网络」允许 Uni Remote 后重试。'
+            : result===3 ? '系统要求的 VPN 未连接。请检查本机网络设置后重试。'
+            : result===1 ? '本地网络路径可用，但无法连接目标。请检查对方地址和防火墙。' : fallback;
+          disconnected(reason);
+        }).catch(()=>disconnected(fallback));
+        return;
+      }
       disconnected('无法连接或安全连接已中断');
     });
-    socket.once('close', () => disconnected('对方已断开连接'));
+    socket.once('close', () => { if (state!=='checkingPath') disconnected('对方已断开连接'); });
     if (incoming) start();
     else socket.once('secureConnect', start);
     return session;
@@ -447,7 +497,7 @@ async function makePairing(config) {
               s.ready && s.loginRequired && s.peerId===peerId)) return socket.destroy();
           }
           if (media && socket.alpnProtocol===VIDEO_ALPN) return media.accept(socket);
-          makeSession(socket, true, null, onSession, isLocked, locked);
+          makeSession(socket,{incoming:true,onSession,isLocked,lockedAtStart:locked});
         });
         server.maxConnections = 8;
         // Drop disallowed sources before allocating a TLS session. Recheck at
@@ -467,7 +517,7 @@ async function makePairing(config) {
         if (!viewer.valid()) throw Error(PROFILE_ERROR);
         if (expectedId!==undefined && !pins.has(expectedId)) throw Error(PROFILE_ONLY);
       }
-      return makeSession(tls.connect({ ...options, host, port }), false, expectedId);
+      return makeSession(tls.connect({ ...options, host, port }),{incoming:false,expectedId,host,port});
     },
   };
 }

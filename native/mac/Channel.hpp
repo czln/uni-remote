@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #include "Encoder.hpp"
 #include "InputHistory.hpp"
+#include "SourceSkip.hpp"
 #include <array>
 #include <deque>
 #include <memory>
@@ -9,15 +10,27 @@
 #include <optional>
 #include <sys/socket.h>
 #include <unistd.h>
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && \
+    !defined(UR_COMPARE) && !defined(UR_RENDER_COMPARE)
+#define UR_DESKTOP_LATEST_FRAME
+#include "flash/Freshness.hpp"
+#endif
+#ifdef UR_FLASH_LAB
+#include "flash/Trial.hpp"
+#endif
 
 namespace ur {
 enum Result { waiting=0, running=1, stopped=2, ioError=-1, noCapture=-2, noEncoder=-3,
-              noDecoder=-4, noRenderer=-5, badMessage=-6, stalled=-7 };
+              noDecoder=-4, noRenderer=-5, badMessage=-6, stalled=-7, blankLogin=-9 };
 
 // A pair of authenticated Apple Silicon peers negotiate version and format
 // over the control session before either may create a video endpoint.
 // All integers are little endian. No pointer values or variable-size structs.
-enum Kind : uint32_t { video=1, ack=2, ping=3, pong=4 };
+enum Kind : uint32_t { video=1, ack=2, ping=3, pong=4
+#ifdef UR_FLASH_LAB
+    , patch=5, canvasReady=6
+#endif
+};
 struct Packet {
     uint32_t magic = 0x31565255; // URV1
     Kind kind;
@@ -32,6 +45,10 @@ static_assert(sizeof(Packet)==72 && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__);
 struct Timing {
     uint64_t capture=0, received=0, decoded=0, submitted=0, input=0;
     uint32_t drawableWidth=0, drawableHeight=0;
+#ifdef UR_FLASH_LAB
+    uint32_t marker=0;
+    double sharpness=-1;
+#endif
 };
 
 // A session's purpose is fixed before its worker queues start. Login has
@@ -42,10 +59,16 @@ class Metrics {
     const Diagnostics mode;
     using Samples = std::vector<double>;
     struct Counts {
-        unsigned captured=0, encoded=0, sent=0, received=0, decoded=0, presented=0, skipped=0, coalesced=0;
+        unsigned captured=0, encoded=0, sent=0, received=0, decoded=0, presented=0, coalesced=0;
+        unsigned skipOther=0, skipCredit=0, skipLatest=0, skipEncoder=0, skipAdmission=0, skipCodec=0;
+        void skip(SkipCause cause);
+        unsigned skipped() const {
+            return skipOther+skipCredit+skipLatest+skipEncoder+skipAdmission+skipCodec;
+        }
         uint64_t bytes=0;
         bool newPresentation=false;
-        Samples delay, admission, encode, queue, mediaAck, decode, processing, assembly, present, gpu, age, transit;
+        std::optional<int64_t> maxRttUS;
+        Samples delay, admission, encode, queue, mediaAck, ackWait, decode, processing, assembly, present, gpu, age, transit;
     } count;
     struct Clock { uint64_t time; int64_t offset, roundtrip; };
     std::deque<Clock> clocks;
@@ -68,15 +91,17 @@ public:
     explicit Metrics(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)
         : mode(diagnostics),format(format),targetKbps(format.kbps),lastReport(enabled()?nowUS():0) {}
     bool enabled() const noexcept { return mode==Diagnostics::desktop; }
-    void capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced=false);
+    void capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced=false,
+                 SkipCause cause=SkipCause::other);
     void encode(const Frame& frame);
     void sent(const Packet& packet, uint64_t t);
     void acknowledged(uint64_t encodedUS,uint64_t ackUS);
     void targetRate(int kbps);
     void receive(const Packet& packet,uint64_t first,uint64_t last);
+    void ackSent(uint64_t arrivalUS,uint64_t writtenUS);
     void decode(Timing t,uint64_t first);
     void present(Timing t,uint64_t when);
-    void skip();
+    void skip(SkipCause cause=SkipCause::other);
     uint32_t beginInput();
     void posted(uint32_t marker);
     uint64_t afterInput(uint64_t sourceTime);
@@ -94,6 +119,14 @@ class Channel final {
 public:
     const StreamFormat format;
     Metrics stats;
+#ifdef UR_DESKTOP_LATEST_FRAME
+    // Allocated before start only for an opted-in host. Once running, all
+    // policy updates are confined to its serial capture queue.
+    std::unique_ptr<flash::Freshness> freshness;
+#endif
+#ifdef UR_FLASH_LAB
+    std::unique_ptr<flash::Trial> trial;
+#endif
     explicit Channel(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)
         : format(format),stats(format,diagnostics) {}
     Channel(const Channel&)=delete;

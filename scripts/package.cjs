@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const assert = require('node:assert/strict');
 const mac = require('./pack-mac.cjs');
+const {buildIdentity}=require('./build-identity.cjs');
 const root = path.resolve(__dirname, '..');
 const { join } = path;
 const pkg = require('../package.json');
@@ -73,6 +74,8 @@ function copyTree(from, to) {
 function appSnapshot(temp) {
   const app = join(temp, 'app');
   copyTree(join(root, 'src'), join(app, 'src'));
+  assert.ok(!fs.existsSync(join(app,'src/main/login-activity.cjs')), '旧版亮屏实验不得打包');
+  fs.accessSync(join(app,'src/main/output-policy.cjs'));
   const { name, productName, version, description, main, dependencies } = pkg;
   fs.writeFileSync(join(app, 'package.json'), JSON.stringify({name, productName, version, description, main, dependencies}, null, 2));
   for (const [dir, info] of Object.entries(lock)) {
@@ -115,7 +118,7 @@ function install(temp, resources, platform, app) {
   return binding;
 }
 
-function buildMac(temp, app, output) {
+function buildMac(temp, app, output, inputs) {
   const darwin = join(temp, 'darwin');
   runtime(temp, 'darwin-arm64', darwin);
   const bundle = join(output, pkg.productName + '.app');
@@ -128,12 +131,12 @@ function buildMac(temp, app, output) {
   const png = mac.icons(temp, join(app, 'src/renderer/icon.svg'), resources);
   execFileSync('/bin/bash',['native/mac/build.sh',join(bundle,'Contents/Frameworks/UniVideo.dylib'),'production'],{cwd:root});
   execFileSync('/bin/bash',['native/mac/build-display-mode.sh',join(bundle,'Contents/Helpers/UniDisplayMode')],{cwd:root});
-  mac.prepareMac(bundle, pkg, binding);
+  mac.prepareMac(bundle, pkg, binding, inputs);
   const zip = join(output, 'Uni-Remote-' + pkg.version + '-macOS-arm64.zip');
   run('ditto', ['-c', '-k', '--keepParent', '--norsrc', '--noextattr', bundle, zip]);
   const verify = join(temp, 'mac-test');
   run('ditto', ['-x', '-k', zip, verify]);
-  mac.verifyMac(join(verify, path.basename(bundle)), pkg);
+  mac.verifyMac(join(verify, path.basename(bundle)), pkg, inputs);
   console.log('已验证 macOS ZIP 的签名、架构、原生视频组件和运行时模块');
   return { zip, png };
 }
@@ -196,13 +199,15 @@ function main() {
   try {
     const output = join(temp, 'output');
     fs.mkdirSync(output);
+    const inputs=buildIdentity(root);
     const app = appSnapshot(temp);
-    const { zip, png } = buildMac(temp, app, output);
+    const { zip, png } = buildMac(temp, app, output, inputs);
     const macOnly=process.argv.includes('--mac');
     const archives=[zip];
     if(!macOnly) archives.push(buildWindows(temp, app, output, png));
     const hashes = archives.map(file => hash(file) + '  ' + path.basename(file) + '\n').join('');
     fs.writeFileSync(join(output, macOnly?'SHA256-macOS.txt':'SHA256SUMS.txt'), hashes);
+    assert.equal(buildIdentity(root),inputs,'构建期间源码发生变化，请重新打包。');
     publish(temp, output);
     console.log('生成完成 ' + dist + '\n' + hashes);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }

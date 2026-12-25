@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs');
+const assert = require('node:assert/strict');
 const { join } = require('node:path');
 const { execFileSync } = require('node:child_process');
 
@@ -7,7 +8,7 @@ const id = 'local.uniremote.desktop';
 function run(command, ...args) {
   return execFileSync('/usr/bin/' + command, args, { encoding: 'utf8' });
 }
-function changeInfo(bundle, name, identifier, version, main = false) {
+function changeInfo(bundle, name, identifier, version, main = false, inputs) {
   const plist = join(bundle, 'Contents/Info.plist');
   const info = JSON.parse(run('plutil', '-convert', 'json', '-o', '-', plist));
   const exeDir = join(bundle, 'Contents/MacOS');
@@ -17,6 +18,8 @@ function changeInfo(bundle, name, identifier, version, main = false) {
     CFBundleIdentifier: identifier, CFBundleShortVersionString: version, CFBundleVersion: version
   });
   if (main) {
+    if (typeof inputs!=='string' || !/^[a-f0-9]{64}$/.test(inputs)) throw Error('缺少主程序构建输入指纹。');
+    info.UniRemoteBuildInputSHA256=inputs;
     // The stock plist describes default_app.asar and unrelated demo capabilities.
     for (const key of ['ElectronAsarIntegrity', 'NSAudioCaptureUsageDescription',
       'NSBluetoothAlwaysUsageDescription', 'NSBluetoothPeripheralUsageDescription',
@@ -56,14 +59,35 @@ function developmentIdentity(listing) {
   return identities[0];
 }
 
-function prepareMac(bundle, pkg, binding) {
+function buildUUID(executable) {
+  const lines=run('xcrun','dwarfdump','--uuid',executable).trim().split('\n');
+  const uuid=lines.length===1 && lines[0].match(/^UUID: ([0-9a-f-]{36}) \(arm64\) /i)?.[1];
+  if (!uuid) throw Error('无法核对主程序构建 UUID。');
+  return uuid.toUpperCase();
+}
+
+function buildLauncher(bundle, name) {
+  const main=join(bundle,'Contents/MacOS',name);
+  const original=buildUUID(main);
+  // Match the native module when the local 27 SDK is newer than ld.
+  const compatible='/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk';
+  const sdk=fs.existsSync(compatible) ? compatible : run('xcrun','--sdk','macosx','--show-sdk-path').trim();
+  run('xcrun','clang++','-isysroot',sdk,'-std=c++17','-O2','-arch','arm64','-mmacosx-version-min=13.0',
+    '-Wall','-Wextra','-Werror','-DUR_APP_ID="'+id+'"',
+    join(__dirname,'../native/mac/launcher/Main.cc'),'-F',join(bundle,'Contents/Frameworks'),
+    '-framework','Electron Framework','-Wl,-rpath,@executable_path/../Frameworks','-o',main);
+  if (buildUUID(main)===original) throw Error('主程序仍与通用 Electron 启动器共用构建 UUID。');
+}
+
+function prepareMac(bundle, pkg, binding, inputs) {
   const identity=process.argv.includes('--sign-development')
     ? developmentIdentity(run('security','find-identity','-v','-p','codesigning')) : '-';
   function sign(file) {
     run('codesign','--force','--sign',identity,'--timestamp=none',file);
   }
   const frameworks = join(bundle, 'Contents/Frameworks');
-  changeInfo(bundle, pkg.productName, id, pkg.version, true);
+  changeInfo(bundle, pkg.productName, id, pkg.version, true, inputs);
+  buildLauncher(bundle,pkg.productName);
   sign(binding);
   if (identity!=='-') {
     sign(join(frameworks,'UniVideo.dylib'));
@@ -95,8 +119,11 @@ function prepareMac(bundle, pkg, binding) {
   sign(bundle);
 }
 
-function verifyMac(bundle, pkg) {
+function verifyMac(bundle, pkg, inputs) {
   run('codesign', '--verify', '--deep', '--strict', bundle);
+  const plist=join(bundle,'Contents/Info.plist');
+  assert.equal(run('plutil','-extract','UniRemoteBuildInputSHA256','raw',plist).trim(),inputs);
+  assert.equal(run('plutil','-extract','CFBundleShortVersionString','raw',plist).trim(),pkg.version);
   const app = join(bundle, 'Contents/Resources/app');
   const executable = join(bundle, 'Contents/MacOS', pkg.productName);
   const native = join(app, 'node_modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node');

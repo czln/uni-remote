@@ -30,8 +30,9 @@ test('pull IPC selects a local destination before requesting at most 32 immutabl
   const history=createHistory(()=>clock);
   for (let i=0;i<MAX_ROWS;i++) {
     clock+=1000;
-    history.host({hostSampleId:i+1,hostIntervalMs:1000});
-    history.push({transport:'metal',fps:119.8,width:3520,height:1980,private:'discard'});
+    history.host({hostSampleId:i+1,hostIntervalMs:1000,skipCredit:i%7,hostLoopLagMaxMs:1.25});
+    history.push({transport:'metal',fps:119.8,width:3520,height:1980,
+      ackWaitP95Ms:0.25,viewerLoopLagMaxMs:1.5,private:'discard'});
   }
   const rows=history.snapshot(), notices=[], lengths=[];
   let choose,done,descriptor,pulls=0;
@@ -73,7 +74,13 @@ test('pull IPC selects a local destination before requesting at most 32 immutabl
   assert.equal(pulls,57);
   assert.deepEqual(lengths,[...Array(56).fill(32),8]);
   assert.match(notices[0],/已导出/);
-  assert.deepEqual(await fs.readFile(filePath),Buffer.from(serializeCsv(rows)));
+  const data=await fs.readFile(filePath,'utf8');
+  assert.equal(data,serializeCsv(rows));
+  const [names,...samples]=data.trimEnd().split('\r\n').map(line=>line.split(','));
+  for (const index of [0,31,32,MAX_ROWS-1]) {
+    assert.equal(samples[index][names.indexOf('skipCredit')],String(index%7));
+    assert.equal(samples[index][names.indexOf('ackWaitP95Ms')],'0.25');
+  }
   if (process.platform!=='win32') assert.equal((await fs.stat(filePath)).mode & 0o777,0o600);
 });
 

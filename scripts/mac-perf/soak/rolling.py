@@ -53,12 +53,12 @@ def read(file, limit):
     return raw
 
 
-def table(file, names, size, *, alternate=None):
+def table(file, names, size, *, alternatives=()):
     raw = read(file, (size + 1) * 4096).decode("ascii").replace("\r\n", "\n")
     check('"' not in raw and "\r" not in raw)
     lines = raw.removesuffix("\n").split("\n")
     check(len(lines) == size+1)
-    check(lines[0] == ",".join(names) or (alternate and lines[0] == ",".join(alternate)))
+    check(any(lines[0] == ",".join(fields) for fields in (names, *alternatives)))
     check(all(0 < len(line) <= 4096 and line.isprintable() for line in lines))
     return raw
 
@@ -85,7 +85,7 @@ def validate(r, previous):
     check(not any(r[k] for k in ("loss", "freezes", "jitterMs", "bufferMs", "jitterTargetMs")))
     for k, v in r.items():
         if v and k not in LAN["ENUMS"]:
-            limit = 2**53-1 if k in LAN["TCP_COUNTS"] + ("tcpBufferedBytes",) else (
+            limit = 2**53-1 if k in LAN["TCP_COUNTS"] + ("tcpBufferedBytes", "tcpPeakBufferedBytes") else (
                 60000 if k.endswith("Ms") and k != "elapsedMs" else 10**7)
             check(len(v) <= 32 and float(v) <= limit)
     check(r["elapsedMs"].isdigit() and r["dropped"].isdigit() and float(r["mbps"]) <= 10000)
@@ -100,7 +100,7 @@ def validate(r, previous):
         check(max(int(r[k]) for k in ("captureDropped", "captureCoalesced")) <= 65535)
         check(int(r["targetKbps"]) <= 60000 and int(r["hostSampleAgeMs"]) <= 2500)
     else:
-        check(not any(r[k] for k in HOST_FIELDS))
+        check(not any(r.get(k) for k in HOST_FIELDS.union(LAN["HOST_FLOW"])))
     for count, keys in SNAPSHOTS.items():
         n = int(r[count])
         check(n <= 2048 and all(bool(r[k]) == bool(n) for k in keys))
@@ -120,8 +120,9 @@ def validate(r, previous):
 def backfill(old, base, fixed, successor):
     # history.mjs can replace only the previous *empty* host slot. All local
     # values, including viewer-measured time and control RTT, must stay exact.
-    check(not any(old[k] for k in HOST_FIELDS))
-    check(all(old[k] == fixed[k] for k in old if k not in HOST_FIELDS))
+    host = HOST_FIELDS.union(LAN["HOST_FLOW"])
+    check(not any(old.get(k) for k in host))
+    check(all(old[k] == fixed[k] for k in old if k not in host))
     check(fixed["hostLateMs"] and int(base["hostSampleId"])+1 == int(fixed["hostSampleId"])
           == int(successor["hostSampleId"])-1)
     check(int(base["hostSampleAgeMs"]) <= 500 and int(successor["hostSampleAgeMs"]) <= 500)
@@ -162,7 +163,7 @@ def reconcile(root, extended=False):
         # The first snapshot selects the schema. Switching versions mid-run
         # would invalidate exact overlap comparisons and tail corrections.
         raw = table(root / f"s{end:04d}.csv", tuple(timeline[0]) if timeline else COLUMNS,
-                    size, alternate=None if timeline else LAN["SYNC_COLUMNS"])
+                    size, alternatives=() if timeline else LAN["VIEWER_SCHEMAS"][1:])
         rows = list(LAN["checked_rows"](raw, replay=True))
         exports.append(append_export(timeline, end, rows))
     check(len(timeline) == reports[-1] and exports[-1]["firstOrdinal"] == reports[-1]-CAP+1)

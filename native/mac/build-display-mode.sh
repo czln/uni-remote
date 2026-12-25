@@ -12,7 +12,7 @@ if test -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; then
 fi
 mkdir -p "$(dirname "$out")"
 xcrun clang -isysroot "$sdk" -mmacosx-version-min=14.0 -arch arm64 -O2 \
-    -fobjc-arc -Wall -Wextra -Werror -framework CoreGraphics \
+    -fobjc-arc -Wall -Wextra -Werror -framework CoreGraphics -framework IOKit -framework CoreFoundation \
     native/mac/tools/DisplayMode.m -o "$out"
 codesign --force --sign - --timestamp=none "$out"
 codesign --verify --strict "$out"

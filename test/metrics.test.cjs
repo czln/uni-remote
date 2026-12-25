@@ -13,6 +13,18 @@ const {
   sanitizeMetrics,
 } = require('../src/main/metrics.cjs');
 
+const hostFlow={
+  skipOther:65535, skipCredit:65535, skipLatest:65535,
+  skipEncoder:65535, skipAdmission:65535, skipCodec:65535,
+  packetQueueP95Ms:30000, encodeP95Ms:30000, hostLoopLagMaxMs:30000,
+  relayBlockedMs:30000, tcpPeakBufferedBytes:0xffffffff
+};
+const viewerFlow={
+  ackWaitP95Ms:60000, videoRttMaxMs:60000, viewerLoopLagMaxMs:60000,
+  controlRttMaxMs:60000, controlRttAgeMs:60000, controlRttCount:1000
+};
+const missingFlow=Object.fromEntries(Object.keys(hostFlow).map(key=>[key,null]));
+
 test('shared metric schema defines the exact flat keys and null defaults', () => {
   const expected = [
     'elapsedMs', 'intervalMs', 'ageSamples', 'width', 'height', 'fps',
@@ -35,6 +47,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'hostLateMs',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
   'displaySync',
+  ...Object.keys(hostFlow), ...Object.keys(viewerFlow),
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -44,6 +57,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
   'mediaAckMs','mediaAckP95Ms','targetKbps',
   'hostIntervalMs','hostSampleId',
+  ...Object.keys(hostFlow),
   ]);
   assert.deepEqual([...CODECS], ['H264', 'H265', 'VP8', 'VP9', 'AV1']);
   assert.deepEqual([...LIMITATIONS], ['none', 'cpu', 'bandwidth', 'other']);
@@ -68,6 +82,7 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     extra: 'ignored',
   };
   assert.deepEqual(sanitizeHostStats(valid), {
+    ...missingFlow,
     captureFps: 120,
     encodeFps: 119.5,
     sendFps: 119.5,
@@ -84,6 +99,7 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
 
   // Partial sample defaults omitted allowlisted keys to null.
   assert.deepEqual(sanitizeHostStats({ captureFps: 60, powerEfficientEncoder: null }), {
+    ...missingFlow,
     captureFps: 60,
     encodeFps: null,
     sendFps: null,
@@ -113,6 +129,7 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
     powerEfficientEncoder: false,
     limitation: 'other',
   }), {
+    ...missingFlow,
     captureFps: 0,
     encodeFps: 1000,
     sendFps: 1000,
@@ -165,6 +182,32 @@ test('sanitizeHostStats validates allowlist, bounds, types, and strips extra key
   ]) {
     assert.equal(sanitizeHostStats(bad), null);
   }
+});
+
+test('flow counters are bounded integers and valid timing samples can be fractional or missing',()=>{
+  for (const [key,max] of Object.entries({...hostFlow,...viewerFlow})) {
+    const integral=!key.endsWith('Ms');
+    for (const clean of Object.hasOwn(hostFlow,key)?[sanitizeMetrics,sanitizeHostStats]:[sanitizeMetrics]) {
+      for (const n of [0,max,integral?1:0.375,null,undefined]) {
+        const result=clean({sendFps:60,[key]:n});
+        assert.equal(result[key],n??null,key);
+        assert.equal(result.sendFps,60);
+      }
+      for (const bad of [max+1,-1,NaN,Infinity,{},[],true,'0','=1',...(integral?[0.1]:[])])
+        assert.equal(clean({[key]:bad}),null,key);
+    }
+  }
+});
+
+test('only the viewer can report ACK admission, local stalls and control-channel measurements',()=>{
+  assert.equal(sanitizeHostStats(viewerFlow),null);
+  const sample={...hostFlow};
+  for (const key of Object.keys(viewerFlow)) Object.defineProperty(sample,key,{
+    enumerable:true,get(){assert.fail('unexpected peer property read: '+key);}
+  });
+  assert.deepEqual(sanitizeHostStats(sample),sanitizeHostStats(hostFlow));
+  const all=sanitizeMetrics({...hostFlow,...viewerFlow});
+  for (const [key,value] of Object.entries({...hostFlow,...viewerFlow})) assert.equal(all[key],value,key);
 });
 
 test('host report identity and duration are bounded metadata, with age assigned only by the viewer', () => {

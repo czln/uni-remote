@@ -10,7 +10,12 @@ const {controllerMenu}=require('./controller-menu.cjs');
 const {discover,allowed,interfaces,PORT}=require('./discovery.cjs');
 const {nativeVideo}=require('./native-video.cjs');
 const {macConsole}=require('./mac-console.cjs');
+const {createWindowLease}=require('./login-window-source.cjs');
+const {prepareDetachedLogin}=require('./detached-login.cjs');
+const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
+const {installUIRecovery}=require('./ui-recovery.cjs');
+const {installFullscreen,fullscreenMenu}=require('./window-fullscreen.cjs');
 const {createAgentAccess}=require('./login-agent-access.cjs');
 const {createLoginItem}=require('./login-item.cjs');
 const {firstLoginSettings}=require('./first-login.cjs');
@@ -31,7 +36,17 @@ if(!app.commandLine.hasSwitch('force-fieldtrials')) {
 
 const page=path.join(__dirname,'../renderer/index.html');
 const isMac=process.platform==='darwin';
-function installPermissions(wc,controller,state) {
+const review=isMac && app.isPackaged && app.commandLine.hasSwitch('review-login');
+const backgroundHost=isMac && app.isPackaged && app.commandLine.hasSwitch('background-host');
+const detachedHost=backgroundHost && process.argv.includes('--detached-host');
+const background=review || backgroundHost;
+// Only fixed phases. No content, device identifiers, input or auth metrics.
+function status(phase) {
+  if (!background) return;
+  try {require('node:fs').writeSync(1,JSON.stringify({phase,pid:process.pid,version:app.getVersion()})+'\n');}
+  catch {}
+}
+function installPermissions(wc,controller,state,outputReady) {
   const origin=pathToFileURL(page).href;
   function permitted(sender,name,details,consume) {
     if (sender!==wc || sender.isDestroyed() || !details?.isMainFrame ||
@@ -41,7 +56,8 @@ function installPermissions(wc,controller,state) {
     if (!c?.link.ready || state.session!==c.view) return false;
     if (name==='local-network' || name==='local-network-access') return true;
     if (c.native || name!=='display-capture' || c.view.role!=='host' || c.view.phase!=='negotiating' ||
-        !state.enabled || !c.input || c.captureGranted || !state.permissions.screen || !state.permissions.input) return false;
+        !state.enabled || !c.input || c.captureGranted || !state.permissions.screen || !state.permissions.input ||
+        (isMac && outputReady?.()!==true)) return false;
     if (consume) {
       if (details.mediaTypes?.length!==1 || details.mediaTypes[0]!=='video') return false;
       c.captureGranted=true;
@@ -94,6 +110,9 @@ async function diagnostic() {
     info.session=current.session();
     info.canPost=access.canPost();
     info.primarySupport=!!current.display;
+    if (primary && current.display?.sleepingPrimary) {
+      info.sleepingPrimary=current.display.sleepingPrimary(primary.id>>>0)===true;
+    }
     if (current.display?.reusable) info.reusableVirtualModes=await current.display.reusable();
     info.firstLoginInstalled=current.firstLoginInstalled?.()===true;
     // Diagnostics run with an isolated profile but report the OS registration.
@@ -105,7 +124,7 @@ async function diagnostic() {
     }
   }
   info.nativeVideo=!!nativeVideo(win,app.isPackaged);
-  info.inputBindingsLoaded=typeof createInput(screen).handle==='function';
+  info.inputBindingsLoaded=typeof createInput(screen,{outputReady:outputPolicy(current).ready}).handle==='function';
   console.log(JSON.stringify(info));
   win.destroy();
 }
@@ -115,13 +134,15 @@ async function boot() {
   const pref=sharingPreference(dir);
   const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
   const platform=process.platform;
-  const win=buildWindow();
-  const native=nativeVideo(win,app.isPackaged);
   const machine=macConsole(app.isPackaged);
+  const output=outputPolicy(machine);
+  const win=buildWindow({show:!background && (!machine || output.ready())});
+  const native=nativeVideo(win,app.isPackaged);
   const primary=native && machine?.display ? createVirtualDisplay({api:machine.display,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
-  const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,
+  const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,localPath:machine?.localPath,
+    onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
   const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
   let canChoose=()=>false;
@@ -135,7 +156,17 @@ async function boot() {
   const wc=win.webContents;
   const state={name,platform,version:app.getVersion(),nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),session:null,error:''};
-  let server,lan,blocker,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0;
+  if (review && app.commandLine.hasSwitch('review-headless') && native) {
+    const target=app.commandLine.getSwitchValue('review-login');
+    if (allowed(target)) state.reviewTarget=target+':'+PORT;
+  }
+  const trialRole=native?.trialLib && isMac && app.isPackaged &&
+    process.argv.includes('--flash-lab') && pairing.trusted().length===1
+      ? (review && !backgroundHost && state.reviewTarget?'viewer':detachedHost && !review && !viewerProfile?'host':null)
+      : null;
+  const trialPeer=trialRole?pairing.trusted()[0].id:null;
+  state.flashAvailable=trialRole==='viewer';
+  let server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
   const standardProfile=isMac && app.isPackaged && dir===defaultDir && !viewerProfile;
@@ -159,9 +190,10 @@ async function boot() {
     state.firstLogin=firstLogin?.read()??null;
     if (state.loginItem) state.preLogin=require('./login-readiness.cjs').readLoginReadiness();
   }
-  let locked=powerMonitor.getSystemIdleState(1)==='locked', suspended=false;
+  let locked=powerMonitor.getSystemIdleState(1)==='locked', suspended=false,recovery;
   function mode() {
     try {
+      if (recovery && !recovery.ready()) return 'blocked';
       return consoleMode({session:machine?.session(),lockEvent:locked,asleep:suspended,disposed,canAuthenticate,requiresSession:isMac});
     } catch {return 'blocked';}
   }
@@ -175,14 +207,32 @@ async function boot() {
     wc.setIgnoreMenuShortcuts(watching && !(key.meta && ['KeyW','KeyQ'].includes(key.code)));
   });
   const emit=(type,body)=>{
-    if (!disposed && !wc.isDestroyed()) wc.send('uni:event',type,body);
+    if (!disposed && !wc.isDestroyed() && (!recovery || recovery.ready())) wc.send('uni:event',type,body);
   };
+  function endActivity() {
+    const current=loginWindow;
+    loginWindow=undefined;
+    current?.release();
+  }
+  let previousPhase;
   function update(){
+    if (state.session?.phase==='handoff') {
+      activeDisplay=undefined;
+      endActivity();
+    }
     state.trusted=pairing.trusted();
     state.addresses=interfaces().map(i=>i.address);
+    if (background) {
+      const s=state.session;
+      const phase=!s ? (state.error?'failed':'idle') : s.phase==='streaming' ?
+        (!s.authentication?'desktop':s.loginControl?'confirmed':'preview') :
+        ['login','connecting','negotiating','handoff'].includes(s.phase)?s.phase:'blocked';
+      if (phase!==previousPhase) {previousPhase=phase;status(phase);}
+    }
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
+  const setFullscreen=installFullscreen({win,state,changed:()=>emit('state',state)});
   const exportStats=createExporter({
     getSession:()=>disposed || state.session?.authentication ? null : state.session,
     pick:options=>dialog.showSaveDialog(win,options),
@@ -190,6 +240,7 @@ async function boot() {
     notify:(id,message,token)=>emit('exportResult',{id,message,token})
   });
   const onEnd=(_role,{resuming=false}={})=>{
+    endActivity();
     exportStats.cancel();
     activeDisplay=undefined;
     primary?.release();
@@ -198,16 +249,29 @@ async function boot() {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
       globalShortcut.unregister('CommandOrControl+Alt+Shift+Escape');
       if (resuming) return;
-      if (win.isFullScreen()) win.setFullScreen(false);
+      if (output.ready() && win.isFullScreen()) win.setFullScreen(false);
       win.setTitle('Uni Remote');
     }
   };
   async function prepare(useNative,settings,authentication=false,mayCreateLoginDisplay=false,loginMode) {
     const saved=controller.active;
-    const alive=()=>saved===controller.active && state.enabled && mode()===(authentication?'login':'desktop');
-    if (!alive()) throw Error('系统会话已改变，请重新连接。');
+    const inSession=()=>saved===controller.active && state.enabled && mode()===(authentication?'login':'desktop');
+    const needsLayout=!authentication && settings.virtual===true;
+    // A just-created screen may be online before it becomes drawable.
+    // Native code checks ownership and every mutation while registering it.
+    // No capture or input is granted until an independent final read below.
+    const alive=()=>inSession() && (needsLayout || output.ready());
+    if (!inSession()) throw Error('系统会话已改变，请重新连接。');
     if (authentication && (!useNative || !saved.link.loginRequired || !saved.link.trustedReconnect))
       throw Error('系统登录仅向双方已记住的设备开放。');
+    const independentLogin=authentication && mayCreateLoginDisplay===true && !!loginMode && !!primary;
+    // A missing output is distinct from a sleeping physical display. The
+    // privileged and Aqua agents both revalidate the hardware before creation.
+    if (detachedHost && machine?.physicallyDetached?.()!==true)
+      throw Error('被控 Mac 已接入显示器或状态未知，已停止本次无屏测试。');
+    const detachedLogin=detachedHost && independentLogin;
+    let provision=independentLogin && !output.ready() && machine?.loginOutput?.eligible()===true;
+    if (!provision && !detachedLogin) output.requireReady(needsLayout || independentLogin);
     state.permissions=permissions();
     if (!state.permissions.screen) throw Error('请在被控 Mac 上允许屏幕录制，再退出并重新打开应用。');
     if (!state.permissions.input) throw Error('请在被控 Mac 的辅助功能中授权 Uni Remote。');
@@ -215,8 +279,52 @@ async function boot() {
     if (state.canPost===false) throw Error('macOS 未允许 Uni Remote 投递键鼠事件。请检查辅助功能权限后重开应用。');
     if (settings.virtual && (authentication || !useNative || !primary))
       throw Error('当前系统不能创建独立主屏。');
-    const display=await selectHostDisplay({screen,primary,settings,alive,authentication,loginMode,
-      mayCreateLoginDisplay:mayCreateLoginDisplay===true && useNative && saved.link.independentDisplay===true});
+    let display;
+    if (authentication) {
+      if (loginWindow) throw Error('登录画面已在准备中。');
+      const authorized=()=>{
+        if (!inSession() || (detachedLogin && machine.physicallyDetached()!==true) ||
+            !saved.link.ready || !saved.link.trustedReconnect || !saved.link.loginRequired ||
+            saved.view.role!=='host' || saved.view.phase!=='negotiating' || !saved.view.authentication) return false;
+        const p=permissions();
+        return p.screen && p.input && access.canPost()===true;
+      };
+      const trace=(label,value)=>{
+        if (detachedLogin && Number.isSafeInteger(value)) status('login-'+label+'-'+value);
+      };
+      if (detachedLogin) {
+        provision=await prepareDetachedLogin({machine,authorized,mode:loginMode,trace})!==null;
+        if (!authorized() || loginWindow) throw Error('无屏会话已失效。');
+      }
+      // Desktop quality is negotiated on the new TLS connection after login.
+      loginWindow=createWindowLease({authorized,loginOutput:machine?.loginOutput,
+        outputBound:detachedLogin?()=>machine.detachedDrawable():undefined,
+        mode:provision?loginMode:null,trace});
+      display=await loginWindow.prepare();
+      if (!authorized() || display.id!==0 || !loginWindow?.bound() || !output.ready())
+        throw Error('系统登录窗口已失效。');
+      const bound=loginWindow;
+      const input=createInput(screen,{displayId:0,loginSurface:display,
+        outputReady:()=>loginWindow===bound && mode()==='login' && bound.bound() && output.ready(),
+        authorize:()=>alive() && saved.link.ready && saved.link.trustedReconnect &&
+          saved.view.loginControl===true && saved.view.phase==='streaming' &&
+          permissions().screen && permissions().input && access.canPost()===true,
+        loginOwner:()=>saved.video?.loginOwner?.()??0});
+      activeDisplay=display;
+      win.setTitle('系统登录 · Uni Remote');
+      return {input,display,virtual:false};
+    }
+    display=await selectHostDisplay({screen,primary,settings,alive});
+    if (saved.trial) {
+      const hz=primary?.verifiedHz;
+      if (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())
+        throw Error('未能独立确认 4K 120 Hz 主屏。');
+      // Chromium may round 119.88 to 119. Only use the separate mode
+      // verification result for the lab's fixed source and capture pacing.
+      display={...display,displayFrequency:hz};
+    }
+    output.requireReady();
+    if (needsLayout) output.requireReady(true);
     if (!alive()) throw Error('会话已结束');
     const sources=useNative ? [] : await desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:0,height:0}});
     if (!alive()) throw Error('会话已结束');
@@ -226,16 +334,14 @@ async function boot() {
     }
     if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
       throw Error('准备期间权限或显示模式已改变。');
-    const input=createInput(screen,{displayId:display.id,
-      authorize:()=>alive() && sameScreen(display,currentPrimary(screen)),
-      loginOwner:authentication ? ()=>saved.video?.loginOwner?.()??0 : undefined});
+    const input=createInput(screen,{displayId:display.id,authorize:inSession,
+      outputReady:()=>mode()==='desktop' && sameScreen(display,currentPrimary(screen)) && output.ready()});
     activeDisplay=display;
-    blocker=powerSaveBlocker.start('prevent-app-suspension');
+    if (!authentication) blocker=powerSaveBlocker.start('prevent-app-suspension');
     win.setTitle(authentication?'系统登录 · Uni Remote':'正在共享主屏 · Uni Remote');
     if (!authentication) {
-      if (win.isMinimized()) win.restore();
-      if (!win.isVisible()) win.show();
-      if (settings.virtual) {
+      if (!backgroundHost && !win.isVisible() && output.ready()) win.showInactive();
+      if (settings.virtual && output.ready()) {
         const bounds=win.getBounds();
         win.setPosition(Math.round(display.bounds.x+Math.max(0,display.bounds.width-bounds.width)/2),
           Math.round(display.bounds.y+Math.max(0,display.bounds.height-bounds.height)/2));
@@ -251,13 +357,20 @@ async function boot() {
     const modes=await machine?.display?.reusable?.();
     return canHost() && mode()==='login' ? modes : null;
   }
-  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
-    if(role==='host' && available()) {
-      if(win.isMinimized()) win.restore();
-      win.show();
+  const trialAllowed=trialRole ? (role,link)=>{
+    if (disposed || role!==trialRole || !link.ready || !link.trustedReconnect || link.loginRequired ||
+        link.firstLogin || link.peerId!==trialPeer || mode()!=='desktop' ||
+        !pairing.trusted().some(p=>p.id===trialPeer && p.platform==='darwin')) return false;
+    return role==='host'?state.enabled && machine?.physicallyDetached?.()===true
+      :!state.enabled && available() && !win.isDestroyed() && (!viewerProfile || valid());
+  }:undefined;
+  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,trialAllowed,
+    manualLoginConfirmation:isMac,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
+    if(role==='host' && available() && !backgroundHost && !win.isVisible() && output.ready()) {
+      win.showInactive();
     }
   }});
-  installPermissions(wc,controller,state);
+  installPermissions(wc,controller,state,output.ready);
 
   async function enable(value,restore=false) {
     if (viewerProfile || selection?.busy) return;
@@ -325,12 +438,12 @@ async function boot() {
     reconcileConsole();
     if (state.session?.role==='host' && activeDisplay) {
       if (!state.permissions.screen || !state.permissions.input || state.canPost===false) {
+        if (isMac) controller.active?.input?.freeze?.();
         controller.stop('系统权限已更改，请重新检查并连接。');
-      } else if (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid())) {
-        // A monitor switch may be part of an unlock. Cut all access now,
-        // retaining only the bounded, authenticated control handshake.
-        if (state.session.authentication) controller.endLoginMedia();
-        else controller.stop('主屏已更改，请重新检查并连接。');
+      } else if (!state.session.authentication &&
+          (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
+        if (isMac) controller.active?.input?.freeze?.();
+        controller.stop('主屏已更改，请重新检查并连接。');
       }
     }
     if(state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
@@ -338,15 +451,36 @@ async function boot() {
   }
   function reconcileConsole() {
     if (disposed || !state.session) return;
+    if (controller.active?.trial && !trialAllowed?.(state.session.role,controller.active.link)) {
+      controller.active.input?.freeze?.();
+      controller.stop('性能对照授权或环境已变化。');
+      return;
+    }
     if (viewerProfile && !valid()) {
       controller.stop('主控资料或信任记录已改变，连接已停止。请重新打开应用。');
       return;
     }
     const actual=mode();
+    if (state.session.role==='host' && state.session.authentication && actual==='desktop') {
+      // The authenticated console may retire the temporary output while
+      // unlocking. Announce the new state only after the manual confirmation.
+      controller.active?.input?.freeze?.();
+      controller.consoleReady();
+      return;
+    }
+    if (state.session.role==='host' && activeDisplay &&
+        (!output.ready() || (state.session.authentication && actual==='login' && !loginWindow?.bound()))) {
+      controller.active?.input?.freeze?.();
+      controller.stop(SLEEP_MESSAGE);
+      return;
+    }
     if (state.session.role==='host' && state.session.authentication) {
-      if (actual==='desktop') controller.consoleReady();
-      else if (actual!=='login') controller.endLoginMedia();
+      if (actual!=='login') {
+        controller.active?.input?.freeze?.();
+        controller.endLoginMedia();
+      }
     } else if (state.session.role==='host' ? actual!=='desktop' : !available()) {
+      if (isMac) controller.active?.input?.freeze?.();
       controller.stop('系统锁定或睡眠，桌面共享已停止。');
     }
   }
@@ -377,11 +511,15 @@ async function boot() {
   }
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame || selection?.busy) return;
+    if (recovery && !recovery.ready() && action!=='stop') return;
     if (viewerProfile && ['loginItem','firstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
     try {
       switch(action) {
         case 'initial': return update();
-        case 'refresh': readStartup();checkEnvironment();lan?.refresh();state.error='';return update();
+        case 'refresh':
+          state.localNetworkDenied=false;
+          state.error='';
+          readStartup();checkEnvironment();lan?.refresh();return update();
         case 'loginItem':
           if (isMac && available() && win.isFocused() && !state.session && typeof payload==='boolean') {
             state.loginItem=loginItem.set(payload);
@@ -396,10 +534,15 @@ async function boot() {
           if (id===undefined) void configureFirstLogin(action,payload);
           return;
         case 'stop': controller.cancel(id); return;
+        case 'confirmLoginSurface':
+          if (payload===null && available() && win.isFocused() && win.isVisible() && !win.isMinimized() &&
+              state.session?.id===id && state.session?.role==='viewer' && state.session.authentication &&
+              (!viewerProfile || valid())) controller.command(id,action,payload);
+          return;
         case 'exportStats': void exportStats(id,payload); return;
         case 'exportChunk': exportStats.chunk(id,payload); return;
         case 'exportCancel': exportStats.cancel(id,payload); return;
-        case 'fullscreen': if(state.session?.role==='viewer') win.setFullScreen(!win.isFullScreen());return;
+        case 'fullscreen': return setFullscreen(payload,id);
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
             state.error=''; void enable(payload).catch(()=>warn('无法保存接入设置'));
@@ -417,8 +560,23 @@ async function boot() {
             }
           }
           return;
+        case 'flash':
+          if (id!==undefined || !state.flashAvailable || state.enabled || state.session ||
+              typeof payload!=='string' ||
+              !win.isFocused() || !win.isVisible() || win.isMinimized() || !available() ||
+              (viewerProfile && !valid()) || !pairing.trusted().some(p=>p.id===trialPeer)) return;
+          state.error='';
+          controller.connect(app.commandLine.getSwitchValue('review-login'),PORT,
+            {width:3840,height:2160,fps:120,virtual:true,cursorMode:'local'},payload);
+          return;
         case 'connect':
           if (state.session || firstLogin?.busy) return;
+          if (review) status('ui-connect-request');
+          // Two attempts can fail the same preflight check before a session
+          // exists. Deliver the reset even when there is no connecting phase.
+          if (state.error || state.localNetworkDenied) {
+            state.error='';state.localNetworkDenied=false;update();
+          }
           if (viewerProfile && !valid()) return warn('主控资料或信任记录已改变，请重新打开应用。');
           if (!available()) {
             warn('无法确认本机桌面已解锁。若解锁后仍无法连接，请退出并重新打开 Uni Remote。');
@@ -441,7 +599,10 @@ async function boot() {
   };
   const handlers=Object.entries(powerEvents).map(([event,change])=>[event,()=>{
     change();
-    if (event==='lock-screen' || event==='suspend') controller.stop('系统锁定或睡眠，共享已停止。');
+    if (event==='lock-screen' || event==='suspend') {
+      if (isMac) controller.active?.input?.freeze?.();
+      controller.stop('系统锁定或睡眠，共享已停止。');
+    }
     else checkEnvironment();
     lan?.refresh();
   }]);
@@ -453,19 +614,33 @@ async function boot() {
     checkEnvironment();
     if (!state.session && isMac) {readStartup();update();}
   });
-  installHostWindow({app,win,dialog,powerMonitor,platform,state,available,busy:()=>firstLogin?.busy===true,
+  installHostWindow({app,win,dialog,powerMonitor,platform,state,available:()=>available() && (review || !machine || output.ready()),busy:()=>firstLogin?.busy===true,
     stopHosting:session=>{
       if (controller.active?.view!==session) return;
       controller.stop('本次共享已停止。「允许被控」仍开启，可从已配对的电脑重新连接。');
     }});
-  wc.on('render-process-gone',()=>{controller.stop();win.close();});
-  win.on('unresponsive',()=>{
-    controller.stop('界面未响应，共享已停止。');
-    if (!wc.isDestroyed()) wc.forcefullyCrashRenderer();
+  if (review) {
+    win.once('focus',()=>status('ui-window-active'));
+    win.once('close',()=>status('ui-close'));
+    app.once('before-quit',()=>status('ui-quit'));
+  }
+  recovery=installUIRecovery({app,win,powerMonitor,trace:status,
+    stop:()=>{
+      controller.stop('界面未响应，已停止连接。');
+      exportStats.cancel();
+    },
+    reload:()=>win.loadFile(page),
+    restored:()=>{
+      if (disposed) return;
+      state.error='界面已恢复，请重新连接。';
+      checkEnvironment();
+      update();
+    }
   });
   wc.on('did-start-loading',()=>controller.stop());
   win.once('closed',()=>{
     disposed=true; ++listenEpoch;
+    endActivity();
     ipcMain.off('uni:cmd',handle);
     clearInterval(check);
     clearInterval(gate);
@@ -479,13 +654,49 @@ async function boot() {
     update:devices=>{state.devices=devices;update();},warn});
   if (!viewerProfile && pref.read()) await enable(true,true);
   if (!disposed && selection) {
-    Menu.setApplicationMenu(Menu.buildFromTemplate([{role:'appMenu'},selection.menu(pairing.id,warn),{role:'editMenu'}]));
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{role:'appMenu'},selection.menu(pairing.id,warn),{role:'editMenu'},fullscreenMenu()]));
   }
   update();
+  if (backgroundHost && state.enabled) status('listening');
+  if (review) {
+    const host=app.commandLine.getSwitchValue('review-login');
+    // Wait for the verified launcher's explicit signal. Connect only to a
+    // single already pinned Mac. The owner opens the system preview in-app.
+    process.once('SIGUSR2',()=>{
+      if (disposed || win.isDestroyed() || state.session || !available() || !allowed(host) ||
+          state.enabled || (viewerProfile && !valid())) return;
+      const pins=pairing.trusted();
+      if (pins.length!==1 || pins[0].platform!=='darwin') return;
+      try {
+        const link=pairing.dial({host,port:PORT,expectedId:pins[0].id});
+        link.on('pair',()=>link.close('请核对已有设备信任。'));
+        link.on('ready',()=>{
+          if (!link.loginRequired || !link.nativeVideo || !link.trustedReconnect ||
+              link.peerId!==pins[0].id) link.close('目标不是已受信的系统登录窗口。');
+        });
+        const independent=app.commandLine.hasSwitch('review-headless');
+        controller.attach(link,'viewer',host,{width:3840,height:2160,fps:60,
+          ...(independent?{virtual:true}:{})},PORT);
+      } catch {warn('无法启动登录预览，请重新连接。');}
+    });
+    // Launching the review process in the background must not alter the
+    // current Space or keyboard focus. The owner opens it from the Dock.
+    // The normal activate handler then shows a regular interactive window.
+    status('waiting');
+  }
 }
 
 function launch() {
   app.setName('Uni Remote');
+  if (isMac && app.isPackaged && (process.argv.includes('--check-locked-source') ||
+      process.argv.includes('--check-paired-window'))) {
+    // Explicit short-lived diagnostics. Never create a browser window.
+    app.setActivationPolicy('prohibited');
+    if (!app.requestSingleInstanceLock()) return app.exit(73);
+    app.whenReady().then(()=>require('./locked-source-check.cjs').check(app))
+      .catch(()=>app.exit(70));
+    return;
+  }
   if (process.argv.includes('--diagnose')) {
     app.setActivationPolicy?.('accessory');
     app.whenReady().then(diagnostic).then(()=>app.exit(0),error=>{console.error(error);app.exit(1);});
@@ -493,9 +704,10 @@ function launch() {
   else {
     app.on('window-all-closed',()=>app.quit());
     app.whenReady().then(()=>{
-      Menu.setApplicationMenu(isMac ? Menu.buildFromTemplate([{role:'appMenu'},{role:'editMenu'}]) : null);
+      Menu.setApplicationMenu(isMac ? Menu.buildFromTemplate([{role:'appMenu'},{role:'editMenu'},fullscreenMenu()]) : null);
       return boot();
     }).catch(error=>{
+      if (background) {status('boot-failed');return app.exit(70);}
       dialog.showErrorBox('Uni Remote 启动失败',error.message);
       app.quit();
     });

@@ -1,6 +1,12 @@
 #pragma once
 #import <AppKit/AppKit.h>
 #include "Channel.hpp"
+#ifdef UR_WINDOW_PREVIEW
+#if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
+#error "An isolated login window must not be linked into a fixture"
+#endif
+namespace preview { struct Source; }
+#endif
 
 @protocol URSession <NSObject>
 - (void)stop;
@@ -9,6 +15,10 @@
 
 @interface URHost : NSObject<URSession>
 - (instancetype)initWithLink:(ur::Link)link display:(CGDirectDisplayID)display authentication:(bool)authentication;
+#ifdef UR_WINDOW_PREVIEW
+- (instancetype)initWithLink:(ur::Link)link previewSource:(const preview::Source&)source;
+- (BOOL)confirmLoginSurface;
+#endif
 - (pid_t)loginOwnerPID;
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
 - (BOOL)useLocalCursor;
@@ -20,10 +30,18 @@
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
 - (void)enableStillRecovery;
 - (void)setDisplaySync:(BOOL)enabled;
+#ifdef UR_FLASH_LAB
+- (uint32_t)flashVisibility;
+#endif
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE) && !defined(UR_COMPARE) && \
     !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 #define UR_DESKTOP_SYNC_SAMPLE
 - (NSNumber *)sampleDisplaySync;
 #endif
 - (void)layout:(NSRect)rect exclude:(NSRect)hole;
+@end
+
+@interface URViewer (LoginVisibility)
+- (void)requireLoginSurface;
+- (BOOL)loginVisible;
 @end

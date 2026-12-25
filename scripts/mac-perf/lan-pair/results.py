@@ -38,6 +38,7 @@ EXTRA = ("captureMs", "captureQueueMs", "encodeMs", "packetQueueMs", "mediaAckMs
          "mediaAckP95Ms", "hostLateMs", "tcpBufferedBytes") + lan["TCP_COUNTS"]
 COUNTER_LIMITS = dict.fromkeys(lan["TCP_COUNTS"], 2**53-1)
 COUNTER_LIMITS["tcpBufferedBytes"] = 0xffffffff
+COUNTER_LIMITS["tcpPeakBufferedBytes"] = 0xffffffff
 SNAPSHOTS = {
     "ageSamples": ("frameAgeMs", "frameAgeP95Ms"),
     "inputSamples": ("inputFrameMs", "inputFrameP95Ms"),
@@ -111,7 +112,7 @@ def validate(rows, m):
             check(max(int(r[k]) for k in ("captureDropped", "captureCoalesced")) <= 65535)
             check(all(float(r[k]) <= 1000 for k in lan["HOST_RATES"]))
         else:
-            check(not any(r[k] for k in HOST+EXTRA))
+            check(not any(r.get(k) for k in HOST+EXTRA+lan["HOST_FLOW"]))
         for count, fields in SNAPSHOTS.items():
             n = int(r[count])
             check(n <= 2048 and all(bool(r[k]) == bool(n) for k in fields))

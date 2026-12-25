@@ -59,13 +59,31 @@ test('normal and late host reports never override or manufacture local Metal dis
   assert.equal(current.transport,'metal');
   assert.equal(reads,0);
   const lines=serializeCsv(history.snapshot()).trimEnd().split('\r\n');
-  assert.deepEqual(lines.map(line=>line.split(',').at(-1)),['displaySync','','false','true']);
+  const syncColumn=lines[0].split(',').indexOf('displaySync');
+  assert.deepEqual(lines.map(line=>line.split(',')[syncColumn]),['displaySync','','false','true']);
   history.clear();
   assert.equal(history.push(local).displaySync,undefined);
   for (const sample of [{displaySync:true},{transport:'webrtc',displaySync:false},
     {...local,displaySync:'true'},{...local,displaySync:1}]) {
     assert.equal(history.push(sample).displaySync,undefined);
   }
+});
+
+test('control peaks belong to one desktop sample and cannot be supplied by the host',async()=>{
+  const {createHistory}=await import('../src/renderer/history.mjs');
+  let t=0;
+  const h=createHistory(()=>t),metal={transport:'metal',intervalMs:1000};
+  t=80;h.ping(72.1);t=940;h.ping(3.6);
+  h.host({controlRttMaxMs:850,videoRttMaxMs:350,viewerLoopLagMaxMs:350,ackWaitP95Ms:350});
+  t=1000;
+  const one=h.push({...metal,videoRttMaxMs:61});
+  assert.deepEqual([one.controlRttCount,one.controlRttMaxMs,one.controlRttAgeMs,one.controlRtt,one.videoRttMaxMs],[2,72.1,60,3.6,61]);
+  assert.equal(one.ackWaitP95Ms,undefined);
+  t=2000;
+  const two=h.push(metal);
+  assert.deepEqual([two.controlRttCount,two.controlRttMaxMs,two.controlRttAgeMs,two.controlRtt],[0,null,1060,null]);
+  h.ping(70);h.clear();
+  assert.equal(h.push(metal).controlRttCount,0);
 });
 
 test('a missing tick is blank and adjacent host intervals never double-count source skips',async()=>{

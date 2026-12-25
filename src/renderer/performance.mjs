@@ -9,6 +9,26 @@ const PLOT_HEIGHT = 30;
 const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
 const IDLE_MS_THRESHOLD = 1000;
 
+// Per-report observations, not the rolling ten-second distributions above.
+const FLOW_FIELDS = [
+  ['skipCredit','等待帧确认','已编码、尚未收到整帧确认的帧数达到硬上限。'],
+  ['skipLatest','最新帧限流','仍有在途额度，但最新帧策略暂缓提交，新画面已替换旧画面。'],
+  ['skipEncoder','编码器忙','等待硬件编码空位时被新画面替换。'],
+  ['skipAdmission','延后提交','4K 高刷模式延后提交第二帧时，被新画面替换。'],
+  ['skipCodec','硬编丢弃','已提交编码器，最终被丢弃的帧。'],
+  ['skipOther','其他跳过','没有记录到明确拦截原因的源帧。'],
+  ['controlRttMaxMs','控制峰值','本期收到的控制心跳往返时间最大值。控制与视频使用不同连接，采样时刻可能不同。'],
+  ['videoRttMaxMs','视频峰值','本期新收到的视频心跳往返时间最大值，包含视频通道等待。'],
+  ['packetQueueP95Ms','本地发包 P95','编码完成至写完本地中继管道，不含后续 TLS 与 TCP 发送。'],
+  ['ackWaitP95Ms','确认前 P95','收齐整帧到写完本地确认，含校验与等待解码槽。'],
+  ['relayBlockedMs','转发暂停','本期因 TLS 写入背压而暂停读取本地管道的累计时长。'],
+  ['tcpPeakBufferedBytes','发送缓冲峰值','每 25 ms 抽样的 TCP 发送缓冲，含已发未确认字节。'],
+  ['encodeP95Ms','硬编 P95','本期从提交硬编码到产出压缩帧的第 95 百分位。'],
+  ['hostLoopLagMaxMs','被控调度延误','本期被控端主进程 25 ms 定时器最大超时。'],
+  ['viewerLoopLagMaxMs','主控调度延误','本期主控端主进程 25 ms 定时器最大超时。'],
+  ['controlRttCount','控制样本','本期收到的控制心跳回复数，没有回复时不沿用上一次的峰值。'],
+];
+
 const LIMITATION_INFO = {
   none: {text: '未受限', tone: 'ok'},
   cpu: {text: 'CPU 受限', tone: 'warn'},
@@ -32,6 +52,7 @@ const NUMERIC_KEYS = [
   'inputMatched10s','inputSuperseded10s','inputExpired10s','inputPending',
   'drawableWidth','drawableHeight',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
+  ...FLOW_FIELDS.map(([key])=>key), 'controlRttAgeMs',
 ];
 
 function num(value) {
@@ -462,6 +483,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     decEffChip.title = '接收端解码器能效状态';
     const limitChip = el('span', 'perf-chip', '限流 —');
     limitChip.title = '质量受限原因';
+    const latestChip = el('span', 'perf-chip');
+    latestChip.id = 'perf-latest-frame';
+    latestChip.hidden = true;
     const sessionMeta = el('span', 'perf-meta-right', '— · — 帧');
     sessionMeta.title = '已运行时长 · 累计解码帧数';
     meta.append(
@@ -469,7 +493,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       codecChip, el('span', 'perf-chip-sep', '·'),
       hwChip, el('span', 'perf-chip-sep', '·'),
       decEffChip, el('span', 'perf-chip-sep', '·'),
-      limitChip,
+      limitChip, latestChip,
       sessionMeta, feedback
     );
 
@@ -639,11 +663,24 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     const healthRate = makeHealthCell('收 / 发码率', '当前接收码率与发送码率 (Mbps)');
     const healthIdle = makeHealthCell('距上一帧', '距离最近一帧到达的时间，用于识别静止/无新帧');
 
-    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid);
+    const flow=el('details','perf-flow');
+    flow.id='perf-flow';
+    flow.hidden=true;
+    const flowSummary=el('summary','','本期跳帧与传输明细');
+    const flowGrid=el('div','perf-delays');
+    const flowCells=FLOW_FIELDS.map(([key,label,title])=>{
+      const cell=el('div','perf-delay-cell'), val=el('span','perf-cell-val','—');
+      cell.title=title;
+      cell.append(el('span','perf-cell-label',label),val);
+      flowGrid.append(cell);
+      return {key,label,cell,val};
+    });
+    flow.append(flowSummary,flowGrid);
+    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid, flow);
 
     Object.assign(refs, {
       target, statusPill, statusText, syncBtn, syncValue, exportBtn, exportLabel, closeBtn, feedback,
-      resChip, codecChip, hwChip, decEffChip, limitChip, sessionMeta,
+      resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, sessionMeta, flow, flowCells, flowSummary,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
       stageCells, delayCells, visibleSection,
@@ -783,6 +820,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   function renderEmpty() {
+    refs.flow.hidden=true;
+    refs.flowSummary.textContent='本期跳帧与传输明细';
+    for (const {val} of refs.flowCells) setText(val,'—',true);
     if (!hud || !refs.statusText) return;
     refs.statusText.textContent = '等待统计';
     setTone(refs.statusPill, '');
@@ -931,6 +971,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
     setText(refs.kpiRtt.val, fmtMs(s.rtt), s.rtt == null);
     setText(refs.kpiRtt.sub, '控制 ' + fmtMsUnit(s.controlRtt), s.controlRtt == null);
+    refs.kpiRtt.sub.title = s.controlRttAgeMs == null ? '' :
+      '距最近控制回复 '+fmtMsUnit(s.controlRttAgeMs)+'，本期最大值 '+fmtMsUnit(s.controlRttMaxMs);
     setTone(
       refs.kpiRtt.card,
       s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
@@ -1025,6 +1067,21 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     }
 
     // Health, Bitrate & Idle
+    refs.flow.hidden=!nativeTarget || !s.metal || !!hud.inert;
+    if (!refs.flow.hidden) {
+      const cause=[];
+      for (const {key,label,cell,val} of refs.flowCells) {
+        const value=s[key];
+        const skip=key.startsWith('skip');
+        if (skip && value>0) cause.push([label,value]);
+        const text=value==null ? '—' : key==='tcpPeakBufferedBytes' ? fmtMs(value/1024)+' KiB' :
+          key.endsWith('Ms') ? fmtMsUnit(value) : fmtCount(value);
+        setText(val,text,value==null);
+        setTone(cell,(skip && value>0) || (key.endsWith('Ms') && value>=40) ? 'warn' : '');
+      }
+      cause.sort((a,b)=>b[1]-a[1]);
+      refs.flowSummary.textContent='本期跳帧与传输明细'+cause.slice(0,2).map(([label,count])=>' · '+label+' '+fmtCount(count)).join('');
+    }
     const dropWin = computeWindowDeltas('dropped');
     setText(refs.healthDropped.val, fmtCount(s.dropped), s.dropped == null);
     if (s.dropped != null && s.dropped > 0 && s._droppedPerSec != null) {
@@ -1051,7 +1108,11 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     if (s.metal) {
       setText(refs.healthFreezes.val,fmtCount(s.captureDropped),s.captureDropped==null);
       const paced=s.captureCoalesced>0?'合并 '+fmtCount(s.captureCoalesced)+' · ':'';
-      setText(refs.healthFreezes.sub,paced+'重传 '+fmtCount(s.tcpRetransmits),!paced && s.tcpRetransmits==null);
+      const prev=history.at(-2);
+      const delta=s.hostSampleId>0 && s.hostSampleId===prev?.hostSampleId+1 &&
+        prev.tcpRetransmits!=null && s.tcpRetransmits!=null && s.tcpRetransmits>=prev.tcpRetransmits
+        ? s.tcpRetransmits-prev.tcpRetransmits : null;
+      setText(refs.healthFreezes.sub,paced+(delta==null?'累计重传 '+fmtCount(s.tcpRetransmits):'本期重传 '+fmtCount(delta)),!paced && s.tcpRetransmits==null);
       refs.healthFreezes.cell.title='上行为采集端本期跳过的源帧数。另有 '+fmtCount(s.captureCoalesced)+' 帧因目标帧率被主动合并。视频连接累计发送 '+
         fmtCount(s.tcpPackets)+' 包，重传 '+fmtCount(s.tcpRetransmits)+' 包（'+fmtCount(s.tcpRetransmitBytes)+
         ' 字节）。发送缓冲含在途 '+fmtCount(s.tcpBufferedBytes)+' 字节。重传次数不能直接换算为丢包率。';
@@ -1108,9 +1169,11 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     if (focusInside) restoreVideoFocus();
   }
 
-  function reset() {
+  function reset(keepOpen=false) {
+    refs.flow.open=false;
     history.length = 0;
     nativeTarget = false;
+    setLatestFrame(false);
     resetSync(false);
     refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
@@ -1118,7 +1181,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     refs.target.textContent='— 表示未提供数据';
     refs.target.title='';
     setExporting(false);
-    hide();
+    if (!keepOpen) hide();
     renderEmpty();
   }
 
@@ -1177,7 +1240,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     });
 
     hud.addEventListener('mousedown', event => {
-      if (event.target.closest('button')) event.preventDefault();
+      if (event.target.closest('button, summary')) event.preventDefault();
       event.stopPropagation();
     });
 
@@ -1249,6 +1312,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
   function setTarget({width,height,fps},metal=false) {
     nativeTarget = metal === true;
+    refs.flow.hidden=true;
     refs.visibleSection.hidden = !nativeTarget || !!hud.inert;
     negotiated=undefined;
     requestedFps=streamFps=fps;
@@ -1278,5 +1342,14 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     negotiated={width,height};
     renderTarget(history.at(-1));
   }
-  return {push, reset, toggle, hide, setTarget, setFormat, exportResult};
+  function setLatestFrame(requested, confirmed) {
+    const chip=refs.latestChip;
+    chip.hidden=requested!==true;
+    const active=confirmed===true && nativeTarget;
+    chip.textContent=chip.hidden ? '' : active ? '最新帧已启用' : '最新帧未启用';
+    chip.title=chip.hidden ? '' : active ? '画面积压时，被控端优先编码最新帧。'
+      : '当前连接使用默认策略。请确认双方均使用支持最新帧策略的 Mac 原生视频版本。';
+    setTone(chip,chip.hidden?'':active?'ok':'warn');
+  }
+  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, exportResult};
 }

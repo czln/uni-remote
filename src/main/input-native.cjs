@@ -1,7 +1,7 @@
 'use strict';
 
 // Only called in the main process for validated events from the active peer.
-function createMac(ffi,loginOwner) {
+function createMac(ffi,loginOwner,outputReady) {
   const cg = ffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics');
   const cf = ffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation');
   const point = ffi.struct({ x: 'double', y: 'double' });
@@ -26,8 +26,12 @@ function createMac(ffi,loginOwner) {
       if (loginOwner) {
         const pid=loginOwner();
         if (!Number.isSafeInteger(pid) || pid<2 || pid>0x7fffffff) return;
+        if (outputReady?.()!==true) throw Error('显示输出已暂停，已停止键鼠输入。');
         post(pid,event);
-      } else post(0,event); // kCGHIDEventTap
+      } else {
+        if (outputReady?.()!==true) throw Error('显示输出已暂停，已停止键鼠输入。');
+        post(0,event); // kCGHIDEventTap
+      }
     } finally {
       release(event);
     }

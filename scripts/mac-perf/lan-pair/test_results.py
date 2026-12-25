@@ -87,6 +87,17 @@ class Results(unittest.TestCase):
         with self.assertRaises(ValueError):
             run(meta, rows, echoes)
 
+    def test_flow_extension_preserves_profiles_and_requires_host_identity(self):
+        meta, rows, echoes = series()
+        old = run(meta, rows, echoes)
+        for row in rows:
+            row.update(dict.fromkeys(api["lan"]["FLOW_COLUMNS"][76:], ""))
+            row.update(skipCredit=0, tcpPeakBufferedBytes=2000000, ackWaitP95Ms=1.2)
+        self.assertEqual(run(meta, rows, echoes), old)
+        discard_host(rows[2])
+        with self.assertRaises(ValueError):
+            run(meta, rows, echoes)
+
     def test_clocks_weighted_independently_and_warmup_removed(self):
         m, r, e = series()
         r[0].update(hostIntervalMs=1321, sendMbps=9700, mbps=7000, captureFps=5)

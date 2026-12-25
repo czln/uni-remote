@@ -9,6 +9,7 @@ const fs=require('node:fs');
 const os=require('node:os');
 const {makePairing}=require('../src/main/pairing.cjs');
 const {Controller}=require('../src/main/session.cjs');
+const {LOGIN_FRAME_UNAVAILABLE}=require('../src/main/native-video.cjs');
 
 // Exercise only the state machine. pairing.test.cjs covers the real TLS
 // assertions behind these link attributes. No desktop, input API or login.
@@ -60,7 +61,7 @@ function fixture(t,role='viewer',flags={},request=desktop) {
     }},
     prepare(...args){f.prepared.push(args);return f.source;},
     emit(type,body){f.events.push({type,body});},
-    native(opts){f.video=opts;return {stop(){f.stops++;},input(){f.marks++;return 1;}};},
+    native(opts){f.video=opts;return {loginVisible:()=>true,stop(){f.stops++;},input(){f.marks++;return 1;}};},
   });
   t.after(()=>f.c.stop());
   if (role==='host') f.c.incoming(link,host);
@@ -110,6 +111,155 @@ test('only the current viewer can open the system login surface, with no early v
   assert.deepEqual(f.events.map(e=>e.type),['begin']);
 });
 
+test('a login viewer must prove a visible presented frame before watching or forwarding input',t=>{
+  for (const visible of [undefined,()=>false,()=>1,()=>{throw Error('internal');}]) {
+    const f=fixture(t);
+    f.command('openLogin');
+    f.link.receive(authReady);
+    f.c.active.video.loginVisible=visible;
+    f.video.onReady();
+    f.command('input',event);
+    assert.equal(f.phase,undefined);
+    assert.equal(f.state.error,LOGIN_FRAME_UNAVAILABLE);
+    assert.deepEqual(f.link.sent,[independentAuthStart]);
+    assert.equal(f.stops,1);
+  }
+});
+
+test('initial blank errors stay local even if a late media close or deadline follows',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const finish of [
+    f=>f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE)),
+    f=>f.link.emit('loginMediaEnded'),
+    ()=>t.mock.timers.tick(25000)
+  ]) {
+    const f=fixture(t);
+    f.command('openLogin');
+    f.link.receive(authReady);
+    finish(f);
+    f.link.emit('loginMediaEnded');
+    f.video.onError(Error('internal'));
+    f.video.onReady();
+    assert.equal(f.phase,undefined);
+    assert.equal(f.state.error,LOGIN_FRAME_UNAVAILABLE);
+    assert.deepEqual(f.link.sent,[independentAuthStart]);
+    assert.equal(f.stops,1);
+  }
+});
+
+test('a blank login disables all input, resets first, and does not authorize a desktop',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const lose of [
+    f=>f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE)),
+    f=>{f.c.active.video.loginBlank=()=>true;f.link.emit('loginMediaEnded');},
+    f=>{f.c.active.video.loginVisible=()=>false;f.command('input',event);},
+    f=>{f.c.active.video.loginVisible=()=>{throw Error('internal');};f.command('input',{type:'key',down:true,code:'Digit2'});}
+  ]) {
+    const f=viewingLogin(t);
+    const id=f.state.session.id;
+    f.command('input',{type:'key',code:'ShiftLeft',down:true});
+    f.command('input',{type:'button',x:.2,y:.4,down:true,button:0});
+    const before=f.link.sent.length;
+    const send=f.link.send;
+    f.link.send=function(payload){assert.equal(f.stops,0);return send.call(this,payload);};
+    lose(f);
+    f.command('input',event);
+    f.c.command(id,'input',{type:'key',code:'ShiftLeft',down:false});
+    f.video.onReady();
+    f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE));
+    assert.equal(f.phase,'handoff');
+    assert.deepEqual(f.link.sent.slice(before),[{type:'input',event:{type:'reset'}}]);
+    assert.equal(f.stops,1);
+    assert.equal(f.marks,0);
+    t.mock.timers.tick(8000);
+    assert.equal(f.phase,undefined);
+    assert.equal(f.state.error,LOGIN_FRAME_UNAVAILABLE);
+    assert.equal(f.dials.length,1);
+  }
+});
+
+test('control closure cannot overwrite a native black-frame error or leave a partial reset active',t=>{
+  const close=viewingLogin(t);
+  close.c.active.video.loginBlank=()=>true;
+  close.link.close('generic closure');
+  assert.equal(close.state.error,LOGIN_FRAME_UNAVAILABLE);
+  for (const reject of [()=>false,()=>{throw Error('reset failed');}]) {
+    const f=viewingLogin(t);
+    f.link.send=reject;
+    f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE));
+    assert.equal(f.phase,undefined);
+    assert.equal(f.state.error,LOGIN_FRAME_UNAVAILABLE);
+    assert.equal(f.stops,1);
+    assert.equal(f.dials.length,1);
+  }
+});
+
+test('a blank viewer releases held host keys before host media teardown, retrying a failed reset',async t=>{
+  for (const failReset of [false,true]) {
+    const source=fixture(t,'host');
+    const viewer=viewingLogin(t);
+    const held=new Set();
+    let attempts=0;
+    function release() {
+      assert.equal(source.stops,0);
+      attempts++;
+      if (failReset && attempts===1) return false;
+      held.clear();
+      return true;
+    }
+    source.source.input={
+      releaseAll:release,
+      handle(event) {
+        if (event.type==='reset') return release();
+        assert(event.down);
+        held.add(event.type);
+        return true;
+      }
+    };
+    source.link.receive(authStart);
+    await drain();
+    source.video.onReady();
+    source.link.receive({type:'watching'});
+    viewer.link.send=packet=>{source.link.receive(packet);return true;};
+    viewer.command('input',{type:'key',code:'ShiftLeft',down:true});
+    viewer.command('input',{type:'button',button:0,down:true,x:.5,y:.5});
+    assert.equal(held.size,2);
+    viewer.video.onError(Error(LOGIN_FRAME_UNAVAILABLE));
+    assert.equal(held.size,0);
+    assert.equal(attempts,failReset?2:1);
+    source.link.emit('loginMediaEnded');
+    assert.equal(source.stops,1);
+  }
+});
+
+test('focus reset has no renderer fields and a confirmed transition after a blank uses fresh TLS',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const firstLogin of [false,true]) {
+    const f=viewingLogin(t,{firstLogin});
+    const old=f.state.session.id;
+    f.c.active.video.loginVisible=()=>false;
+    f.command('input',{type:'reset',extra:'ignored'});
+    assert.equal(f.phase,'streaming');
+    assert.deepEqual(f.link.sent.at(-1),{type:'input',event:{type:'reset'}});
+    f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE));
+    assert.equal(f.phase,'handoff');
+    t.mock.timers.tick(250);
+    assert.equal(f.dials.length,1);
+    f.link.receive({type:'consoleReady'});
+    assert.deepEqual(f.link.sent.at(-1),{type:'consoleConfirmed'});
+    t.mock.timers.tick(450);
+    assert.equal(f.dials.length,2);
+    const next=f.dials[1].link;
+    next.authorize();
+    f.c.command(old,'input',event);
+    f.video.onError(Error(LOGIN_FRAME_UNAVAILABLE));
+    assert.equal(f.phase,'negotiating');
+    assert.equal(next.sent.length,1);
+    assert.equal(next.sent[0].type,'start');
+    assert.equal(next.sent[0].authentication,undefined);
+  }
+});
+
 test('host login stream is distinct from the desktop, releases input and never sends stats',async t=>{
   const f=fixture(t,'host');
   f.command('openLogin');
@@ -140,6 +290,26 @@ test('host login stream is distinct from the desktop, releases input and never s
   assert.equal(f.state.session,null);
   f.link.receive({type:'input',event});
   assert.equal(f.inputs,1);
+});
+
+test('host rejects input from a watching peer when its own login surface is no longer visible',async t=>{
+  for (const visible of [()=>false,undefined,()=>{throw Error('native unavailable');}]) {
+    const f=fixture(t,'host');
+    f.link.receive(authStart);
+    await drain();
+    f.link.receive({type:'watching'});
+    f.video.onReady();
+    assert.equal(f.phase,'streaming');
+    f.link.receive({type:'input',event});
+    assert.equal(f.inputs,1);
+    f.c.active.video.loginVisible=visible;
+    f.link.receive({type:'input',event});
+    assert.equal(f.phase,'handoff');
+    assert.equal(f.inputs,1);
+    assert.equal(f.releases,1);
+    f.link.receive({type:'input',event});
+    assert.equal(f.inputs,1);
+  }
 });
 
 test('login cannot be forged or downgraded to another mode',async t=>{
@@ -332,7 +502,7 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
       native(opts) {
         side.opens++;
         queueMicrotask(opts.onReady);
-        return {stop(){side.stops++;}};
+        return {loginVisible:()=>true,stop(){side.stops++;}};
       },
     });
     sides.push(side);

@@ -274,6 +274,7 @@ static void checkDisabledDiagnostics() {
             m.targetRate(20000);
             m.sync(t-4000,t-3000,t-2000,t-1000);
             m.receive(p,t-6000,v.received);
+            m.ackSent(v.received,t-4500);
             m.decode(v,t-6000);
             m.present(v,t);
             m.skip();
@@ -442,6 +443,45 @@ static void checkInputHistory() {
     assert(!row.expired && !row.pending);
 }
 
+static void checkBackpressure() {
+    Metrics host(format), viewer(format);
+    host.capture(1,2,true,false,SkipCause::credit);
+    host.capture(2,3,true,false,SkipCause::latest);
+    host.capture(3,4,true,false,SkipCause::encoder);
+    host.capture(4,5,true,false,SkipCause::admission);
+    host.capture(5,6,false,false,SkipCause::other);
+    host.capture(6,7,true,true,SkipCause::credit); // Pacing is accounted separately.
+    host.skip(SkipCause::codec);
+    host.skip();
+    for (uint64_t i=20;i>=1;--i) {
+        const Frame f{.index=i,.capture=500,.submit=1000,.encoded=1000+1000*i};
+        const Packet p{.kind=video,.seq=i,.encoded=f.encoded,.size=800};
+        host.encode(f);
+        host.sent(p,f.encoded+2000*i);
+        viewer.ackSent(2000,2000+3000*i);
+    }
+    viewer.ackSent(0,1);
+    viewer.ackSent(200,100);
+    viewer.ackSent(100,30000101);
+    auto row=host.report(true);
+    auto idle=host.report(true);
+    assert([row[@"captureCoalesced"] isEqual:@1]);
+    assert([row[@"captureDropped"] isEqual:@6] && [idle[@"captureDropped"] isEqual:@0]);
+    for (NSString *k in @[@"skipOther",@"skipCredit",@"skipLatest",@"skipEncoder",@"skipAdmission",@"skipCodec"])
+        assert([row[k] isEqual:@1] && [idle[k] isEqual:@0]);
+    assert([row[@"encodeP95Ms"] isEqual:@19] && [row[@"packetQueueP95Ms"] isEqual:@38]);
+    assert([row[@"encodeMs"] doubleValue]==10.5 && [row[@"packetQueueMs"] doubleValue]==21.);
+    assert(idle[@"encodeP95Ms"]==NSNull.null && idle[@"packetQueueP95Ms"]==NSNull.null);
+    assert(!row[@"ackWaitP95Ms"] && !row[@"videoRttMaxMs"]);
+    viewer.skip();
+    row=viewer.report(false);
+    assert([row[@"ackWaitP95Ms"] isEqual:@57] && [row[@"dropped"] isEqual:@1]);
+    assert(!row[@"skipOther"] && !row[@"captureDropped"] && !row[@"encodeP95Ms"] && !row[@"packetQueueP95Ms"]);
+    assert(viewer.report(false)[@"ackWaitP95Ms"]==NSNull.null);
+    viewer.ackSent(200,200);
+    assert([viewer.report(false)[@"ackWaitP95Ms"] isEqual:@0]);
+}
+
 static void checkMediaAcknowledgements() {
     Metrics m(format);
     auto initial=m.report(true);
@@ -500,8 +540,14 @@ static void checkMediaRoundtrips() {
     assert(startup.heartbeatMs()==211);
     assert([first[@"rttSamples"] unsignedIntValue]==2 && [first[@"rtt"] doubleValue]==4.);
     assert([first[@"rttMaxMs"] doubleValue]==8. && [first[@"clockBoundMs"] doubleValue]==2.);
+    assert([first[@"videoRttMaxMs"] isEqual:@8]);
     assert([first[@"presentFps"] doubleValue]==0);
-    assert([startup.report(false)[@"rttSamples"] unsignedIntValue]==2); // No duplicate seeding.
+    auto quiet=startup.report(false);
+    assert([quiet[@"rttSamples"] unsignedIntValue]==2); // No duplicate seeding.
+    assert(quiet[@"videoRttMaxMs"]==NSNull.null && [quiet[@"rttMaxMs"] isEqual:@8]);
+    ping(startup,end+1000,0);
+    auto zero=startup.report(false);
+    assert([zero[@"videoRttMaxMs"] isEqual:@0] && [zero[@"rttMaxMs"] isEqual:@8]);
 
     Metrics regular(format);
     empty(regular.report(false));
@@ -516,6 +562,7 @@ static void checkMediaRoundtrips() {
     ping(regular,end+1000,1250000);
     row=regular.report(false);
     assert([row[@"rttMaxMs"] doubleValue]==1250.);
+    assert([row[@"videoRttMaxMs"] doubleValue]==1250.);
     assert([row[@"rtt"] doubleValue]==1250.);
     assert([row[@"clockBoundMs"] doubleValue]==.5);
 
@@ -555,7 +602,9 @@ static void checkMediaRoundtrips() {
     invalid.sync(end-100,100,10,end);
     invalid.sync(end-100,10,1000,end);
     invalid.sync(end-8000001,1,1,end);
-    empty(invalid.report(false));
+    auto rejected=invalid.report(false);
+    empty(rejected);
+    assert(rejected[@"videoRttMaxMs"]==NSNull.null);
     Metrics host(format);
     assert(!host.report(true)[@"rttSamples"] && host.heartbeatMs()==500);
 }
@@ -803,6 +852,7 @@ int main() {
         checkDistinctPresentations();
         checkInputHistory();
         checkOutputSize();
+        checkBackpressure();
         checkMediaAcknowledgements();
         checkMediaRoundtrips();
         checkPresentIntervals();

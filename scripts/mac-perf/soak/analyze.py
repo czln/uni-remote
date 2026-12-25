@@ -110,7 +110,7 @@ def validate(raw, meta):
             check(all(r[k] for k in lan["HOST_TIMING"] + lan["HOST_RATES"]))
             check(all(float(r[k]) <= 1000 for k in lan["HOST_RATES"]))
         else:
-            check(not any(r[k] for k in pair["HOST"] + pair["EXTRA"]))
+            check(not any(r.get(k) for k in pair["HOST"] + pair["EXTRA"] + lan["HOST_FLOW"]))
         for k, fields in pair["SNAPSHOTS"].items():
             n = int(r[k] or 0)
             check(n <= 2048 and all(bool(r[f]) == bool(n) for f in fields))

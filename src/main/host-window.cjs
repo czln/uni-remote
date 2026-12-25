@@ -8,9 +8,11 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
   const mac=platform==='darwin';
   const protect=mac && app.isPackaged===true;
   const wc=win.webContents;
-  let stopping=false,asking=false;
+  let stopping=false,asking=false,unavailable=false;
   const stop=()=>{stopping=true;};
-  const alive=()=>!stopping && !win.isDestroyed() && !wc.isDestroyed() && !wc.isCrashed();
+  const suspend=()=>{unavailable=true;};
+  const resume=()=>{unavailable=false;};
+  const alive=()=>!stopping && !unavailable && !win.isDestroyed() && !wc.isDestroyed() && !wc.isCrashed();
   function reveal() {
     if (asking || !alive() || busy() || !available()) return;
     if (win.isMinimized()) win.restore();
@@ -57,8 +59,10 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
     if (mac) app.off('activate',reveal);
     if (protect) {
       powerMonitor.off('shutdown',stop);
-      wc.off('render-process-gone',stop);
-      win.off('unresponsive',stop);
+      wc.off('render-process-gone',suspend);
+      win.off('unresponsive',suspend);
+      wc.off('did-finish-load',resume);
+      win.off('responsive',resume);
       win.off('close',close);
     }
     win.off('closed',dispose);
@@ -68,9 +72,12 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
   if (mac) app.on('activate',reveal);
   if (protect) {
     powerMonitor.on('shutdown',stop);
-    // The application's existing failure handlers immediately call close().
-    wc.prependListener('render-process-gone',stop);
-    win.prependListener('unresponsive',stop);
+    // Do not ask for a hosting decision while the page cannot answer.
+    // Unlike quit/shutdown this condition can recover in the same window.
+    wc.prependListener('render-process-gone',suspend);
+    win.prependListener('unresponsive',suspend);
+    wc.on('did-finish-load',resume);
+    win.on('responsive',resume);
     win.on('close',close);
   }
   win.once('closed',dispose);

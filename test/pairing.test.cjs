@@ -12,6 +12,89 @@ const { makePairing } = require('../src/main/pairing.cjs');
 
 const host = '127.0.0.1';
 
+test('local network privacy is diagnosed only on the failed path and never authorizes an automatic retry',async t=>{
+  let socket, answer, denied=0, attempts=0, probes=0;
+  const {a,b}=await setup(t,{
+    localPath(ip,port) {
+      probes++;
+      assert.equal(ip,host);
+      assert.equal(port,49762);
+      return answer();
+    },
+    onLocalNetworkDenied() {denied++;}
+  });
+  t.mock.method(tls,'connect',()=>{
+    attempts++;
+    socket=new (require('node:events').EventEmitter)();
+    socket.setNoDelay=()=>{};
+    socket.destroy=()=>{};
+    return socket;
+  });
+  function fail(sender=a,code='EHOSTUNREACH') {
+    const link=sender.dial({host,port:49762});
+    const closed=once(link,'close');
+    socket.emit('error',{code,syscall:'connect'});
+    socket.emit('close');
+    return {link,closed};
+  }
+  answer=()=>2;
+  assert.match((await fail().closed)[0],/macOS 阻止.*本地网络/);
+  assert.equal(denied,1);
+  assert.equal(attempts,1);
+  await fail(b).closed;
+  await fail(a,'ECONNREFUSED').closed;
+  assert.equal(probes,1);
+  answer=()=>3;
+  assert.match((await fail().closed)[0],/VPN/);
+  answer=()=>1;
+  assert.match((await fail().closed)[0],/路径可用/);
+  answer=()=>{throw Error('PRIVATE');};
+  const [fallback]=await fail().closed;
+  assert.match(fallback,/EHOSTUNREACH/);
+  assert.doesNotMatch(fallback,/PRIVATE|阻止/);
+  let resolve;
+  answer=()=>new Promise(done=>{resolve=done;});
+  const pending=fail();
+  await Promise.resolve();
+  pending.link.close('cancelled');
+  resolve(2);
+  assert.deepEqual(await pending.closed,['cancelled']);
+  await wait(5);
+  assert.equal(denied,1);
+  assert.equal(attempts,7);
+});
+
+test('dial reports only the local connection stage and an allowlisted explanation',async t=>{
+  const {a,b}=await setup(t);
+  let socket;
+  t.mock.method(tls,'connect',()=>{
+    socket=new (require('node:events').EventEmitter)();
+    socket.setNoDelay=()=>{};
+    socket.destroy=()=>{};
+    return socket;
+  });
+  async function failure(sender,code,connected=false,syscall='connect') {
+    const link=sender.dial({host,port:49762});
+    const closed=once(link,'close');
+    if (connected) socket.emit('connect');
+    socket.emit('error',Object.assign(Error('PRIVATE-ADDRESS'),{code,syscall}));
+    const [reason]=await closed;
+    assert.doesNotMatch(reason,/PRIVATE|127\.0\.0\.1|49762/);
+    assert.equal(link.connectionRefused,code==='ECONNREFUSED' && !connected && syscall==='connect');
+    return reason;
+  }
+  for (const code of ['EPERM','EACCES','EHOSTUNREACH','ENETUNREACH','EHOSTDOWN']) {
+    assert.match(await failure(a,code),/本地网络.*Uni Remote/);
+    assert.match(await failure(b,code),/防火墙/);
+  }
+  assert.match(await failure(a,'ECONNREFUSED'),/拒绝.*端口/);
+  assert.match(await failure(a,'ETIMEDOUT'),/超时/);
+  assert.match(await failure(a,'ECONNRESET'),/重置/);
+  assert.match(await failure(a,'PRIVATE-UNRECOGNIZED'),/未能建立网络连接/);
+  assert.match(await failure(a,'ECONNREFUSED',true),/安全连接未建立/);
+  assert.match(await failure(a,'ECONNREFUSED',false,'read'),/网络连接/);
+});
+
 async function setup(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'uni-pair-'));
   const servers = [], sessions = [];
@@ -579,7 +662,7 @@ test('first-login TLS handshake survives a refused desktop port and resumes only
     native(opts) {
       assert.equal(opts.authentication,true);
       queueMicrotask(opts.onReady);
-      return {stop(){}};
+      return {loginVisible:()=>true,stop(){}};
     },
     pairing:{trusted:a.trusted,dial(args){
       const link=a.dial(args);

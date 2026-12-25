@@ -4,8 +4,8 @@
 #include "Console.h"
 #import <Security/Security.h>
 #include <atomic>
+#include "OutputPower.h"
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
-
 namespace {
 #ifndef UR_SYSTEM_LOGIN_ONLY
 std::atomic<int> probe{-1};
@@ -58,9 +58,15 @@ bool ur_console_matches(bool authentication) {
 #endif
 }
 
+UR_CONSOLE int ur_output_state() { return int(URReadOutputState()); }
+UR_CONSOLE bool ur_layout_permitted() { return URCanChangeLayout(); }
+UR_CONSOLE bool ur_bare_console() { return URBareConsole(); }
+UR_CONSOLE bool ur_physically_detached() { return URReadPorts(true)==URExternalClear; }
+
 bool ur_login_target(pid_t pid,CGWindowID window,CGDirectDisplayID primary) {
     @autoreleasepool {
-        if (!window || !ur_console_matches(true) || primary!=CGMainDisplayID() || !loginOwner(pid)) return false;
+        if (!window || !URCanUseExistingOutput() || !ur_console_matches(true) || primary!=CGMainDisplayID() ||
+            !CGDisplayIsActive(primary) || CGDisplayIsAsleep(primary) || !loginOwner(pid)) return false;
         // Re-read just the verified window's owner and geometry. An old PID
         // or a replacement application never inherits an active input route.
         NSArray *info=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,window));
@@ -79,22 +85,28 @@ SCContentFilter *ur_login_filter(SCShareableContent *content,SCDisplay *source,p
     if (!target || !source || !owner || !ur_console_matches(true) || CGMainDisplayID()!=source.displayID) return nil;
     const auto bounds=CGDisplayBounds(source.displayID);
     if (CGRectIsEmpty(bounds)) return nil;
+    // Headless Macs may publish a very large backing window spanning all
+    // virtual displays. A covering rectangle alone doesn't identify the
+    // interactive surface. Select the foremost, display-sized login window.
+    SCWindow *surface=nil;
     for (SCWindow *window in content.windows) {
         if (!window.isOnScreen || !CGRectContainsRect(window.frame,CGRectInset(bounds,2,2))) continue;
+        if (!CGRectContainsRect(CGRectInset(bounds,-2,-2),window.frame)) continue;
         SCRunningApplication *app=window.owningApplication;
         if (![app.bundleIdentifier isEqualToString:@"com.apple.loginwindow"] ||
             !ur_login_target(app.processID,window.windowID,source.displayID)) continue;
-        // Inclusion is intentionally at Apple process scope. The lock UI can
-        // add/remove windows while the system handles user interaction.
-        SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:source
-            includingApplications:@[app] exceptingWindows:@[]];
-        if (!filter || !ur_console_matches(true)) return nil;
-        if (@available(macOS 14.2,*)) filter.includeMenuBar=NO;
-        *target=window.windowID;
-        *owner=app.processID;
-        return filter;
+        if (!surface || window.windowLayer>surface.windowLayer) surface=window;
     }
-    return nil;
+    if (!surface) return nil;
+    const auto pid=surface.owningApplication.processID;
+    // Keep only the verified system window on the selected display. Never
+    // switch to a whole-display filter on missing/blank login content.
+    SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:source includingWindows:@[surface]];
+    if (!filter || !ur_login_target(pid,surface.windowID,source.displayID)) return nil;
+    if (@available(macOS 14.2,*)) filter.includeMenuBar=NO;
+    *target=surface.windowID;
+    *owner=pid;
+    return filter;
 }
 
 #ifndef UR_SYSTEM_LOGIN_ONLY
@@ -103,6 +115,7 @@ UR_CONSOLE int ur_console_inventory(bool begin) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !CGPreflightScreenCaptureAccess()) return -3;
         if (!(ur_console_flags()&8)) return -4;
+        if (!URCanUseExistingOutput()) return -5;
         probe=-1;
         const CGDirectDisplayID primary=CGMainDisplayID();
         CGRect bounds=CGDisplayBounds(primary);

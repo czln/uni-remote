@@ -13,7 +13,7 @@ if [[ "${1:-}" == --borrow-only ]]; then
     args+=(-DUR_DISPLAY_EXISTING_ONLY)
 elif [[ $# != 0 ]]; then exit 64; fi
 xcrun clang++ -isysroot "$sdk" -mmacosx-version-min=14.0 -std=c++20 -fobjc-arc -O2 \
-    -Inative/mac -framework AppKit -framework Foundation -framework CoreGraphics \
+    -Inative/mac -framework AppKit -framework Foundation -framework CoreGraphics -framework IOKit \
     -Wno-deprecated-declarations -Wall -Wextra -Werror -Wno-unused-parameter \
     native/mac/Display.mm scripts/mac-perf/DisplayCheck.mm ${args[@]+"${args[@]}"} -o "$out"
 codesign --verify --strict "$out"

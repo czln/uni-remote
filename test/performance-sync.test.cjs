@@ -48,6 +48,44 @@ async function prepare(t) {
   return {hud,panel,button,commands,click,state,push};
 }
 
+test('source pressure uses per-second reasons and TCP counter deltas only for contiguous reports',async t=>{
+  const {hud,panel,push}=await prepare(t);
+  const flow=hud.find('perf-flow');
+  assert(flow.hidden);
+  push(false,{hostSampleId:1,tcpRetransmits:150});
+  assert.match(hud.textContent,/累计重传 150/);
+  push(false,{hostSampleId:2,tcpRetransmits:153,skipLatest:2,skipCredit:10,skipEncoder:7,
+    captureDropped:19,videoRttMaxMs:69,controlRttMaxMs:72,controlRttCount:6,tcpPeakBufferedBytes:1536});
+  assert(!flow.hidden);
+  assert.match(flow.children[0].textContent,/等待帧确认 10 · 编码器忙 7/);
+  assert.match(flow.textContent,/1.5 KiB/);
+  assert.match(hud.textContent,/本期重传 3/);
+  push(false,{hostSampleId:4,tcpRetransmits:156});
+  assert.match(hud.textContent,/累计重传 156/);
+  assert.equal(flow.children[0].textContent,'本期跳帧与传输明细');
+  panel.reset();
+  assert(flow.hidden);
+  assert.doesNotMatch(flow.textContent,/1.5 KiB/);
+});
+
+test('latest-frame badge needs a confirmed native stream and clears at disconnect',async t=>{
+  const {panel,hud,push}=await prepare(t);
+  const badge=hud.find('perf-latest-frame');
+  assert(badge.hidden);
+  panel.setLatestFrame(true,undefined);
+  assert.equal(badge.hidden,false);
+  assert.match(badge.textContent,/未启用/);
+  panel.setLatestFrame(true,true);
+  push(false);
+  assert.equal(badge.textContent,'最新帧已启用');
+  panel.reset();
+  assert(badge.hidden);
+  assert.equal(badge.textContent,'');
+  panel.setTarget(resolution,false);
+  panel.setLatestFrame(true,true);
+  assert.match(badge.textContent,/未启用/);
+});
+
 test('the sync indicator reads the local Metal sample, keeps missing values unknown and skips identical DOM updates',async t=>{
   const {button,state,push}=await prepare(t);
   assert.equal(button.hidden,false);

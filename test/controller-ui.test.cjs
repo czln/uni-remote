@@ -25,7 +25,7 @@ class Control extends EventTarget {
 const peer={id:'a'.repeat(64),name:'测试设备',platform:'darwin',host:'192.0.2.1',port:49762};
 const other={...peer,id:'b'.repeat(64),host:'192.0.2.2'};
 
-async function setup(t) {
+async function setup(t,actions={},localStorage) {
   const {createUI}=await import('../src/renderer/ui.mjs');
   const html=readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
   const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Control()]));
@@ -37,13 +37,14 @@ async function setup(t) {
   global.document=Object.assign(new EventTarget(),{
     getElementById:get,hasFocus:()=>true,createElement:()=>new Control(),createElementNS:()=>new Control()});
   global.window=new EventTarget();
+  global.window.localStorage=localStorage;
   global.Option=Control;
   get('resolution').value='3840x2160';
   get('fps').value='60';
   get('display-virtual').checked=true;
   get('local-cursor').checked=true;
   const calls=[];
-  const ui=createUI(new Proxy({},{get:(_,key)=>(...args)=>calls.push([key,...args])}));
+  const ui=createUI(new Proxy(actions,{get:(target,key)=>target[key]??((...args)=>calls.push([key,...args]))}));
   // Include stale startup and hosting fields even in restricted mode to
   // ensure the UI cannot depend on the main process omitting them.
   const render=(changes={})=>ui.render({
@@ -58,6 +59,58 @@ async function setup(t) {
   const trusted=()=>get('trusted').children[0].children.at(-1);
   return {html,get,render,calls,click,manual,device,trusted};
 }
+
+test('latest frame persists across windows and applies to both connection paths at 60 and 120 FPS',async t=>{
+  const data=new Map();
+  const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const {get,render,manual,calls,device}=await setup(t,{},storage);
+  render();
+  const box=get('latest-frame');
+  assert.equal(box.checked,false);
+  assert.equal(box.disabled,false);
+  box.checked=true;
+  box.onchange();
+  render();
+  manual(peer.host);
+  assert.equal(calls[0][3].latestFrame,true);
+  get('fps').value='30';get('fps').onchange();
+  assert(box.disabled && !box.checked);
+  manual(peer.host);
+  assert(!('latestFrame' in calls[1][3]));
+  get('fps').value='120';get('fps').onchange();
+  assert(!box.disabled && box.checked);
+  get('display-virtual').checked=false;
+  device(0).onclick();
+  assert.deepEqual(calls[2][3],{width:3840,height:2160,fps:120,cursorMode:'local',latestFrame:true});
+  render({nativeVideo:false});
+  manual(peer.host);
+  assert(!('latestFrame' in calls[3][3]));
+  const next=await setup(t,{},storage);
+  next.render();
+  const restored=next.get('latest-frame');
+  assert(restored.checked);
+  restored.checked=false;
+  restored.onchange();
+  next.manual(peer.host);
+  assert(!('latestFrame' in next.calls[0][3]));
+  const last=await setup(t,{},storage);
+  last.render();
+  assert.equal(last.get('latest-frame').checked,false);
+});
+
+test('unavailable storage keeps the preference usable in memory with a visible warning',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const denied=()=>{throw Error('denied');};
+  const {get,render,manual,calls}=await setup(t,{},{getItem:denied,setItem:denied});
+  render();
+  assert(!get('latest-frame').checked);
+  get('latest-frame').checked=true;
+  get('latest-frame').onchange();
+  assert.match(get('notice').textContent,/无法保存最新帧策略/);
+  render();
+  manual(peer.host);
+  assert.equal(calls[0][3].latestFrame,true);
+});
 
 test('viewer-only mode hides and disables every host setting, including stale permission controls',async t=>{
   const {html,get,render,calls,click,trusted}=await setup(t);
@@ -99,8 +152,8 @@ test('remembered discovery entries and manual IP keep quality controls, known un
   assert.equal(device(1).onclick,undefined);
   manual(other.host+':'+other.port);
   assert.deepEqual(calls,[]);
-  assert.match(get('notice').textContent,/不在当前资料的信任列表中/);
-  click('dismiss');
+  assert.match(get('connect-error').textContent,/不在当前资料的信任列表中/);
+  assert.equal(get('toast').hidden,true);
   device(0).onclick();
   manual(peer.host);
   manual('192.0.2.3:5555'); // No beacon. TLS must check the pin.
@@ -113,6 +166,29 @@ test('remembered discovery entries and manual IP keep quality controls, known un
   assert.deepEqual(calls.at(-1),['refresh']);
   t.mock.timers.tick(700);
   assert(!get('refresh').classList.has('busy'));
+});
+
+test('a manual retry after a headless review timeout keeps the requested desktop and subsequent edits',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {get,render,calls,manual}=await setup(t);
+  get('display-virtual').checked=false;
+  get('resolution').value='2560x1600';
+  get('fps').value='30';
+  const reviewTarget=peer.host+':'+peer.port;
+  render({reviewTarget});
+  assert.deepEqual(calls,[]);
+  assert.equal(get('host').value,reviewTarget);
+  render({reviewTarget,error:'登录确认已超时'});
+  manual(get('host').value);
+  assert.deepEqual(calls,[['connect',peer.host,peer.port,
+    {width:3840,height:2160,fps:60,virtual:true,cursorMode:'local'}]]);
+  get('host').value='192.0.2.9';
+  get('resolution').value='1920x1080';
+  get('display-virtual').checked=false;
+  render({reviewTarget});
+  assert.equal(get('host').value,'192.0.2.9');
+  assert.equal(get('resolution').value,'1920x1080');
+  assert.equal(get('display-virtual').checked,false);
 });
 
 test('a changed trust list invalidates device actions already detached from the DOM',async t=>{
@@ -131,20 +207,142 @@ test('a changed trust list invalidates device actions already detached from the 
 });
 
 test('a conflicting discovery address or empty trust list cannot be used to initiate pairing',async t=>{
-  const {render,get,manual,calls,device,click}=await setup(t);
+  const {render,get,manual,calls,device}=await setup(t);
   render({devices:[peer,{...other,host:peer.host}],trusted:[peer,other]});
   assert.equal(device(0).textContent,'地址冲突');
   assert.equal(device(1).onclick,undefined);
   manual(peer.host);
-  assert.match(get('notice').textContent,/多台设备/);
-  click('dismiss');
+  assert.match(get('connect-error').textContent,/多台设备/);
   render({trusted:[]});
   assert(get('connect').disabled);
   manual('192.0.2.5');
-  click('dismiss');
+  assert.match(get('connect-error').textContent,/不在当前资料的信任列表中/);
   assert.deepEqual(calls,[]);
   render({viewerProfile:false,trusted:[]});
   assert(!get('connect').disabled);
+});
+
+test('local addresses on every interface are rejected before IPC regardless of port or profile',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {get,html,render,manual,calls}=await setup(t);
+  const feedback=get('connect-error'),input=get('host');
+  assert.match(html,/id="host"[^>]*aria-describedby="connect-error"/);
+  assert.match(html,/id="connect-error" role="alert" aria-atomic="true"/);
+  for(const viewerProfile of [false,true]) {
+    render({viewerProfile,addresses:['192.0.2.10','192.0.2.11']});
+    for(const target of ['192.0.2.10','192.0.2.10:49762',' 192.0.2.11:60000 ']) {
+      manual(target);
+      assert.equal(document.activeElement,input);
+      assert.equal(input.attributes['aria-invalid'],'true');
+      assert.equal(get('toast').hidden,true);
+      t.mock.timers.tick(12000);
+      assert.match(feedback.textContent,/本机地址.*另一台电脑/);
+      assert(!feedback.textContent.includes(target.trim()));
+      input.dispatchEvent(new Event('input'));
+      assert.equal(feedback.textContent,'');
+      assert.equal(input.attributes['aria-invalid'],'false');
+    }
+    for (const target of ['','  ','192.0.2.1:9','192.0.2.999']) {
+      manual(target);
+      assert.match(feedback.textContent,/IPv4/);
+    }
+  }
+  assert.deepEqual(calls,[]);
+  manual(peer.host);
+  assert.equal(feedback.textContent,'');
+  assert.deepEqual(calls[0].slice(0,3),['connect',peer.host,peer.port]);
+});
+
+test('dial errors persist for repeat submissions but clear on editing, switching profiles and starting a session',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {get,render,manual,device}=await setup(t);
+  const feedback=get('connect-error'),input=get('host');
+  const error='请检查本地网络权限。';
+  render();
+  for (const submit of [()=>manual(peer.host),()=>manual(peer.host),()=>device(0).onclick()]) {
+    submit();
+    assert.equal(feedback.textContent,'');
+    render({error});
+    t.mock.timers.tick(7000);
+    assert.equal(feedback.textContent,error);
+    assert.equal(input.attributes['aria-invalid'],'false');
+    assert.equal(get('toast').hidden,true);
+  }
+  input.dispatchEvent(new Event('input'));
+  render({error});
+  assert.equal(feedback.textContent,'');
+  manual(peer.host);
+  const session={role:'viewer',id:'test',phase:'connecting',peer,host:peer.host};
+  render({session});
+  render({error:'无法连接或安全连接已中断'});
+  assert.match(feedback.textContent,/保持清醒/);
+  assert(get('toast').hidden);
+  render({session});
+  assert.equal(feedback.textContent,'');
+  manual('192.0.2.10');
+  assert.equal(feedback.textContent,'');
+  render({error});
+  assert.equal(feedback.textContent,error);
+  render({viewerProfile:false});
+  assert.equal(feedback.textContent,'');
+  render({viewerProfile:false,error:'无法开启接入'});
+  assert.equal(get('notice').textContent,'无法开启接入');
+  assert.equal(get('toast').hidden,false);
+  assert.equal(feedback.textContent,'');
+});
+
+test('an interface address never promises reachability, a confirmed denial replaces stale devices until reset',async t=>{
+  const {get,render,manual,html}=await setup(t);
+  assert.match(html,/id="lan" role="status"/);
+  render({devices:[]});
+  assert.equal(get('lan-status').textContent,'已获取局域网地址');
+  assert.match(get('empty-title').textContent,/正在寻找/);
+  manual(peer.host);
+  render({localNetworkDenied:true,error:'无法连接或安全连接已中断'});
+  assert.equal(get('lan-status').textContent,'本地网络访问受限');
+  assert(get('lan').classList.has('restricted') && !get('lan').classList.has('online'));
+  assert(get('empty').classList.has('restricted') && !get('empty').hidden);
+  assert.match(get('empty-title').textContent,/允许 Uni Remote 访问本地网络/);
+  assert.match(get('empty-desc').textContent,/这台电脑.*系统设置.*本地网络.*Uni Remote.*刷新/);
+  assert.doesNotMatch(get('connect-error').textContent,/保持清醒|允许被控/);
+  assert.equal(get('device-count').textContent,0);
+  assert(get('devices').hidden && !get('devices').children.length);
+  assert(!get('connect').disabled);
+  render({localNetworkDenied:false});
+  assert.equal(get('connect-error').textContent,'');
+  assert(!get('lan').classList.has('restricted') && get('lan').classList.has('online'));
+  assert(!get('empty').classList.has('restricted') && get('empty').hidden);
+  assert.equal(get('devices').children.length,2);
+  render({addresses:[],devices:[],localNetworkDenied:'true'});
+  assert.equal(get('lan-status').textContent,'未连接局域网');
+  assert.equal(get('empty-title').textContent,'请先连接局域网');
+});
+
+test('retry after a denial still gets inline feedback if the new connection fails',async t=>{
+  const {get,render,manual}=await setup(t);
+  render({viewerProfile:false,localNetworkDenied:true});
+  assert.equal(get('addresses').children.length,1);
+  manual(peer.host);
+  render({viewerProfile:false,localNetworkDenied:false});
+  render({viewerProfile:false,error:'请检查网络。'});
+  assert.equal(get('connect-error').textContent,'请检查网络。');
+  assert(get('toast').hidden);
+});
+
+test('a rejected command cannot expose internal errors or overwrite a newer attempt',async t=>{
+  const failures=[];
+  const {get,render,manual}=await setup(t,{connect:()=>new Promise((_,reject)=>failures.push(reject))});
+  render();
+  manual(peer.host);
+  manual(peer.host);
+  failures[0](Error('private'));
+  await Promise.resolve();
+  assert.equal(get('connect-error').textContent,'');
+  failures[1](Error('private'));
+  await Promise.resolve();
+  assert.match(get('connect-error').textContent,/未能发起连接/);
+  assert.doesNotMatch(get('connect-error').textContent,/private/);
+  assert(get('toast').hidden);
 });
 
 test('switching profiles clears a settings dialog and stale controls, normal access returns on the default',async t=>{
@@ -192,4 +390,101 @@ test('restricted state never offers a new pairing or code, but keeps login conse
   assert(!get('verify').hidden && !get('remember').disabled && !get('approve').disabled);
   click('approve');
   assert.deepEqual(calls.at(-1),['approve',false]);
+});
+
+test('the headless trial can pause without enabling input or changing login controls',async t=>{
+  const {render,get}=await setup(t);
+  const offered={enabled:false,flashAvailable:true,reviewTarget:peer.host+':'+peer.port};
+  render(offered);
+  assert.equal(get('flash-lab').hidden,false);
+  assert.equal(get('flash-start').disabled,false);
+  const session={role:'viewer',id:'v',phase:'streaming',peer,host:peer.host,
+    video:{width:3840,height:2160,fps:120,virtual:true}};
+  const trial={trial:4,total:24,phase:2,fps:120};
+  render({...offered,session:{...session,trial}});
+  assert.match(get('flash-progress').textContent,/4\/24.*拖动.*120/);
+  assert.equal(get('flash-progress').hidden,false);
+  assert.equal(get('remote-video').inert,true);
+  render({...offered,session:{...session,trial:{...trial,paused:true}}});
+  assert.match(get('flash-progress').textContent,/暂停/);
+  assert.equal(get('remote-video').inert,true);
+  render({...offered,session:{...session,trial,authentication:true}});
+  assert.equal(get('flash-progress').hidden,true);
+  assert.equal(get('remote-video').inert,true);
+  render({...offered,session});
+  assert.equal(get('flash-progress').hidden,true);
+  assert.equal(get('remote-video').inert,false);
+  render({enabled:false});
+  assert.equal(get('flash-lab').hidden,true);
+});
+
+test('the home exit button follows actual fullscreen state in both controller profiles',async t=>{
+  const {get,render,click,calls}=await setup(t);
+  const exit='home-exit-fullscreen';
+  for (const viewerProfile of [true,false]) {
+    render({viewerProfile,fullscreen:false});
+    assert.equal(get(exit).hidden,true);
+    render({viewerProfile,fullscreen:true});
+    assert.equal(get(exit).hidden,false);
+    click(exit);
+    render({viewerProfile,fullscreen:false});
+    assert.equal(get(exit).hidden,true);
+  }
+  assert.deepEqual(calls,[['fullscreen',false],['fullscreen',false]]);
+});
+
+test('only an unmodified Escape on the fullscreen home page exits fullscreen',async t=>{
+  const {get,render,click,calls}=await setup(t);
+  function escape(modifiers={}) {
+    const event=Object.assign(new Event('keydown',{cancelable:true}),
+      {key:'Escape',code:'Escape',...modifiers});
+    document.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  render({fullscreen:false});
+  assert(!escape());
+  render({fullscreen:true});
+  for (const key of ['altKey','ctrlKey','metaKey','shiftKey','isComposing','repeat'])
+    assert(!escape({[key]:true}),key);
+  click('manage');
+  assert(get('trust').open);
+  assert(!escape());
+  click('trust-close');
+  for (const mode of [{phase:'connecting'},{phase:'streaming'},
+    {phase:'login',authentication:true},{phase:'streaming',authentication:true,loginControl:true}]) {
+    render({fullscreen:true,session:{role:'viewer',id:'remote',peer,host:peer.host,...mode}});
+    assert.equal(get('home-exit-fullscreen').hidden,true);
+    assert(!escape());
+  }
+  assert.deepEqual(calls,[]);
+  render({fullscreen:true,session:null});
+  assert.equal(get('home-exit-fullscreen').hidden,false);
+  escape();
+  assert.deepEqual(calls,[['fullscreen',false]]);
+});
+
+test('the viewer fullscreen action requests an explicit destination and updates its accessible name',async t=>{
+  const {render,get,click,calls}=await setup(t);
+  const session={role:'viewer',id:'remote',phase:'streaming',peer,host:peer.host};
+  render({session,fullscreen:false});
+  assert.equal(get('fullscreen').attributes['aria-label'],'进入全屏');
+  click('fullscreen');
+  render({session,fullscreen:true});
+  assert.equal(get('fullscreen').attributes['aria-label'],'退出全屏');
+  click('fullscreen');
+  assert.deepEqual(calls,[['fullscreen',true],['fullscreen',false]]);
+});
+
+test('F11 toggles only the idle Windows home page, leaving remote function keys alone',async t=>{
+  const {render,calls}=await setup(t);
+  const f11=()=>document.dispatchEvent(Object.assign(new Event('keydown',{cancelable:true}),{key:'F11'}));
+  render({fullscreen:false,platform:'darwin'});
+  assert(f11());
+  render({fullscreen:false,platform:'win32'});
+  assert(!f11());
+  render({fullscreen:true,platform:'win32'});
+  assert(!f11());
+  render({fullscreen:true,platform:'win32',session:{role:'viewer',id:'s',peer,phase:'streaming'}});
+  assert(f11());
+  assert.deepEqual(calls,[['fullscreen',true],['fullscreen',false]]);
 });

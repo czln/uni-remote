@@ -1,0 +1,123 @@
+'use strict';
+
+const {setTimeout:wait}=require('node:timers/promises');
+const {files}=require('./mac-console.cjs');
+
+// The native selector has a single process-wide slot. Keep its owner until
+// cleanup finishes, including when a synchronous native call re-enters JS.
+let owner;
+
+function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}}) {
+  const token=Symbol();
+  const rect=Buffer.alloc(16);
+  const abort=new AbortController();
+  let started=false,closed=false,inCall=false,selected=false,windowSource,deadline,displayToken=0;
+  let failure='系统登录窗口暂不可用，请稍后重连。';
+
+  function cleanup() {
+    if (owner!==token) return;
+    try {if (selected) windowSource(3,rect);} catch {}
+    try {if (displayToken) loginOutput.close(displayToken);} catch {}
+    displayToken=0;
+    owner=undefined;
+  }
+  function release() {
+    if (closed) return;
+    closed=true;
+    abort.abort();
+    if (!inCall) cleanup();
+  }
+  function check() {
+    if (!closed && owner===token && performance.now()<deadline) {
+      try {if (authorized()===true && !closed && owner===token) return;} catch {}
+    }
+    failure='登录准备已取消、超时或授权已变化。';
+    throw Error(failure);
+  }
+  function call(operation) {
+    check();
+    inCall=true;
+    try {return operation();}
+    finally {
+      inCall=false;
+      if (closed) cleanup();
+    }
+  }
+  async function pause(ms) {
+    await wait(ms,undefined,{signal:abort.signal});
+    check();
+  }
+  async function select(action) {
+    let status=call(()=>{
+      const value=windowSource(action,rect);
+      // A busy slot (-17) belongs to somebody else. Never cancel it.
+      selected=value===0 || value===1;
+      return value;
+    });
+    while (status===0) {
+      await pause(35);
+      status=call(()=>windowSource(0,rect));
+    }
+    check();
+    trace('selection',status);
+    return status;
+  }
+  async function prepare() {
+    if (started || closed || owner) throw Error('登录窗口准备已结束或正在进行。');
+    started=true;
+    owner=token;
+    deadline=performance.now()+12500;
+    try {
+      check();
+      const lib=require('koffi').load(files(true).video);
+      windowSource=lib.func('int ur_prepare_window(int, void *)');
+      if (mode) {
+        failure='无法安全建立临时登录屏，已停止连接。';
+        if (!loginOutput || !call(()=>loginOutput.eligible())) throw Error(failure);
+        call(()=>{displayToken=loginOutput.open(mode.width,mode.height,mode.fps);});
+        trace('opening',displayToken?1:0);
+        if (!displayToken) throw Error(failure);
+        for (let i=0;;i++) {
+          const current=call(()=>loginOutput.state(displayToken));
+          if (i===0 || current!==0 || i>=40) trace('sourceState',current);
+          if (current===1) break;
+          if (current!==0 || i>=40) throw Error(failure);
+          await pause(50);
+        }
+      }
+      failure='未能确认可用的 macOS 登录窗口，已停止连接。';
+      let status=await select(mode ? 2 : 4);
+      // Only "no usable main output" permits a second selection. Strategy
+      // 2 still requires exactly one verified, unobscured loginwindow match.
+      if (status===-4 && !mode) status=await select(2);
+      // On a newly published output loginwindow can appear a little later.
+      // Only retry a missing window on that same verified output. Ambiguous
+      // surfaces, changed displays and lost permissions always end the lease.
+      for (let i=0;(mode || loginOutput?.detached===true) && status===-5 && i<10;i++) {
+        await pause(100);
+        if (mode && call(()=>loginOutput.state(displayToken))!==1) throw Error(failure);
+        status=await select(mode?2:4);
+        if (!mode && status===-4) status=await select(2);
+      }
+      check();
+      if (status!==1) throw Error(failure);
+      const [x,y,width,height]=[0,4,8,12].map(i=>rect.readInt32LE(i));
+      if (Math.abs(x)>131072 || Math.abs(y)>131072 || width<16 || height<16 ||
+          width>16384 || height>16384) throw Error(failure);
+      return {id:0,bounds:{x,y,width,height},scaleFactor:1,displayFrequency:30};
+    } catch {
+      const message=closed?'登录准备已取消。':failure;
+      release();
+      throw Error(message);
+    }
+  }
+  function bound() {
+    if (closed || owner!==token) return false;
+    try {
+      if (outputBound && outputBound()!==true) return false;
+      return !mode || (displayToken!==0 && loginOutput.state(displayToken)===1);
+    } catch {return false;}
+  }
+  return {prepare,release,bound};
+}
+module.exports={createWindowLease};

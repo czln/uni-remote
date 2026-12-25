@@ -10,9 +10,9 @@ checked_rows = lan["checked_rows"]
 columns = lan["SYNC_COLUMNS"]
 
 
-def sample(names=columns, value="", transport="metal"):
+def sample(names=columns, value="", transport="metal", **extra):
     cells = {"elapsedMs": "1000", "intervalMs": "1000", "frames": "120",
-             "transport": transport, "displaySync": value}
+             "transport": transport, "displaySync": value, **extra}
     out = StringIO(newline="")
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(names)
@@ -21,6 +21,19 @@ def sample(names=columns, value="", transport="metal"):
 
 
 class DisplaySyncTests(unittest.TestCase):
+    def test_flow_extension_accepts_exact_layout_and_valid_bounded_values(self):
+        current = lan["FLOW_COLUMNS"]
+        self.assertEqual((len(current), current[:77]), (94, columns))
+        for broken in (current[:-1], current[:-2]+current[-2:][::-1], current[:76]+current[77:]):
+            with self.assertRaises(ValueError):
+                next(checked_rows(sample(broken)))
+        self.assertNotIn("skipCredit", next(checked_rows(sample(columns))))
+        for key, maximum in lan["FLOW_LIMITS"].items():
+            self.assertEqual(next(checked_rows(sample(current, **{key: maximum})))[key], str(maximum))
+            for value in [maximum+1, "=1", "-1"] + (["1.5"] if key in lan["COUNTS"] else []):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    next(checked_rows(sample(current, **{key: value})))
+
     def test_old_missing_and_explicit_false_are_distinct(self):
         self.assertEqual((len(columns), columns[-1]), (77, "displaySync"))
         self.assertEqual(set(columns[:-1]), lan["ALLOWED"])

@@ -17,8 +17,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.4.8-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
-| `dist/Uni-Remote-0.4.8-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-0.4.31-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-0.4.31-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,12 +41,38 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.8-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.31-Windows-x64.zip
 ```
 
 ## 验证范围
 
 macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名，并解压最终 ZIP 校验代码签名、arm64 架构、Koffi、selfsigned 与原生视频组件。两种开发构建均不向 Apple 提交公证，接收方可能遇到系统安全提示。
+
+## 双机测试前的版本核验
+
+[4K 无屏对照](mac-flash-4k.md)的开发包单独使用 `UNI_FLASH_LAB=1 npm run package -- --mac --sign-development` 构建。普通打包包含「连接偏好」里的最新帧策略开关，无需任何实验参数。普通包不包含对照场景、变化块传输或 QUIC 实验接口。两种构建的源码指纹可以相同，仍须核对两端实际签名。实验还要求双方显式启用 `--flash-lab`、已有的无屏联调启动参数、单一已配对 Mac，并由机主从首页启动。
+
+此处的 SSH 仅供开发者只读检查部署，日常使用 Uni Remote 无需 SSH。测试使用同一个签名 ZIP，主控位于项目的 `dist/Uni Remote.app`，被控端位于用户的 `~/Applications/Uni Remote.app`。如两端已有信任，沿用原用户资料。
+
+1. 在当前源码目录执行 `npm run package -- --mac --sign-development`。安装同一份构建后，用 `npm run check:mac-pair -- <SSH别名> --installed-only` 核对磁盘上的两个包。也可将别名替换成已配置免密连接的 `用户名@局域网IPv4地址`。
+2. 完全退出旧进程并启动新版。每轮实机测试开始前执行 `npm run check:mac-pair -- <SSH别名>`。只有默认模式成功才可开始。无法确认、少一端、跑着多个实例、路径不对、旧进程仍映射被替换的文件或源码已经变化时一律停止。检查后如重新打包、替换、重启应用或修改源码，应重新核验。
+3. 对照版本、源码构建指纹和签名 CDHash。源码构建指纹覆盖应用源文件、macOS 原生代码、清单、依赖锁及打包逻辑，签名覆盖实际分发物。即便版本号相同，不同构建也不能混测。打包前后输入不一致会终止发布。
+
+预检不启动或关闭任何窗口，不触发配对、录屏或注入。仅安装核对不代表运行核验成功。本机主动退出后需保持关闭，直到用户决定再次启动。
+
+### 显示器休眠时的只读检查
+
+在已配置开发通道的项目目录运行 `npm run check:mac-pair -- studio-mini --output-policy`，其中 `studio-mini` 是目标机器的 SSH 别名示例。命令会先对照两端安装包版本、当前源码指纹、开发签名和 `UniDisplayMode` 文件摘要。再运行经校验的无窗口工具，仅读取 CoreGraphics 和 I/O 注册表的连接状态，不读取窗口、发送 HDMI 指令或更改布局。只读检查始终不授予主程序会话测试资格。
+
+远端检出 HDMI 且输出休眠时，应显示禁止采集和输入、禁止变更布局、不满足临时登录屏条件。即便系统报告当前可以绘制，也无法由此推断电视机身电源。实测标准和版本记录见[关屏与无屏验收](mac-login-architecture.md)。
+
+要核实开机和待机，应另查[电视发出的 CEC 电源报告](mac-tv-standby.md#只读复核)。允许视频信号保持活动。不能将 Mac 进入显示器休眠视为电视全程未亮。
+
+### 本地网络和主程序标识
+
+从 0.4.9 开始，macOS 包使用本项目的 [主程序入口](../native/mac/launcher/Main.cc) 链接固定版本的 Electron Framework。打包时用 dwarfdump 校验原始运行时和新主程序的构建 UUID 不同。更新主程序不会更换应用标识或指定的签名要求。渲染、图形及沙箱辅助进程沿用 Electron 的入口。
+
+[Apple TN3178](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems) 和 [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) 说明了复用主程序 UUID 对网络权限识别的影响。本次实机上，旧版主程序与通用 Electron.app 的 UUID 相同。仅运行命令行检查目标端口无法证明打包应用拥有本地网络访问权。连接异常时，应用仅向原目标核实网络路径，不发送应用数据。只有系统明确返回 localNetworkDenied 才会提示 macOS 阻止访问。请勿通过关闭防火墙或重置所有隐私授权来排查该问题。
 
 ### 如何避免升级后权限失效
 

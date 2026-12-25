@@ -8,8 +8,13 @@ function parseSession(text, schema) {
   }
   const {CSV_COLUMNS, APPROVED_CODECS, APPROVED_LIMITATIONS, MAX_ROWS} = schema;
   const inputCounts = {inputMatched10s:128, inputSuperseded10s:128, inputExpired10s:128, inputPending:32};
+  const flowCounts = {skipOther:65535,skipCredit:65535,skipLatest:65535,skipEncoder:65535,
+    skipAdmission:65535,skipCodec:65535,tcpPeakBufferedBytes:0xffffffff,controlRttCount:1000};
+  const flowTimes = {packetQueueP95Ms:30000,encodeP95Ms:30000,hostLoopLagMaxMs:30000,relayBlockedMs:30000,
+    ackWaitP95Ms:60000,videoRttMaxMs:60000,viewerLoopLagMaxMs:60000,controlRttMaxMs:60000,controlRttAgeMs:60000};
   const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
     Number.isSafeInteger(source) && size <= source;
+  const v12 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('displaySync')+1);
   const v11 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('visibleAgeDurationMs')+1);
   const v10 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('hostLateMs')+1);
   const v9 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('drawableHeight')+1);
@@ -26,6 +31,7 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v12.join(',') ? v12
     : header === v11.join(',') ? v11
     : header === v10.join(',') ? v10
     : header === v9.join(',') ? v9
@@ -70,6 +76,8 @@ function parseSession(text, schema) {
         if ((key === 'mediaAckMs' || key === 'mediaAckP95Ms') && number > 30000) fail();
         if (key === 'targetKbps' && (!Number.isInteger(number) || number < 500 || number > 160000)) fail();
         if (Object.hasOwn(inputCounts,key) && (!Number.isInteger(number) || number > inputCounts[key])) fail();
+        if (Object.hasOwn(flowCounts,key) && (!Number.isInteger(number) || number > flowCounts[key])) fail();
+        if (Object.hasOwn(flowTimes,key) && number > flowTimes[key]) fail();
         if (key === 'rttSamples' && (!Number.isInteger(number) || number > 64)) fail();
         if (key.startsWith('rtt') && key.endsWith('Ms') && number > 8000) fail();
         if (key === 'hostIntervalMs' && (number < 1 || number > 60000)) fail();

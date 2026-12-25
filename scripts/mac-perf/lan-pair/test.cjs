@@ -24,7 +24,7 @@ function stats() {
     inputExpired10s:0,inputPending:1,ageSamples:119,dropped:1,lastFrameAgoMs:3,frameAgeMs:12,
     frameAgeP95Ms:18,visibleAgeP95Ms:null,visibleAgeOver50Pct:null,visibleAgeOver100Pct:null,
     visibleAgeDurationMs:null,presentWaitMs:4,renderMs:1,transitMs:2,transitP95Ms:3,assemblyMs:1,
-    decodeMs:2,processingMs:3};
+    decodeMs:2,processingMs:3,ackWaitP95Ms:null,videoRttMaxMs:2};
 }
 const row=JSON.stringify(stats());
 test('only isolated numeric LAN targets, fixed modes and strictly bounded durations',()=>{
@@ -73,7 +73,8 @@ test('reject unrecognized, forged or missing local fields before merging host da
   assert.deepEqual(sample(o,row),stats());
   for (const edit of [{width:2561},{drawableHeight:1440},{codec:'H264'},{rtt:'1'},{hostSampleId:1},
     {inputSamples:0.5},{frames:-1},{dropped:null},{rtt:undefined},{transport:'webrtc'},{mbps:1e9},
-    {powerEfficientDecoder:1},{visibleAgeP95Ms:30},{inputMatched10s:0}])
+    {powerEfficientDecoder:1},{visibleAgeP95Ms:30},{inputMatched10s:0},
+    {ackWaitP95Ms:'0.5'},{videoRttMaxMs:60001},{videoRttMaxMs:undefined}])
     assert.throws(()=>sample(o,JSON.stringify({...stats(),...edit})));
   assert.throws(()=>sample(o,'{"fps":120,'+row.slice(1)));
 });
@@ -154,12 +155,12 @@ test('Controller forwards only probe marks, drains terminal stdout after media E
     assert(!JSON.stringify(info).includes(id) && !JSON.stringify(info).includes(o.host));
     const rows=samples.trimEnd().split('\r\n');
     assert.equal(rows.length,13);
-    assert.equal(CSV_COLUMNS.length,77);
-    assert.equal(CSV_COLUMNS.at(-1),'displaySync');
+    assert.equal(CSV_COLUMNS.length,94);
+    assert.equal(CSV_COLUMNS.at(-1),'controlRttCount');
     for (const data of rows.slice(1)) {
       const fields=data.split(',');
       assert.equal(fields.length,CSV_COLUMNS.length);
-      assert.equal(fields.at(-1),''); // Renderer probe has no native UI setting.
+      assert.equal(fields[CSV_COLUMNS.indexOf('displaySync')],''); // No native UI setting.
     }
     assert.equal(rows[0],CSV_COLUMNS.join(','));
     assert.equal(rows[1].split(',')[CSV_COLUMNS.indexOf('captureFps')],'120');

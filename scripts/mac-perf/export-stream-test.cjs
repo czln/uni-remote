@@ -39,8 +39,12 @@ test('ABBA schedule, count and timing reconstruction',()=>{
   for (const r of items[0].video.slice(3)) r.frames-=14;
   const out=summary('ABBA',items);
   assert.equal(out.A.exportTiming.mainGapMs.n,14);
-  assert.equal(out.columns,77);
-  assert.equal(out.bytes,790719);
+  assert.equal(out.columns,94);
+  assert.equal(out.bytes,915163);
+  const v77=items.map(row=>({...row,bytes:790719}));
+  assert.equal(summary('ABBA',v77,77).columns,77);
+  assert.throws(()=>summary('ABBA',v77,94));
+  assert.throws(()=>summary('ABBA',items,77));
   assert.throws(()=>summary('ABBA',items,76));
   const v76=items.map(row=>({...row,bytes:780807}));
   assert.equal(summary('ABBA',v76,76).columns,76);

@@ -35,6 +35,16 @@ function assertValidHintFormat(hint) {
   assert.ok(!hint.includes('%'), `hint must not fabricate loss rate: ${hint}`);
 }
 
+test('only repeated fresh source substitutions can identify a dominant wait',()=>{
+  for(const [key,match] of [['skipCredit',/整帧确认/],['skipEncoder',/编码空位/],
+                          ['skipLatest',/策略限流/],['skipAdmission',/延后提交/]]) {
+    const item={captureDropped:9,[key]:5,hostSampleAgeMs:80};
+    assert.match(pressureHint(makeSeries([item,item,item])),match);
+    for(const extra of [{hostSampleAgeMs:900},{[key]:4},{[key]:10},{[key]:null}])
+      assert.doesNotMatch(pressureHint(makeSeries([item,item,{...item,...extra}])),match);
+  }
+});
+
 test('invalid, empty, and too-short inputs return empty string', () => {
   assert.equal(pressureHint(undefined), '');
   assert.equal(pressureHint(null), '');

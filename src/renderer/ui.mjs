@@ -25,7 +25,12 @@ function icon(name) {
 
 export function createUI(actions) {
   const video = $('remote-video');
-  let state, toastTimer, refreshTimer, loginTimer;
+  const latestFrame = $('latest-frame');
+  const latestKey = 'uni-remote.latestFrame';
+  let preferLatest = false;
+  try { preferLatest = window.localStorage.getItem(latestKey) === '1'; }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  let state, toastTimer, refreshTimer, loginTimer, pendingDial;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
   let pointerImage;
@@ -125,6 +130,7 @@ export function createUI(actions) {
       if (!seconds) {
         target.textContent = '登录已超时，请重新连接';
         $('open-login').disabled = true;
+        $('confirm-login-surface').disabled = true;
         $('login-display-choice').disabled = true;
         return;
       }
@@ -135,20 +141,40 @@ export function createUI(actions) {
     tick();
   }
 
+  const messageText=text=>String(text || '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300);
   function notify(text) {
     clearTimeout(toastTimer);
-    $('notice').textContent = String(text || '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300);
+    $('notice').textContent = messageText(text);
     $('toast').hidden = !text;
     if (text) toastTimer = setTimeout(() => notify(''), 6500);
   }
 
+  // Keep connection failures by the field until the user edits or retries.
+  // A network failure doesn't imply that the address is malformed.
+  function connectionError(text='', invalid=false) {
+    pendingDial=undefined;
+    if (text) notify('');
+    $('connect-error').textContent=messageText(text);
+    $('host').setAttribute('aria-invalid',String(invalid));
+    if (invalid) $('host').focus();
+  }
+
   async function call(action, ...args) {
-    if (viewerOnly() && !['connect','refresh','stop','fullscreen','openLogin'].includes(action)) return;
+    if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
-    if (state?.session && !['stop','approve','openLogin','fullscreen'].includes(action)) return;
+    if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen'].includes(action)) return;
+    let attempt;
+    if (action==='connect') {
+      connectionError();
+      pendingDial=attempt={};
+    }
     try {
       await actions[action](...args);
     } catch (err) {
+      if (attempt) {
+        if (pendingDial===attempt) connectionError('未能发起连接，请重试或重新打开 Uni Remote。');
+        return;
+      }
       notify(err?.message || '操作失败，请重试');
     }
   }
@@ -162,6 +188,9 @@ export function createUI(actions) {
     const is4K = !native && $('resolution').value === '3840x2160';
     $('fps-120').disabled = is4K;
     if (is4K && $('fps').value==='120') $('fps').value = '60';
+    // A temporary switch to 30 FPS must not erase the user's preference.
+    latestFrame.disabled = !native || !['60','120'].includes($('fps').value);
+    latestFrame.checked = !latestFrame.disabled && preferLatest;
   }
 
   function quality() {
@@ -171,25 +200,26 @@ export function createUI(actions) {
     const opts = {width, height, fps: !native && width === 3840 ? Math.min(fps, 60) : fps};
     if (native && $('display-virtual').checked) opts.virtual = true;
     if (native) opts.cursorMode = $('local-cursor').checked ? 'local' : 'remote';
+    if (native && fps >= 60 && latestFrame.checked) opts.latestFrame = true;
     return opts;
   }
 
   function manual(event) {
     event.preventDefault();
+    if (state?.session) return;
     const match = $('host').value.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
     const port = Number(match?.[2] || state?.port);
     if (!match || match[1].split('.').some(x => Number(x) > 255 || String(Number(x)) !== x) ||
         !Number.isInteger(port) || port < 1024 || port > 65535) {
-      notify('请填写局域网 IPv4 地址，端口可选，范围 1024–65535。');
-      $('host').focus();
-      return;
+      return connectionError('请填写目标电脑的局域网 IPv4 地址，端口可选，范围 1024–65535。',true);
+    }
+    if (state?.addresses?.includes(match[1])) {
+      return connectionError('这是本机地址。请输入另一台电脑上 Uni Remote 显示的局域网地址。',true);
     }
     const blocked=connectionBlock(match[1],port);
     if (blocked) {
-      notify(blocked==='地址冲突' ? '多台设备使用了这个地址。请刷新列表后再连接。' :
-        '此设备不在当前资料的信任列表中。请连接双方都已记住的设备。');
-      $('host').focus();
-      return;
+      return connectionError(blocked==='地址冲突' ? '多台设备使用了这个地址。请刷新列表后再连接。' :
+        '此设备不在当前资料的信任列表中。请连接双方都已记住的设备。',true);
     }
     call('connect', match[1], port, quality());
   }
@@ -299,24 +329,39 @@ export function createUI(actions) {
 
   const permissionHelp=$('permission-tip').textContent;
   function renderHome(s) {
+    const lab=s.flashAvailable===true && !s.enabled && !!s.reviewTarget;
+    $('flash-lab').hidden=!lab;
+    $('flash-start').disabled=!lab || !!s.session;
+    $('flash-peer').textContent=lab?s.reviewTarget:'';
+    const fullscreen=s.fullscreen===true;
+    $('home-exit-fullscreen').hidden=!fullscreen || !!s.session;
+    $('fullscreen-icon').setAttribute('href',fullscreen?'#i-contract':'#i-expand');
+    const label=fullscreen?'退出全屏':'进入全屏';
+    $('fullscreen').title=label;
+    $('fullscreen').setAttribute('aria-label',label);
     $('local-name').textContent = s.name;
     $('local-name').title = s.name;
     $('local-platform').textContent = osName(s.platform) + (s.version ? '  ·  v' + s.version : '');
     $('local-os').setAttribute('href', '#i-' + osIcon(s.platform));
-    const {addresses = [], devices = [], trusted = []} = s;
+    const {addresses = [], trusted = []} = s;
+    const restricted=s.localNetworkDenied===true;
+    // Addresses only describe interfaces. A cached beacon can outlive a denial.
+    const devices=restricted ? [] : s.devices || [];
     const readonly=viewerOnly();
     $('connect').disabled=readonly && !trusted.length;
     $('viewer-profile').hidden=!readonly;
     $('addresses').hidden=$('access').hidden=readonly;
     $('trust-hint').hidden=readonly;
     $('trust-readonly').hidden=!readonly;
-    const online = addresses.length > 0;
-    $('lan-status').textContent = online ? '局域网可用' : '未连接局域网';
-    $('lan').classList.toggle('online', online);
+    const hasAddress = addresses.length > 0;
+    const status=restricted ? '本地网络访问受限' : hasAddress ? '已获取局域网地址' : '未连接局域网';
+    if ($('lan-status').textContent!==status) $('lan-status').textContent=status;
+    $('lan').classList.toggle('online', hasAddress && !restricted);
+    $('lan').classList.toggle('restricted', restricted);
     const key = readonly ? 'hidden' : JSON.stringify([addresses, s.port]);
     if (addressesKey !== key) {
       addressesKey = key;
-      $('addresses').replaceChildren(...(readonly ? [] : online ? addresses.map(ip => addressRow(ip, s.port)) :
+      $('addresses').replaceChildren(...(readonly ? [] : hasAddress ? addresses.map(ip => addressRow(ip, s.port)) :
         [el('p', '', '未找到局域网地址')]));
     }
     $('allow').disabled = readonly;
@@ -356,10 +401,13 @@ export function createUI(actions) {
     $('device-count').textContent = devices.length;
     $('empty').hidden = devices.length > 0;
     $('devices').hidden = !devices.length;
-    $('empty-title').textContent = online ? '正在寻找附近的设备' : '请先连接局域网';
-    $('empty-desc').textContent = online ?
-      '在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。' :
-      '接入 Wi-Fi 或网线后，设备列表会自动更新。';
+    $('empty').classList.toggle('restricted', restricted);
+    $('empty-title').textContent = restricted ? '请允许 Uni Remote 访问本地网络' :
+      hasAddress ? '正在寻找附近的设备' : '请先连接局域网';
+    $('empty-desc').textContent = restricted ?
+      '在这台电脑的「系统设置 → 隐私与安全性 → 本地网络」中打开 Uni Remote 的开关，然后返回此处点「刷新」或重新连接。' :
+      hasAddress ? '在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。' :
+        '接入 Wi-Fi 或网线后，设备列表会自动更新。';
     const newDevices = JSON.stringify(readonly ? [devices,trusted.map(peer=>peer.id)] : devices);
     if (devicesKey !== newDevices) {
       devicesKey = newDevices;
@@ -420,6 +468,20 @@ export function createUI(actions) {
     $('perf-toggle').disabled = authentication;
     $('perf-hud').inert = authentication;
     $('viewer-login').hidden = !(watching && authentication);
+    const loginStream = watching && authentication && !!known && state.nativeVideo===true;
+    const control = loginStream && s.loginControl===true;
+    const preview = loginStream && !control;
+    $('login-input-hint').hidden = !preview;
+    $('confirm-login-surface').hidden = !preview;
+    $('confirm-login-surface').disabled = !preview;
+    $('login-control-on').hidden = !control;
+    // Keep pointer capture and held keys out of a view-only login stream.
+    const trial=watching && !authentication && s.trial;
+    $('flash-progress').hidden=!trial;
+    $('flash-progress').textContent=!trial ? '' : trial.paused
+      ? '已暂停 · 等待窗口可见'
+      : [trial.trial+'/'+trial.total,['','文字','拖动','滚动','动态'][trial.phase],trial.fps+' FPS 档'].join(' · ');
+    video.inert = !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
     $('host-virtual').hidden = !(!viewer && streaming && virtual);
     $('open-login').hidden = !login;
@@ -438,9 +500,9 @@ export function createUI(actions) {
     if (!s) return;
     const name = known?.name || s.peer?.name || s.host;
     if (watching) {
-      $('viewer-name').textContent = name;
+      $('viewer-name').textContent = trial?'':name;
       $('viewer-name').title = name;
-      if (changed) video.focus({preventScroll:true});
+      if (changed && !authentication && !trial) video.focus({preventScroll:true});
       return;
     }
     const shortcutHint = s.shortcut
@@ -488,23 +550,41 @@ export function createUI(actions) {
   }
 
   function render(next) {
+    // Keep manual retries in the same mode as the reviewed connection.
+    // Never replace edits on refresh, timeout or a later session.
+    if (!state && next.nativeVideo && next.reviewTarget) {
+      $('host').value=next.reviewTarget;
+      $('resolution').value='3840x2160';
+      $('fps').value='60';
+      $('display-virtual').checked=true;
+    }
     const previousError = state?.error;
+    const wasViewer = state?.session?.role==='viewer';
     const switched = state && viewerOnly()!==(next.viewerProfile===true);
     if (switched && $('trust').open) $('trust').close();
+    const resetDenied=state?.localNetworkDenied===true && next.localNetworkDenied!==true && !pendingDial;
+    if (switched || resetDenied || (next.session && !state?.session)) connectionError();
     state = next;
     updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
     if (switched && !next.session) $('host').focus({preventScroll:true});
-    if (next.error && next.error !== previousError) {
-      const hint=next.error==='无法连接或安全连接已中断' ?
+    if (next.error && (next.error !== previousError || pendingDial)) {
+      const hint=next.localNetworkDenied!==true && next.error==='无法连接或安全连接已中断' ?
         '。请确认对方保持清醒且已开启「允许被控」。锁屏登录需双方已记住对方。':'';
-      notify(next.error+hint);
+      if (!next.session && !switched && (pendingDial || wasViewer)) connectionError(next.error+hint);
+      else notify(next.error+hint);
     }
     if (previousError && !next.error) notify('');
   }
 
-  $('resolution').onchange = updateFrameLimit;
+  $('resolution').onchange = $('fps').onchange = updateFrameLimit;
+  latestFrame.onchange = () => {
+    if (latestFrame.disabled || state?.session) return;
+    preferLatest = latestFrame.checked;
+    try { window.localStorage.setItem(latestKey, preferLatest ? '1' : '0'); }
+    catch { notify('无法保存最新帧策略，当前窗口内仍可使用。'); }
+  };
   for (const area of [$('session'), $('stage'), $('trust')]) {
     area.addEventListener('keydown', event => {
       if (event.repeat && event.target.closest?.('button') &&
@@ -513,6 +593,12 @@ export function createUI(actions) {
   }
   updateFrameLimit();
   $('manual').onsubmit = manual;
+  $('flash-start').onclick=event=>{
+    if (!event.isTrusted || !state?.flashAvailable || state.session || state.enabled ||
+        $('flash-start').disabled || !document.hasFocus() || document.hidden || !navigator.userActivation?.isActive) return;
+    call('flash',$('flash-plan').value);
+  };
+  $('host').addEventListener('input',()=>connectionError());
   $('allow').onclick = () => call('setEnabled', !state.enabled);
   const localSetting = event => event.isTrusted && document.hasFocus() && $('trust').open &&
     !viewerOnly() && !state?.session && state?.platform==='darwin' && !event.currentTarget.disabled;
@@ -568,9 +654,33 @@ export function createUI(actions) {
     $('login-display-choice').disabled = true;
     call('openLogin', s.id, code);
   };
+  $('confirm-login-surface').onclick = event => {
+    const s = state.session;
+    if (!event?.isTrusted || event.currentTarget!==$('confirm-login-surface') ||
+        event.currentTarget.hidden || event.currentTarget.disabled || document.hidden ||
+        !document.hasFocus() || !navigator.userActivation?.isActive) return;
+    if (s?.role!=='viewer' || s.phase!=='streaming' || s.authentication!==true ||
+        s.loginControl===true || !s.peer?.id || !state.trusted?.some(peer=>peer.id===s.peer.id) ||
+        !Number.isSafeInteger(s.loginDeadlineMs) || Date.now()>=s.loginDeadlineMs) return;
+    call('confirmLoginSurface',s.id);
+  };
+  const homeActive=()=>!!state && !state.session && !$('trust').open;
+  $('home-exit-fullscreen').onclick=()=>{
+    if (homeActive() && state.fullscreen) call('fullscreen',false);
+  };
+  document.addEventListener('keydown',event=>{
+    if (!homeActive() || event.defaultPrevented || event.repeat || event.isComposing ||
+        event.metaKey || event.shiftKey || event.ctrlKey || event.altKey) return;
+    const escape=event.key==='Escape' || event.code==='Escape';
+    const f11=state.platform==='win32' && (event.key==='F11' || event.code==='F11');
+    if (!(escape && state.fullscreen) && !f11) return;
+    event.preventDefault();
+    call('fullscreen',!state.fullscreen);
+  });
   $('fullscreen').onclick = () => {
-    call('fullscreen');
-    video.focus({preventScroll:true});
+    if (state?.session?.role!=='viewer' || state.session.phase!=='streaming') return;
+    call('fullscreen',!state.fullscreen);
+    if (!video.inert) video.focus({preventScroll:true});
   };
   $('dismiss').onclick = () => notify('');
   stats();

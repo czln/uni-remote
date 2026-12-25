@@ -12,6 +12,12 @@ const {
   APPROVED_LIMITATIONS,
 } = schema;
 
+const FLOW_COLUMNS=[
+  'skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
+  'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
+  'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount'
+];
+
 const EXPECTED_COLUMNS = [
   'elapsedMs', 'intervalMs', 'ageSamples',
   'width',
@@ -59,6 +65,7 @@ const EXPECTED_COLUMNS = [
   'hostLateMs',
   'visibleAgeP95Ms','visibleAgeOver50Pct','visibleAgeOver100Pct','visibleAgeDurationMs',
   'displaySync',
+  ...FLOW_COLUMNS,
 ];
 
 function makeFullRow(overrides = {}) {
@@ -109,6 +116,7 @@ function makeFullRow(overrides = {}) {
     hostLateMs:null,
     visibleAgeP95Ms:null,visibleAgeOver50Pct:null,visibleAgeOver100Pct:null,visibleAgeDurationMs:null,
     displaySync:null,
+    ...Object.fromEntries(FLOW_COLUMNS.map(key=>[key,null])),
     ...overrides,
   };
 }
@@ -185,6 +193,7 @@ test('serializes full typed diagnostic rows accurately', () => {
     '',
     '53.125','5.4','0','9811.5',
     'false',
+    ...FLOW_COLUMNS.map(()=>''),
   ];
   assert.deepEqual(cells, expectedValues);
 });
@@ -210,6 +219,9 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
   assert.equal(active.hostLateMs,null);
+  const v12=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('displaySync')+1));
+  assert.equal(v12[0].length,77);
+  assert.deepEqual(parseSession(v12.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
   const v11=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('visibleAgeDurationMs')+1));
   assert.equal(v11[0].length,76);
   assert.deepEqual(parseSession(v11.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
@@ -256,7 +268,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6,v7,v8,v9,v10,v11].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8,v9,v10,v11,v12].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }
@@ -300,7 +312,7 @@ test('late arrivals round-trip only for complete and ordered Metal host reports'
   ];
   const csv=serializeCsv(rows);
   const [header,first,onTime,last]=splitCsvLines(csv);
-  assert.equal(header.split(',').length,77);
+  assert.equal(header.split(',').length,EXPECTED_COLUMNS.length);
   assert.deepEqual([first,onTime,last].map(line=>line.split(',')[EXPECTED_COLUMNS.indexOf('hostLateMs')]),['1','','500']);
   assert.deepEqual(parseSession(csv,schema),rows);
   for (const [key,value] of [['hostSampleId',null],['hostIntervalMs',null],['hostSampleAgeMs',null],
@@ -358,7 +370,8 @@ test('a 72-column backfilled row retains every original value without inventing 
   const [prior]=parseSession('\uFEFF'+names+'\n'+values+'\n',schema);
   assert.equal(prior.hostLateMs,7);
   for (const key of EXPECTED_COLUMNS.slice(72)) assert.equal(prior[key],null);
-  assert.deepEqual(splitCsvLines(serializeCsv([prior])),[EXPECTED_COLUMNS.join(','),values+',,,,,']);
+  assert.deepEqual(splitCsvLines(serializeCsv([prior])),
+    [EXPECTED_COLUMNS.join(','),values+','.repeat(EXPECTED_COLUMNS.length-72)]);
   for(const n of [1,2,3]) {
     const tail=EXPECTED_COLUMNS.slice(72,72+n).join(',');
     assert.throws(()=>parseSession(names+','+tail+'\n'+values+','.repeat(n),schema),/列名不匹配/);
@@ -374,17 +387,23 @@ test('sync state survives async and chunked CSV export without confusing false a
   assert.equal(await schema.serializeCsvAsync(rows),csv);
   assert.equal(await schema.serializeCsvChunks([rows.slice(0,1),rows.slice(1)]),csv);
   const lines=splitCsvLines(csv);
-  assert.deepEqual(lines.map(l=>l.split(',').at(-1)),['displaySync','true','false','','','']);
+  const sync=EXPECTED_COLUMNS.indexOf('displaySync');
+  assert.deepEqual(lines.map(l=>l.split(',')[sync]),['displaySync','true','false','','','']);
+  const replaceSync=(line,value)=>{
+    const cells=line.split(',');
+    cells[sync]=value;
+    return lines[0]+'\n'+cells.join(',');
+  };
   assert.deepEqual(parseSession(csv,schema).map(r=>r.displaySync),[true,false,null,null,null]);
   const invalid={transport:'metal',displaySync:'false'};
   await assert.rejects(schema.serializeCsvChunks([rows,[invalid]]),/Invalid performance sample at row 5/);
   for (const displaySync of [true,false]) {
     assert.throws(()=>serializeCsv([{displaySync}]),TypeError);
     assert.throws(()=>serializeCsv([{transport:'webrtc',displaySync}]),TypeError);
-    assert.throws(()=>parseSession(lines[0]+'\n'+lines.at(-1)+displaySync,schema),/采样格式无效/);
+    assert.throws(()=>parseSession(replaceSync(lines.at(-1),displaySync),schema),/采样格式无效/);
   }
   for (const value of ['TRUE','FALSE','0','1','yes','false ','=TRUE()']) {
-    assert.throws(()=>parseSession(lines[0]+'\n'+lines[3]+value,schema),/采样格式无效/);
+    assert.throws(()=>parseSession(replaceSync(lines[3],value),schema),/采样格式无效/);
   }
 });
 
@@ -394,7 +413,23 @@ test('legacy 76-column Metal rows keep existing visible age with sync unknown',(
   const legacy=splitCsvLines(serializeCsv([row])).map(line=>line.split(',').slice(0,76).join(','));
   assert.deepEqual(parseSession(legacy.join('\r\n'),schema),[row]);
   assert.deepEqual(splitCsvLines(serializeCsv(parseSession(legacy.join('\n'),schema))),
-    [legacy[0]+',displaySync',legacy[1]+',']);
+    [EXPECTED_COLUMNS.join(','),legacy[1]+','.repeat(EXPECTED_COLUMNS.length-76)]);
+});
+
+test('transport measurements round-trip in chunks and remain missing in 77-column reports',async()=>{
+  const row=makeFullRow({displaySync:false,captureDropped:15,
+    skipOther:0,skipCredit:1,skipLatest:2,skipEncoder:3,skipAdmission:4,skipCodec:5,
+    packetQueueP95Ms:0.5,encodeP95Ms:20,hostLoopLagMaxMs:2.5,relayBlockedMs:0,tcpPeakBufferedBytes:12000,
+    ackWaitP95Ms:1.25,videoRttMaxMs:83.5,viewerLoopLagMaxMs:2,controlRttMaxMs:75.5,controlRttAgeMs:47,controlRttCount:7});
+  const next=makeFullRow({elapsedMs:2000,hostSampleId:2,controlRttCount:0});
+  const report=serializeCsv([row,next]);
+  assert.equal(await schema.serializeCsvChunks([[row],[next]]),report);
+  assert.deepEqual(parseSession(report,schema),[row,next]);
+  const legacy=splitCsvLines(report).map(line=>line.split(',').slice(0,77).join(','));
+  const [old]=parseSession(legacy.join('\n'),schema);
+  assert.equal(old.displaySync,false);
+  assert.equal(old.captureDropped,15);
+  for (const key of FLOW_COLUMNS) assert.equal(old[key],null,key);
 });
 
 test('export and import require both drawable axes and matching source bounds',()=>{

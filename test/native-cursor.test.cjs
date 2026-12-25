@@ -7,8 +7,11 @@ const path=require('node:path');
 const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../src/main/native-video.cjs'),'utf8');
 
-function fixture({version=1,legacy=false,enable=()=>true,adopt=true}={}) {
+function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=true,flashLab=false,
+    visibility=()=>true,status=()=>1,missingVisibility=false}={}) {
   const events=[];
+  const timers=new Map();
+  const poll=()=>{for (const [id,ms] of timers) if (ms===20) id();};
   class Pipe {
     constructor({fd}) {
       assert.equal(fd,92);
@@ -24,7 +27,8 @@ function fixture({version=1,legacy=false,enable=()=>true,adopt=true}={}) {
   const socket={pipe(p){events.push('connect');return p;},unpipe(){}};
   const lib={func(signature) {
     const name=signature.match(/ur_\w+/)[0];
-    if (name==='ur_use_local_cursor' && legacy) throw Error('unsupported symbol');
+    if (legacy && ['ur_use_local_cursor','ur_use_latest_frame'].includes(name)) throw Error('unsupported symbol');
+    if (['ur_login_visible','ur_login_source_ready'].includes(name) && missingVisibility) throw Error('unsupported symbol');
     return (...args)=>{
       if (name==='ur_version') return version;
       events.push(name);
@@ -34,6 +38,11 @@ function fixture({version=1,legacy=false,enable=()=>true,adopt=true}={}) {
       }
       assert.equal(args[0],42);
       if (name==='ur_use_local_cursor') return enable();
+      if (name==='ur_use_latest_frame') return latest();
+      if (name==='ur_login_visible' || name==='ur_login_source_ready') return visibility();
+      if (name==='ur_status') return status();
+      if (name==='ur_flash_enable') return true;
+      if (name==='ur_flash_visibility') return 7;
     };
   }};
   const mod={exports:{}};
@@ -43,12 +52,145 @@ function fixture({version=1,legacy=false,enable=()=>true,adopt=true}={}) {
     if (name==='node:fs') return {closeSync:fd=>events.push('close '+fd)};
     if (name==='node:path' || name==='node:os') return {};
     throw Error('unexpected dependency');
-  },setInterval:()=>1,clearInterval(){},clearTimeout(){}});
-  const launch=mod.exports.loadVideo('fixture',{getNativeWindowHandle:()=>Buffer.alloc(8,1)},version);
+  },setInterval(fn,ms){timers.set(fn,ms);return fn;},clearInterval(fn){timers.delete(fn);},clearTimeout(){}});
+  const launch=mod.exports.loadVideo('fixture',{getNativeWindowHandle:()=>Buffer.alloc(8,1)},version,{flashLab});
   const open=opts=>launch({role:'host',authentication:false,localCursor:true,displayId:1,socket,
     format:{width:1920,height:1080,fps:30,codec:'H265',kbps:40000},...opts});
-  return {launch,events,open};
+  return {launch,events,open,poll};
 }
+
+test('latest frame starts on the host before transfer, independently of cursor and lab flags',()=>{
+  for (const fps of [60,120]) {
+    const {launch,open,events}=fixture();
+    assert.equal(launch.latestFrame,true);
+    assert.equal(launch.trialLib,undefined);
+    const video=open({latestFrame:true,localCursor:false,
+      format:{width:2560,height:1600,fps,codec:'H265',kbps:60000}});
+    video.stop();
+    assert.deepEqual(events,['ur_open','adopt','ur_use_latest_frame','connect','ur_start','destroy','ur_close']);
+  }
+});
+
+test('unsupported latest frame requests fail before capture and native refusal cleans up',()=>{
+  const format={width:1920,height:1080,fps:60,codec:'H265',kbps:40000};
+  for (const flags of [{version:2},{legacy:true}]) assert.equal(fixture(flags).launch.latestFrame,false);
+  const {open,events}=fixture({flashLab:true});
+  for (const extra of [{authentication:true},{authentication:undefined},{role:'viewer'},{trialMode:0},
+    {format:{...format,fps:30}},{format:{...format,codec:'H264'}}])
+    assert.throws(()=>open({format,latestFrame:true,...extra}),/最新帧策略/);
+  assert.deepEqual(events,[]);
+  const failed=fixture({latest:()=>false});
+  assert.throws(()=>failed.open({format,latestFrame:true}),/无法启用最新帧策略/);
+  assert.deepEqual(failed.events,['ur_open','adopt','ur_use_latest_frame','destroy','ur_close']);
+});
+
+test('only explicit desktop trials enable the comparison endpoints before transfer',()=>{
+  for (const flags of [{},{version:2,flashLab:true}]) {
+    const {launch,open,events}=fixture(flags);
+    assert.equal(launch.trialLib,undefined);
+    assert.throws(()=>open({trialMode:0}),/不能参与/);
+    assert.deepEqual(events,[]);
+  }
+  const {launch,events,open}=fixture({flashLab:true});
+  assert.ok(launch.trialLib);
+  for (const config of [{trialMode:4},{trialMode:-1},{trialMode:1.5},{trialMode:0,authentication:true}])
+    assert.throws(()=>open(config),/不能参与/);
+  assert.deepEqual(events,[]);
+  const video=open({trialMode:0,format:{width:3840,height:2160,fps:120,kbps:100000,codec:'H265'}});
+  assert.ok(events.indexOf('ur_flash_enable')>=0 && events.indexOf('ur_flash_enable')<events.indexOf('connect'));
+  assert.equal(video.visibility(),0);
+  assert(!events.includes('ur_flash_visibility'));
+  video.stop();
+  const viewer=open({role:'viewer',trialMode:1,format:{width:3840,height:2160,fps:60,kbps:60000,codec:'H265'}});
+  assert.equal(viewer.visibility(),7);
+  viewer.stop();
+  assert.equal(viewer.visibility(),0);
+  assert.equal(events.filter(v=>v==='ur_flash_visibility').length,1);
+  const normal=open({role:'viewer'});
+  assert.equal(normal.visibility,undefined);
+  normal.stop();
+});
+
+test('only an isolated, visibly presented login surface allows viewer input',()=>{
+  const missing=fixture({missingVisibility:true});
+  assert.throws(()=>missing.open({role:'viewer',authentication:true}),/不能验证登录画面/);
+  assert.deepEqual(missing.events,[]);
+  const desktop=missing.open({role:'viewer'});
+  assert.equal(desktop.loginVisible(),false);
+  desktop.stop();
+  for (const initial of [false,1,undefined,()=>{throw Error('binding failed');}]) {
+    let visible=initial;
+    let running=0;
+    const {events,open,poll}=fixture({
+      visibility:()=>typeof visible==='function'?visible():visible,
+      status:()=>running
+    });
+    let ready=0;
+    const failures=[];
+    const session=open({role:'viewer',authentication:true,
+      onReady(){ready++;},onError(error){failures.push(error.message);},
+      onSample(){assert.fail('login must not produce samples');}});
+    poll();
+    assert(!events.includes('ur_login_visible'));
+    running=1;
+    poll();
+    assert.equal(ready,0);
+    assert.equal(session.loginVisible(),false);
+    visible=true;
+    poll();poll();
+    assert.equal(ready,1);
+    assert.equal(session.loginVisible(),true);
+    visible=initial;
+    assert.equal(session.loginVisible(),false);
+    visible=true;
+    assert.equal(session.loginVisible(),true);
+    running=-9;
+    assert.equal(session.loginBlank(),true);
+    poll();poll();
+    assert.deepEqual(failures,['未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。']);
+    assert.equal(session.loginVisible(),false);
+    assert.equal(session.loginBlank(),false);
+    session.stop();
+    assert.equal(events.filter(e=>e==='ur_close').length,1);
+    assert(!events.includes('ur_metrics'));
+  }
+});
+
+test('host login requires a guarded capture source and checks it between status polls',()=>{
+  const old=fixture({missingVisibility:true});
+  assert.throws(()=>old.open({role:'host',authentication:true}),/不能验证登录画面/);
+  assert.deepEqual(old.events,[]);
+  let allowed=false,ready=0,status=1;
+  const {events,open,poll}=fixture({visibility:()=>allowed,status:()=>status});
+  const media=open({role:'host',authentication:true,onReady(){++ready;},
+    onError(error){assert.match(error.message,/未收到可见的/);}});
+  poll();
+  assert.equal(ready,0);
+  allowed=true;
+  poll();
+  assert.equal(ready,1);
+  assert(media.loginVisible());
+  allowed=false;
+  assert(!media.loginVisible());
+  status=-9;poll();
+  assert.equal(events.at(-1),'ur_close');
+  assert.equal(ready,1);
+  assert(!events.includes('ur_metrics'));
+});
+
+test('initial native blank and status errors cannot trigger ready or leak error text',()=>{
+  for (const status of [()=>-9,()=>{throw Error('internal');}]) {
+    const {open,poll,events}=fixture({status});
+    let failure;
+    const session=open({role:'viewer',authentication:true,
+      onReady(){assert.fail('blank cannot be ready');},onError(error){failure=error.message;}});
+    poll();
+    assert.match(failure,/未收到可见的.*请勿盲输密码/);
+    assert.doesNotMatch(failure,/internal/);
+    assert.equal(session.loginVisible(),false);
+    assert.equal(events.at(-1),'ur_close');
+  }
+});
 
 test('a negotiated desktop opts into local cursor once before any media flow',()=>{
   const {launch,open,events}=fixture();

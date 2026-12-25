@@ -44,8 +44,48 @@ function host(platform, displayId, options={}) {
     load: () => ({ func: name => { assert.ok(Object.hasOwn(funcs, name)); return funcs[name]; } }),
     struct: fields => fields, sizeof: () => 8
   };
-  return Object.assign(state, createInput(screen, { displayId, platform, ffi,...options }));
+  return Object.assign(state, createInput(screen, { displayId, platform, ffi,outputReady:()=>true,...options }));
 }
+
+test('a sleeping display blocks cleanup, including retried releases after a wake',()=>{
+  for (const loginOwner of [undefined,()=>321]) {
+    let ready=true;
+    const h=host('darwin',2,{loginOwner,outputReady:()=>ready});
+    h.handle(key('ShiftLeft'));
+    h.handle(button(0,true));
+    assert.equal(h.events.length,2);
+    ready=false;
+    assert.equal(h.handle({type:'reset'}),true);
+    ready=true;
+    assert.equal(h.releaseAll(),true);
+    assert.throws(()=>h.handle(key('KeyX')),/显示输出/);
+    assert.equal(h.events.length,2);
+  }
+});
+
+test('the final power check is mandatory even for a wheel after a move and for a verified PID',()=>{
+  assert.throws(()=>host('darwin',2,{outputReady:null}),/显示状态/);
+  let calls=0;
+  const desktop=host('darwin',2,{outputReady:()=>++calls===1});
+  assert.throws(()=>desktop.handle(wheel(1,1)),/显示输出/);
+  assert.equal(desktop.events.length,1);
+  assert.equal(desktop.freed.length,2);
+  for (const read of [()=>false,()=>undefined,()=>{throw Error('private');}]) {
+    const login=host('darwin',2,{loginOwner:()=>123,outputReady:read});
+    assert.throws(()=>login.handle(move()),/显示输出/);
+    assert.equal(login.events.length,0);
+    assert.equal(login.freed.length,1);
+  }
+});
+
+test('a system sleep notification irrevocably freezes the current input route',()=>{
+  const h=host('darwin',2);
+  h.handle(button(0,true));
+  h.freeze();
+  assert.equal(h.releaseAll(),true);
+  assert.equal(h.events.length,1);
+  assert.throws(()=>h.handle(move()),/显示输出/);
+});
 
 test('input rejects unknown commands, invalid coordinates and non-whitelisted key values before native calls', () => {
   for (const platform of ['darwin', 'win32']) {

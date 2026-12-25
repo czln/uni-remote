@@ -25,10 +25,11 @@ if [[ ! -d "$sdk" ]]; then sdk=$(xcrun --sdk macosx --show-sdk-path); fi
 cc=(xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations
     -isysroot "$sdk" -arch arm64 -mmacosx-version-min=14.4 -fobjc-arc -fvisibility=hidden -Inative/mac -I"$module")
 swift=(xcrun swiftc -sdk "$sdk" -target arm64-apple-macosx14.4 -O -warnings-as-errors -module-cache-path "$out/SwiftCache")
-"${cc[@]}" -DUR_SYSTEM_LOGIN_ONLY "$module"/{PeerCode,Agent,Wire}.mm native/mac/{Display,Host,Encoder,Channel,Metrics,Console}.mm \
+"${cc[@]}" -DUR_SYSTEM_LOGIN_ONLY -DUR_WINDOW_PREVIEW=1 "$module"/{PeerCode,Agent,Wire}.mm \
+    native/mac/preview/MacWindow.mm native/mac/{Host,Encoder,Channel,Metrics,Console}.mm \
     -framework Foundation -framework AppKit -framework ApplicationServices -framework Security \
     -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
-    -framework VideoToolbox -o "$agent"
+    -framework VideoToolbox -framework IOKit -o "$agent"
 for name in PeerCode Broker Server Beacon Enrollment VideoRelay TLS Wire; do
     "${cc[@]}" -c "$module/$name.mm" -o "$dir/$name.o"
 done
@@ -39,7 +40,7 @@ done
 # Build guards cover the complete, direct imports of each executable.
 nm -uj "$agent" > "$dir/agent-symbols"
 nm -uj "$dir/$broker" > "$dir/broker-symbols"
-if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|CGEventPost|CGEventTapCreate|exec.*|system|popen)$' "$dir/agent-symbols" ||
+if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|IOPM.*|CGEventPost|CGEventTapCreate|CGConfigure.*|CGDisplaySetDisplayMode|exec.*|system|popen)$' "$dir/agent-symbols" ||
    grep -Eq '^_(CGEvent.*|CGWindow.*|CGDisplay.*|AX.*|exec.*|system|popen|OBJC_CLASS_\$_(SCStream|NSApplication))$' "$dir/broker-symbols"; then
     echo 'Unexpected cross-process capability' >&2
     exit 1

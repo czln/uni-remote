@@ -121,7 +121,22 @@ test('quit and system shutdown never wait for a host decision or reopen a window
   }
 });
 
-test('failure signals bypass confirmation before existing handlers close the window',()=>{
+test('a recovered UI retains its Dock action and hosting safeguards',()=>{
+  for (const [target,failed,restored] of [['wc','render-process-gone','did-finish-load'],['win','unresponsive','responsive']]) {
+    const f=fixture();
+    f.env.visible=f.env.focused=false;
+    f[target].emit(failed);
+    f.app.emit('activate');
+    assert.deepEqual(f.calls,[]);
+    f[target].emit(restored);
+    f.app.emit('activate');
+    assert.deepEqual(f.calls,['show','focus']);
+    assert(f.close(0));
+    assert.equal(f.dialogs.length,1);
+  }
+});
+
+test('failure signals bypass confirmation while the page cannot answer',()=>{
   for (const [owner,event] of [['wc','render-process-gone'],['win','unresponsive']]) {
     let prevented;
     const f=fixture({before:parts=>parts[owner].on(event,()=>{prevented=parts.close(1);})});

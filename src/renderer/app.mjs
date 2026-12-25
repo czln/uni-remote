@@ -9,6 +9,7 @@ const {command,listen}=window.uni;
 let session,media,history,loginRequest,exportChunks;
 const ui=createUI({
   connect:(host,port,quality)=>command('connect',{host,port,quality}),
+  flash:name=>{if (!session) command('flash',name);},
   forget:id=>command('forget',id),
   setEnabled:enabled=>command('allow',enabled),
   setLoginItem:enabled=>command('loginItem',enabled),
@@ -17,18 +18,26 @@ const ui=createUI({
   approve:remember=>command('approve',remember,session?.id),
   openLogin:(id,code=null)=>{
     if (session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
+    if (document.hidden || !document.hasFocus() || !navigator.userActivation?.isActive) return;
     loginRequest=id;
     command('openLogin',code,id);
   },
+  confirmLoginSurface:id=>{
+    if (!watching() || session.authentication!==true || session.loginControl===true ||
+        !media || !id || loginRequest!==id || session.id!==id || document.hidden ||
+        !document.hasFocus() || !navigator.userActivation?.isActive) return;
+    command('confirmLoginSurface',null,session.id);
+  },
   stop:()=>command('stop',null,session?.id),
-  fullscreen:()=>command('fullscreen'),
+  fullscreen:enabled=>command('fullscreen',enabled,session?.id),
   refresh:()=>command('refresh'),
   permission:kind=>command('permission',kind)
 });
 const watching=()=>session?.role==='viewer' && session.phase==='streaming';
 const diagnostics=()=>watching() && !session.authentication;
 const reset=attachInput(ui.video,data=>{
-  if (watching() && (!session.authentication || (loginRequest===session.id && media))) {
+  if (watching() && !session.trial && (!session.authentication || (loginRequest===session.id && media &&
+      (data.type==='reset' || session.loginControl===true)))) {
     command('input',data,session.id);
   }
 },{isLogin:()=>session?.authentication===true});
@@ -73,7 +82,7 @@ function nativeView(id) {
   }};
 }
 function sampleRow(id,sample) {
-  if(!history || session?.id!==id || session.authentication) return;
+  if(!history || session?.id!==id || session.authentication || session.trial?.paused) return;
   const row=history.push(sample);
   ui.stats(row);
   panel.push(row,history.correction?.());
@@ -93,6 +102,16 @@ listen((type,payload)=>{
     const handoff=next?.authentication && next.phase==='handoff' && session?.phase!=='handoff';
     if(handoff || session?.id!==next?.id || !!session?.authentication!==!!next?.authentication) {
       clearSession();
+    } else if (next?.trial && next.role==='viewer' && next.video &&
+        (next.trial.trial!==session?.trial?.trial || next.trial.phase!==session?.trial?.phase ||
+         !!next.trial.paused!==!!session?.trial?.paused)) {
+      // The session persists across transports. The old samples do not.
+      exporter.cancel();
+      history?.clear();
+      history=createHistory();
+      panel.reset(true);
+      panel.setTarget(next.video,true);
+      ui.stats();
     }
     session=next;
     exportChunks=payload.exportChunks===true;
@@ -103,7 +122,10 @@ listen((type,payload)=>{
       command('stop',null,session.id);
     }
     ui.render(payload);
-    if (diagnostics() && session.video) panel.setFormat(session.video);
+    if (diagnostics()) {
+      if (session.video) panel.setFormat(session.video);
+      panel.setLatestFrame(session.latestFrameRequested,session.video?.latestFrame);
+    }
     media?.layout?.();
     return;
   }

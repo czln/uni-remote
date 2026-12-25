@@ -1,11 +1,12 @@
 {
   "name": "uni-remote",
   "productName": "Uni Remote",
-  "version": "0.4.8",
+  "version": "0.4.31",
   "description": "局域网双向桌面控制",
   "private": true,
   "main": "src/main/entry.cjs",
   "scripts": {
+    "check:mac-pair": "node scripts/check-mac-pair.cjs",
     "build:mac": "bash native/mac/build.sh work/native/UniVideo.dylib production && bash native/mac/build-display-mode.sh work/native/UniDisplayMode",
     "test:report": "node scripts/mac-perf/loop-run.cjs --report-ui",
     "test:first-login": "bash scripts/mac-first-login/check.sh",

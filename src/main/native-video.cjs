@@ -3,6 +3,7 @@ const net=require('node:net');
 const os=require('node:os');
 const path=require('node:path');
 
+const LOGIN_FRAME_UNAVAILABLE='未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。';
 const errors={
   '-1':'视频连接中断，请检查网络后重新连接。',
   '-2':'无法持续采集主屏，请检查录屏权限和当前显示器。',
@@ -10,7 +11,8 @@ const errors={
   '-4':'无法用硬件解码当前视频。',
   '-5':'Metal 显示失败，请检查显示器后重新连接。',
   '-6':'收到不符合约定的视频数据，已停止会话。',
-  '-7':'视频传输超时，已停止会话。'
+  '-7':'视频传输超时，已停止会话。',
+  '-9':LOGIN_FRAME_UNAVAILABLE
 };
 function resolveFormat(settings,display) {
   const w=Math.round(display.bounds.width*display.scaleFactor);
@@ -39,7 +41,7 @@ function validLayout(values) {
     values[1]>=40 && values[2]>=1 && values[3]>=1;
 }
 
-function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
+function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error('原生视频组件版本不匹配。');
   const open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');
@@ -47,10 +49,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,enableStillRecovery,useLocalCursor,openLoginViewer;
+  let classify,enableStillRecovery,useLocalCursor,useLatestFrame,openLoginViewer,loginVisible,loginSourceReady;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
+    try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
+    try {loginSourceReady=lib.func('bool ur_login_source_ready(void *)');} catch {}
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
+    try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
   }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
@@ -60,8 +65,25 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
   const input=lib.func('uint32_t ur_input(void *, uint32_t)');
   const sync=lib.func('void ur_sync(void *, bool)');
   const close=lib.func('void ur_close(void *)');
-  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor})=>{
+  const lab=version===1 && flashLab===true;
+  let enableTrial,resetTrial,reportTrial,markTrial,visibilityTrial;
+  if (lab) {
+    try {
+      resetTrial=lib.func('void ur_flash_reset(void *)');
+      markTrial=lib.func('void ur_flash_mark(void *,uint32_t)');
+      reportTrial=lib.func('int ur_flash_report(void *,void *,int)');
+      visibilityTrial=lib.func('uint32_t ur_flash_visibility(void *)');
+      enableTrial=lib.func('bool ur_flash_enable(void *,uint32_t)');
+    } catch { /* An ordinary build deliberately omits experimental symbols. */ }
+  }
+  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor,latestFrame,trialMode})=>{
     const viewer=role==='viewer';
+    if (latestFrame===true && (role!=='host' || authentication!==false || !launch.latestFrame ||
+        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265'))
+      throw Error('当前视频会话不支持最新帧策略。');
+    if (trialMode!==undefined && (authentication!==false || !enableTrial ||
+        !Number.isInteger(trialMode) || trialMode<0 || trialMode>3))
+      throw Error('当前端点不能参与桌面对照。');
     const requestCursor=role==='host' && authentication===false && localCursor===true;
     if (requestCursor && !launch.localCursor) throw Error('此原生组件不支持本机指针。');
     const view=viewer ? win.getNativeWindowHandle().readBigUInt64LE() : 0n;
@@ -72,22 +94,34 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
     // permit a login session on either end without native isolation.
     if (authentication && (version!==1 || !openLoginViewer))
       throw Error('原生组件不支持隔离的登录视频，请更新 Uni Remote。');
+    if (authentication && !(viewer ? loginVisible : loginSourceReady))
+      throw Error('原生组件不能验证登录画面，请更新 Uni Remote。请勿盲输密码。');
     if (authentication && (authentication!==true || (!viewer && role!=='host') ||
         fps!==30 || kbps!==40000 || codec!=='H265' || !Number.isInteger(width) ||
         !Number.isInteger(height) || width<16 || height<16 || width%2 || height%2 ||
         width>1920 || height>1080)) throw Error('系统登录视频参数无效。');
     const owner=login && lib.func('int ur_login_owner(void *)');
+    const confirm=login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
     let pointer=login
       ? lib.func('void *ur_open_login(uint32_t,int,int,void *)')(displayId>>>0,width,height,fd)
       : authentication ? openLoginViewer(view,width,height,fd)
       : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
     if (!pointer) throw Error('原生视频组件无法启动，请检查显示器。');
-    let pipe,poll,timer,pendingReport,ready=false;
+    let pipe,poll,timer,pendingReport,relay,ready=false;
+    const loginViewer=viewer && authentication===true;
+    function visible() {
+      if (!pointer || !authentication) return false;
+      try {return (loginViewer ? loginVisible : loginSourceReady)(pointer)===true;} catch {return false;}
+    }
+    function currentStatus() {
+      try {return status(pointer);} catch {return loginViewer?-9:-1;}
+    }
     function stop() {
       if (!pointer) return;
       clearInterval(poll);
       clearInterval(timer);
       clearTimeout(pendingReport);
+      relay?.stop();
       const old=pointer;
       pointer=null;
       try {
@@ -105,15 +139,20 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
     }
     function check(ended=false) {
       if (!pointer) return;
-      const result=status(pointer);
+      const result=currentStatus();
       if (result<0 || ended) {
         // The session must release held input while it still owns the
         // verified login target. close() remains idempotent on re-entry.
-        try {return onError(Error(errors[result] || errors[-1]));} finally {stop();}
+        const message=loginViewer && !ready && (ended || result===-1)
+          ? LOGIN_FRAME_UNAVAILABLE : errors[result] || errors[-1];
+        try {return onError(Error(message));} finally {stop();}
       }
       if (result===1 && !ready) {
+        // A drawable may have been occluded before the main thread's poll.
+        // Wait for a visible present, bounded by the session's initial deadline.
+        if (authentication && !visible()) return;
         ready=true;
-        clearInterval(poll);
+        if (!authentication) clearInterval(poll);
         onReady();
       }
     }
@@ -121,6 +160,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false});
       pipe.on('error',()=>check(true));
       pipe.once('close',()=>check(true));
+      if (trialMode!==undefined && !enableTrial(pointer,trialMode))
+        throw Error('当前端点未能启用对照。');
+      if (latestFrame===true && useLatestFrame(pointer)!==true)
+        throw Error('无法启用最新帧策略，请关闭该选项后重新连接。');
       if (requestCursor) {
         let enabled=false;
         try {enabled=useLocalCursor(pointer)===true;} catch {}
@@ -129,6 +172,21 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       const raw=socket._handle?.fd;
       const applied=!!(classify && Number.isInteger(raw) && raw>=0 && classify(raw));
       onServiceClass?.(applied);
+      const counters=authentication || viewer ? null : Buffer.alloc(32);
+      function readBuffered() {
+        // Reacquire the optional descriptor every time. Never retain the
+        // descriptor or turn an unavailable TCP measurement into zero.
+        if (!pointer || !counters || socket.destroyed) return;
+        try {
+          const fd=socket._handle?.fd;
+          if (Number.isInteger(fd) && fd>=0 && tcp(fd,counters))
+            return Number(counters.readBigUInt64LE(24));
+        } catch { /* Native counters are optional. */ }
+      }
+      if (version===1 && authentication===false && trialMode===undefined &&
+          (viewer || role==='host') && socket.encrypted===true) {
+        relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe,socket,readBuffered});
+      }
       socket.pipe(pipe).pipe(socket);
       if (!viewer && !authentication && Number.isFinite(sourceHz) && sourceHz>0)
         lib.func('void ur_source_hz(void *, double)')(pointer,sourceHz);
@@ -137,26 +195,22 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       if (viewer && authentication===false) enableStillRecovery?.(pointer);
       start(pointer);
       poll=setInterval(()=>check(),20);
-      const buffer=authentication?null:Buffer.alloc(4096),counters=authentication?null:Buffer.alloc(32);
-      timer=setInterval(()=>{
+      const buffer=authentication?null:Buffer.alloc(4096);
+      if (!authentication) timer=setInterval(()=>{
         check();
         if (!pointer || authentication) return;
         const size=metrics(pointer,buffer,buffer.length);
         if (!size) return;
         let sample;
         try {sample=JSON.parse(buffer.toString('utf8',0,size));} catch {return;}
-        // A native TCP handle is optional across Electron versions. Never
-        // cache or close it, and never substitute zeros if it is unavailable.
-        if (!viewer && !socket.destroyed) {
-          const fd=socket._handle?.fd;
-          if (Number.isInteger(fd) && fd>=0 && tcp(fd,counters)) {
-            const fields=['tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes'];
-            for (const [i,key] of fields.entries()) {
-              const n=Number(counters.readBigUInt64LE(i*8));
-              if (Number.isSafeInteger(n)) sample[key]=n;
-            }
+        if (readBuffered()!==undefined) {
+          const fields=['tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes'];
+          for (const [i,key] of fields.entries()) {
+            const n=Number(counters.readBigUInt64LE(i*8));
+            if (Number.isSafeInteger(n)) sample[key]=n;
           }
         }
+        relay?.sample(sample);
         // Wait briefly for the matching host report on the control path.
         // Only the diagnostic event is deferred. Decoder credit, presentation,
         // input and the actual measurement timestamps stay on the fast path.
@@ -169,7 +223,34 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
     }
     return {
       stop,
+      ...(trialMode===undefined?{}:{
+        visibility() {
+          return viewer && pointer ? visibilityTrial(pointer) : 0;
+        },
+        mark(id) {
+          if (!viewer || !pointer || !Number.isInteger(id) || id<=0 || id>0xffffffff) return false;
+          markTrial(pointer,id);
+          return true;
+        },
+        reset() {
+          if (!pointer) return false;
+          resetTrial(pointer);
+          return true;
+        },
+        report() {
+          const out=Buffer.alloc(65536);
+          const size=pointer?reportTrial(pointer,out,out.length):0;
+          if (!(size>0 && size<=out.length)) throw Error('对照采样不可用。');
+          return JSON.parse(out.toString('utf8',0,size));
+        }
+      }),
+      loginVisible() {return ready && visible();},
+      // A socket EOF can race the status poll after native rejection.
+      loginBlank() {return !!pointer && loginViewer && currentStatus()===-9;},
       loginOwner() {return pointer && login && ready ? owner(pointer) : 0;},
+      confirmLoginSurface() {
+        return !!(login && confirm && pointer && ready && visible() && confirm(pointer)===true);
+      },
       input(mark=0) {
         if (!pointer || authentication || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
         return input(pointer,mark);
@@ -178,6 +259,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass}={}) {
       layout(rect) { if (pointer && viewer && validLayout(rect)) layout(pointer,...rect); }
     };
   };
+  if (enableTrial) Object.defineProperty(launch,'trialLib',{value:lib});
+  Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideo(win,packaged) {
@@ -185,6 +268,7 @@ function nativeVideo(win,packaged) {
       parseInt(os.release(),10)<23 || process.argv.includes('--compatible-video')) return null;
   const file=packaged ? path.join(process.resourcesPath,'../Frameworks/UniVideo.dylib')
     : path.resolve(__dirname,'../../work/native/UniVideo.dylib');
-  try { return loadVideo(file,win); } catch { return null; }
+  try { return loadVideo(file,win,1,{flashLab:packaged && process.argv.includes('--flash-lab')}); }
+  catch { return null; }
 }
-module.exports={nativeVideo,loadVideo,resolveFormat,validateFormat,validLayout};
+module.exports={nativeVideo,loadVideo,resolveFormat,validateFormat,validLayout,LOGIN_FRAME_UNAVAILABLE};

@@ -51,9 +51,13 @@ function macConsole(packaged) {
     const lib=require('koffi').load(file.video);
     const flags=lib.func('int ur_console_flags()');
     const session=()=>decodeFlags(flags());
+    const outputState=lib.func('int ur_output_state()');
+    const layoutPermitted=lib.func('bool ur_layout_permitted()');
+    const bareConsole=lib.func('bool ur_bare_console()');
+    const physicallyDetached=lib.func('bool ur_physically_detached()');
     let probe;
-    try {probe=lib.func('int ur_console_inventory(bool)');} catch {return {session};}
-    const base={session,async inventory(){
+    try {probe=lib.func('int ur_console_inventory(bool)');} catch {return {session,outputState,layoutPermitted};}
+    const base={session,outputState,layoutPermitted,bareConsole,physicallyDetached,async inventory(){
       let result=probe(true);
       for (let i=0;result===-1 && i<90;i++) {
         await wait(50);
@@ -62,6 +66,29 @@ function macConsole(packaged) {
       if (result<0) return {available:false,reason:['pending','unavailable','denied','not-locked'][-result-1]||'unknown'};
       return {available:true,primary:!!(result&1),loginWindow:!!(result&2),signedByApple:!!(result&4),covering:!!(result&8),verifiedOwner:!!(result&16)};
     }};
+    try {
+      const route=lib.func('int ur_local_path(const char *, int)');
+      base.localPath=(host,port)=>new Promise(resolve=>{
+        route.async(host,port,(error,value)=>resolve(error?0:value));
+      });
+    } catch { /* Older libraries have no path diagnostics. */ }
+    if (packaged) {
+      if (process.argv.includes('--detached-host')) {
+        base.refreshDetached=lib.func('uint32_t ur_detached_refresh()');
+        base.finishDetached=lib.func('void ur_detached_finish(uint32_t)');
+        base.detachedDrawable=lib.func('bool ur_detached_drawable()');
+        base.detachedFallback=lib.func('bool ur_detached_fallback()');
+      }
+      try {
+        base.loginOutput={
+          detached:typeof base.refreshDetached==='function',
+          eligible:lib.func('bool ur_login_output_eligible()'),
+          open:lib.func('uint32_t ur_login_output_open(int,int,int)'),
+          state:lib.func('int ur_login_output_state(uint32_t)'),
+          close:lib.func('void ur_login_output_close(uint32_t)')
+        };
+      } catch { /* Existing outputs can still be checked. */ }
+    }
     if (packaged) {
       try { base.firstLoginInstalled=lib.func('bool URInstalledPair()'); } catch {}
     }
@@ -101,6 +128,18 @@ function macConsole(packaged) {
       });
       base.display.headless=lib.func('bool ur_display_headless()');
       base.display.hz=lib.func('int ur_display_hz(void *)');
+      // The sleeping-display probe and its checked constructor are a pair.
+      // Never substitute the generic constructor on an older host library.
+      Object.assign(base.display,{
+        sleepingPrimary:lib.func('bool ur_display_sleeping_primary(uint32_t)'),
+        openSleeping:lib.func('void *ur_display_open_sleeping(uint32_t,int,int,int)')
+      });
+      // A snapshot is never opened unless all three operations are bound.
+      Object.assign(base.display,{
+        sleepSnapshot:lib.func('void *ur_display_sleep_snapshot(uint32_t)'),
+        closeSleepSnapshot:lib.func('void ur_display_sleep_snapshot_close(void *)'),
+        openChecked:lib.func('void *ur_display_open_checked(void *,int,int,int)')
+      });
     } catch { /* Preserve console detection on unsupported display systems. */ }
     return base;
   } catch {return null;}

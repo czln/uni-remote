@@ -2,6 +2,12 @@
 #import <QuartzCore/QuartzCore.h>
 #include "Decoder.hpp"
 #include "Endpoints.hpp"
+#ifdef UR_FLASH_LAB
+namespace ur::flash {
+uint32_t readPresentedScene(CVPixelBufferRef image,double& contrast);
+}
+#endif
+#include "LoginVisibility.hpp"
 #include "Shader.h"
 #ifdef UR_RENDER_COMPARE
 extern "C" void displayed(uint64_t index,double time);
@@ -55,10 +61,15 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     dispatch_source_t _pulse;
     std::mutex _mutex;
     ur::Image _latest;
+    std::optional<ur::LoginVisibility> _login;
     ur::Timing _timing;
     uint64_t _seq;
     dispatch_queue_t _direct;
     bool _enqueued,_visible,_retryScheduled;
+#ifdef UR_FLASH_LAB
+    __weak NSWindow *_observedWindow;
+    uint32_t _flashVisibilityEpoch;
+#endif
 }
 
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view {
@@ -85,6 +96,9 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     _surface.wantsLayer=YES;
     [view addSubview:_surface positioned:NSWindowAbove relativeTo:nil];
     _visible=bool(view.window.occlusionState&NSWindowOcclusionStateVisible);
+#ifdef UR_FLASH_LAB
+    _observedWindow=view.window;
+#endif
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(visibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:view.window];
     [self layout:NSMakeRect(0,51,view.bounds.size.width,view.bounds.size.height-51) exclude:NSZeroRect];
@@ -130,6 +144,17 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 
 - (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
 
+// Called only by the login viewer bridge, before workers start.
+- (void)requireLoginSurface { _login.emplace(); }
+
+- (BOOL)loginVisible {
+    if (!NSThread.isMainThread || !_login || !_surface.window || _surface.layer!=_layer ||
+        !_surface.superview || _surface.hiddenOrHasHiddenAncestor || NSIsEmptyRect(_surface.visibleRect) ||
+        !(_surface.window.occlusionState&NSWindowOcclusionStateVisible)) return NO;
+    std::lock_guard lock(_mutex);
+    return _visible && _login->visible() && _link->status()==ur::running;
+}
+
 - (void)start {
 #ifdef UR_RENDER_COMPARE
     return; // The renderer-only harness already supplies decoded buffers.
@@ -168,16 +193,62 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     });
 }
 
-// Acquire a drawable before choosing an image. If the compositor is busy,
-// intermediate frames can be replaced while nextDrawable is waiting. Retry
-// a transient nil result even if the remote desktop has since become static.
+#ifdef UR_FLASH_LAB
+// AppKit reports occlusion for a window, not individual pixels. Verify the
+// attached view and its layer separately. Never inspect other windows, require
+// keyboard focus, or promote a background window to get an eligible sample.
+- (BOOL)flashSurfaceVisible {
+    NSWindow *window=_observedWindow;
+    NSView *parent=_parent;
+    if (!window || !parent || !NSApp || NSApp.isHidden || !window.isVisible ||
+        window.isMiniaturized || !window.isOnActiveSpace || !(window.alphaValue>0) ||
+        !(window.occlusionState&NSWindowOcclusionStateVisible) || !window.screen ||
+        parent.window!=window || _surface.window!=window || _surface.superview!=parent ||
+        _surface.hiddenOrHasHiddenAncestor || _surface.layer!=_layer || !_layer ||
+        NSIsEmptyRect(_surface.visibleRect) || CGRectIsEmpty(_layer.bounds) ||
+        !(_layer.drawableSize.width>0 && _layer.drawableSize.height>0)) return NO;
+    for (NSView *v=_surface;v;v=v.superview) if (!(v.alphaValue>0)) return NO;
+    for (CALayer *layer=_layer;layer;layer=layer.superlayer)
+        if (layer.isHidden || !(layer.opacity>0)) return NO;
+    const NSRect area=[_surface convertRect:_surface.visibleRect toView:nil];
+    return NSIntersectsRect([window convertRectToScreen:area],window.screen.frame);
+}
+
+- (uint32_t)refreshFlashVisibility:(BOOL)notification {
+    if (!NSThread.isMainThread || _login || !_link->trial || !_link->alive()) return 0;
+    bool visible=false;
+    @try { visible=[self flashSurfaceVisible]; }
+    @catch (NSException *exception) { visible=false; }
+    std::lock_guard lock(_mutex);
+    if (!_link->alive()) return 0;
+    // Keep every occlusion notification, even a hide/show pair between
+    // polls. Also count transitions observed only by the synchronous check.
+    if (notification || visible!=_visible) _flashVisibilityEpoch+=2u;
+    _visible=visible;
+    if (_visible) [self scheduleLocked:false];
+    return _flashVisibilityEpoch | uint32_t(_visible);
+}
+
+- (uint32_t)flashVisibility { return [self refreshFlashVisibility:NO]; }
+#endif
+
 - (void)visibilityChanged:(NSNotification*)note {
+#ifdef UR_FLASH_LAB
+    if (_link->trial && !_login) {
+        if (NSThread.isMainThread) (void)[self refreshFlashVisibility:YES];
+        else dispatch_async(dispatch_get_main_queue(),^{ (void)[self refreshFlashVisibility:YES]; });
+        return;
+    }
+#endif
     NSWindow *window=note.object;
     std::lock_guard lock(_mutex);
     _visible=bool(window.occlusionState&NSWindowOcclusionStateVisible);
     [self scheduleLocked:false];
 }
 
+// Acquire a drawable before choosing an image. If the compositor is busy,
+// intermediate frames can be replaced while nextDrawable is waiting. Retry
+// a transient nil result even if the remote desktop has since become static.
 - (void)scheduleLocked:(bool)retry {
     if (_enqueued || !_visible || !_latest || !_link->alive()) return;
     if (retry) {
@@ -201,9 +272,37 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 }
 
 - (void)publish:(ur::Image)image stamp:(ur::Timing)stamp seq:(uint64_t)seq {
+    const bool usable=!_login || ur::loginDetail(image.get());
     std::lock_guard lock(_mutex);
     if (seq<=_seq) { _link->stats.skip(); return; }
-    if (_latest) _link->stats.skip();
+    if (_login) {
+        if (!_link->alive()) return;
+        using Action=ur::LoginVisibility::Action;
+        const auto action=_login->decoded(seq,usable);
+        if (action!=Action::draw) {
+            _seq=seq;
+            _latest.reset();
+            if (action==Action::stop) _link->stop(ur::blankLogin);
+            if (action==Action::startDeadline) {
+                // An idle lock screen may produce only a single blank frame.
+                __weak URViewer *weakSelf=self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                    URViewer *viewer=weakSelf;
+                    if (!viewer) return;
+                    std::lock_guard guard(viewer->_mutex);
+                    if (viewer->_login->expire(seq)) viewer->_link->stop(ur::blankLogin);
+                });
+            }
+            return;
+        }
+    }
+    if (_latest) {
+        _link->stats.skip();
+#ifdef UR_FLASH_LAB
+        if (_link->trial) _link->trial->stats.count("skippedPresent");
+#endif
+    }
     _latest=std::move(image);
     _seq=seq;
     _timing=stamp;
@@ -256,6 +355,7 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     [enc endEncoding];
     stamp.submitted=ur::nowUS();
     __weak URViewer *weakSelf=self;
+    const bool login=_login.has_value();
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
         if (!link->alive()) return;
 #ifdef UR_RENDER_COMPARE
@@ -265,7 +365,28 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
         const auto us=presented.presentedTime*1e6+0.5;
         const uint64_t shown=us>=1 && us<double(ur::nowUS()+1001) ? uint64_t(us) : 0;
         if (shown && shown>=stamp.decoded) {
+            if (login) {
+                URViewer *viewer=weakSelf;
+                if (!viewer) return;
+                std::lock_guard lock(viewer->_mutex);
+                if (viewer->_login->presented(seq)) link->ready();
+                return;
+            }
             link->stats.present(stamp,shown);
+#ifdef UR_FLASH_LAB
+            if (auto t=link->trial.get()) {
+                // Sample the decoded source of a confirmed, non-login Metal
+                // presentation. Stats selects the earliest shown time per ID,
+                // even when these callbacks arrive out of order.
+                double contrast=-1;
+                const auto marker=ur::flash::readPresentedScene(image.get(),contrast);
+                t->stats.presented(seq,stamp.capture,stamp.decoded,shown,marker,contrast);
+                t->stats.sample("drawableW",stamp.drawableWidth);
+                t->stats.sample("drawableH",stamp.drawableHeight);
+                if (shown>=stamp.submitted)
+                    t->stats.sample("renderMs",(shown-stamp.submitted)/1000.0);
+            }
+#endif
             link->ready();
         } else {
             // A drawable can be discarded when the window is hidden between
@@ -281,6 +402,11 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     }];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> command){
         (void)image;
+#ifdef UR_FLASH_LAB
+        if (link->trial && command.status==MTLCommandBufferStatusCompleted &&
+            command.GPUEndTime>command.GPUStartTime && command.GPUStartTime>0)
+            link->trial->stats.sample("gpuMs",(command.GPUEndTime-command.GPUStartTime)*1000.0);
+#endif
         CFRelease(y); CFRelease(uv);
         if (command.status==MTLCommandBufferStatusError) link->stop(ur::noRenderer);
     }];
