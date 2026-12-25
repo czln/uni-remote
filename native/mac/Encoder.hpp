@@ -6,6 +6,9 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+#include "EncoderKeepalive.hpp"
+#endif
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_COMPARE) && \
     !defined(UR_SUNSHINE_WINDOW) && !defined(UR_POOL_BENCH)
 #define UR_ENCODER_WAKE_ACTIVE
@@ -100,6 +103,33 @@ public:
     // Opt into single-slot (zero overlap) hardware encoding before open().
     bool setSingleSlot();
     bool isSingleSlot() const { return singleSlot; }
+    // Capture queue only. Proactively rebuild the HEVC VTCompressionSession
+    // while idle to keep Apple M4 ave.hevc on full boost P-state in multi-hour
+    // desktop sessions. Leaves the existing healthy session intact on failure.
+    bool recycleSession();
+    void setKeepalivePolicy(EncoderKeepalive policy) { keepalivePolicy = policy; }
+    // Configure on the capture queue before open(). Fires once when inFlight
+    // reaches 0 after waitUntilIdle() returns false.
+    void wakeOnIdle(std::function<void()> f) { if (!session) idleWakeNotify = std::move(f); }
+    // Capture queue only. Returns true if already idle (inFlight == 0);
+    // otherwise arms a one-shot idle wake and returns false.
+    bool waitUntilIdle() {
+        if (inFlight.load(std::memory_order_seq_cst) == 0) return true;
+        idleWakeArmed.store(true, std::memory_order_seq_cst);
+        if (inFlight.load(std::memory_order_seq_cst) == 0) {
+            idleWakeArmed.exchange(false, std::memory_order_seq_cst);
+            return true;
+        }
+        return false;
+    }
+    bool needsKeepalive(uint64_t nowUs) const {
+        if (!session || error.load() || !format.hevc) return false;
+        if (recycleCooldownUntil && nowUs < recycleCooldownUntil) return false;
+        return keepalivePolicy.evaluateAt(
+            sessionFrames.load(std::memory_order_acquire),
+            lastEncodeUs.load(std::memory_order_acquire),
+            nowUs) == EncoderKeepalive::Action::rebuild;
+    }
 #endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     // Configure on the capture queue, before open(). Never change the
@@ -128,6 +158,12 @@ public:
     void finish();
     bool failed() const { return error.load(); }
     unsigned drops() const { return dropped.load(); }
+    uint64_t encodedInSession() const { return sessionFrames.load(std::memory_order_acquire); }
+    uint64_t recycleCount() const { return recycles.load(std::memory_order_relaxed); }
+    bool isIdle() const { return inFlight.load(std::memory_order_acquire) == 0; }
+    unsigned inFlightCount() const { return inFlight.load(std::memory_order_acquire); }
+    int rateKbps() const { return currentRateKbps; }
+    int64_t lastPts() const { return counter; }
     void sync() { requireSync = true; }
 private:
 #if defined(UR_SUNSHINE_WINDOW)
@@ -144,10 +180,19 @@ private:
     StreamFormat format;
     OnFrame callback;
     OnDrop onDrop;
+    int currentRateKbps = 0;
     VTCompressionSessionRef session = nullptr;
     dispatch_semaphore_t capacity = dispatch_semaphore_create(2);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
     bool singleSlot = false;
+    EncoderKeepalive keepalivePolicy{};
+    uint64_t recycleCooldownUntil = 0;
+    std::atomic<bool> idleWakeArmed{false};
+    std::function<void()> idleWakeNotify;
+    void notifyIdle() {
+        if (idleWakeNotify && idleWakeArmed.exchange(false, std::memory_order_seq_cst))
+            idleWakeNotify();
+    }
 #endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     EncoderWake wake;
@@ -165,10 +210,19 @@ private:
     void releaseTimed(uint64_t index,uint64_t published);
 #endif
     std::atomic<unsigned> dropped{0};
+    std::atomic<unsigned> inFlight{0};
+    std::atomic<uint64_t> sessionFrames{0};
+    std::atomic<uint64_t> lastEncodeUs{0};
+    std::atomic<uint64_t> recycles{0};
     std::atomic<bool> error{false}, requireSync{true};
     int timebase = 0;
     int64_t counter = 0;
     uint64_t lastInput = 0;
+    void noteEncodeActivity(uint64_t t) {
+        uint64_t prev = lastEncodeUs.load(std::memory_order_relaxed);
+        while (t > prev && !lastEncodeUs.compare_exchange_weak(prev, t, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    VTCompressionSessionRef createSession(int rateKbps, int& outTimebase) const;
     bool copy(CMSampleBufferRef sample, Frame &frame);
 };
 }

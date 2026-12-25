@@ -48,15 +48,37 @@ extern "C" void displayed(uint64_t index,double time);
 #endif
 
 namespace {
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+struct alignas(16) HudUniform {
+    float rectNdc[4];
+    float sizePx[2];
+    float radiusPx;
+    float pad;
+};
+static_assert(sizeof(HudUniform)==32);
+#endif
+
 // Viewer construction is restricted to the AppKit main thread. Keep only
 // immutable resources across connections, never frames, layers or metrics.
+id<MTLLibrary> shaderLibrary(id<MTLDevice> device) {
+    static id<MTLDevice> cachedDevice;
+    static id<MTLLibrary> cachedLibrary;
+    if (cachedDevice==device && cachedLibrary) return cachedLibrary;
+    NSError *error=nil;
+    id<MTLLibrary> library=[device newLibraryWithSource:kShader options:nil error:&error];
+    if (library) {
+        cachedDevice=device;
+        cachedLibrary=library;
+    }
+    return library;
+}
 id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     static id<MTLDevice> cachedDevice;
     static id<MTLRenderPipelineState> cachedPipeline;
     if (cachedDevice==device && cachedPipeline) return cachedPipeline;
-    NSError *error=nil;
-    id<MTLLibrary> library=[device newLibraryWithSource:kShader options:nil error:&error];
+    id<MTLLibrary> library=shaderLibrary(device);
     if (!library) return nil;
+    NSError *error=nil;
     MTLRenderPipelineDescriptor *pipeline=[MTLRenderPipelineDescriptor new];
     pipeline.vertexFunction=[library newFunctionWithName:@"vs"];
     pipeline.fragmentFunction=[library newFunctionWithName:@"fs"];
@@ -69,6 +91,35 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     }
     return result;
 }
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
+    static id<MTLDevice> cachedDevice;
+    static id<MTLRenderPipelineState> cachedPipeline;
+    if (cachedDevice==device && cachedPipeline) return cachedPipeline;
+    id<MTLLibrary> library=shaderLibrary(device);
+    if (!library) return nil;
+    NSError *error=nil;
+    MTLRenderPipelineDescriptor *pipeline=[MTLRenderPipelineDescriptor new];
+    pipeline.vertexFunction=[library newFunctionWithName:@"hud_vs"];
+    pipeline.fragmentFunction=[library newFunctionWithName:@"hud_fs"];
+    MTLRenderPipelineColorAttachmentDescriptor *color=pipeline.colorAttachments[0];
+    color.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    color.blendingEnabled=YES;
+    color.rgbBlendOperation=MTLBlendOperationAdd;
+    color.alphaBlendOperation=MTLBlendOperationAdd;
+    color.sourceRGBBlendFactor=MTLBlendFactorSourceAlpha;
+    color.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    color.sourceAlphaBlendFactor=MTLBlendFactorOne;
+    color.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    if (!pipeline.vertexFunction || !pipeline.fragmentFunction) return nil;
+    id<MTLRenderPipelineState> result=[device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+    if (result) {
+        cachedDevice=device;
+        cachedPipeline=result;
+    }
+    return result;
+}
+#endif
 }
 
 @interface URViewer ()
@@ -93,6 +144,16 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     bool _enqueued,_visible,_retryScheduled,_fullscreenFill;
     NSRect _lastRect,_lastHole;
     bool _hasLayout;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    id<MTLRenderPipelineState> _hudPipeline;
+    id<MTLTexture> _hudTexture;
+    NSRect _hudRect,_hudHole;
+    CGSize _boundsSize;
+    bool _hudRedraw;
+#ifndef UR_RENDER_COMPARE
+    ur::Image _lastImage;
+#endif
+#endif
 #ifndef UR_RENDER_COMPARE
     CADisplayLink *_promotionLink;
     float _promotionRate;
@@ -112,6 +173,9 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     if (!device) return nil;
     _commands=[device newCommandQueue];
     _pipeline=videoPipeline(device);
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    _hudPipeline=hudPipeline(device);
+#endif
     if (!_commands || !_pipeline ||
         CVMetalTextureCacheCreate(NULL,NULL,device,NULL,&_cache) || !_cache) return nil;
     _surface=[[URMetalSurface alloc] initWithFrame:view.bounds];
@@ -159,13 +223,28 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     const CGFloat scale=parent.window.backingScaleFactor;
     // Exclusive fullscreen Direct-to-Display scanout: cover 100% of the
     // native display surface with an unmasked opaque framebuffer-only Metal
-    // layer sized to exact native display pixels. Never alter login surfaces.
-    const bool directFullscreen=!_login && NSIsEmptyRect(hole) &&
+    // layer sized to exact native display pixels. When #perf-hud is visible
+    // and its captured Metal texture is ready, composite the HUD inside the
+    // same render pass instead of installing a CAShapeLayer mask. Never alter
+    // login surfaces or flash-lab trial sessions with a visible HUD.
+    bool isTrial=false;
+#ifdef UR_FLASH_LAB
+    isTrial=bool(_link->trial);
+#endif
+    bool hasHudTex=false;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    {
+        std::lock_guard lock(_mutex);
+        hasHudTex=(_hudTexture!=nil && _hudPipeline!=nil);
+    }
+#endif
+    const bool fullscreenBounds=!_login &&
         (parent.window.styleMask & NSWindowStyleMaskFullScreen)!=0 &&
         !NSIsEmptyRect(bounds) &&
         rect.origin.x<=0.5 && rect.origin.y<=0.5 &&
         rect.size.width>=bounds.size.width-1.0 &&
         rect.size.height>=bounds.size.height-1.0;
+    const bool directFullscreen=fullscreenBounds && (NSIsEmptyRect(hole) || (!isTrial && hasHudTex));
     if (directFullscreen) {
         const CGSize nativeSize=CGSizeMake(std::max<CGFloat>(1,std::round(bounds.size.width*scale)),
                                            std::max<CGFloat>(1,std::round(bounds.size.height*scale)));
@@ -174,6 +253,20 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
             std::lock_guard lock(_mutex);
             changed=!_fullscreenFill;
             _fullscreenFill=true;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+            const NSRect nextHole=NSIsEmptyRect(hole) ? NSZeroRect : hole;
+            const bool hudChanged=!NSEqualRects(_hudHole,nextHole) || !CGSizeEqualToSize(_boundsSize,bounds.size);
+            _hudHole=nextHole;
+            _boundsSize=bounds.size;
+#ifndef UR_RENDER_COMPARE
+            if ((changed || hudChanged) && !isTrial && _lastImage) {
+                _hudRedraw=true;
+                [self scheduleLocked:false];
+            }
+#else
+            (void)hudChanged;
+#endif
+#endif
         }
         if (changed || !NSEqualRects(_surface.frame,bounds) || _layer.mask!=nil ||
             !_layer.opaque || !_layer.framebufferOnly || _layer.wantsExtendedDynamicRangeContent ||
@@ -194,6 +287,10 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     {
         std::lock_guard lock(_mutex);
         _fullscreenFill=false;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        _hudHole=NSZeroRect;
+        _hudRedraw=false;
+#endif
     }
     const CGFloat k=std::min(rect.size.width/f.width,rect.size.height/f.height);
     NSRect image=NSMakeRect(NSMidX(rect)-f.width*k/2,NSMidY(rect)-f.height*k/2,f.width*k,f.height*k);
@@ -248,8 +345,68 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 - (void)requireLoginSurface {
     std::lock_guard lock(_mutex);
     _fullscreenFill=false;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    _hudTexture=nil;
+    _hudRect=NSZeroRect;
+    _hudHole=NSZeroRect;
+    _hudRedraw=false;
+#ifndef UR_RENDER_COMPARE
+    _lastImage.reset();
+#endif
+#endif
     _login.emplace();
 }
+
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+- (void)setHudOverlay:(const uint8_t *)bgra width:(int)width height:(int)height rect:(NSRect)rect {
+    if (!NSThread.isMainThread || _login || !_link->alive()) return;
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return;
+#endif
+    // Allocate a fresh immutable shared MTLTexture per update so we never
+    // call replaceRegion: on a texture that may still be in-flight on the GPU.
+    id<MTLTexture> tex=nil;
+    NSRect nextRect=NSZeroRect;
+    if (bgra && width>0 && height>0 && width<=4096 && height<=4096 &&
+        std::isfinite(rect.origin.x) && std::isfinite(rect.origin.y) &&
+        std::isfinite(rect.size.width) && std::isfinite(rect.size.height) &&
+        rect.origin.x>=0 && rect.origin.y>=0 && rect.size.width>0 && rect.size.height>0 &&
+        _hudPipeline && _layer.device) {
+        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:NSUInteger(width)
+                                                                                     height:NSUInteger(height)
+                                                                                  mipmapped:NO];
+        desc.storageMode=MTLStorageModeShared;
+        desc.usage=MTLTextureUsageShaderRead;
+        tex=[_layer.device newTextureWithDescriptor:desc];
+        if (tex) {
+            [tex replaceRegion:MTLRegionMake2D(0,0,NSUInteger(width),NSUInteger(height))
+                   mipmapLevel:0
+                     withBytes:bgra
+                   bytesPerRow:NSUInteger(width)*4u];
+            nextRect=rect;
+        }
+    }
+    bool presenceChanged=false;
+    {
+        std::lock_guard lock(_mutex);
+        const bool hadTex=(_hudTexture!=nil);
+        const bool hasTex=(tex!=nil);
+        presenceChanged=(hadTex!=hasTex);
+        _hudTexture=tex;
+        _hudRect=nextRect;
+#ifndef UR_RENDER_COMPARE
+        if (_fullscreenFill && (hasTex || hadTex) && _lastImage) {
+            _hudRedraw=true;
+            [self scheduleLocked:false];
+        }
+#endif
+    }
+    if (presenceChanged && _hasLayout && !NSIsEmptyRect(_lastHole)) {
+        [self layout:_lastRect exclude:_lastHole];
+    }
+}
+#endif
 
 - (BOOL)loginVisible {
     if (!NSThread.isMainThread || !_login || !_surface.window || _surface.layer!=_layer ||
@@ -429,7 +586,12 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 // intermediate frames can be replaced while nextDrawable is waiting. Retry
 // a transient nil result even if the remote desktop has since become static.
 - (void)scheduleLocked:(bool)retry {
-    if (_enqueued || !_visible || !_latest || !_link->alive()) return;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+    const bool hasWork=bool(_latest) || (_hudRedraw && _fullscreenFill && bool(_lastImage) && !_login);
+#else
+    const bool hasWork=bool(_latest);
+#endif
+    if (_enqueued || !_visible || !hasWork || !_link->alive()) return;
     if (retry) {
         if (!_retryScheduled) {
             _retryScheduled=true;
@@ -491,18 +653,54 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
 - (void)draw:(id<CAMetalDrawable>)drawable {
     ur::Image image;
     ur::Timing stamp;
-    uint64_t seq;
+    uint64_t seq=0;
     bool fullscreenFill=false;
+    bool hudOnly=false;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    id<MTLTexture> hudTex=nil;
+    NSRect hudRect=NSZeroRect;
+    NSRect hudHole=NSZeroRect;
+    CGSize boundsSize=CGSizeZero;
+#endif
     auto link=_link;
+    bool isTrial=false;
+#ifdef UR_FLASH_LAB
+    isTrial=bool(link->trial);
+#endif
     {
         std::unique_lock lock(_mutex);
         _enqueued=false;
-        if (!_visible || !_latest || !link->alive()) return;
+        const bool haveLatest=bool(_latest);
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+        const bool haveHudRedraw=!haveLatest && _hudRedraw && _fullscreenFill &&
+            bool(_lastImage) && !_login && !isTrial;
+#else
+        const bool haveHudRedraw=false;
+#endif
+        if (!_visible || (!haveLatest && !haveHudRedraw) || !link->alive()) return;
         if (!drawable) { [self scheduleLocked:true]; return; }
-        image=std::move(_latest);
-        stamp=_timing;
-        seq=_seq;
+        if (haveLatest) {
+            image=std::move(_latest);
+            stamp=_timing;
+            seq=_seq;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+            if (!_login && !isTrial) _lastImage=image;
+            _hudRedraw=false;
+#endif
+        } else {
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+            image=_lastImage;
+            _hudRedraw=false;
+            hudOnly=true;
+#endif
+        }
         fullscreenFill=_fullscreenFill;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        hudTex=_hudTexture;
+        hudRect=_hudRect;
+        hudHole=_hudHole;
+        boundsSize=_boundsSize;
+#endif
     }
     auto raw=image.get();
     CVMetalTextureRef y=nullptr,uv=nullptr;
@@ -560,56 +758,95 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     [enc setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
     [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-    stamp.submitted=ur::nowUS();
-    __weak URViewer *weakSelf=self;
-    const bool login=_login.has_value();
-    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        if (!link->alive()) return;
-#ifdef UR_RENDER_COMPARE
-        displayed(stamp.capture,presented.presentedTime);
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    if (fullscreenFill && !_login && !isTrial && hudTex && _hudPipeline &&
+        !NSIsEmptyRect(hudHole) && !NSIsEmptyRect(hudRect) &&
+        boundsSize.width>0 && boundsSize.height>0 && output.width>0 && output.height>0) {
+        const double ow=double(output.width);
+        const double oh=double(output.height);
+        const double sx=ow/boundsSize.width;
+        const double sy=oh/boundsSize.height;
+        const double scale=0.5*(sx+sy);
+        const double hx=hudRect.origin.x*sx;
+        const double hy=hudRect.origin.y*sy;
+        const double hw=hudRect.size.width*sx;
+        const double hh=hudRect.size.height*sy;
+        if (hw>0.0 && hh>0.0) {
+            const HudUniform hudUniform={
+                {
+                    float(2.0*hx/ow-1.0),
+                    float(1.0-2.0*hy/oh),
+                    float(2.0*(hx+hw)/ow-1.0),
+                    float(1.0-2.0*(hy+hh)/oh)
+                },
+                {float(hw),float(hh)},
+                float(13.0*scale),
+                0.0f
+            };
+            [enc setViewport:MTLViewport{0.0,0.0,ow,oh,0.0,1.0}];
+            [enc setRenderPipelineState:_hudPipeline];
+            [enc setVertexBytes:&hudUniform length:sizeof(hudUniform) atIndex:0];
+            [enc setFragmentBytes:&hudUniform length:sizeof(hudUniform) atIndex:0];
+            [enc setFragmentTexture:hudTex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+    }
 #endif
-        // Check before converting. Discarded drawables can lack a valid time.
-        const auto us=presented.presentedTime*1e6+0.5;
-        const uint64_t shown=us>=1 && us<double(ur::nowUS()+1001) ? uint64_t(us) : 0;
-        if (shown && shown>=stamp.decoded) {
-            if (login) {
+    [enc endEncoding];
+    if (!hudOnly) {
+        stamp.submitted=ur::nowUS();
+        __weak URViewer *weakSelf=self;
+        const bool login=_login.has_value();
+        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+            if (!link->alive()) return;
+#ifdef UR_RENDER_COMPARE
+            displayed(stamp.capture,presented.presentedTime);
+#endif
+            // Check before converting. Discarded drawables can lack a valid time.
+            const auto us=presented.presentedTime*1e6+0.5;
+            const uint64_t shown=us>=1 && us<double(ur::nowUS()+1001) ? uint64_t(us) : 0;
+            if (shown && shown>=stamp.decoded) {
+                if (login) {
+                    URViewer *viewer=weakSelf;
+                    if (!viewer) return;
+                    std::lock_guard lock(viewer->_mutex);
+                    if (viewer->_login->presented(seq)) link->ready();
+                    return;
+                }
+                link->stats.present(stamp,shown);
+#ifdef UR_FLASH_LAB
+                if (auto t=link->trial.get()) {
+                    // Sample the decoded source of a confirmed, non-login Metal
+                    // presentation. Stats selects the earliest shown time per ID,
+                    // even when these callbacks arrive out of order.
+                    double contrast=-1;
+                    const auto marker=ur::flash::readPresentedScene(image.get(),contrast);
+                    t->stats.presented(seq,stamp.capture,stamp.decoded,shown,marker,contrast);
+                    t->stats.sample("drawableW",stamp.drawableWidth);
+                    t->stats.sample("drawableH",stamp.drawableHeight);
+                    if (shown>=stamp.submitted)
+                        t->stats.sample("renderMs",(shown-stamp.submitted)/1000.0);
+                }
+#endif
+                link->ready();
+            } else {
+                // A drawable can be discarded when the window is hidden between
+                // commit and presentation. An idle desktop may never send another
+                // frame. Retain just this one, unless superseded by a newer frame.
                 URViewer *viewer=weakSelf;
                 if (!viewer) return;
                 std::lock_guard lock(viewer->_mutex);
-                if (viewer->_login->presented(seq)) link->ready();
-                return;
+                if (seq!=viewer->_seq) { link->stats.skip(); return; }
+                viewer->_latest=image;
+                [viewer scheduleLocked:true];
             }
-            link->stats.present(stamp,shown);
-#ifdef UR_FLASH_LAB
-            if (auto t=link->trial.get()) {
-                // Sample the decoded source of a confirmed, non-login Metal
-                // presentation. Stats selects the earliest shown time per ID,
-                // even when these callbacks arrive out of order.
-                double contrast=-1;
-                const auto marker=ur::flash::readPresentedScene(image.get(),contrast);
-                t->stats.presented(seq,stamp.capture,stamp.decoded,shown,marker,contrast);
-                t->stats.sample("drawableW",stamp.drawableWidth);
-                t->stats.sample("drawableH",stamp.drawableHeight);
-                if (shown>=stamp.submitted)
-                    t->stats.sample("renderMs",(shown-stamp.submitted)/1000.0);
-            }
-#endif
-            link->ready();
-        } else {
-            // A drawable can be discarded when the window is hidden between
-            // commit and presentation. An idle desktop may never send another
-            // frame. Retain just this one, unless superseded by a newer frame.
-            URViewer *viewer=weakSelf;
-            if (!viewer) return;
-            std::lock_guard lock(viewer->_mutex);
-            if (seq!=viewer->_seq) { link->stats.skip(); return; }
-            viewer->_latest=image;
-            [viewer scheduleLocked:true];
-        }
-    }];
+        }];
+    }
     [cb addCompletedHandler:^(id<MTLCommandBuffer> command){
         (void)image;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        (void)hudTex;
+#endif
 #ifdef UR_FLASH_LAB
         if (link->trial && command.status==MTLCommandBufferStatusCompleted &&
             command.GPUEndTime>command.GPUStartTime && command.GPUStartTime>0)
@@ -639,11 +876,22 @@ id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
     _link->stop();
     if (_pulse) dispatch_source_cancel(_pulse);
     [NSNotificationCenter.defaultCenter removeObserver:self];
-#ifndef UR_RENDER_COMPARE
     {
         std::lock_guard lock(_mutex);
+#ifndef UR_RENDER_COMPARE
         _streaming=false;
+#endif
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        _hudTexture=nil;
+        _hudRect=NSZeroRect;
+        _hudHole=NSZeroRect;
+        _hudRedraw=false;
+#ifndef UR_RENDER_COMPARE
+        _lastImage.reset();
+#endif
+#endif
     }
+#ifndef UR_RENDER_COMPARE
     auto teardown=^{
         if (self->_promotionLink) {
             [self->_promotionLink invalidate];

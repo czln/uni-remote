@@ -50,7 +50,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
@@ -62,6 +62,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');
       openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');
     } catch { openDirectHost=openDirectViewer=undefined; }
+    try {hudOverlay=lib.func('void ur_hud_overlay(void *, const uint8_t *, int, int, double, double, double, double)');} catch {}
   }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
@@ -344,6 +345,22 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       sync(enabled) { if (pointer && viewer && !authentication && typeof enabled==='boolean') sync(pointer,enabled); },
       layout(rect,allowFullscreen=false) {
         if (pointer && viewer && validLayout(rect,allowFullscreen===true && !authentication)) layout(pointer,...rect);
+      },
+      hudOverlay(bitmap,width=0,height=0,rect=[0,0,0,0]) {
+        if (!pointer || !viewer || authentication || trialMode!==undefined || !hudOverlay) return false;
+        if (bitmap===null) {
+          hudOverlay(pointer,null,0,0,0,0,0,0);
+          return true;
+        }
+        const bytes=Buffer.isBuffer(bitmap) || bitmap instanceof Uint8Array ? bitmap : null;
+        if (!bytes || !Number.isInteger(width) || !Number.isInteger(height) ||
+            width<1 || height<1 || width>4096 || height>4096 ||
+            bytes.byteLength!==width*height*4) return false;
+        if (!Array.isArray(rect) || rect.length!==4 ||
+            !rect.every(n=>typeof n==='number' && Number.isFinite(n) && n>=0 && n<=32768) ||
+            !(rect[2]>0) || !(rect[3]>0)) return false;
+        hudOverlay(pointer,bytes,width,height,rect[0],rect[1],rect[2],rect[3]);
+        return true;
       }
     };
   };
@@ -355,6 +372,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
   Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
   Object.defineProperty(launch,'directTls',{value:typeof openDirectHost==='function' && typeof openDirectViewer==='function'});
+  Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideo(win,packaged) {

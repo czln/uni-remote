@@ -4,6 +4,7 @@
 #include "preview/Lease.h"
 #endif
 #include <arpa/inet.h>
+#include <cmath>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <netinet/tcp_fsm.h>
@@ -373,6 +374,25 @@ UR_API void ur_layout(Endpoint *endpoint,double x,double y,double w,double h,dou
         [(URViewer*)endpoint->session layout:NSMakeRect(x,y,w,h) exclude:NSMakeRect(hx,hy,hw,hh)];
     }
 }
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+UR_API void ur_hud_overlay(Endpoint *endpoint,const uint8_t *bgra,int texW,int texH,
+                           double x,double y,double w,double h) {
+    if (!endpoint || endpoint->host || endpoint->authentication || !NSThread.isMainThread) return;
+#ifdef UR_FLASH_LAB
+    if (endpoint->link->trial) return;
+#endif
+    @autoreleasepool {
+        if (!bgra || texW<=0 || texH<=0) {
+            [(URViewer *)endpoint->session setHudOverlay:nullptr width:0 height:0 rect:NSZeroRect];
+            return;
+        }
+        if (texW>4096 || texH>4096 ||
+            !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) ||
+            x<0 || y<0 || w<=0 || h<=0 || x>32768 || y>32768 || w>32768 || h>32768) return;
+        [(URViewer *)endpoint->session setHudOverlay:bgra width:texW height:texH rect:NSMakeRect(x,y,w,h)];
+    }
+}
+#endif
 UR_API uint32_t ur_input(Endpoint *endpoint,uint32_t marker) {
     if (!endpoint || endpoint->authentication) return 0;
     if (!endpoint->host) return endpoint->link->stats.beginInput();

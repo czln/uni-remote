@@ -27,6 +27,8 @@ const {Controller}=require('./session.cjs');
 const {selectHostDisplay,currentPrimary}=require('./host-display.cjs');
 const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
+const {createHudOverlayController}=require('./hud-overlay.cjs');
+const {createWifiProbe}=require('./wifi-probe.cjs');
 
 // A desktop responds to user input. Prefer the latest decoded frame over
 // regular video cadence on a private LAN. See docs/validation.md for A/B data.
@@ -155,8 +157,9 @@ async function boot() {
   const {pairing,valid}=selected;
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
+  const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
-    permissions:permissions(),canPost:access.canPost(),session:null,error:''};
+    permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
   if (review && app.commandLine.hasSwitch('review-headless') && native) {
     const target=app.commandLine.getSwitchValue('review-login');
     if (allowed(target)) state.reviewTarget=target+':'+PORT;
@@ -234,7 +237,20 @@ async function boot() {
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
-  const setFullscreen=installFullscreen({win,state,changed:()=>emit('state',state)});
+  function refreshWifi() {
+    void wifiProbe.refresh(info=>{
+      if (disposed) return;
+      if (JSON.stringify(state.wifi)===JSON.stringify(info)) return;
+      state.wifi=info;
+      update();
+    });
+  }
+  refreshWifi();
+  let hudOverlay;
+  const setFullscreen=installFullscreen({win,state,changed:()=>{
+    if (!state.fullscreen) hudOverlay?.clear();
+    emit('state',state);
+  }});
   const exportStats=createExporter({
     getSession:()=>disposed || state.session?.authentication ? null : state.session,
     pick:options=>dialog.showSaveDialog(win,options),
@@ -242,6 +258,7 @@ async function boot() {
     notify:(id,message,token)=>emit('exportResult',{id,message,token})
   });
   const onEnd=(_role,{resuming=false}={})=>{
+    hudOverlay?.clear();
     endActivity();
     exportStats.cancel();
     activeDisplay=undefined;
@@ -385,6 +402,12 @@ async function boot() {
     }
   }});
   installPermissions(wc,controller,state,output.ready);
+  hudOverlay=createHudOverlayController({
+    win,
+    getViewer:()=>controller.active?.view?.role==='viewer' && controller.active.native ? controller.active.video : null,
+    isAllowed:()=>!disposed && state.fullscreen===true && state.session?.role==='viewer' &&
+      state.session.phase==='streaming' && !state.session.authentication && !controller.active?.trial
+  });
 
   async function enable(value,restore=false) {
     if (viewerProfile || selection?.busy) return;
@@ -564,7 +587,7 @@ async function boot() {
         case 'refresh':
           state.localNetworkDenied=false;
           state.error='';
-          readStartup();checkEnvironment();lan?.refresh();return update();
+          readStartup();checkEnvironment();refreshWifi();lan?.refresh();return update();
         case 'loginItem':
           if (isMac && available() && win.isFocused() && !state.session && typeof payload==='boolean') {
             state.loginItem=loginItem.set(payload);
@@ -587,6 +610,13 @@ async function boot() {
         case 'exportStats': void exportStats(id,payload); return;
         case 'exportChunk': exportStats.chunk(id,payload); return;
         case 'exportCancel': exportStats.cancel(id,payload); return;
+        case 'layout':
+          controller.command(id,action,payload);
+          if (controller.active?.id===id) hudOverlay?.onLayout(payload,state.fullscreen===true);
+          return;
+        case 'hudDirty':
+          if (controller.active?.id===id) hudOverlay?.markDirty();
+          return;
         case 'fullscreen': return setFullscreen(payload,id);
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
@@ -627,6 +657,7 @@ async function boot() {
             warn('无法确认本机桌面已解锁。若解锁后仍无法连接，请退出并重新打开 Uni Remote。');
             return;
           }
+          refreshWifi();
           controller.connect(payload.host,payload.port,payload.quality);
           return;
         default: controller.command(id,action,payload);
@@ -657,7 +688,7 @@ async function boot() {
   win.on('focus',()=>{
     if (disposed) return;
     checkEnvironment();
-    if (!state.session && isMac) {readStartup();update();}
+    if (!state.session && isMac) {readStartup();refreshWifi();update();}
   });
   installHostWindow({app,win,dialog,powerMonitor,platform,state,available:()=>available() && (review || !machine || output.ready()),busy:()=>firstLogin?.busy===true,
     stopHosting:session=>{
@@ -685,6 +716,7 @@ async function boot() {
   wc.on('did-start-loading',()=>controller.stop());
   win.once('closed',()=>{
     disposed=true; ++listenEpoch;
+    hudOverlay?.clear();
     endActivity();
     ipcMain.off('uni:cmd',handle);
     clearInterval(check);

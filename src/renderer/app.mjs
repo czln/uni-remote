@@ -253,9 +253,27 @@ export function bootApp() {
       command('input',data,session.id);
     }
   },{isLogin:()=>session?.authentication===true});
+  let hudDirtyRaf=0;
+  const cancelHudDirty=()=>{
+    if (hudDirtyRaf && typeof cancelAnimationFrame==='function') cancelAnimationFrame(hudDirtyRaf);
+    hudDirtyRaf=0;
+  };
+  const notifyHudDirty=()=>{
+    if (!diagnostics() || !fullscreenBar.isActive() || fullscreenBar.isRevealed() || hudDirtyRaf) return;
+    const targetId=session.id;
+    const run=()=>{
+      hudDirtyRaf=0;
+      if (diagnostics() && session.id===targetId && fullscreenBar.isActive() && !fullscreenBar.isRevealed()) {
+        command('hudDirty',null,targetId);
+      }
+    };
+    if (typeof requestAnimationFrame==='function') hudDirtyRaf=requestAnimationFrame(run);
+    else run();
+  };
   const panel=createPerformancePanel({
     video:ui.video, onResetInput:()=>{if (diagnostics()) reset();},
     onSync:enabled=>{if (diagnostics()) command('displaySync',enabled,session.id);},
+    onHudDirty:notifyHudDirty,
     onExport() {
       return diagnostics() && exporter.begin(session.id,history?.snapshot(),exportChunks);
     }
@@ -300,6 +318,7 @@ export function bootApp() {
     panel.push(row,history.correction?.());
   }
   function clearSession() {
+    cancelHudDirty();
     exporter.cancel();
     media?.stop();media=undefined;
     fullscreenBar.setActive(false);
@@ -335,6 +354,7 @@ export function bootApp() {
         command('stop',null,session.id);
       }
       ui.render(payload);
+      if ('wifi' in payload) panel.setWifiInfo?.(payload.wifi);
       if (diagnostics()) {
         if (session.video) panel.setFormat(session.video);
         panel.setLatestFrame(session.latestFrameRequested,session.video?.latestFrame);

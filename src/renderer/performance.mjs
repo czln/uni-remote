@@ -1,4 +1,5 @@
 import {pressureHint} from './pressure.mjs';
+import {evaluateWifiDiagnostics} from './wifi-diagnostics.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_HISTORY = 60;
@@ -413,9 +414,10 @@ function isToggleShortcut(event) {
   );
 }
 
-export function createPerformancePanel({video, onExport, onResetInput, onSync} = {}) {
+export function createPerformancePanel({video, onExport, onResetInput, onSync, onHudDirty} = {}) {
   const stage = document.getElementById('stage');
   const toggleBtn = document.getElementById('perf-toggle');
+  const defaultToggleTitle = toggleBtn?.title || '显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)';
   const videoEl = video || document.getElementById('remote-video');
   let hud = document.getElementById('perf-hud');
   if (!hud && stage) {
@@ -430,6 +432,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   let open = false, exportTimer;
   let nativeTarget = false;
   let syncRequested=false, syncPending=0, syncPaint;
+  let wifiInfo = null;
+  let lastWifiDiag = null;
+
+  function markHudDirty() {
+    if (open && hud && !hud.hidden) onHudDirty?.();
+  }
 
   // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
   const refs = {};
@@ -498,6 +506,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     const slotsChip = el('span', 'perf-chip');
     slotsChip.id = 'perf-encoder-slots';
     slotsChip.hidden = true;
+    const wifiChip = el('span', 'perf-chip perf-wifi-chip');
+    wifiChip.id = 'perf-wifi-chip';
+    wifiChip.hidden = true;
     const sessionMeta = el('span', 'perf-meta-right', '— · — 帧');
     sessionMeta.title = '已运行时长 · 累计解码帧数';
     meta.append(
@@ -505,9 +516,17 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       codecChip, el('span', 'perf-chip-sep', '·'),
       hwChip, el('span', 'perf-chip-sep', '·'),
       decEffChip, el('span', 'perf-chip-sep', '·'),
-      limitChip, latestChip, slotsChip,
+      limitChip, latestChip, slotsChip, wifiChip,
       sessionMeta, feedback
     );
+
+    const wifiHint = el('div', 'perf-wifi-hint');
+    wifiHint.id = 'perf-wifi-hint';
+    wifiHint.setAttribute('role', 'status');
+    wifiHint.hidden = true;
+    const wifiHintTitle = el('strong', 'perf-wifi-hint-title');
+    const wifiHintDetail = el('p', 'perf-wifi-hint-detail');
+    wifiHint.append(wifiHintTitle, wifiHintDetail);
 
     // 3. Hero KPIs
     const kpis = el('div', 'perf-kpis');
@@ -688,11 +707,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       return {key,label,cell,val};
     });
     flow.append(flowSummary,flowGrid);
-    hud.replaceChildren(head, meta, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid, flow);
+    hud.replaceChildren(head, meta, wifiHint, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid, flow);
 
     Object.assign(refs, {
       target, statusPill, statusText, syncBtn, syncValue, exportBtn, exportLabel, closeBtn, feedback,
-      resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, slotsChip, sessionMeta, flow, flowCells, flowSummary,
+      resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, slotsChip, wifiChip,
+      wifiHint, wifiHintTitle, wifiHintDetail, sessionMeta, flow, flowCells, flowSummary,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
       stageCells, delayCells, visibleSection,
@@ -748,19 +768,27 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     renderSync(sample.displaySync);
   }
 
-  function setExporting(pending) {
+  function setExporting(pending, notify = true) {
     clearTimeout(exportTimer);
     refs.feedback.textContent='';
     refs.exportBtn.disabled=pending;
     refs.exportLabel.textContent=pending ? '导出中…' : '导出 CSV';
+    if (notify) markHudDirty();
   }
   function exportResult(message) {
     if (!refs.exportBtn.disabled) return;
-    setExporting(false);
+    setExporting(false, false);
     const text=cleanText(message,100);
-    if (!text || hud.inert) return;
+    if (!text || hud.inert) {
+      markHudDirty();
+      return;
+    }
     refs.feedback.textContent=text;
-    exportTimer=setTimeout(()=>{refs.feedback.textContent='';},6500);
+    markHudDirty();
+    exportTimer=setTimeout(()=>{
+      refs.feedback.textContent='';
+      markHudDirty();
+    },6500);
   }
   function handleExport() {
     if (!open || hud.inert || refs.exportBtn.disabled) return;
@@ -831,6 +859,51 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     return {total,perSec:total/(totalDtMs/1000)};
   }
 
+  function renderWifiDiagnostics() {
+    if (!hud || !refs.wifiChip || !refs.wifiHint) return false;
+    const result = hud.inert
+      ? {kind: 'none', severity: 'none', warnBadge: false, chipText: '', chipState: '', title: '', detail: ''}
+      : evaluateWifiDiagnostics(history, wifiInfo);
+
+    const chipVisible = Boolean(result.chipText);
+    refs.wifiChip.hidden = !chipVisible;
+    refs.wifiChip.textContent = result.chipText || '';
+    refs.wifiChip.title = result.detail || (chipVisible ? '本机 Wi-Fi 信道状态' : '');
+    setTone(refs.wifiChip, chipVisible ? result.chipState : '');
+
+    const bannerVisible = result.kind !== 'none' && result.kind !== 'optimal' && Boolean(result.title || result.detail);
+    refs.wifiHint.hidden = !bannerVisible;
+    if (bannerVisible) {
+      refs.wifiHint.dataset.severity = result.severity;
+      refs.wifiHint.dataset.kind = result.kind;
+      refs.wifiHintTitle.textContent = result.title;
+      refs.wifiHintDetail.textContent = result.detail;
+    } else {
+      delete refs.wifiHint.dataset.severity;
+      delete refs.wifiHint.dataset.kind;
+      refs.wifiHintTitle.textContent = '';
+      refs.wifiHintDetail.textContent = '';
+    }
+
+    if (toggleBtn) {
+      toggleBtn.dataset.wifiWarn = result.warnBadge ? 'true' : '';
+      toggleBtn.title = result.warnBadge && result.title
+        ? `${defaultToggleTitle} · ${result.title}`
+        : defaultToggleTitle;
+    }
+
+    const changed = !lastWifiDiag ||
+      lastWifiDiag.kind !== result.kind ||
+      lastWifiDiag.severity !== result.severity ||
+      lastWifiDiag.warnBadge !== result.warnBadge ||
+      lastWifiDiag.chipText !== result.chipText ||
+      lastWifiDiag.chipState !== result.chipState ||
+      lastWifiDiag.title !== result.title ||
+      lastWifiDiag.detail !== result.detail;
+    lastWifiDiag = result;
+    return changed;
+  }
+
   function renderEmpty() {
     refs.flow.hidden=true;
     refs.flowSummary.textContent='本期跳帧与传输明细';
@@ -873,12 +946,14 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       setText(item.val, '—', true);
       setText(item.sub, '—', true);
     }
+    renderWifiDiagnostics();
   }
 
   function render() {
     if (!hud || !open) return;
     if (history.length === 0) {
       renderEmpty();
+      markHudDirty();
       return;
     }
 
@@ -1152,6 +1227,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       setText(refs.healthIdle.sub, '—', true);
       setTone(refs.healthIdle.cell, '');
     }
+    renderWifiDiagnostics();
+    markHudDirty();
   }
 
   function syncVisibility() {
@@ -1183,26 +1260,28 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
   }
 
   function reset(keepOpen=false) {
+    if (!keepOpen) hide();
     refs.flow.open=false;
     history.length = 0;
     nativeTarget = false;
-    setLatestFrame(false);
-    setEncoderSlots(undefined, undefined);
+    setLatestFrame(false, undefined, false);
+    setEncoderSlots(undefined, undefined, false);
     resetSync(false);
     refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
     requestedFps=streamFps=negotiated=undefined;
     refs.target.textContent='— 表示未提供数据';
     refs.target.title='';
-    setExporting(false);
-    if (!keepOpen) hide();
+    setExporting(false, false);
     renderEmpty();
+    if (keepOpen) markHudDirty();
   }
 
   function push(sample,previousCorrection) {
     if (!hud || !sample || typeof sample !== 'object') return;
     if (hud?.inert || sample.authentication) {
       resetSync(false);
+      renderWifiDiagnostics();
       return;
     }
     let prev = history.at(-1);
@@ -1219,6 +1298,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     history.push(next);
     if (history.length > MAX_HISTORY) history.shift();
     if (open) render();
+    else renderWifiDiagnostics();
   }
 
   function bindEvents() {
@@ -1245,8 +1325,17 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     for (const type of blockEvents) {
       hud.addEventListener(type, event => {
         event.stopPropagation();
+        if (type === 'click') markHudDirty();
       });
     }
+
+    hud.addEventListener('scroll', () => {
+      markHudDirty();
+    }, {passive: true});
+
+    refs.flow.addEventListener('toggle', () => {
+      markHudDirty();
+    });
 
     hud.addEventListener('pointerdown', event => {
       event.stopPropagation();
@@ -1284,6 +1373,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       syncRequested=!syncRequested;
       syncPending=2;
       renderSync();
+      markHudDirty();
       onResetInput?.();
       onSync?.(syncRequested);
       restoreVideoFocus();
@@ -1350,13 +1440,15 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     refs.kpiFps.card.title=metal?'解码帧率与 Metal 实际呈现帧率':'解码帧率与提交合成帧率';
     refs.target.textContent = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
     refs.target.title='这是本次请求的上限。各阶段的读数来自实测。';
+    markHudDirty();
   }
   function setFormat({width,height,fps}) {
     streamFps=fps;
     negotiated={width,height};
     renderTarget(history.at(-1));
+    markHudDirty();
   }
-  function setLatestFrame(requested, confirmed) {
+  function setLatestFrame(requested, confirmed, notify = true) {
     const chip=refs.latestChip;
     chip.hidden=requested!==true;
     const active=confirmed===true && nativeTarget;
@@ -1364,8 +1456,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     chip.title=chip.hidden ? '' : active ? '画面积压时，被控端优先编码最新帧。'
       : '当前连接使用默认策略。请确认双方均使用支持最新帧策略的 Mac 原生视频版本。';
     setTone(chip,chip.hidden?'':active?'ok':'warn');
+    if (notify) markHudDirty();
   }
-  function setEncoderSlots(requested, active) {
+  function setEncoderSlots(requested, active, notify = true) {
     const chip=refs.slotsChip;
     const wantedSingle=requested===1;
     if (hud?.inert || (!nativeTarget && !wantedSingle)) {
@@ -1373,6 +1466,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       chip.textContent='';
       chip.title='';
       setTone(chip,'');
+      if (notify) markHudDirty();
       return;
     }
     chip.hidden=false;
@@ -1387,6 +1481,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       chip.title='被控端使用默认 2 帧流水硬件编码，优先满帧吞吐。';
       setTone(chip,'');
     }
+    if (notify) markHudDirty();
   }
-  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, setEncoderSlots, exportResult};
+  function setWifiInfo(info) {
+    wifiInfo = info && typeof info === 'object' ? info : null;
+    const changed = renderWifiDiagnostics();
+    if (changed) markHudDirty();
+  }
+  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, setEncoderSlots, setWifiInfo, exportResult};
 }

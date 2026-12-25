@@ -144,17 +144,22 @@
 
 ---
 
-## 5. 剩余硬件/系统下限与后续演进方向
+## 5. 稳健性与体验打磨（长会话保活、全屏无蒙版 HUD、AWDL 自动诊断）
 
-优化后剩余的每一毫秒均已明确归因：
+在 4K 整帧 HEVC 的物理下限之上，补齐了三项长时与日常体验闭环：
 
-1. **M4 单核 AVE 编码上限（4K 120 FPS 硬件上限 ~108 FPS）**：
-   - `3840 × 2160` 在 M4 单核 AVE 上满频吞吐极限约为 `108 FPS`（2 帧流水已跑满 `106–107 FPS`）；若将虚拟屏选为近 4K `3520 × 1980`（1980p），M4 微基准实测可跑满 **`120.00 FPS`（0 丢帧）且 `encodeMs = 8.53 ms`（P95 `8.66 ms`）**。
-   - **长会话说明**：`ExpectedFrameRate = 65535` 约在 196,605 帧（~27 min @ 120 FPS / ~55 min @ 60 FPS）后仍可能触发一次 AVE 降档；如需数小时无衰减，可在空闲间隔或关键帧边界做一次平滑编码器重建，并让 `AdmissionTiming` 在 `encodeMs > 16.5 ms` 时自适应降回 `4000 us`。
-2. **物理 Wi-Fi `awdl0` 底噪**：macOS 隔空投送/接力活跃期约每 1.5 s 产生一次 55–85 ms 离信道静默，属 L2 射频行为，可通过有线网络或关闭无用隔空投送/接力进一步逼近理论极限。
+1. **长会话防 M4 AVE 编码器降频保活** — [EncoderKeepalive.hpp](file:///Users/czln/code/uni-remote/native/mac/EncoderKeepalive.hpp)、[Encoder.hpp](file:///Users/czln/code/uni-remote/native/mac/Encoder.hpp)、[Encoder.mm](file:///Users/czln/code/uni-remote/native/mac/Encoder.mm)、[Host.mm](file:///Users/czln/code/uni-remote/native/mac/Host.mm)、[EncoderKeepaliveTests.mm](file:///Users/czln/code/uni-remote/scripts/mac-perf/EncoderKeepaliveTests.mm)
+   - `ExpectedFrameRate = 65535` 约在 196,605 帧（~27 min @ 120 FPS / ~55 min @ 60 FPS）后仍可能触发一次 M4 AVE P-state 降档。
+   - 新增 `ur::EncoderKeepalive` 策略：达到软阈值 `150,000` 帧且画面静止空闲 ≥ `250 ms` 时，或达到硬阈值 `185,000` 帧时，在 `inFlight == 0` 边界（忙碌时通过 `wakeOnIdle` 无锁等待当前在途帧完成后再换）平滑重建 `VTCompressionSessionRef`，保留当前自适应码率与单调 PTS、强制下一帧发完整 IDR（含 VPS/SPS/PPS），创建失败时保留原会话运行并退避 30 s；1 槽 / 2 槽及 ASan/UBSan/TSan 均通过实机 VideoToolbox 连续解码验证。
+2. **全屏开性能 HUD 保持 Direct-to-Display 硬件直出** — [Shader.h](file:///Users/czln/code/uni-remote/native/mac/Shader.h)、[Viewer.mm](file:///Users/czln/code/uni-remote/native/mac/Viewer.mm)、[Bridge.mm](file:///Users/czln/code/uni-remote/native/mac/Bridge.mm)、[native-video.cjs](file:///Users/czln/code/uni-remote/src/main/native-video.cjs)、[hud-overlay.cjs](file:///Users/czln/code/uni-remote/src/main/hud-overlay.cjs)、[fullscreen-hud-overlay.test.cjs](file:///Users/czln/code/uni-remote/test/fullscreen-hud-overlay.test.cjs)
+   - 利用 `URMetalSurface::hitTest:` 透传交互的特性，全屏下开启 `#perf-hud` 时由主进程通过 `wc.capturePage(hudRect)`（1 Hz 随指标更新 + 交互防抖刷新）截取 HUD 区域的 BGRA 位图并上传 `ur_hud_overlay`，`Viewer.mm` 在同一个 `MTLRenderCommandEncoder` 内用带 1px 抗锯齿圆角 SDF 的 `hud_vs`/`hud_fs` 直接合成到全屏 `CAMetalLayer` 上——全程保持 `_layer.mask = nil`、`opaque = YES`、`framebufferOnly = YES` 与原生 `drawableSize`（`3024×1898`），静态桌面亦支持仅重绘 HUD 不污染帧率统计，未就绪或异常时自动回退 `_layer.mask` 零黑屏。
+3. **AWDL / 非 149 信道自动诊断提示** — [wifi-probe.cjs](file:///Users/czln/code/uni-remote/src/main/wifi-probe.cjs)、[wifi-diagnostics.mjs](file:///Users/czln/code/uni-remote/src/renderer/wifi-diagnostics.mjs)、[performance.mjs](file:///Users/czln/code/uni-remote/src/renderer/performance.mjs)、[wifi-diagnostics.test.cjs](file:///Users/czln/code/uni-remote/test/wifi-diagnostics.test.cjs)
+   - macOS 主进程在启动/刷新/建连前异步探查 5 GHz 信道、带宽与区域码（不记录 SSID/BSSID/MAC/IP，推流中不拉起子进程），渲染器结合实时 `rttP50Ms` / `mediaAckP95Ms` / `transitP95Ms` / `freezeMaxMs` / `videoRttMaxMs` 自动区分 `full_scan`（定位「网络和无线」全信道扫描）、`awdl_active`（明确提示仅关 AirDrop 不够，建议路由器 5 GHz 固定 149 信道 80 MHz / 欧区 44）、`channel_advisory` 与 `optimal` 芯片状态，并在 HUD 关闭时通过 `#perf-toggle` 琥珀色提示点轻提醒；使用全部 4 份真实归档 CSV 验证 0 误报。
 
-### 明确禁止踩坑项（已通过实测证伪）
+### 剩余硬件物理下限与明确禁止踩坑项
 
+- **M4 单核 AVE 编码上限**：`3840 × 2160` 满频极限约 `108 FPS`（2 帧流水已达 `106–107 FPS`）；选近 4K `3520 × 1980`（1980p）可跑满 **`120.00 FPS`（0 丢帧）且 `encodeMs = 8.53 ms`**。
+- **物理网络下限**：5 GHz 149 信道 80 MHz 下 `transitMs` 约 `3.3–4.0 ms`；换有线/雷雳可再降 ~2.5–3 ms。
 - 禁止对 HEVC 启用 `EnableLowLatencyRateControl = @YES`（会切换到 `hevc.rtvc`，硬锁 `54.5 FPS` / `18.2 ms` 同步阻塞）。
 - 禁止 4K 切 H.264（`ave.h264` 耗时 `33.4 ms`，上限 `55–58 FPS`）。
 - 禁止撤掉 `speed = 2`（`speed = 1` 使 4K120 跌至 `76.3 FPS` / `26.2 ms`）或改 1 槽/3 槽信号量。

@@ -4,7 +4,12 @@
 
 namespace ur {
 Encoder::Encoder(StreamFormat f, OnFrame onFrame, OnDrop droppedFrame)
-    : format(f), callback(std::move(onFrame)), onDrop(std::move(droppedFrame)) {}
+    : format(f), callback(std::move(onFrame)), onDrop(std::move(droppedFrame)),
+      currentRateKbps(f.kbps)
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+      , keepalivePolicy(f.hevc, false)
+#endif
+{}
 Encoder::~Encoder() { finish(); }
 
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
@@ -37,34 +42,42 @@ CVPixelBufferPoolRef Encoder::poolForTrial() const {
 }
 #endif
 
-bool Encoder::open() {
-    const auto [w,h,fps,kbps,hevc] = format;
-    if (session || w < 16 || h < 16 || w > 3840 || h > 3840 || w%2 || h%2 ||
-        fps < 1 || fps > 120 || kbps < 500 || kbps > 200000) return false;
+VTCompressionSessionRef Encoder::createSession(int rateKbps, int& outTimebase) const {
+    const auto [w, h, fps, kbps, hevc] = format;
+    (void)kbps;
     auto codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     // Only the private benchmark build can select alternate rate-control experiments.
     int speed = 2;
     bool low = false;
 #ifdef UR_COMPARE
-    if (getenv("UR_TEST_SPEED")) speed = std::clamp(atoi(getenv("UR_TEST_SPEED")),1,4);
+    if (getenv("UR_TEST_SPEED")) speed = std::clamp(atoi(getenv("UR_TEST_SPEED")), 1, 4);
     low = getenv("UR_TEST_RTC") != nullptr;
 #endif
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    VTCompressionSessionRef next = nullptr;
 #ifdef UR_POOL_BENCH
-    if (trialStamps.empty() || w!=3840 || h!=2160 || fps!=120 || kbps!=100000 || !hevc) return false;
-    NSDictionary *attrs=describePoolInput ?
+    if (trialStamps.empty() || w != 3840 || h != 2160 || fps != 120 || format.kbps != 100000 || !hevc)
+        return nullptr;
+    NSDictionary *attrs = describePoolInput ?
         @{(__bridge id)kCVPixelBufferWidthKey:@(w), (__bridge id)kCVPixelBufferHeightKey:@(h),
           (__bridge id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
           (__bridge id)kCVPixelBufferIOSurfacePropertiesKey:@{}} : nil;
-    if (VTCompressionSessionCreate(NULL,w,h,codec,(__bridge CFDictionaryRef)spec,
-            (__bridge CFDictionaryRef)attrs,NULL,NULL,NULL,&session)) return false;
+    if (VTCompressionSessionCreate(NULL, w, h, codec, (__bridge CFDictionaryRef)spec,
+            (__bridge CFDictionaryRef)attrs, NULL, NULL, NULL, &next) || !next)
+        return nullptr;
 #else
-    if (VTCompressionSessionCreate(NULL, w,h,codec, (__bridge CFDictionaryRef)spec, NULL,NULL,NULL,NULL,&session))
-        return false;
+    if (VTCompressionSessionCreate(NULL, w, h, codec, (__bridge CFDictionaryRef)spec,
+            NULL, NULL, NULL, NULL, &next) || !next)
+        return nullptr;
 #endif
+    auto destroy = [&]() -> VTCompressionSessionRef {
+        VTCompressionSessionInvalidate(next);
+        CFRelease(next);
+        return nullptr;
+    };
     auto set = [&](CFStringRef key, id value) {
-        return VTSessionSetProperty(session,key,(__bridge CFTypeRef)value) == noErr;
+        return VTSessionSetProperty(next, key, (__bridge CFTypeRef)value) == noErr;
     };
     // The encoder's pacing hint is deliberately separate from the original
     // capture clock. Keep timebase, AverageBitRate and DataRateLimits tied to
@@ -73,35 +86,79 @@ bool Encoder::open() {
     // frames before stepping down P-state (+4.6 to +7.1 ms/frame). Request the
     // maximum accepted HEVC ExpectedFrameRate (65535) with fallback to
     // speed * fps on older macOS/encoders while keeping H.264 level 5.2 caps.
-    timebase = speed * fps;
-    int expected = timebase;
+    const int tb = speed * fps;
+    int expected = tb;
     if (!hevc) {
-        const int blocks = ((w+15)/16)*((h+15)/16);
-        expected = std::min(expected, 2073600/blocks); // AVC level 5.2 macroblocks/s.
+        const int blocks = ((w + 15) / 16) * ((h + 15) / 16);
+        expected = std::min(expected, 2073600 / blocks); // AVC level 5.2 macroblocks/s.
     }
-    const int bitrate = kbps * 1000 * speed;
+    const int64_t bitrate = int64_t(rateKbps) * 1000 * speed;
     CFStringRef profile = hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel;
-    if (!set(kVTCompressionPropertyKey_RealTime,@YES) ||
-        !set(kVTCompressionPropertyKey_AllowFrameReordering,@NO) ||
-        !set(kVTCompressionPropertyKey_ProfileLevel,(__bridge id)profile) ||
-        !set(kVTCompressionPropertyKey_AverageBitRate,@(bitrate)) ||
-        !(hevc ? (set(kVTCompressionPropertyKey_ExpectedFrameRate,@65535) ||
-                  set(kVTCompressionPropertyKey_ExpectedFrameRate,@(expected)))
-               : set(kVTCompressionPropertyKey_ExpectedFrameRate,@(expected))) ||
-        !set(kVTCompressionPropertyKey_MaxKeyFrameInterval,@(INT_MAX))) return false;
-    if (!low && !set(kVTCompressionPropertyKey_DataRateLimits,@[@(bitrate*3LL/16),@1])) return false;
-    if (low && !hevc) set(kVTCompressionPropertyKey_EnableLTR,@NO);
+    if (!set(kVTCompressionPropertyKey_RealTime, @YES) ||
+        !set(kVTCompressionPropertyKey_AllowFrameReordering, @NO) ||
+        !set(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)profile) ||
+        !set(kVTCompressionPropertyKey_AverageBitRate, @(bitrate)) ||
+        !(hevc ? (set(kVTCompressionPropertyKey_ExpectedFrameRate, @65535) ||
+                  set(kVTCompressionPropertyKey_ExpectedFrameRate, @(expected)))
+               : set(kVTCompressionPropertyKey_ExpectedFrameRate, @(expected))) ||
+        !set(kVTCompressionPropertyKey_MaxKeyFrameInterval, @(INT_MAX))) return destroy();
+    if (!low && !set(kVTCompressionPropertyKey_DataRateLimits, @[@(bitrate * 3 / 16), @1])) return destroy();
+    if (low && !hevc) set(kVTCompressionPropertyKey_EnableLTR, @NO);
 #ifdef UR_COMPARE
     if (getenv("UR_TEST_SPEED_HINT") &&
-        !set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,@YES)) return false;
+        !set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, @YES)) return destroy();
     if (getenv("UR_TEST_DELAY_LIMIT") &&
-        !set(kVTCompressionPropertyKey_MaxFrameDelayCount,@1)) return false;
+        !set(kVTCompressionPropertyKey_MaxFrameDelayCount, @1)) return destroy();
 #endif
-    set(kVTCompressionPropertyKey_ColorPrimaries,(__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_TransferFunction,(__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_YCbCrMatrix,(__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-    return VTCompressionSessionPrepareToEncodeFrames(session) == noErr;
+    set(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
+    set(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
+    set(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    if (VTCompressionSessionPrepareToEncodeFrames(next) != noErr) return destroy();
+    outTimebase = tb;
+    return next;
 }
+
+bool Encoder::open() {
+    const auto [w, h, fps, kbps, hevc] = format;
+    (void)hevc;
+    if (session || w < 16 || h < 16 || w > 3840 || h > 3840 || w % 2 || h % 2 ||
+        fps < 1 || fps > 120 || kbps < 500 || kbps > 200000) return false;
+    int nextTimebase = 0;
+    VTCompressionSessionRef next = createSession(currentRateKbps, nextTimebase);
+    if (!next) return false;
+    session = next;
+    timebase = nextTimebase;
+    return true;
+}
+
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+bool Encoder::recycleSession() {
+    if (!session || error.load() || inFlight.load(std::memory_order_acquire) != 0 || !format.hevc)
+        return false;
+    int nextTimebase = 0;
+    VTCompressionSessionRef nextSession = createSession(currentRateKbps, nextTimebase);
+    if (!nextSession) {
+        // Fail-safe: keep the existing healthy session untouched and back off
+        // automatic keepalive probes for 30 s so steady streaming is not stalled.
+        recycleCooldownUntil = nowUS() + 30'000'000ULL;
+        return false;
+    }
+    VTCompressionSessionRef oldSession = session;
+    session = nextSession;
+    timebase = nextTimebase;
+    sessionFrames.store(0, std::memory_order_release);
+    requireSync.store(true, std::memory_order_release);
+    recycles.fetch_add(1, std::memory_order_relaxed);
+    recycleCooldownUntil = 0;
+#ifdef UR_ADMISSION_ACTIVE
+    pressure.reset();
+    retryAt = 0;
+#endif
+    VTCompressionSessionInvalidate(oldSession);
+    CFRelease(oldSession);
+    return true;
+}
+#endif
 
 bool Encoder::setRate(int kbps) {
     if (!session || error || kbps<500 || kbps>format.kbps || timebase<format.fps) return false;
@@ -110,7 +167,9 @@ bool Encoder::setRate(int kbps) {
     const int64_t limit=int64_t(kbps)*1000*timebase/format.fps;
     NSDictionary *props=@{(__bridge id)kVTCompressionPropertyKey_AverageBitRate:@(limit),
         (__bridge id)kVTCompressionPropertyKey_DataRateLimits:@[@(limit*3/16),@1]};
-    return VTSessionSetProperties(session,(__bridge CFDictionaryRef)props)==noErr;
+    if (VTSessionSetProperties(session,(__bridge CFDictionaryRef)props)!=noErr) return false;
+    currentRateKbps = kbps;
+    return true;
 }
 
 bool Encoder::copy(CMSampleBufferRef sample, Frame &frame) {
@@ -226,6 +285,8 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
     // the admission attempt and the original Frame::submit timestamp.
     trialStamps[index-1]=nowUS();
 #endif
+    inFlight.fetch_add(1, std::memory_order_seq_cst);
+    noteEncodeActivity(submit);
     OSStatus result = VTCompressionSessionEncodeFrameWithOutputHandler(
         session,buffer, CMTimeMake(counter,timebase), kCMTimeInvalid,
         (__bridge CFDictionaryRef)options,NULL,^(OSStatus status, VTEncodeInfoFlags flags,CMSampleBufferRef sample) {
@@ -247,9 +308,12 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #endif
                     if (onDrop) onDrop(index);
                 } else {
-                    Frame frame{index,display,capture,submit,nowUS(),{},{}};
+                    const uint64_t doneUs = nowUS();
+                    Frame frame{index,display,capture,submit,doneUs,{},{}};
                     if (!copy(sample,frame)) error = true;
                     else {
+                        sessionFrames.fetch_add(1, std::memory_order_release);
+                        noteEncodeActivity(doneUs);
 #ifdef UR_ADMISSION_ACTIVE
                         if (timed) published=nowUS();
 #endif
@@ -260,23 +324,39 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
                 // Keep the slot through writeFrame/onDrop. In particular,
                 // update _encoded before any newly woken pump checks credit.
 #ifdef UR_ADMISSION_ACTIVE
-                if (timed) { releaseTimed(index,published ? published : nowUS()); return; }
+                if (timed) {
+                    releaseTimed(index,published ? published : nowUS());
+                } else
 #endif
                 releaseCapacity();
 #else
                 dispatch_semaphore_signal(capacity);
 #endif
+                const bool becameIdle = inFlight.fetch_sub(1, std::memory_order_seq_cst) == 1;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+                if (becameIdle) notifyIdle();
+#else
+                (void)becameIdle;
+#endif
             }
         });
-#ifdef UR_ADMISSION_ACTIVE
-    if (timed && result!=noErr) { error=true; releaseTimed(index,nowUS()); return false; }
-#endif
     if (result != noErr) {
         error = true;
+#ifdef UR_ADMISSION_ACTIVE
+        if (timed) {
+            releaseTimed(index,nowUS());
+        } else
+#endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
         releaseCapacity();
 #else
         dispatch_semaphore_signal(capacity);
+#endif
+        const bool becameIdle = inFlight.fetch_sub(1, std::memory_order_seq_cst) == 1;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+        if (becameIdle) notifyIdle();
+#else
+        (void)becameIdle;
 #endif
         return false;
     }

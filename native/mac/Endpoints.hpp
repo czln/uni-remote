@@ -51,3 +51,9 @@ namespace preview { struct Source; }
 - (void)requireLoginSurface;
 - (BOOL)loginVisible;
 @end
+
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+@interface URViewer (HudOverlay)
+- (void)setHudOverlay:(const uint8_t *)bgra width:(int)width height:(int)height rect:(NSRect)rect;
+@end
+#endif

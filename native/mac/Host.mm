@@ -27,6 +27,11 @@
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
 #define UR_DESKTOP_ALLOWED_CACHE
 #endif
+#if (!defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH) && \
+     !defined(UR_SUNSHINE_WINDOW) && !defined(UR_STILL_CPU)) || \
+    defined(UR_KEEPALIVE_HOST_TEST)
+#define UR_DESKTOP_KEEPALIVE
+#endif
 
 namespace {
 uint64_t displayUS(uint64_t ticks) {
@@ -401,6 +406,25 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #else
         (void)singleSlot;
 #endif
+#ifdef UR_DESKTOP_KEEPALIVE
+        {
+            const auto& output=self->_link->format;
+            bool keepalive=ur::EncoderKeepalive::supported(output.hevc,self->_authentication);
+#ifdef UR_FLASH_LAB
+            if (self->_link->trial) keepalive=false;
+#endif
+            if (keepalive) {
+                dispatch_queue_t captureQueue=self->_queue;
+                self->_encoder->wakeOnIdle([weakSelf,captureQueue] {
+                    __weak URHost *queuedHost=weakSelf;
+                    dispatch_async(captureQueue,^{
+                        URHost *host=queuedHost;
+                        if (host && host->_encoder) [host pump];
+                    });
+                });
+            }
+        }
+#endif
         if (!self->_encoder->open()) { self->_link->stop(ur::noEncoder); return; }
 #ifdef UR_FIXTURE
         const auto format=self->_link->format;
@@ -720,10 +744,24 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     return _link->alive() && [self allowed];
 }
 
+#ifdef UR_DESKTOP_KEEPALIVE
+- (BOOL)keepaliveEnabled {
+    if (_authentication || !_encoder || !_link->format.hevc) return NO;
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return NO;
+#endif
+    return YES;
+}
+#endif
+
 - (void)handleStillHeartbeat:(const ur::Packet&)pulse {
     if (_authentication || !_link->alive()) return;
     const auto index=_latest.get() && !_latest.pending() ? _latest.index() : 0;
     const auto now=ur::nowUS();
+#ifdef UR_DESKTOP_KEEPALIVE
+    if ([self keepaliveEnabled] && _encoder->isIdle() && _encoder->needsKeepalive(now))
+        _encoder->recycleSession();
+#endif
     const auto action=_still.heartbeat(pulse,_encoded.load(),_acked.load(),index,_arrival,now);
     if (action==ur::StillSource::Action::release) {
 #ifdef UR_FLASH_LAB
@@ -803,7 +841,14 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     } else
 #endif
     _latest.complete(_lastOutput.load());
-    if (!_latest.pending()) return;
+    if (!_latest.pending()) {
+#ifdef UR_DESKTOP_KEEPALIVE
+        if ([self keepaliveEnabled] && _encoder->isIdle() &&
+            _encoder->encodedInSession() && _encoder->needsKeepalive(ur::nowUS()))
+            _encoder->recycleSession();
+#endif
+        return;
+    }
     const uint64_t tick=ur::nowUS();
     const auto delay=_pacer.delayUS(tick);
     _sourceWait.beginAttempt(delay!=0);
@@ -892,6 +937,16 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             frame.isPatch=true;
             [self writeFrame:std::move(frame)];
             direct=true;
+        }
+    }
+#endif
+#ifdef UR_DESKTOP_KEEPALIVE
+    if (!direct && [self keepaliveEnabled] && _encoder->needsKeepalive(tick)) {
+        if (_encoder->waitUntilIdle()) {
+            _encoder->recycleSession();
+        } else {
+            _sourceWait.blocked(ur::SkipCause::encoder);
+            return;
         }
     }
 #endif

@@ -46,3 +46,19 @@ for test in EncoderWakeHost still/SimulatedHost; do
     grep -qx '_socketpair' "$tmp/imports"
     "$tmp/host"
 done
+"${cc[@]}" -DUR_KEEPALIVE_HOST_TEST -DUR_FIXTURE -DUR_STILL_CPU \
+    -DUR_ADMISSION_DELAY_US=6500 -DUR_ADMISSION_SELECTIVE=1 -I"$src/still" \
+    ${flags[@]+"${flags[@]}"} native/mac/{Channel,Metrics}.mm \
+    "$src/EncoderKeepaliveTests.mm" -framework Foundation -framework CoreMedia \
+    -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit \
+    -o "$tmp/keepalive-host"
+nm -uj "$tmp/keepalive-host" >"$tmp/keepalive-host-imports"
+if grep -Eq '^_(VT(Compression|Decompression|Session)|CG(Event|MainDisplay|Display|Preflight|Request|Window)|nw_|MTLCreate|socket$|accept$|connect$|listen$|bind$|OBJC_CLASS_\$_(SCStream|NSApplication|SCContentFilter|SCShareableContent))' "$tmp/keepalive-host-imports"; then
+    echo 'Unexpected hardware, capture, display or network capability in keepalive host check' >&2
+    exit 1
+fi
+"$tmp/keepalive-host"
+"${cc[@]}" ${flags[@]+"${flags[@]}"} native/mac/Encoder.mm \
+    "$src/EncoderKeepaliveTests.mm" -framework Foundation -framework CoreMedia \
+    -framework CoreVideo -framework VideoToolbox -o "$tmp/keepalive-live"
+"$tmp/keepalive-live"
