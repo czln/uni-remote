@@ -221,6 +221,9 @@ nw_parameters_t makeParameters(bool server, sec_identity_t identity, const Diges
     });
     if (!p || !configured) return nil;
     nw_parameters_set_fast_open_enabled(p, false);
+    // Explicitly disable peer-to-peer (AWDL) interface probing so Network.framework
+    // stays strictly on infrastructure LAN Wi-Fi/Ethernet without triggering awdl0 scans.
+    nw_parameters_set_include_peer_to_peer(p, false);
     // Network.framework maps interactive_video to Wi-Fi AC_VI (no responsive_av enum in SDK).
     nw_parameters_set_service_class(p, nw_service_class_interactive_video);
 #ifdef UR_DIRECT_TLS_TEST
