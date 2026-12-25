@@ -209,6 +209,7 @@ input[type=checkbox] {width:15px;height:15px;accent-color:var(--accent)}
 .session-actions #approve,.session-actions #open-login {flex:1.5}
 #stage {background:#090b10;color:white;display:flex;flex-direction:column}
 #stage.fullscreen-immersive:not(.authentication):not(.bar-revealed) .bar {display:none}
+#stage.fullscreen-immersive:not(.authentication).bar-revealed .bar {margin-top:var(--fullscreen-bar-inset,0px);border-top:1px solid #ffffff14}
 .bar {background:#151a24;gap:14px;padding:0 16px;min-height:51px}
 .peer {flex:1;min-width:0;gap:9px}
 .peer strong {font-weight:500}

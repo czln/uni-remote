@@ -5,6 +5,22 @@ import {createPerformancePanel} from './performance.mjs';
 import {createHistory} from './history.mjs';
 import {createExportSender} from './export-chunks.mjs';
 
+export function computeFullscreenTopInset(win, platform) {
+  if (platform !== 'darwin') return 0;
+  // In macOS native fullscreen, hovering the top edge slides down the native
+  // titlebar (~32 pt) above the webview; on non-notch displays the macOS menu
+  // bar (~25 pt) also slides inside the fullscreen bounds (~57 pt total).
+  // On notch MacBooks, screen.height - innerHeight reflects the notch strip
+  // that already hosts the menu bar, so only titlebar clearance is needed.
+  const screenH = win?.screen?.height;
+  const innerH = win?.innerHeight;
+  if (Number.isFinite(screenH) && Number.isFinite(innerH) &&
+      screenH > 0 && innerH > 0 && screenH - innerH >= 20) {
+    return 38;
+  }
+  return 60;
+}
+
 export function createFullscreenBar({
   stage,
   bar,
@@ -23,11 +39,30 @@ export function createFullscreenBar({
   let hideTimer = null;
   let pointerY = Infinity;
   let ac = null;
+  let currentPlatform;
+  let topInset = 0;
 
   const isAuth = () => Boolean(stage?.classList?.contains?.('authentication') ||
     stage?.classList?.has?.('authentication'));
   const inBar = node => Boolean(bar && node && (node === bar || bar.contains?.(node)));
   const hasBarFocus = () => inBar(doc?.activeElement);
+  const effectiveHideZone = () => {
+    const rect = bar?.getBoundingClientRect?.();
+    const bottom = rect && Number.isFinite(rect.bottom) && rect.bottom > 0
+      ? rect.bottom
+      : (rect && Number.isFinite(rect.top) && Number.isFinite(rect.height) && rect.height > 0
+        ? rect.top + rect.height
+        : 0);
+    return Math.max(hideZonePx, bottom + 24, topInset + hideZonePx);
+  };
+  function syncTopInset() {
+    const next = active ? computeFullscreenTopInset(win, currentPlatform) : 0;
+    if (next === topInset) return false;
+    topInset = next;
+    if (next > 0) stage?.style?.setProperty?.('--fullscreen-bar-inset', `${next}px`);
+    else stage?.style?.removeProperty?.('--fullscreen-bar-inset');
+    return true;
+  }
 
   function clearReveal() {
     if (revealTimer !== null) {
@@ -57,7 +92,7 @@ export function createFullscreenBar({
     if (!active || !revealed || hideTimer !== null || hasBarFocus()) return;
     hideTimer = setTimeout(() => {
       hideTimer = null;
-      if (active && !hasBarFocus() && pointerY > hideZonePx) setRevealed(false);
+      if (active && !hasBarFocus() && pointerY > effectiveHideZone()) setRevealed(false);
     }, hideDelayMs);
   }
   function onPointerMove(e) {
@@ -66,9 +101,10 @@ export function createFullscreenBar({
     if (!Number.isFinite(y)) return;
     pointerY = y;
     const buttons = e?.buttons || 0;
+    const zone = effectiveHideZone();
     if (buttons !== 0) {
       clearReveal();
-      if (revealed && y > hideZonePx && !hasBarFocus()) scheduleHide();
+      if (revealed && y > zone && !inBar(e?.target) && !hasBarFocus()) scheduleHide();
       return;
     }
     if (!revealed) {
@@ -87,13 +123,25 @@ export function createFullscreenBar({
       }
       return;
     }
-    if (y <= hideZonePx) {
+    if (y <= zone || inBar(e?.target)) {
       clearHide();
     } else if (hasBarFocus()) {
       clearHide();
     } else {
       scheduleHide();
     }
+  }
+  function onTopLeave(e) {
+    if (!active || isAuth() || (e?.buttons || 0) !== 0) return;
+    const y = e?.clientY;
+    if (!Number.isFinite(y) || y > revealEdgePx) return;
+    pointerY = 0;
+    clearTimers();
+    setRevealed(true);
+  }
+  function onResize() {
+    if (!active) return;
+    if (syncTopInset() && revealed) onChange?.();
   }
   function onBarFocusIn() {
     if (!active || isAuth()) return;
@@ -103,11 +151,11 @@ export function createFullscreenBar({
   function onBarFocusOut(e) {
     if (!active || !revealed) return;
     if (inBar(e?.relatedTarget)) return;
-    if (pointerY > hideZonePx) scheduleHide();
+    if (pointerY > effectiveHideZone()) scheduleHide();
   }
   function onWindowBlur() {
     clearReveal();
-    if (active && revealed && !hasBarFocus() && pointerY > hideZonePx) scheduleHide();
+    if (active && revealed && !hasBarFocus() && pointerY > effectiveHideZone()) scheduleHide();
   }
   function detach() {
     clearTimers();
@@ -119,21 +167,28 @@ export function createFullscreenBar({
     ac = new AbortController();
     const {signal} = ac;
     win?.addEventListener('pointermove', onPointerMove, {passive: true, signal});
+    win?.addEventListener('resize', onResize, {passive: true, signal});
     win?.addEventListener('blur', onWindowBlur, {signal});
+    doc?.documentElement?.addEventListener?.('mouseleave', onTopLeave, {passive: true, signal});
     bar?.addEventListener('focusin', onBarFocusIn, {signal});
     bar?.addEventListener('focusout', onBarFocusOut, {signal});
   }
-  function setActive(enabled) {
+  function setActive(enabled, platform = currentPlatform) {
+    currentPlatform = platform;
     const want = Boolean(enabled) && !isAuth();
     if (want === active) {
+      const insetChanged = syncTopInset();
       if (!want) {
         stage?.classList?.remove('fullscreen-immersive');
         stage?.classList?.remove('bar-revealed');
+      } else if (insetChanged && revealed) {
+        onChange?.();
       }
       return false;
     }
     active = want;
     revealed = false;
+    syncTopInset();
     if (active) {
       attach();
       stage?.classList?.add('fullscreen-immersive');
@@ -150,6 +205,7 @@ export function createFullscreenBar({
     setActive,
     isActive: () => active,
     isRevealed: () => revealed,
+    topInset: () => topInset,
     destroy: () => setActive(false)
   };
 }
@@ -284,7 +340,7 @@ export function bootApp() {
         panel.setLatestFrame(session.latestFrameRequested,session.video?.latestFrame);
         panel.setEncoderSlots?.(session.encoderSlotsRequested,session.video?.encoderSlots);
       }
-      if (!fullscreenBar.setActive(payload.fullscreen===true && diagnostics())) media?.layout?.();
+      if (!fullscreenBar.setActive(payload.fullscreen===true && diagnostics(), payload.platform)) media?.layout?.();
       return;
     }
     if(!session || session.id!==payload.id) return;

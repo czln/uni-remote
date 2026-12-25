@@ -54,6 +54,10 @@
   -webkit-user-select: none;
   user-select: none;
 }
+#stage.fullscreen-immersive:not(.authentication).bar-revealed .perf-hud {
+  top: calc(60px + var(--fullscreen-bar-inset, 0px));
+  max-height: calc(100dvh - 70px - var(--fullscreen-bar-inset, 0px));
+}
 .perf-hud::-webkit-scrollbar {
   width: 6px;
 }
@@ -531,6 +535,10 @@
     max-height: calc(100dvh - 66px);
     gap: 5px;
     padding: 7px 9px;
+  }
+  #stage.fullscreen-immersive:not(.authentication).bar-revealed .perf-hud {
+    top: calc(57px + var(--fullscreen-bar-inset, 0px));
+    max-height: calc(100dvh - 66px - var(--fullscreen-bar-inset, 0px));
   }
   .perf-head {
     min-height: 24px;

@@ -430,3 +430,72 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
     }
   }
 });
+
+test('macOS fullscreen revealed .bar clears native sliding titlebar/menubar and extends hide zone',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {computeFullscreenTopInset,createFullscreenBar}=await import('../src/renderer/app.mjs');
+  const css=readFileSync(path.resolve(__dirname,'../src/renderer/style.css'),'utf8');
+  const perfCss=readFileSync(path.resolve(__dirname,'../src/renderer/performance.css'),'utf8');
+  assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\)\.bar-revealed\s+\.bar\s*\{[^}]*margin-top\s*:\s*var\(--fullscreen-bar-inset,\s*0px\)/);
+  assert.match(perfCss,/#stage\.fullscreen-immersive:not\(\.authentication\)\.bar-revealed\s+\.perf-hud\s*\{[^}]*top\s*:\s*calc\(60px\s*\+\s*var\(--fullscreen-bar-inset,\s*0px\)\)/);
+
+  // Notch MacBook Pro (menu bar sits in notch strip above contentView -> 38px titlebar inset).
+  assert.equal(computeFullscreenTopInset({screen:{height:982},innerHeight:949},'darwin'),38);
+  // Non-notch / external macOS display (menu bar + titlebar slide inside contentView -> 60px inset).
+  assert.equal(computeFullscreenTopInset({screen:{height:1440},innerHeight:1440},'darwin'),60);
+  // Non-macOS platforms need no top inset.
+  assert.equal(computeFullscreenTopInset({screen:{height:1080},innerHeight:1080},'win32'),0);
+
+  const props=new Map();
+  const stage=new MockNode();
+  stage.style={
+    setProperty:(k,v)=>props.set(k,v),
+    removeProperty:k=>props.delete(k)
+  };
+  const win=Object.assign(new EventTarget(),{screen:{height:982},innerHeight:949});
+  const docEl=new EventTarget();
+  const doc={activeElement:null,documentElement:docEl};
+  const bar=new MockNode();
+  const barTop=()=>Number.parseInt(props.get('--fullscreen-bar-inset')||'0',10);
+  bar.getBoundingClientRect=()=>({x:0,y:barTop(),left:0,top:barTop(),width:1512,height:51,bottom:barTop()+51});
+  let changes=0;
+  const ctrl=createFullscreenBar({stage,bar,win,doc,onChange:()=>{changes++;}});
+
+  // Enter macOS notch fullscreen: inset is 38px.
+  assert.equal(ctrl.setActive(true,'darwin'),true);
+  assert.equal(ctrl.topInset(),38);
+  assert.equal(props.get('--fullscreen-bar-inset'),'38px');
+
+  // Fast flick straight into macOS menu bar (documentElement mouseleave at clientY <= 0) reveals .bar.
+  docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:-1,buttons:1}));
+  assert.equal(ctrl.isRevealed(),false,'dragging past top edge must not reveal');
+  docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:0,buttons:0}));
+  assert.equal(ctrl.isRevealed(),true);
+
+  // Hovering the offset buttons (y = 38..89px, well below legacy 72px) must NEVER auto-hide .bar.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:88,buttons:0}));
+  t.mock.timers.tick(2000);
+  assert.equal(ctrl.isRevealed(),true);
+
+  // Moving to an external non-notch display updates inset to 60px and notifies layout while revealed.
+  const beforeResizeChanges=changes;
+  win.screen={height:1440};
+  win.innerHeight=1440;
+  win.dispatchEvent(new Event('resize'));
+  assert.equal(ctrl.topInset(),60);
+  assert.equal(props.get('--fullscreen-bar-inset'),'60px');
+  assert.equal(changes,beforeResizeChanges+1);
+
+  // On non-notch display (.bar bottom = 111px), hovering y = 110px stays open; y = 160px hides after 500 ms.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:110,buttons:0}));
+  t.mock.timers.tick(2000);
+  assert.equal(ctrl.isRevealed(),true);
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:160,buttons:0}));
+  t.mock.timers.tick(500);
+  assert.equal(ctrl.isRevealed(),false);
+
+  // Leaving fullscreen removes the CSS custom property cleanly.
+  ctrl.setActive(false,'darwin');
+  assert.equal(ctrl.topInset(),0);
+  assert.equal(props.has('--fullscreen-bar-inset'),false);
+});
