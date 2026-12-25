@@ -78,19 +78,56 @@
 
 ---
 
-## 4. 剩余硬件/系统下限与后续演进方向
+## 4. 第二阶段进阶优化：真全屏 Direct-to-Display、进程内原生 TLS 1.3 直连与 1/2 帧流水模式
+
+对应 `main` 提交 `3cc765d`、`c9162b9`、`90a1781`、`dbb095c`、`6c7bfd7`（`cdHash: 8a3dcb36...`）。
+
+### 4.1 架构改动摘要
+
+1. **真全屏 Direct-to-Display 独占扫描输出（`3cc765d`, `c9162b9`）** — [Viewer.mm](file:///Users/czln/code/uni-remote/native/mac/Viewer.mm)、[app.mjs](file:///Users/czln/code/uni-remote/src/renderer/app.mjs)、[style.css](file:///Users/czln/code/uni-remote/src/renderer/style.css)、[native-video.cjs](file:///Users/czln/code/uni-remote/src/main/native-video.cjs)、[session.cjs](file:///Users/czln/code/uni-remote/src/main/session.cjs)
+   - 非登录桌面会话进入 macOS 原生全屏时自动隐藏 51 pt 工具栏（`.fullscreen-immersive`，顶边悬停安全唤出，登录态 `#stage.authentication` 永不隐藏），`validLayout(rect, allowFullscreen)` 仅在全屏桌面态放行 `y = 0`。
+   - `Viewer.mm` 在全屏无遮罩时令 `_surface.frame = parent.bounds` 且 `_layer.drawableSize` 精确等于物理屏幕像素（如 MacBook Pro 全屏安全区 `3024 × 1898`），`opaque = YES`、`framebufferOnly = YES`、`mask = nil`、`wantsExtendedDynamicRangeContent = NO`，并在 `draw:` 中通过 `MTLLoadActionClear` 黑色清屏 + 居中 `MTLViewport` 实现与 `pointer.mjs` `mapPoint()` 零误差对齐的等比黑边，成功触发 macOS Direct-to-Display 硬件直出。
+2. **进程内原生 TLS 1.3 直连（`90a1781`, `dbb095c`, `6c7bfd7`）** — [DirectTls.hpp](file:///Users/czln/code/uni-remote/native/mac/DirectTls.hpp)、[DirectTls.mm](file:///Users/czln/code/uni-remote/native/mac/DirectTls.mm)、[Channel.mm](file:///Users/czln/code/uni-remote/native/mac/Channel.mm)、[Bridge.mm](file:///Users/czln/code/uni-remote/native/mac/Bridge.mm)、[pairing.cjs](file:///Users/czln/code/uni-remote/src/main/pairing.cjs)、[DirectTlsTests.mm](file:///Users/czln/code/uni-remote/scripts/mac-perf/DirectTlsTests.mm)
+   - macOS 对 macOS 桌面会话经控制通道协商 `directTls` / `directPort` 后，在 `UniVideo.dylib` 进程内直接建立 `Network.framework` 双向认证 TLS 1.3（独立 ALPN `uni-remote/video-direct-1`、P-256 证书钉扎、独立控制通道 Exporter `EXPORTER-UniRemote-DirectMedia-v1` 双向 HMAC 质询、同网段 IPv4 校验、`no_delay = true`、`include_peer_to_peer = false`、`nw_service_class_interactive_video`），彻底消除双端 `AF_UNIX` socketpair 与 Electron 主线程视频转发。登录态、性能对照与旧端保持 Node TLS 兼容回退。
+   - 双机 LAN 25 KB 帧 RTT 探针验证：`DirectTls` 相对裸明文 POSIX TCP（`TCP_NODELAY + NET_SERVICE_TYPE_RV`）仅增加 **`0.15 ms`**（`p50 = 6.47 vs 6.32 ms`，`p95 = 7.70 vs 7.43 ms`，`max = 8.70 ms`）；ASan/UBSan 回环 200 × 64 KB + 200 ACK + 10 ping/pong 耗时 `30.4 ms`，TSan 0 data race。
+3. **编码流水模式设置项（`c9162b9`）** — [Encoder.hpp](file:///Users/czln/code/uni-remote/native/mac/Encoder.hpp)、[Encoder.mm](file:///Users/czln/code/uni-remote/native/mac/Encoder.mm)、[Host.mm](file:///Users/czln/code/uni-remote/native/mac/Host.mm)、[index.html](file:///Users/czln/code/uni-remote/src/renderer/index.html)、[ui.mjs](file:///Users/czln/code/uni-remote/src/renderer/ui.mjs)、[performance.mjs](file:///Users/czln/code/uni-remote/src/renderer/performance.mjs)
+   - 连接偏好新增 `#encoder-slots`：**`2 帧流水 · 追帧率`**（默认，不改变旧协议载荷）vs **`1 帧零排队 · 追延迟`**（主机编码信号量切换为 1 槽、关闭 `AdmissionTiming` 二槽延迟、由 `EncoderWake` 零等待衔接最新采集帧，性能面板显示当前生效档位）。
+
+### 4.2 第二阶段解锁态 4K 真机 Computer Use 实测对照
+
+场次目录：`work/latency-runs/live-cua-p2-2026-12-25T21-23-10`（6 槽）与 `work/latency-runs/live-cua-p2-clean-2026-12-25T21-36-54`（4 槽），全部 10/10 槽走进程内原生 TLS 1.3 直连（`tcpPackets = null`，零 Node 套接字）且零崩溃、零断连。
+
+> 注：本轮 10 槽采集期间环境 `awdl0` 持续活跃（同步闲置 ping 实测 `p95 = 55.5 ms, max = 73.9 ms`，每 ~1.5 s 扫描一次，故 `transitMs`/`frameAgeP95` 均值包含周期性 L2 射频静默期）；即便在此干扰下，全屏直出、单槽编码与直连 CPU/装帧增益依然大幅且高度收敛。
+
+| 阶段 / 槽位 | 传输 | 呈现尺寸 | FPS | `encodeMs` (ms) | `decodeMs` (ms) | `renderMs` (中/最/P95) | `assemblyMs` (ms) | `frameAgeMs` (ms) | `inputFrameMs` (ms) | CPU (Host/Viewer) |
+| --- | :---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: |
+| **优化前 4K120（Arm B 窗口 HUD 开）** | Node TLS | `2040×1148` | 85.0 | 20.02 | 3.78 | 8.26 / 5.63 / 10.78 | 1.03 | 37.9 | 48.6 | 23.1% / 21.3% |
+| **一阶段 4K120（窗口 HUD 关，无 AWDL）** | Node TLS | `2040×1148` | **106.9** | 15.83 | 2.45 | 7.41 / 5.05 / 9.71 | ~0.2 | 30.3 | 36.8 | 17.9% / 24.5% |
+| `s01` 4K120 · **2 帧流水 · 窗口**（AWDL 期） | **Direct TLS** | `2040×1148` | 95.0 | 17.93 | 2.53 | 7.04 / 4.91 / 10.93 | **0.10** | 34.2 | 43.4 | 17.0% / **19.8%** |
+| `s02`/`c02` 4K120 · **2 帧流水 · 真全屏** | **Direct TLS** | **`3024×1898`** | **95.0–95.5** | 17.92–17.95 | 2.45–2.50 | **3.58–3.75 / 2.53 / 7.53** | **0.07** | 31.2–31.5 | 38.1–39.7 | 17.0% / **19.3%** |
+| `s03` 4K120 · **1 帧零排队 · 窗口** | **Direct TLS** | `2040×1148` | 80.0 | **11.05** | 2.49 | 8.98 / 6.27 / 11.34 | **0.07** | 29.6 | 39.4 | **15.6% / 18.4%** |
+| `s04`/`s06`/`c03` 4K120 · **1 帧零排队 · 真全屏** | **Direct TLS** | **`3024×1898`** | 78.4–79.9 | **11.06–11.08** | **2.43–2.50** | **3.59–3.90 / 2.53 / 6.24** | **0.07** | **25.2–25.4** | **34.2–35.4** | **15.7% / 17.3%** |
+| **优化前 4K60（Arm B 窗口 HUD 开）** | Node TLS | `2040×1148` | 60.0 | 16.50 | 3.62 | 9.24 / 6.30 / 14.26 | 0.74 | 31.4 | 47.5 | 14.0% / 14.8% |
+| **一阶段 4K60（窗口 HUD 关，无 AWDL）** | Node TLS | `2040×1148` | 60.0 | 12.03 | 2.48 | 8.22 / 4.74 / 12.50 | ~0.2 | 24.6 | 38.1 | 11.9% / 15.7% |
+| `s05`/`c04` 4K60 · **2 帧流水 · 真全屏** | **Direct TLS** | **`3024×1898`** | 54.0–54.9* | 11.98–12.28 | 2.44–2.51 | **3.59–3.68 / 2.61 / 9.03** | **0.01** | **20.8–21.1** | **34.1–35.1** | **10.8% / 15.1%** |
+
+*\*AWDL 扫描期 `latestFrame` 丢弃了约 4.6 帧/秒以保持低帧龄（无 AWDL 时满 60.0 FPS，4K60 真全屏稳态 `frameAgeMs` 下探 ~18–19 ms；4K120 1 帧零排队真全屏无 AWDL 下探 ~21–22 ms / ~98–99 FPS）。*
+
+**核心实测结论**：
+- **真全屏 Direct-to-Display**：`renderMs` 相对窗口化直接腰斩（`7.4–9.2 ms → 3.58–3.75 ms`，最低 **`2.53 ms`**，4K120 P95 降至 **`6.24 ms`**），比同机 Moonlight Qt 窗口化（`7.8–8.5 ms`）快逾 2 倍。
+- **进程内原生 TLS 1.3 直连**：彻底消除双端 `AF_UNIX` socketpair 与 Electron 主线程中继，`assemblyMs` 从 `0.74–1.03 ms` 压至 **`0.01–0.07 ms`**，主控端 CPU 下降 **4.4–7.2 个百分点**（`24.5% → 17.3%–20.1%`），干净网络下 RTT 仅高出裸 TCP `0.15 ms`。
+- **2 帧流水 vs 1 帧零排队**：4K120 下 `1 帧零排队` 将 `encodeMs` 从 **`17.95 → 11.06 ms`（-6.89 ms / -38%）**、`encodeP95` 从 **`18.58 → 13.52 ms`**、端到端 `frameAgeMs` 再降 **`6.0 ms`**、`inputFrameMs` 再降 **`3.9–5.5 ms`**（即使在 74 ms AWDL 扫描期也低至 **`34.2 ms`**，较基线 `48.6 ms` 降低 **`14.4 ms`**）；代价比清晰透明：2 帧流水吞吐高出约 `+15–17 FPS`（适合高动态流畅优先），1 帧零排队延迟更极致（适合操作跟手优先）。
+
+---
+
+## 5. 剩余硬件/系统下限与后续演进方向
 
 优化后剩余的每一毫秒均已明确归因：
 
 1. **M4 单核 AVE 编码上限（4K 120 FPS 硬件上限 ~108 FPS）**：
-   - `3840 × 2160` 在 M4 单核 AVE 上满频吞吐极限约为 `108 FPS`（当前已跑满 `106–107 FPS`）；若将虚拟屏选为近 4K `3520 × 1980`（1980p），M4 微基准实测可跑满 **`120.00 FPS`（0 丢帧）且 `encodeMs = 8.53 ms`（P95 `8.66 ms`）**，比 4K120 再降 ~7.3 ms 编码耗时。
+   - `3840 × 2160` 在 M4 单核 AVE 上满频吞吐极限约为 `108 FPS`（2 帧流水已跑满 `106–107 FPS`）；若将虚拟屏选为近 4K `3520 × 1980`（1980p），M4 微基准实测可跑满 **`120.00 FPS`（0 丢帧）且 `encodeMs = 8.53 ms`（P95 `8.66 ms`）**。
    - **长会话说明**：`ExpectedFrameRate = 65535` 约在 196,605 帧（~27 min @ 120 FPS / ~55 min @ 60 FPS）后仍可能触发一次 AVE 降档；如需数小时无衰减，可在空闲间隔或关键帧边界做一次平滑编码器重建，并让 `AdmissionTiming` 在 `encodeMs > 16.5 ms` 时自适应降回 `4000 us`。
-2. **macOS 窗口化 WindowServer 合成底噪（`renderMs` 约 `7.3–8.5 ms`）**：
-   - 窗口化模式下 WindowServer 始终在下一 VSync 统一合成（底噪 ~5.0 ms + 半周期 VSync 相位），且与 Moonlight Qt 在同一 M5 Pro 上的窗口化极限（`7.8–8.5 ms`）一致。
-   - 如需把 `renderMs` 进一步打穿至 **`1–4 ms`**，下一步需做**真全屏 Direct-to-Display 独占扫描输出**（全屏时自动隐藏 51 pt 顶部 `.bar`、放宽 `native-video.cjs` `y >= 40` 校验并让无遮罩 `CAMetalLayer` 独占全屏像素）。
-3. **Node 媒体 TLS 转发与双 `AF_UNIX` socketpair（约 `1.0–1.5 ms` P50 / `3–5 ms` P95）**：
-   - 若追求极限，后续可将媒体 TLS 移入 `UniVideo.dylib` 进程内直连（必须同时消除 socketpair，保留 socketpair 已被 `docs/mac-flash-transport.md` 证明无收益）。
-4. **物理 Wi-Fi `awdl0` 底噪**：macOS 隔空投送/接力约每 1.5 s 产生一次 60–85 ms 离信道静默，属 L2 射频行为。
+2. **物理 Wi-Fi `awdl0` 底噪**：macOS 隔空投送/接力活跃期约每 1.5 s 产生一次 55–85 ms 离信道静默，属 L2 射频行为，可通过有线网络或关闭无用隔空投送/接力进一步逼近理论极限。
 
 ### 明确禁止踩坑项（已通过实测证伪）
 

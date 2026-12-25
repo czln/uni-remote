@@ -169,6 +169,23 @@ private func parseMediaModeFromText(_ text: String?) -> Int? {
   return nil
 }
 
+private func encoderSlotsToDropdownIndex(_ slots: Int) -> Int? {
+  switch slots {
+  case 2: return 0  // 2 帧流水 · 追帧率
+  case 1: return 1  // 1 帧零排队 · 追延迟
+  default: return nil
+  }
+}
+
+private func parseEncoderSlotsFromText(_ text: String?) -> Int? {
+  guard let raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    return nil
+  }
+  if raw == "1" || raw.contains("1 帧") || raw.contains("零排队") { return 1 }
+  if raw == "2" || raw.contains("2 帧") || raw.contains("流水") { return 2 }
+  return nil
+}
+
 // MARK: - CLI Argument Parsing
 
 private struct CommonOptions {
@@ -180,10 +197,11 @@ private struct CommonOptions {
 private enum Command {
   case help
   case inspect(CommonOptions)
-  case selectPrefs(CommonOptions, fps: Int, mode: Int?, latest: Bool?)
+  case selectPrefs(CommonOptions, fps: Int, mode: Int?, latest: Bool?, slots: Int?)
   case connect(CommonOptions, timeoutSec: Double)
   case disconnect(CommonOptions, timeoutSec: Double)
   case togglePerf(CommonOptions, open: Bool)
+  case setFullscreen(CommonOptions, enable: Bool, timeoutSec: Double)
   case exportCsv(CommonOptions, sheetTimeoutSec: Double)
   case dailyWorkload(CommonOptions, seconds: Double, seed: UInt64)
 }
@@ -203,11 +221,15 @@ private func usageText() -> String {
         pid, windows, view/phase (home/desktop/login/overlay), fps, media-mode,
         latest-frame state, and performance panel summary if open.
 
-    select-prefs --fps <60|120> [--mode <0|4|2|1>] [--latest <on|off>] [--keep-front]
+    select-prefs --fps <60|120> [--mode <0|4|2|1>] [--latest <on|off>] [--slots <1|2>] [--keep-front]
         Activates Uni Remote (restoring prior frontmost app unless --keep-front),
         selects fps and (when #media-mode exists) media-mode (0->TCP默认, 4->TCP字节背压,
-        2->QUIC数据报, 1->QUIC数据报+FEC), optionally toggles latest-frame, and verifies
-        live AX values before printing JSON {ok: true, ...}.
+        2->QUIC数据报, 1->QUIC数据报+FEC), optionally toggles latest-frame and #encoder-slots
+        (2->2 帧流水, 1->1 帧零排队), and verifies live AX values before printing JSON.
+
+    set-fullscreen --enable <true|false> [--timeout <sec>] [--keep-front]
+        Sets macOS native fullscreen on the Uni Remote window via AXFullScreen and
+        waits until the transition completes.
 
     connect [--timeout <sec>] [--keep-front]
         Focuses id=connect, presses Return, and waits up to 2s (or --timeout)
@@ -343,6 +365,7 @@ private func parseArguments(_ rawArgs: [String]) throws -> Command {
     var fps: Int?
     var mode: Int?
     var latest: Bool?
+    var slots: Int?
     while i < rest.count {
       let tok = rest[i]
       if try parseCommonFlag(tok, args: rest, index: &i, common: &common, seen: &seen) {
@@ -380,6 +403,15 @@ private func parseArguments(_ rawArgs: [String]) throws -> Command {
         default:
           throw CLIError("--latest must be on or off (got \"\(val)\")", code: .usageError)
         }
+      case "--slots":
+        guard seen.insert(flag).inserted else {
+          throw CLIError("Duplicate option: \(flag)", code: .usageError)
+        }
+        let val = try parseFlagValue(rest, index: &i, flag: flag)
+        guard let n = Int(val), encoderSlotsToDropdownIndex(n) != nil else {
+          throw CLIError("--slots must be 1 or 2 (got \"\(val)\")", code: .usageError)
+        }
+        slots = n
       default:
         throw CLIError("Unknown option for select-prefs: \(tok)", code: .usageError)
       }
@@ -388,7 +420,45 @@ private func parseArguments(_ rawArgs: [String]) throws -> Command {
     guard let resolvedFps = fps else {
       throw CLIError("select-prefs requires --fps <60|120>", code: .usageError)
     }
-    return .selectPrefs(common, fps: resolvedFps, mode: mode, latest: latest)
+    return .selectPrefs(common, fps: resolvedFps, mode: mode, latest: latest, slots: slots)
+
+  case "set-fullscreen":
+    var enableVal: Bool?
+    var timeoutSec = 6.0
+    while i < rest.count {
+      let tok = rest[i]
+      if try parseCommonFlag(tok, args: rest, index: &i, common: &common, seen: &seen) {
+        i += 1
+        continue
+      }
+      let flag = splitFlagName(tok)
+      switch flag {
+      case "--enable":
+        guard seen.insert(flag).inserted else {
+          throw CLIError("Duplicate option: \(flag)", code: .usageError)
+        }
+        let val = try parseFlagValue(rest, index: &i, flag: flag).lowercased()
+        switch val {
+        case "true": enableVal = true
+        case "false": enableVal = false
+        default:
+          throw CLIError("--enable must be true or false (got \"\(val)\")", code: .usageError)
+        }
+      case "--timeout":
+        guard seen.insert(flag).inserted else {
+          throw CLIError("Duplicate option: \(flag)", code: .usageError)
+        }
+        let val = try parseFlagValue(rest, index: &i, flag: flag)
+        timeoutSec = try parseStrictPositiveDouble(val, flag: flag, min: 0.5, max: 30.0)
+      default:
+        throw CLIError("Unknown option for set-fullscreen: \(tok)", code: .usageError)
+      }
+      i += 1
+    }
+    guard let resolvedEnable = enableVal else {
+      throw CLIError("set-fullscreen requires --enable <true|false>", code: .usageError)
+    }
+    return .setFullscreen(common, enable: resolvedEnable, timeoutSec: timeoutSec)
 
   case "connect":
     var timeoutSec = 2.0
@@ -1465,7 +1535,7 @@ private func runInspect(_ common: CommonOptions) throws {
 
 // MARK: - Subcommand 3: select-prefs
 
-private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, latest: Bool?) throws {
+private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, latest: Bool?, slots: Int?) throws {
   try requirePermissions(needPostEvents: true)
   guard let fpsIdx = fpsToDropdownIndex(fps) else {
     throw CLIError("Unsupported fps: \(fps)", code: .usageError)
@@ -1478,6 +1548,15 @@ private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, lates
     modeIdx = idx
   } else {
     modeIdx = nil
+  }
+  let slotsIdx: Int?
+  if let desiredSlots = slots {
+    guard let idx = encoderSlotsToDropdownIndex(desiredSlots) else {
+      throw CLIError("Unsupported slots: \(desiredSlots)", code: .usageError)
+    }
+    slotsIdx = idx
+  } else {
+    slotsIdx = nil
   }
 
   let app = try findTargetApp(common)
@@ -1544,6 +1623,26 @@ private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, lates
     )
   }
 
+  // 3b. Optionally set #encoder-slots dropdown (2->2帧流水, 1->1帧零排队).
+  if let desiredSlots = slots, let targetSlotsIdx = slotsIdx {
+    let enableDeadline = Date().addingTimeInterval(0.6)
+    while Date() < enableDeadline {
+      let snap = ensureDOMSnapshot(appEl: appEl, windowEl: win, allowEnableManualAX: true)
+      if let slotEl = snap.element("encoder-slots"), axEnabled(slotEl) == true {
+        break
+      }
+      sleepMs(40)
+    }
+    _ = try selectDropdownById(
+      id: "encoder-slots",
+      targetIndex: targetSlotsIdx,
+      appEl: appEl,
+      windowEl: win,
+      driver: driver,
+      verify: { parseEncoderSlotsFromText(axControlText($0)) == desiredSlots }
+    )
+  }
+
   // 4. Final live AX readback verification.
   let finalSnap = ensureDOMSnapshot(appEl: appEl, windowEl: win, allowEnableManualAX: true)
   guard let finalFpsEl = finalSnap.element("fps") else {
@@ -1558,6 +1657,10 @@ private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, lates
   let liveLatestEl = finalSnap.element("latest-frame")
   let liveLatestChecked = liveLatestEl.flatMap { axCheckboxChecked($0) }
   let liveLatestEnabled = liveLatestEl.flatMap { axEnabled($0) }
+  let liveSlotsEl = finalSnap.element("encoder-slots")
+  let liveSlotsText = liveSlotsEl.flatMap { axControlText($0) }
+  let liveSlots = parseEncoderSlotsFromText(liveSlotsText)
+  let liveSlotsEnabled = liveSlotsEl.flatMap { axEnabled($0) }
 
   guard liveFps == fps else {
     throw CLIError("Post-verification mismatch for #fps: expected \(fps), got \(liveFpsText ?? "nil")")
@@ -1570,6 +1673,9 @@ private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, lates
       "Post-verification mismatch for #latest-frame: expected \(desiredLatest), got \(String(describing: liveLatestChecked))"
     )
   }
+  if let desiredSlots = slots, liveSlots != desiredSlots {
+    throw CLIError("Post-verification mismatch for #encoder-slots: expected \(desiredSlots), got \(liveSlotsText ?? "nil")")
+  }
 
   printJSON([
     "ok": true,
@@ -1581,6 +1687,67 @@ private func runSelectPrefs(_ common: CommonOptions, fps: Int, mode: Int?, lates
     "mediaModeEnabled": jsonVal(liveModeEnabled),
     "latestFrame": jsonVal(liveLatestChecked),
     "latestFrameEnabled": jsonVal(liveLatestEnabled),
+    "encoderSlots": jsonVal(liveSlots),
+    "encoderSlotsText": jsonVal(liveSlotsText),
+    "encoderSlotsEnabled": jsonVal(liveSlotsEnabled),
+  ])
+}
+
+// MARK: - Subcommand 6b: set-fullscreen
+
+private func axFullScreen(_ windowEl: AXUIElement) -> Bool? {
+  var value: CFTypeRef?
+  let err = AXUIElementCopyAttributeValue(windowEl, "AXFullScreen" as CFString, &value)
+  guard err == .success, let b = value as? Bool else { return nil }
+  return b
+}
+
+private func runSetFullscreen(_ common: CommonOptions, enable desired: Bool, timeoutSec: Double) throws {
+  try requirePermissions(needPostEvents: true)
+  let app = try findTargetApp(common)
+  let appEl = AXUIElementCreateApplication(app.processIdentifier)
+  let (primaryWindow, _) = findPrimaryWindow(appEl: appEl)
+  guard let win = primaryWindow else {
+    throw CLIError("Uni Remote has no accessible window")
+  }
+
+  let guardApp = FrontAppGuard(targetApp: app, keepFront: common.keepFront)
+  defer { guardApp.restore() }
+  try guardApp.activateTarget(windowEl: win)
+
+  let start = Date()
+  let current = axFullScreen(win) ?? false
+  if current != desired {
+    let err = AXUIElementSetAttributeValue(
+      win,
+      "AXFullScreen" as CFString,
+      desired ? kCFBooleanTrue : kCFBooleanFalse
+    )
+    if err != .success {
+      throw CLIError("Failed to set AXFullScreen=\(desired) (AXError \(err.rawValue))")
+    }
+    let deadline = start.addingTimeInterval(timeoutSec)
+    while Date() < deadline {
+      if (axFullScreen(win) ?? false) == desired {
+        break
+      }
+      sleepMs(80)
+    }
+    // Let macOS fullscreen animation + ResizeObserver settle.
+    sleepMs(900)
+  }
+
+  let finalState = axFullScreen(win) ?? false
+  guard finalState == desired else {
+    throw CLIError("Timed out waiting for AXFullScreen=\(desired) (got \(finalState))")
+  }
+  let frame = axFrame(win)
+  printJSON([
+    "ok": true,
+    "fullscreen": finalState,
+    "changed": current != desired,
+    "frame": frame.map(rectDict) ?? NSNull(),
+    "elapsedMs": Int((Date().timeIntervalSince(start) * 1000.0).rounded()),
   ])
 }
 
@@ -2409,14 +2576,16 @@ do {
     exit(ExitCode.ok.rawValue)
   case .inspect(let common):
     try runInspect(common)
-  case .selectPrefs(let common, let fps, let mode, let latest):
-    try runSelectPrefs(common, fps: fps, mode: mode, latest: latest)
+  case .selectPrefs(let common, let fps, let mode, let latest, let slots):
+    try runSelectPrefs(common, fps: fps, mode: mode, latest: latest, slots: slots)
   case .connect(let common, let timeoutSec):
     try runConnect(common, timeoutSec: timeoutSec)
   case .disconnect(let common, let timeoutSec):
     try runDisconnect(common, timeoutSec: timeoutSec)
   case .togglePerf(let common, let open):
     try runTogglePerf(common, open: open)
+  case .setFullscreen(let common, let enable, let timeoutSec):
+    try runSetFullscreen(common, enable: enable, timeoutSec: timeoutSec)
   case .exportCsv(let common, let sheetTimeoutSec):
     try runExportCsv(common, sheetTimeoutSec: sheetTimeoutSec)
   case .dailyWorkload(let common, let seconds, let seed):
