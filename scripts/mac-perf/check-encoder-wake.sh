@@ -23,6 +23,17 @@ cc=(xcrun clang++ -isysroot "$sdk" -arch arm64 -std=c++20 -fobjc-arc -fvisibilit
     -mmacosx-version-min=14.0 -Inative/mac)
 "${cc[@]}" ${flags[@]+"${flags[@]}"} "$src/EncoderWakeTests.cpp" -o "$tmp/gate"
 "$tmp/gate"
+"${cc[@]}" -DUR_STILL_CPU -DUR_ADMISSION_DELAY_US=6500 -DUR_ADMISSION_SELECTIVE=1 \
+    -I"$src/still" ${flags[@]+"${flags[@]}"} \
+    native/mac/{Channel,Metrics}.mm "$src/EncoderWakeSingleSlot.mm" \
+    -framework Foundation -framework CoreMedia -framework CoreVideo \
+    -framework VideoToolbox -o "$tmp/single-slot"
+nm -uj "$tmp/single-slot" >"$tmp/single-slot-imports"
+if grep -Eq '^_(VT(Compression|Decompression|Session)|CG(Event|MainDisplay|Display|Preflight|Request|Window)|nw_|MTLCreate|socket$|accept$|connect$|listen$|bind$|OBJC_CLASS_\$_(SCStream|NSApplication|SCContentFilter|SCShareableContent))' "$tmp/single-slot-imports"; then
+    echo 'Unexpected hardware, capture, display or network capability in single-slot check' >&2
+    exit 1
+fi
+"$tmp/single-slot"
 for test in EncoderWakeHost still/SimulatedHost; do
     "${cc[@]}" -DUR_FIXTURE -DUR_STILL_CPU -I"$src/still" ${flags[@]+"${flags[@]}"} \
         native/mac/{Channel,Metrics,Host}.mm "$src/$test.mm" -framework Foundation \

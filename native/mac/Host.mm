@@ -115,6 +115,8 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
     bool _localCursor;
+    bool _singleSlot;
+    bool _started;
 #endif
     unsigned _loginRetries;
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
@@ -196,6 +198,17 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (BOOL)useLocalCursor {
     if (_authentication || !NSThread.isMainThread || !_link->alive()) return NO;
     _localCursor=true;
+    return YES;
+}
+- (BOOL)useSingleSlotEncoder {
+    if (!NSThread.isMainThread || _authentication || _started || _singleSlot || _encoder || _stream ||
+        !_link->stats.enabled() || _link->status()!=ur::waiting) return NO;
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return NO;
+#endif
+    const auto& f=_link->format;
+    if (!f.hevc || (f.fps!=60 && f.fps!=120)) return NO;
+    _singleSlot=true;
     return YES;
 }
 #endif
@@ -314,6 +327,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 }
 
 - (void)start {
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+    _started=true;
+#endif
 #ifdef UR_DESKTOP_ALLOWED_CACHE
     if (!_authentication) ensureDesktopAllowedGuard();
 #endif
@@ -342,9 +358,18 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             // Even synchronous VT callbacks must run after accept() below.
             if (host) dispatch_async(host->_queue,^{ [host dropped:index]; });
         });
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+        const bool singleSlot=self->_singleSlot;
+        if (singleSlot && !self->_encoder->setSingleSlot()) {
+            self->_link->stop(ur::noEncoder);
+            return;
+        }
+#else
+        const bool singleSlot=false;
+#endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
         const auto& output=self->_link->format;
-        if (ur::EncoderWake::supported(output.width,output.height,output.fps,output.hevc,self->_authentication)) {
+        if (singleSlot || ur::EncoderWake::supported(output.width,output.height,output.fps,output.hevc,self->_authentication)) {
             dispatch_queue_t captureQueue=self->_queue;
             self->_encoder->wakeOnCapacity([weakSelf,captureQueue] {
                 // Copy a weak reference into the block itself. The std::function
@@ -356,21 +381,25 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
                 });
             });
 #ifdef UR_ADMISSION_ACTIVE
-            // Keep the original immediate policy if no timer is available.
-            // Neither the timer nor an early idle wake retains the host.
-            self->_admissionTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,
-                                                        DISPATCH_TIMER_STRICT,captureQueue);
-            if (self->_admissionTimer) {
-                dispatch_block_t retry=^{
-                    URHost *host=weakSelf;
-                    if (host && host->_encoder && host->_encoder->admissionDeadline()) [host pump];
-                };
-                dispatch_source_set_event_handler(self->_admissionTimer,retry);
-                dispatch_resume(self->_admissionTimer);
-                self->_encoder->deferSecondFrame([captureQueue,retry] { dispatch_async(captureQueue,retry); });
+            if (!singleSlot) {
+                // Keep the original immediate policy if no timer is available.
+                // Neither the timer nor an early idle wake retains the host.
+                self->_admissionTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,
+                                                            DISPATCH_TIMER_STRICT,captureQueue);
+                if (self->_admissionTimer) {
+                    dispatch_block_t retry=^{
+                        URHost *host=weakSelf;
+                        if (host && host->_encoder && host->_encoder->admissionDeadline()) [host pump];
+                    };
+                    dispatch_source_set_event_handler(self->_admissionTimer,retry);
+                    dispatch_resume(self->_admissionTimer);
+                    self->_encoder->deferSecondFrame([captureQueue,retry] { dispatch_async(captureQueue,retry); });
+                }
             }
 #endif
         }
+#else
+        (void)singleSlot;
 #endif
         if (!self->_encoder->open()) { self->_link->stop(ur::noEncoder); return; }
 #ifdef UR_FIXTURE

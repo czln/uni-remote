@@ -160,6 +160,15 @@
               <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
               本机指针
             </label>
+            <label class="video-choice" id="encoder-slots-choice" title="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+              <span class="select">
+                <select id="encoder-slots" aria-label="编码流水模式" aria-description="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+                  <option value="2" selected>2 帧流水 · 追帧率</option>
+                  <option value="1">1 帧零排队 · 追延迟</option>
+                </select>
+                <svg class="icon"><use href="#i-down"/></svg>
+              </span>
+            </label>
           </div>
           <p id="display-mode-hint" class="display-mode-hint">无屏 Mac 可选「独立主屏」。接有外屏时不切换布局，外屏休眠时会停止连接。</p>
         </div>

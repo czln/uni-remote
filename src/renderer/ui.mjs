@@ -30,6 +30,11 @@ export function createUI(actions) {
   let preferLatest = false;
   try { preferLatest = window.localStorage.getItem(latestKey) === '1'; }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  const encoderSlots = $('encoder-slots');
+  const slotsKey = 'uni-remote.encoderSlots';
+  let preferSlots = '2';
+  try { preferSlots = window.localStorage.getItem(slotsKey) === '1' ? '1' : '2'; }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
   let state, toastTimer, refreshTimer, loginTimer, pendingDial;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
@@ -207,6 +212,10 @@ export function createUI(actions) {
     // A temporary switch to 30 FPS must not erase the user's preference.
     latestFrame.disabled = !native || !['60','120'].includes($('fps').value);
     latestFrame.checked = !latestFrame.disabled && preferLatest;
+    if (encoderSlots) {
+      encoderSlots.disabled = latestFrame.disabled;
+      encoderSlots.value = encoderSlots.disabled ? '2' : preferSlots;
+    }
   }
 
   function quality() {
@@ -217,6 +226,7 @@ export function createUI(actions) {
     if (native && $('display-virtual').checked) opts.virtual = true;
     if (native) opts.cursorMode = $('local-cursor').checked ? 'local' : 'remote';
     if (native && fps >= 60 && latestFrame.checked) opts.latestFrame = true;
+    if (native && fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
     return opts;
   }
 
@@ -604,6 +614,15 @@ export function createUI(actions) {
     try { window.localStorage.setItem(latestKey, preferLatest ? '1' : '0'); }
     catch { notify('无法保存最新帧策略，当前窗口内仍可使用。'); }
   };
+  if (encoderSlots) {
+    encoderSlots.onchange = () => {
+      if (encoderSlots.disabled || state?.session) return;
+      preferSlots = encoderSlots.value === '1' ? '1' : '2';
+      encoderSlots.value = preferSlots;
+      try { window.localStorage.setItem(slotsKey, preferSlots); }
+      catch { notify('无法保存编码流水模式，当前窗口内仍可使用。'); }
+    };
+  }
   for (const area of [$('session'), $('stage'), $('trust')]) {
     area.addEventListener('keydown', event => {
       if (event.repeat && event.target.closest?.('button') &&

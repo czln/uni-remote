@@ -96,6 +96,11 @@ public:
     Encoder(const Encoder&) = delete;
     Encoder& operator=(const Encoder&) = delete;
     bool open();
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+    // Opt into single-slot (zero overlap) hardware encoding before open().
+    bool setSingleSlot();
+    bool isSingleSlot() const { return singleSlot; }
+#endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     // Configure on the capture queue, before open(). Never change the
     // callback while VT may be using it, including during finish().
@@ -105,7 +110,7 @@ public:
 #endif
 #ifdef UR_ADMISSION_ACTIVE
     // Enable only after a supported host has its one-shot timer ready.
-    void deferSecondFrame(std::function<void()> f) { if (!session && notify) idleNotify=std::move(f); }
+    void deferSecondFrame(std::function<void()> f) { if (!session && notify && !singleSlot) idleNotify=std::move(f); }
     uint64_t admissionDeadline() const { return retryAt; } // capture queue only
     // Credit pressure must never be classified as a slow hardware queue.
     void creditBlocked() { pressure.reset(); retryAt=0; }
@@ -141,6 +146,9 @@ private:
     OnDrop onDrop;
     VTCompressionSessionRef session = nullptr;
     dispatch_semaphore_t capacity = dispatch_semaphore_create(2);
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+    bool singleSlot = false;
+#endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
     EncoderWake wake;
     std::function<void()> notify;

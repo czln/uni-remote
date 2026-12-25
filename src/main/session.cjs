@@ -54,9 +54,12 @@ function quality(q,native=false) {
     throw Error('鼠标显示模式无效。');
   if (q.latestFrame!==undefined && typeof q.latestFrame!=='boolean')
     throw Error('最新帧策略设置无效。');
+  if (q.encoderSlots!==undefined && q.encoderSlots!==1 && q.encoderSlots!==2)
+    throw Error('编码流水模式设置无效。');
   // The compatibility path cannot deliver RTP video on M4 with a 4K120 request.
   return {width:q.width,height:q.height,fps:!native && q.width===3840?Math.min(60,q.fps):q.fps,
     ...(native && q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
+    ...(native && q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
     ...(q.virtual?{virtual:true}:{}),...(native && q.cursorMode?{cursorMode:q.cursorMode}:{})};
 }
 function validSignal(s, type) {
@@ -109,6 +112,7 @@ class Controller {
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
       if (settings.latestFrame) throw Error('性能对照不能混用连接偏好的最新帧策略。');
+      if (settings.encoderSlots===1) throw Error('性能对照不能混用连接偏好的单帧零排队编码。');
       if (!this.trialAllowed || !this.native?.trialLib) throw Error('未开启无屏对照。');
       require('./flash-profile.cjs').profile(profileName);
       const pins=this.pairing.trusted();
@@ -275,6 +279,8 @@ class Controller {
       current.requested=true;
       if (!view.authentication && requested.latestFrame===true && !requested.trial)
         view.latestFrameRequested=true;
+      if (!view.authentication && requested.encoderSlots===1 && !requested.trial)
+        view.encoderSlotsRequested=1;
       show('negotiating');
       startDeadline();
       settings=view.authentication?{width:1920,height:1080,fps:30}:quality(requested,current.native);
@@ -388,6 +394,14 @@ class Controller {
             view.authentication || link.loginRequired || settings?.latestFrame!==true ||
             msg.latestFrame!==true || ![60,120].includes(msg.format?.fps))))
         return fail(Error('未协商最新帧策略。'));
+      if ((msg.settings?.encoderSlots!==undefined && (role!=='host' || msg.type!=='start' ||
+            msg.video!=='metal' || view.authentication || link.loginRequired || msg.trial!==undefined ||
+            msg.settings.encoderSlots!==1 || ![60,120].includes(msg.settings.fps))) ||
+          (msg.encoderSlots!==undefined && (role!=='viewer' || msg.type!=='videoReady' ||
+            !current.native || !current.requested || current.gotDescription || current.trial ||
+            view.authentication || link.loginRequired || settings?.encoderSlots!==1 ||
+            msg.encoderSlots!==1 || ![60,120].includes(msg.format?.fps))))
+        return fail(Error('未协商编码流水模式。'));
       // Login always has a local pointer. A separate desktop exchange must
       // explicitly confirm which end draws it, including after a handoff.
       if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
@@ -458,13 +472,14 @@ class Controller {
         if (role==='host' && current.consoleAnnounced && msg.type==='consoleConfirmed') this.stop();
         return; // Discard in-flight input and media messages from the old surface.
       }
-      const startNative=(format,display,cursorMode,latestFrame)=>{
+      const startNative=(format,display,cursorMode,latestFrame,encoderSlots)=>{
         const alive=()=>this.active===current && link.ready;
         const opened=link.openVideo(socket=>{
           if (!alive()) return socket.destroy();
           try {
             const options={role,format,
               ...(latestFrame?{latestFrame:true}:{}),
+              ...(encoderSlots===1?{encoderSlots:1}:{}),
               ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
               displayId:display?.id,sourceHz:display?.displayFrequency,socket,authentication:!!view.authentication,onError:error=>{
                 if (!alive()) return;
@@ -527,6 +542,7 @@ class Controller {
           current.gotDescription=true;
           view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{}),
             ...(msg.latestFrame?{latestFrame:true}:{}),
+            ...(msg.encoderSlots===1?{encoderSlots:1}:{}),
             ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
           startNative(format);
         } catch (error) { fail(error); }
@@ -579,10 +595,13 @@ class Controller {
             const cursorMode=!view.authentication && this.native.localCursor===true ? settings.cursorMode : undefined;
             const latestFrame=settings.latestFrame===true && this.native.latestFrame===true &&
               !view.authentication && !current.trial && [60,120].includes(format.fps);
-            startNative(format,source.display,cursorMode,latestFrame);
+            const encoderSlots=settings.encoderSlots===1 && this.native.singleSlotEncoder===true &&
+              !view.authentication && !current.trial && [60,120].includes(format.fps) ? 1 : undefined;
+            startNative(format,source.display,cursorMode,latestFrame,encoderSlots);
             if (this.active!==current || !link.ready) return;
             link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
               ...(latestFrame?{latestFrame:true}:{}),
+              ...(encoderSlots===1?{encoderSlots:1}:{}),
               ...(current.trial?{trial:current.trial}:{}),
               ...(cursorMode?{cursorMode}:{}),
               ...(view.authentication?{authentication:true}:{})});
@@ -726,7 +745,7 @@ class Controller {
       link.send({type:'watching'}); this.update();
     }
     if (view.phase==='streaming' && c.native) {
-      if (action==='layout') c.video?.layout(payload);
+      if (action==='layout') c.video?.layout(payload,this.state.fullscreen===true && !view.authentication);
       if (action==='displaySync' && !view.authentication && typeof payload==='boolean') c.video?.sync(payload);
     }
     if (action==='input' && view.phase==='streaming') {

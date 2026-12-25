@@ -15,6 +15,7 @@ struct Endpoint {
     id<URSession> session;
     bool host,authentication;
     bool started=false;
+    bool singleSlot=false;
 };
 }
 #define UR_API extern "C" __attribute__((visibility("default")))
@@ -140,6 +141,18 @@ UR_API bool ur_use_local_cursor(Endpoint *endpoint) {
         endpoint->authentication || endpoint->started) return false;
     return [(URHost *)endpoint->session useLocalCursor];
 }
+UR_API bool ur_use_single_slot_encoder(Endpoint *ep) {
+    if (!NSThread.isMainThread || !ep || !ep->host || ep->authentication || ep->started ||
+        !ep->link->stats.enabled() || ep->link->status()!=ur::waiting || ep->singleSlot) return false;
+#ifdef UR_FLASH_LAB
+    if (ep->link->trial) return false;
+#endif
+    const auto& f=ep->link->format;
+    if (!f.hevc || (f.fps!=60 && f.fps!=120)) return false;
+    if (![(URHost *)ep->session useSingleSlotEncoder]) return false;
+    ep->singleSlot=true;
+    return true;
+}
 #endif
 #ifdef UR_DESKTOP_LATEST_FRAME
 UR_API bool ur_use_latest_frame(Endpoint *ep) {
@@ -166,7 +179,7 @@ UR_API void ur_start(Endpoint *endpoint) {
 #ifdef UR_FLASH_LAB
 UR_API bool ur_flash_enable(Endpoint *ep,uint32_t mode) {
     if (!ep || ep->started || ep->authentication || !NSThread.isMainThread ||
-        !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness || mode>3) return false;
+        !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness || ep->singleSlot || mode>3) return false;
     const auto& f=ep->link->format;
     if (f.width!=3840 || f.height!=2160 || !f.hevc || (f.fps!=60 && f.fps!=120)) return false;
     ep->link->trial=std::make_unique<ur::flash::Trial>(mode);

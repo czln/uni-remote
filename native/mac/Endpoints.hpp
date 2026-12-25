@@ -26,6 +26,12 @@ namespace preview { struct Source; }
 @property(nonatomic) double sourceHz;
 @end
 
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+@interface URHost (EncoderSlots)
+- (BOOL)useSingleSlotEncoder;
+@end
+#endif
+
 @interface URViewer : NSObject<URSession>
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
 - (void)enableStillRecovery;

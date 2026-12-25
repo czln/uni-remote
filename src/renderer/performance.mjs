@@ -495,6 +495,9 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     const latestChip = el('span', 'perf-chip');
     latestChip.id = 'perf-latest-frame';
     latestChip.hidden = true;
+    const slotsChip = el('span', 'perf-chip');
+    slotsChip.id = 'perf-encoder-slots';
+    slotsChip.hidden = true;
     const sessionMeta = el('span', 'perf-meta-right', '— · — 帧');
     sessionMeta.title = '已运行时长 · 累计解码帧数';
     meta.append(
@@ -502,7 +505,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       codecChip, el('span', 'perf-chip-sep', '·'),
       hwChip, el('span', 'perf-chip-sep', '·'),
       decEffChip, el('span', 'perf-chip-sep', '·'),
-      limitChip, latestChip,
+      limitChip, latestChip, slotsChip,
       sessionMeta, feedback
     );
 
@@ -689,7 +692,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
 
     Object.assign(refs, {
       target, statusPill, statusText, syncBtn, syncValue, exportBtn, exportLabel, closeBtn, feedback,
-      resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, sessionMeta, flow, flowCells, flowSummary,
+      resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, slotsChip, sessionMeta, flow, flowCells, flowSummary,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
       stageCells, delayCells, visibleSection,
@@ -1184,6 +1187,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
     history.length = 0;
     nativeTarget = false;
     setLatestFrame(false);
+    setEncoderSlots(undefined, undefined);
     resetSync(false);
     refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
@@ -1361,5 +1365,28 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync} =
       : '当前连接使用默认策略。请确认双方均使用支持最新帧策略的 Mac 原生视频版本。';
     setTone(chip,chip.hidden?'':active?'ok':'warn');
   }
-  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, exportResult};
+  function setEncoderSlots(requested, active) {
+    const chip=refs.slotsChip;
+    const wantedSingle=requested===1;
+    if (hud?.inert || (!nativeTarget && !wantedSingle)) {
+      chip.hidden=true;
+      chip.textContent='';
+      chip.title='';
+      setTone(chip,'');
+      return;
+    }
+    chip.hidden=false;
+    if (wantedSingle) {
+      const enabled=active===1 && nativeTarget;
+      chip.textContent=enabled ? '1 帧零排队' : '2 帧流水（1 帧未启用）';
+      chip.title=enabled ? '被控端已启用 1 帧零排队编码，减少编码器内排队延迟。'
+        : '当前连接使用默认 2 帧流水。请确认双方均使用支持 1 帧零排队编码的 Mac 原生 60/120 FPS 版本。';
+      setTone(chip,enabled ? 'ok' : 'warn');
+    } else {
+      chip.textContent='2 帧流水';
+      chip.title='被控端使用默认 2 帧流水硬件编码，优先满帧吞吐。';
+      setTone(chip,'');
+    }
+  }
+  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, setEncoderSlots, exportResult};
 }

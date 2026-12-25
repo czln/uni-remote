@@ -36,10 +36,10 @@ function validateFormat(settings,f) {
   const {width,height,kbps,fps,codec}=f;
   return {width,height,kbps,fps,codec};
 }
-function validLayout(values) {
+function validLayout(values,allowFullscreen=false) {
   return Array.isArray(values) && values.length===8 &&
     values.every(n=>Number.isFinite(n) && n>=0 && n<=32768) &&
-    values[1]>=40 && values[2]>=1 && values[3]>=1;
+    values[1]>=(allowFullscreen===true ? 0 : 40) && values[2]>=1 && values[3]>=1;
 }
 
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false}={}) {
@@ -50,13 +50,14 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,openLoginViewer,loginVisible,loginSourceReady;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
     try {loginSourceReady=lib.func('bool ur_login_source_ready(void *)');} catch {}
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
     try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
+    try {useSingleSlotEncoder=lib.func('bool ur_use_single_slot_encoder(void *)');} catch {}
   }
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
@@ -78,11 +79,16 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       enableTrial=lib.func('bool ur_flash_enable(void *,uint32_t)');
     } catch { /* An ordinary build deliberately omits experimental symbols. */ }
   }
-  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor,latestFrame,trialMode})=>{
+  const launch=({role,format,displayId,sourceHz,socket,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode})=>{
     const viewer=role==='viewer';
     if (latestFrame===true && (role!=='host' || authentication!==false || !launch.latestFrame ||
         trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265'))
       throw Error('当前视频会话不支持最新帧策略。');
+    if (encoderSlots!==undefined && encoderSlots!==1 && encoderSlots!==2)
+      throw Error('当前视频会话不支持此编码流水模式。');
+    if (encoderSlots===1 && (role!=='host' || authentication!==false || !launch.singleSlotEncoder ||
+        trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265'))
+      throw Error('当前视频会话不支持单帧零排队编码。');
     if (trialMode!==undefined && (authentication!==false || !enableTrial ||
         !Number.isInteger(trialMode) || trialMode<0 || trialMode>3))
       throw Error('当前端点不能参与桌面对照。');
@@ -167,6 +173,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         throw Error('当前端点未能启用对照。');
       if (latestFrame===true && useLatestFrame(pointer)!==true)
         throw Error('无法启用最新帧策略，请关闭该选项后重新连接。');
+      if (encoderSlots===1) {
+        let enabled=false;
+        try {enabled=useSingleSlotEncoder(pointer)===true;} catch {}
+        if (!enabled) throw Error('无法启用 1 帧零排队编码，请切换回 2 帧流水后重新连接。');
+      }
       if (requestCursor) {
         let enabled=false;
         try {enabled=useLocalCursor(pointer)===true;} catch {}
@@ -259,7 +270,9 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         return input(pointer,mark);
       },
       sync(enabled) { if (pointer && viewer && !authentication && typeof enabled==='boolean') sync(pointer,enabled); },
-      layout(rect) { if (pointer && viewer && validLayout(rect)) layout(pointer,...rect); }
+      layout(rect,allowFullscreen=false) {
+        if (pointer && viewer && validLayout(rect,allowFullscreen===true && !authentication)) layout(pointer,...rect);
+      }
     };
   };
   if (enableTrial) Object.defineProperty(launch,'trialLib',{value:lib});
@@ -268,6 +281,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {return classifyControl(fd)===true;} catch {return false;}
   }});
   Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
+  Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideo(win,packaged) {

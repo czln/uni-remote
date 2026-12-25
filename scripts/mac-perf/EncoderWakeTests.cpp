@@ -67,6 +67,42 @@ void stress() {
     if (posted.exchange(false)) assert(gate.resume());
     assert(!gate.waiting() && slots==2);
 }
+
+void stressSingleSlot() {
+    // 1-slot encoder: at most one frame in flight at any moment. Every
+    // completion wakes the producer immediately with zero overlap.
+    constexpr unsigned rounds=100000;
+    ur::EncoderWake gate;
+    std::atomic<unsigned> issued{0},claimed{0},slots{1};
+    std::atomic<bool> posted{false};
+    auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    auto wait=[&] {
+        assert(std::chrono::steady_clock::now()<until);
+        std::this_thread::yield();
+    };
+    std::thread worker([&] {
+        for (;;) {
+            const auto i=claimed.fetch_add(1);
+            if (i>=rounds) return;
+            while (i>=issued) wait();
+            assert(slots.fetch_add(1)==0);
+            if (gate.released()) assert(!posted.exchange(true));
+        }
+    });
+    while (issued<rounds) {
+        if (posted.exchange(false)) assert(gate.resume());
+        auto take=[&] {
+            if (!slots) return false;
+            assert(slots.fetch_sub(1)==1);
+            return true;
+        };
+        if (gate.acquire(take)) ++issued;
+        else wait();
+    }
+    worker.join();
+    if (posted.exchange(false)) assert(gate.resume());
+    assert(!gate.waiting() && slots==1);
+}
 }
 
 int main() {
@@ -78,5 +114,6 @@ int main() {
     static_assert(!ur::EncoderWake::supported(2560,1600,120,true,false));
     boundaries();
     stress();
-    std::puts("PASS two-slot admission, release races, wake coalescing and 100000 completions");
+    stressSingleSlot();
+    std::puts("PASS two-slot & single-slot admission, release races, wake coalescing and 200000 completions");
 }

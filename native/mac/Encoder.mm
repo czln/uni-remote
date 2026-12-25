@@ -7,6 +7,20 @@ Encoder::Encoder(StreamFormat f, OnFrame onFrame, OnDrop droppedFrame)
     : format(f), callback(std::move(onFrame)), onDrop(std::move(droppedFrame)) {}
 Encoder::~Encoder() { finish(); }
 
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH)
+bool Encoder::setSingleSlot() {
+    if (session || timebase) return false;
+    dispatch_semaphore_t next = dispatch_semaphore_create(1);
+    if (!next) return false;
+    capacity = next;
+    singleSlot = true;
+#ifdef UR_ADMISSION_ACTIVE
+    idleNotify = {};
+#endif
+    return true;
+}
+#endif
+
 #ifdef UR_POOL_BENCH
 bool Encoder::configurePoolTrial(unsigned slots, bool describeInput, std::span<uint64_t> stamps) {
     if (session || !trialStamps.empty() || (slots!=2 && slots!=3) || (!describeInput && slots!=2) ||
@@ -172,13 +186,21 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #ifdef UR_ENCODER_WAKE_ACTIVE
     }
 #endif
-    if (error) { dispatch_semaphore_signal(capacity); return false; }
+    if (error) {
+#ifdef UR_ENCODER_WAKE_ACTIVE
+        releaseCapacity();
+#else
+        dispatch_semaphore_signal(capacity);
+#endif
+        return false;
+    }
     const uint64_t submit = nowUS();
 #ifdef UR_ADMISSION_ACTIVE
     // A zero-deadline still refresh is always a single nonblocking try.
+    // Single-slot mode has no second overlapping slot in VT to defer.
     // Deferral leaves the PTS, keyframe request and source index untouched.
-    const bool timed=deadline && idleNotify;
-    if (!deadline && idleNotify) creditBlocked();
+    const bool timed = deadline && idleNotify && !singleSlot;
+    if (!deadline && idleNotify && !singleSlot) creditBlocked();
 #if defined(UR_PRESSURE_FORCE_TIMING)
 #if !defined(UR_STILL_CPU) || !defined(UR_FIXTURE)
 #error "Unconditional timing is only for the synthetic CPU harness"
@@ -249,7 +271,15 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #ifdef UR_ADMISSION_ACTIVE
     if (timed && result!=noErr) { error=true; releaseTimed(index,nowUS()); return false; }
 #endif
-    if (result != noErr) { dispatch_semaphore_signal(capacity); error = true; return false; }
+    if (result != noErr) {
+        error = true;
+#ifdef UR_ENCODER_WAKE_ACTIVE
+        releaseCapacity();
+#else
+        dispatch_semaphore_signal(capacity);
+#endif
+        return false;
+    }
     return true;
 }
 
