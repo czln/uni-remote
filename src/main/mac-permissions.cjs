@@ -24,11 +24,34 @@ function makePermissions({platform=process.platform,systemPreferences,ffi}={}) {
     } catch {return null;}
   }
 
+  function invokeAsync(fn) {
+    return new Promise((resolve,reject)=>{
+      try {
+        fn.async((error,value)=>{
+          if (error) reject(error);
+          else resolve(value);
+        });
+      } catch (error) {reject(error);}
+    });
+  }
+
   function screen() {
     if (preflight===undefined) preflight=bind('CGPreflightScreenCaptureAccess');
     try {
       // Fall back only for an unavailable API. A denial or failed call wins.
       if (preflight) return preflight()===true;
+      return preferences()?.getMediaAccessStatus('screen')==='granted';
+    } catch {return false;}
+  }
+
+  async function screenAsync() {
+    if (preflight===undefined) preflight=bind('CGPreflightScreenCaptureAccess');
+    try {
+      // Fall back only for an unavailable API. A denial or failed call wins.
+      if (preflight) {
+        const value=typeof preflight.async==='function' ? await invokeAsync(preflight) : preflight();
+        return value===true;
+      }
       return preferences()?.getMediaAccessStatus('screen')==='granted';
     } catch {return false;}
   }
@@ -48,9 +71,25 @@ function makePermissions({platform=process.platform,systemPreferences,ffi}={}) {
     } catch {return null;}
   }
 
+  async function canPostAsync() {
+    if (platform!=='darwin') return null;
+    if (posting===undefined) posting=bind('CGPreflightPostEventAccess');
+    if (!posting) return null;
+    try {
+      const value=typeof posting.async==='function' ? await invokeAsync(posting) : posting();
+      return typeof value==='boolean'?value:null;
+    } catch {return null;}
+  }
+
   function check() {
     if (platform!=='darwin') return {screen:true,input:true};
     return {screen:screen(),input:input()};
+  }
+
+  async function checkAsync() {
+    if (platform!=='darwin') return {screen:true,input:true};
+    const allowedScreen=await screenAsync();
+    return {screen:allowedScreen,input:input()};
   }
 
   // Only an explicit click on the corresponding local button may prompt.
@@ -69,7 +108,7 @@ function makePermissions({platform=process.platform,systemPreferences,ffi}={}) {
     return check();
   }
 
-  return Object.freeze({check,request,canPost});
+  return Object.freeze({check,checkAsync,request,canPost,canPostAsync});
 }
 
 module.exports={makePermissions};

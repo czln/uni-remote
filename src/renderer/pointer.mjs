@@ -1,5 +1,5 @@
 // Co-ordinates are fractions of the actual image, not of the black letterbox.
-export const MOVE_INTERVAL_MS = 6;
+export const MOVE_INTERVAL_MS = 2;
 
 // The first-login receiver rejects the whole connection on unknown codes.
 // Keep this set aligned with the physical keys in native/mac/first-login/Wire.mm.
@@ -37,6 +37,21 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   const ac=new AbortController();
   const {signal}=ac;
   let buttons=0, pointerId=null, timer=null, move=null, lastMoveAt=-Infinity, stopped=false;
+  let lastRaw=null, cachedRect=null, rectObserver=null;
+  const invalidateRect=()=>{cachedRect=null;};
+  if (typeof ResizeObserver==='function') {
+    try {
+      rectObserver=new ResizeObserver(invalidateRect);
+      rectObserver.observe(video);
+    } catch {rectObserver=null;}
+  }
+  function getRect() {
+    if (!rectObserver) return video.getBoundingClientRect();
+    if (cachedRect) return cachedRect;
+    const rect=video.getBoundingClientRect();
+    if (rect && rect.width>0 && rect.height>0) cachedRect=rect;
+    return rect;
+  }
 
   function cancelMove() {
     if (timer!==null) {
@@ -90,16 +105,20 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     keys.clear();
     cancelMove();
     lastMoveAt=-Infinity;
+    lastRaw=null;
+    invalidateRect();
     send({type:'reset'});
   }
   reset.stop=()=>{
     if (stopped) return;
     ac.abort();
+    rectObserver?.disconnect();
+    rectObserver=null;
     reset();
     stopped=true;
   };
   function point(e) {
-    return mapPoint(video.getBoundingClientRect(),Number(video.dataset?.nativeWidth)||video.videoWidth,
+    return mapPoint(getRect(),Number(video.dataset?.nativeWidth)||video.videoWidth,
       Number(video.dataset?.nativeHeight)||video.videoHeight,
       e.clientX,e.clientY,buttons!==0);
   }
@@ -108,6 +127,7 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     next &= allowed;
     if (next===buttons) return false;
     flush();
+    lastRaw=null;
     const changed=(buttons^next)&allowed;
     buttons=next;
     for (const [button,mask] of masks.entries()) {
@@ -116,6 +136,17 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     return true;
   }
   video.addEventListener('contextmenu',e=>e.preventDefault(),{signal});
+  video.addEventListener('pointerrawupdate',e=>{
+    if (pointerId!==null && pointerId!==e.pointerId) return;
+    if (pointerId===null && e.buttons) return;
+    const allowed=isLogin()?1:7;
+    // Leave chord button transitions exclusively to pointermove.
+    if (pointerId!==null && (e.buttons&allowed)!==buttons) return;
+    const p=point(e);
+    if (!p) return;
+    lastRaw={pointerId:e.pointerId,x:p.x,y:p.y,timeStamp:e.timeStamp};
+    scheduleMove(p);
+  },{signal});
   video.addEventListener('pointermove',e=>{
     if (pointerId!==null && pointerId!==e.pointerId) return;
     // The intermediate transitions of a chord arrive as pointermove, not down/up.
@@ -133,6 +164,15 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     if (pointerId!==null && updateButtons(e.buttons,p)) {
       if (!buttons && isLogin()) releaseCapture();
       return;
+    }
+    if (lastRaw && lastRaw.pointerId===e.pointerId) {
+      if (p.x===lastRaw.x && p.y===lastRaw.y) {
+        lastRaw=null;
+        return;
+      }
+      if (Number.isFinite(e.timeStamp) && Number.isFinite(lastRaw.timeStamp) &&
+          e.timeStamp<lastRaw.timeStamp) return;
+      lastRaw=null;
     }
     scheduleMove(p);
   },{signal});
@@ -214,6 +254,8 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   video.addEventListener('blur',reset,{signal});
   window.addEventListener('blur',reset,{signal});
   window.addEventListener('pagehide',reset,{signal});
+  window.addEventListener('resize',invalidateRect,{signal,passive:true});
+  window.addEventListener('scroll',invalidateRect,{signal,passive:true});
   if (typeof document!=='undefined') {
     document.addEventListener('visibilitychange',()=>{
       if (document.hidden) reset();

@@ -53,16 +53,32 @@ export function createUI(actions) {
 
   // Only the negotiated desktop stream can supply the cursor. Use the
   // same unclamped image bounds as input, including during a captured drag.
+  let videoRect=null, videoRectObserver=null;
+  const invalidateVideoRect=()=>{videoRect=null;};
+  if (typeof ResizeObserver==='function') {
+    try {
+      videoRectObserver=new ResizeObserver(invalidateVideoRect);
+      videoRectObserver.observe(video);
+    } catch {videoRectObserver=null;}
+  }
+  function getVideoRect() {
+    if (!videoRectObserver) return video.getBoundingClientRect();
+    if (videoRect) return videoRect;
+    const rect=video.getBoundingClientRect();
+    if (rect && rect.width>0 && rect.height>0) videoRect=rect;
+    return rect;
+  }
   const showCursor=()=>video.classList.remove('remote-pointer');
   function updateCursor(event) {
     if (!pointerImage) return;
     const inside=!document.hidden && document.hasFocus() && document.activeElement===video &&
-      mapPoint(video.getBoundingClientRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY);
+      mapPoint(getVideoRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY);
     video.classList.toggle('remote-pointer',!!inside);
   }
   for (const type of ['pointerenter','pointermove','pointerdown']) video.addEventListener(type,updateCursor);
   for (const type of ['pointerleave','pointercancel','blur']) video.addEventListener(type,showCursor);
   for (const type of ['blur','resize','pagehide']) window.addEventListener(type,showCursor);
+  for (const type of ['resize','scroll']) window.addEventListener(type,invalidateVideoRect,{passive:true});
   document.addEventListener('visibilitychange',showCursor);
 
   // Suggestions arrive asynchronously on a trusted lock-screen connection.
@@ -452,7 +468,10 @@ export function createUI(actions) {
     sessionKey = key;
     const image=watching && !authentication && state.nativeVideo===true && s.video?.cursorMode==='remote'
       ? s.video : null;
-    if (changed || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) showCursor();
+    if (changed || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) {
+      invalidateVideoRect();
+      showCursor();
+    }
     pointerImage=image;
     if (s && $('trust').open) $('trust').close();
     $('home').inert = !!s;

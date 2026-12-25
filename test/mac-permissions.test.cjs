@@ -149,3 +149,67 @@ test('event posting is an independent, read-only status and does not request acc
   assert.equal(makePermissions({platform:'win32',ffi}).canPost(),null);
   assert.equal(lookups,1);
 });
+
+test('async checks use koffi .async without blocking, fall back to sync mocks, and fail closed',async()=>{
+  // Non-darwin performs zero OS calls.
+  for (const platform of ['win32','linux']) {
+    const p=fixture({platform});
+    assert.deepEqual(await p.checkAsync(),allowed);
+    assert.equal(await p.canPostAsync(),null);
+    assert.deepEqual(p.calls,[]);
+  }
+
+  // Custom mock ffi without .async falls back cleanly to sync function.
+  const syncMock=fixture();
+  syncMock.state.screen=true;
+  syncMock.state.input=true;
+  assert.deepEqual(await syncMock.checkAsync(),allowed);
+  syncMock.state.screen=false;
+  assert.deepEqual(await syncMock.checkAsync(),{screen:false,input:true});
+
+  // Bound functions with .async must use .async and never call sync.
+  let screenVal=true, postVal=true, screenAsyncErr=null, postAsyncErr=null, syncThrow=false;
+  const events=[];
+  const ffi={load(){return {func(name){
+    const syncFn=()=>{events.push('sync:'+name);return false;};
+    syncFn.async=cb=>{
+      events.push('async:'+name);
+      if (syncThrow) throw Error('sync-async-throw');
+      queueMicrotask(()=>{
+        if (name===preflight) cb(screenAsyncErr,screenVal);
+        else cb(postAsyncErr,postVal);
+      });
+    };
+    return syncFn;
+  }};}};
+  const systemPreferences={
+    getMediaAccessStatus(){events.push('fallback:screen');return 'granted';},
+    isTrustedAccessibilityClient(ask){events.push(ask?'inputPrompt':'inputCheck');return true;}
+  };
+  const p=makePermissions({platform:'darwin',ffi,systemPreferences});
+  assert.deepEqual(await p.checkAsync(),{screen:true,input:true});
+  assert.equal(await p.canPostAsync(),true);
+  assert(!events.some(e=>e.startsWith('sync:')));
+  assert(!events.includes('fallback:screen'));
+
+  // Async denial, non-boolean, callback error, and sync throw fail closed without Electron fallback.
+  screenVal=false; postVal=false;
+  assert.deepEqual(await p.checkAsync(),{screen:false,input:true});
+  assert.equal(await p.canPostAsync(),false);
+  screenVal='true'; postVal=1;
+  assert.deepEqual(await p.checkAsync(),{screen:false,input:true});
+  assert.equal(await p.canPostAsync(),null);
+  screenVal=true; postVal=true; screenAsyncErr=Error('tcc'); postAsyncErr=Error('tcc');
+  assert.deepEqual(await p.checkAsync(),{screen:false,input:true});
+  assert.equal(await p.canPostAsync(),null);
+  screenAsyncErr=null; postAsyncErr=null; syncThrow=true;
+  assert.deepEqual(await p.checkAsync(),{screen:false,input:true});
+  assert.equal(await p.canPostAsync(),null);
+  assert(!events.includes('fallback:screen'));
+
+  // Unavailable binding falls back to Electron getMediaAccessStatus.
+  const fallback=fixture({unavailable:true});
+  fallback.state.fallback='granted';
+  assert.deepEqual(await fallback.checkAsync(),{screen:true,input:false});
+  assert.equal(await fallback.canPostAsync(),null);
+});

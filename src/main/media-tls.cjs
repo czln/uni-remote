@@ -3,7 +3,18 @@ const tls = require('node:tls');
 const {timingSafeEqual} = require('node:crypto');
 
 const VIDEO_ALPN = 'uni-remote/video-2';
+const MEDIA_HIGH_WATER_MARK = 262144;
 const MAX_WAIT = 8000;
+
+function tuneMediaSocket(socket) {
+  for (const s of [socket, socket._parent]) {
+    if (!s) continue;
+    if (s._readableState && s._readableState.highWaterMark < MEDIA_HIGH_WATER_MARK)
+      s._readableState.highWaterMark = MEDIA_HIGH_WATER_MARK;
+    if (s._writableState && s._writableState.highWaterMark < MEDIA_HIGH_WATER_MARK)
+      s._writableState.highWaterMark = MEDIA_HIGH_WATER_MARK;
+  }
+}
 
 // The video connection uses the control listener's port, certificates and LAN
 // restriction. A one-time, connection-specific proof also binds it to the
@@ -30,6 +41,7 @@ function mediaTransport(options, fingerprint) {
       clearTimeout(timer);
       if (candidate !== waiting.get(id) || !timingSafeEqual(candidate.proof,bytes)) return socket.destroy();
       waiting.delete(id);
+      tuneMediaSocket(socket);
       socket.setNoDelay(true);
       socket.write(Buffer.from([1]));
       candidate.use(socket);
@@ -69,7 +81,7 @@ function mediaTransport(options, fingerprint) {
         }};
         waiting.set(id,reservation);
       } else {
-        const socket=tls.connect({...channel,host:control.remoteAddress,port:control.remotePort});
+        const socket=tls.connect({...channel,highWaterMark:MEDIA_HIGH_WATER_MARK,host:control.remoteAddress,port:control.remotePort});
         track(socket);
         const timer=setTimeout(()=>socket.destroy(),MAX_WAIT);
         socket.once('close',()=>clearTimeout(timer));

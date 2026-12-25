@@ -13,8 +13,9 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
   const timers=new Map();
   const poll=()=>{for (const [id,ms] of timers) if (ms===20) id();};
   class Pipe {
-    constructor({fd}) {
+    constructor({fd,highWaterMark}) {
       assert.equal(fd,92);
+      assert.equal(highWaterMark,262144);
       if (!adopt) throw Error('adoption failed');
       events.push('adopt');
     }
@@ -249,4 +250,33 @@ test('login streams refuse diagnostic markers and non-login media sizes on both 
       assert.throws(()=>open({role,authentication:true,format:{...format,...change}}),/登录视频参数/);
     }
   }
+});
+
+test('control QoS helper binds ur_control_qos optionally and validates fd',()=>{
+  const calls=[];
+  function loadWith(qosFn) {
+    const mod={exports:{}};
+    const lib={func(signature){
+      const name=signature.match(/ur_\w+/)[0];
+      if (name==='ur_control_qos') {
+        if (!qosFn) throw Error('missing');
+        return fd=>{calls.push(fd);return qosFn(fd);};
+      }
+      if (name==='ur_version') return ()=>1;
+      return ()=>{};
+    }};
+    vm.runInNewContext(source,{module:mod,Buffer,require(name){
+      if (name==='koffi') return {load:()=>lib};
+      if (name==='node:net' || name==='node:fs' || name==='node:path' || name==='node:os') return {};
+      throw Error('unexpected');
+    }});
+    return mod.exports.loadVideo('fixture',null,1);
+  }
+  const withQos=loadWith(fd=>fd===7);
+  assert.equal(withQos.classifyControl(7),true);
+  assert.equal(withQos.classifyControl(8),false);
+  for (const bad of [-1,NaN,Infinity,1.5,'7',null,undefined]) assert.equal(withQos.classifyControl(bad),false);
+  assert.deepEqual(calls,[7,8]);
+  assert.equal(loadWith(null).classifyControl(7),false);
+  assert.equal(loadWith(()=>{throw Error('boom');}).classifyControl(7),false);
 });

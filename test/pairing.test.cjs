@@ -309,6 +309,10 @@ test('a second pinned media stream is bound to a ready Mac session and closes on
   const outgoing=new Promise(resolve=>assert.equal(client.openVideo(resolve),true));
   const [hostSocket,viewerSocket]=await Promise.all([incoming,outgoing]);
   assert.equal(viewerSocket.getProtocol(),'TLSv1.3');
+  assert.equal(hostSocket.writableHighWaterMark,262144);
+  assert.equal(hostSocket.readableHighWaterMark,262144);
+  assert.equal(viewerSocket.writableHighWaterMark,262144);
+  assert.equal(viewerSocket.readableHighWaterMark,262144);
   assert.equal(client.openVideo(()=>assert.fail('duplicate')),false);
   assert.equal(server.openVideo(()=>assert.fail('duplicate')),false);
   const bytes=Buffer.from([0,0xff,10,0x80,5]);
@@ -711,4 +715,28 @@ test('malformed app credentials never reach an error dialog as parser fragments'
       !e.message.includes(value) && !e.message.includes(dir) && /身份|信任/.test(e.message));
     fs.unlinkSync(path.join(dir,file));
   }
+});
+
+test('classifyControl runs once on both incoming and outgoing control sockets and never blocks on errors', {timeout:5000}, async t=>{
+  const clientFds=[], serverFds=[];
+  const {a,b,node,connect}=await setup(t,{nativeVideo:true,platform:'darwin'});
+  const c1=await node('qos-a','主控','darwin',{classifyControl:fd=>{clientFds.push(fd);return true;}});
+  const s1=await node('qos-b','被控','darwin',{classifyControl:fd=>{serverFds.push(fd);throw Error('ignored');}});
+  const pair=await connect(c1,s1);
+  await approve(pair,false,false);
+  assert.equal(clientFds.length,1);
+  assert.equal(serverFds.length,1);
+  assert(Number.isInteger(clientFds[0]) && clientFds[0]>=0);
+  assert(Number.isInteger(serverFds[0]) && serverFds[0]>=0);
+  // Media TLS sockets must not invoke classifyControl.
+  const [hostSocket,viewerSocket]=await Promise.all([
+    new Promise(resolve=>assert.equal(pair.server.openVideo(resolve),true)),
+    new Promise(resolve=>assert.equal(pair.client.openVideo(resolve),true))
+  ]);
+  assert.equal(clientFds.length,1);
+  assert.equal(serverFds.length,1);
+  hostSocket.destroy();
+  viewerSocket.destroy();
+  pair.client.close();
+  void a; void b;
 });

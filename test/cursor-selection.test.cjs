@@ -122,3 +122,33 @@ test('3520 × 1980 is explicit, native-only, and preserved in a virtual desktop 
   assert(!near.hidden && !near.disabled);
   assert.equal(get('resolution').value,'2560x1600');
 });
+
+test('remote pointer hit-testing caches video rect via ResizeObserver and invalidates on resize',async t=>{
+  const observers=[];
+  const savedRO=Object.getOwnPropertyDescriptor(global,'ResizeObserver');
+  Object.defineProperty(global,'ResizeObserver',{configurable:true,value:class {
+    constructor(cb){this.cb=cb;observers.push(this);}
+    observe(){}
+    disconnect(){}
+  }});
+  t.after(()=>{
+    if (savedRO) Object.defineProperty(global,'ResizeObserver',savedRO);
+    else delete global.ResizeObserver;
+  });
+  const {state,move,video,hidden}=await setup(t);
+  let reads=0;
+  let rect={left:50,top:100,width:800,height:600};
+  video.getBoundingClientRect=()=>{reads++;return rect;};
+  state(desktop);
+  move(450,400);assert(hidden());
+  move(460,400);assert(hidden());
+  move(470,400);assert(hidden());
+  assert.equal(reads,1);
+  rect={left:500,top:100,width:800,height:600};
+  observers.at(-1).cb();
+  move(450,400);assert(!hidden());
+  assert.equal(reads,2);
+  window.dispatchEvent(new Event('resize'));
+  move(900,400);assert(hidden());
+  assert.equal(reads,3);
+});

@@ -222,3 +222,51 @@ test('login input only targets the locally verified system owner, never the glob
   assert.equal(h.events.length,2);
   assert.equal(h.freed.length,3);
 });
+
+test('per-turn handle context shares validated display and console check without leaking to releaseAll',()=>{
+  let primaryReads=0;
+  let modeReads=0;
+  const turns=[];
+  const display={id:2,bounds:{x:0,y:0,width:1280,height:800},scaleFactor:2};
+  const screen={getPrimaryDisplay(){primaryReads++;return display;}};
+  const funcs={
+    CGEventCreateMouseEvent:(_,type,point,btn)=>({type,point,btn}),
+    CGEventCreateKeyboardEvent:(_,code,down)=>({code,down}),
+    CGEventCreateScrollWheelEvent2:(_,unit,count,y,x)=>({unit,count,y,x}),
+    CGEventSetFlags:(e,flags)=>{e.flags=flags;},
+    CGEventSetIntegerValueField:(e,field,value)=>{e[field]=value;},
+    CGEventPost:()=>{},
+    CFRelease:()=>{}
+  };
+  const ffi={load:()=>({func:name=>funcs[name]}),struct:f=>f,sizeof:()=>8};
+  const input=createInput(screen,{
+    displayId:2,platform:'darwin',ffi,
+    authorize(turn) {
+      modeReads++;
+      if (turn) turn.consoleOk=true;
+      return true;
+    },
+    outputReady(turn) {
+      turns.push(turn);
+      if (!turn?.consoleOk) modeReads++;
+      const d=turn?.display ?? screen.getPrimaryDisplay();
+      return d?.id===2;
+    }
+  });
+  input.handle(move());
+  input.handle(button(0,true));
+  input.handle(wheel(1,2));
+  input.handle(key('KeyA'));
+  assert.equal(primaryReads,4);
+  assert.equal(modeReads,4);
+  assert.equal(turns.length,5);
+  assert(turns.every(t=>t && t.consoleOk===true && t.display===display));
+  assert.equal(turns[2],turns[3]); // move + wheel share one synchronous turn
+  assert.notEqual(turns[0],turns[1]);
+
+  // releaseAll runs outside any handle() turn and must re-read live state.
+  turns.length=0;
+  assert.equal(input.releaseAll(),true);
+  assert(turns.length>=1 && turns.every(t=>t===undefined));
+  assert(primaryReads>4 && modeReads>4);
+});

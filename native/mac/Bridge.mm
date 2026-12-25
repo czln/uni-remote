@@ -253,6 +253,26 @@ UR_API bool ur_responsive_media(int fd) {
     return !getsockopt(fd,SOL_SOCKET,SO_NET_SERVICE_TYPE,&applied,&size) &&
            applied==NET_SERVICE_TYPE_RV;
 }
+// Prioritize latency-sensitive control traffic (input, pings) ahead of bulk
+// media on Wi-Fi. Prefer interactive voice (VO) and fall back to responsive
+// video (RV) if the OS or sandbox declines VO.
+UR_API bool ur_control_qos(int fd) {
+    if (fd<0) return false;
+    tcp_connection_info info{};
+    socklen_t size=sizeof(info);
+    if (getsockopt(fd,IPPROTO_TCP,TCP_CONNECTION_INFO,&info,&size) || info.tcpi_state!=TCPS_ESTABLISHED)
+        return false;
+    const int targets[]={NET_SERVICE_TYPE_VO,NET_SERVICE_TYPE_RV};
+    for (int target : targets) {
+        int type=target;
+        if (setsockopt(fd,SOL_SOCKET,SO_NET_SERVICE_TYPE,&type,sizeof(type))) continue;
+        socklen_t appliedSize=sizeof(type);
+        int applied=-1;
+        if (!getsockopt(fd,SOL_SOCKET,SO_NET_SERVICE_TYPE,&applied,&appliedSize) && applied==target)
+            return true;
+    }
+    return false;
+}
 
 // Query only the connected media socket passed by the local main process.
 // These counters cover the life of that socket. They are not packet loss.

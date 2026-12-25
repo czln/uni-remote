@@ -4,6 +4,7 @@ const os=require('node:os');
 const path=require('node:path');
 
 const LOGIN_FRAME_UNAVAILABLE='未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。';
+const MEDIA_HIGH_WATER_MARK=262144;
 const errors={
   '-1':'视频连接中断，请检查网络后重新连接。',
   '-2':'无法持续采集主屏，请检查录屏权限和当前显示器。',
@@ -49,7 +50,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   const tcp=lib.func('bool ur_tcp(int, void *)');
-  let classify,enableStillRecovery,useLocalCursor,useLatestFrame,openLoginViewer,loginVisible,loginSourceReady;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,openLoginViewer,loginVisible,loginSourceReady;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
@@ -60,6 +61,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
     try {classify=lib.func('bool ur_responsive_media(int)');} catch {}
+    try {classifyControl=lib.func('bool ur_control_qos(int)');} catch {}
   }
   const layout=lib.func('void ur_layout(void *, double, double, double, double, double, double, double, double)');
   const input=lib.func('uint32_t ur_input(void *, uint32_t)');
@@ -157,7 +159,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       }
     }
     try {
-      pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false});
+      pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false,
+        highWaterMark:MEDIA_HIGH_WATER_MARK});
       pipe.on('error',()=>check(true));
       pipe.once('close',()=>check(true));
       if (trialMode!==undefined && !enableTrial(pointer,trialMode))
@@ -260,6 +263,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     };
   };
   if (enableTrial) Object.defineProperty(launch,'trialLib',{value:lib});
+  Object.defineProperty(launch,'classifyControl',{value:fd=>{
+    if (!classifyControl || !Number.isInteger(fd) || fd<0) return false;
+    try {return classifyControl(fd)===true;} catch {return false;}
+  }});
   Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }

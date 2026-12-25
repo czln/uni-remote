@@ -56,7 +56,9 @@ async function setup(t, options) {
     nowMs += ms;
   }
   function dispatch(type, payload, target = video) {
-    const event = Object.assign(new Event(type, {cancelable: true}), payload);
+    const {timeStamp, ...rest} = payload || {};
+    const event = Object.assign(new Event(type, {cancelable: true}), rest);
+    if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', {value: timeStamp});
     target.dispatchEvent(event);
     return event.defaultPrevented;
   }
@@ -67,39 +69,39 @@ async function setup(t, options) {
   return {events, timers, captured, dispatch, mouse, key, reset, advance, skew, MOVE_INTERVAL_MS};
 }
 
-test('first pointer move sends immediately, burst coalesces to latest within 4-8ms window, and resumes immediate after idle', async t => {
+test('first pointer move sends immediately, burst coalesces to latest within 2ms window, and resumes immediate after idle', async t => {
   const {mouse, events, timers, advance, MOVE_INTERVAL_MS} = await setup(t);
-  assert.ok(MOVE_INTERVAL_MS >= 4 && MOVE_INTERVAL_MS <= 8);
+  assert.equal(MOVE_INTERVAL_MS, 2);
 
   mouse('pointermove', 0, -1, {clientX: 200});
   assert.equal(timers.size, 0);
   assert.deepEqual(events, [{type: 'move', x: 0.25, y: 0.5}]);
 
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 0, -1, {clientX: 300});
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 0, -1, {clientX: 500});
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 0, -1, {clientX: 600});
   assert.equal(events.length, 1);
   assert.equal(timers.size, 1);
 
-  advance(MOVE_INTERVAL_MS - 4);
+  advance(0.4);
   assert.equal(events.length, 1);
 
-  advance(1);
+  advance(0.1);
   assert.equal(timers.size, 0);
   assert.deepEqual(events, [
     {type: 'move', x: 0.25, y: 0.5},
     {type: 'move', x: 0.75, y: 0.5}
   ]);
 
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 0, -1, {clientX: 700});
   assert.equal(events.length, 2);
   assert.equal(timers.size, 1);
 
-  advance(MOVE_INTERVAL_MS - 1);
+  advance(MOVE_INTERVAL_MS - 0.5);
   assert.equal(timers.size, 0);
   assert.deepEqual(events.at(-1), {type: 'move', x: 0.875, y: 0.5});
 
@@ -162,9 +164,9 @@ test('pending movement precedes click, drag release, wheel, and key boundaries',
   mouse('pointerdown', 1, 0, {clientX: 400});
   assert.equal(timers.size, 0);
 
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 1, -1, {clientX: 500});
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 1, -1, {clientX: 600});
   assert.equal(timers.size, 1);
   mouse('pointerup', 0, 0, {clientX: 700});
@@ -208,10 +210,10 @@ test('chord transition during drag flushes pending move before button without tr
   const {mouse, events, timers, advance} = await setup(t);
   mouse('pointerdown', 1, 0, {clientX: 400});
   mouse('pointermove', 1, -1, {clientX: 500});
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 1, -1, {clientX: 600});
   assert.equal(timers.size, 1);
-  advance(1);
+  advance(0.5);
   mouse('pointermove', 3, 2, {clientX: 700});
   assert.equal(timers.size, 0);
   advance(20);
@@ -609,4 +611,126 @@ test('desktop wheel, middle click and function keys resume after login reset', a
     {type: 'button', button: 1, down: false, x: 0.5, y: 0.5},
     {type: 'key', code: 'F2', down: true}, {type: 'key', code: 'F2', down: false}
   ]);
+});
+
+test('pointerrawupdate delivers low-latency moves, deduplicates matching pointermove, and leaves chord buttons to pointermove', async t => {
+  const {events, mouse, timers, advance} = await setup(t);
+  mouse('pointerrawupdate', 0, -1, {clientX: 200});
+  assert.deepEqual(events, [{type: 'move', x: 0.25, y: 0.5}]);
+  // Matching pointermove at vsync must not re-send or schedule a duplicate move.
+  advance(5);
+  mouse('pointermove', 0, -1, {clientX: 200});
+  assert.equal(timers.size, 0);
+  assert.equal(events.length, 1);
+
+  // Stale pointermove with strictly older timestamp must not jump cursor backwards.
+  mouse('pointerrawupdate', 0, -1, {clientX: 600, timeStamp: 200});
+  assert.equal(events.length, 2);
+  advance(5);
+  mouse('pointermove', 0, -1, {clientX: 400, timeStamp: 195});
+  assert.equal(events.length, 2);
+  mouse('pointermove', 0, -1, {clientX: 600, timeStamp: 200});
+  assert.equal(events.length, 2);
+
+  // During captured drag, pointerrawupdate moves clamp and chord button changes stay on pointermove.
+  mouse('pointerdown', 1, 0, {clientX: 400});
+  mouse('pointerrawupdate', 1, -1, {clientX: 500});
+  assert.deepEqual(events.at(-1), {type: 'move', x: 0.625, y: 0.5});
+  // Chord right-button press arrives on pointerrawupdate first: ignored there, handled by pointermove.
+  mouse('pointerrawupdate', 3, 2, {clientX: 600});
+  assert.equal(events.filter(e => e.type === 'button').length, 1);
+  mouse('pointermove', 3, 2, {clientX: 600});
+  assert.deepEqual(events.at(-1), {type: 'button', button: 2, down: true, x: 0.75, y: 0.5});
+
+  // Secondary pointer raw updates during captured drag are ignored.
+  const beforeSecondary = events.length;
+  mouse('pointerrawupdate', 0, -1, {pointerId: 2, clientX: 100});
+  assert.equal(events.length, beforeSecondary);
+
+  // Uncaptured raw update with buttons held outside/inside is ignored.
+  mouse('pointerup', 0, 2, {clientX: 600});
+  const beforeUncaptured = events.length;
+  mouse('pointerrawupdate', 1, -1, {clientX: 300});
+  assert.equal(events.length, beforeUncaptured);
+});
+
+test('getBoundingClientRect is cached via ResizeObserver and invalidated on resize, scroll, reset and stop', async t => {
+  const {attachInput} = await import('../src/renderer/pointer.mjs');
+  const observers = [];
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) { this.observed.push(target); }
+    disconnect() { this.disconnected = true; }
+  }
+  const savedRO = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  const savedWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const savedPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  const win = new EventTarget();
+  let nowMs = 100;
+  Object.defineProperty(globalThis, 'ResizeObserver', {value: FakeResizeObserver, configurable: true});
+  Object.defineProperty(globalThis, 'window', {value: win, configurable: true});
+  Object.defineProperty(globalThis, 'performance', {value: {now: () => nowMs}, configurable: true});
+  t.after(() => {
+    if (savedRO) Object.defineProperty(globalThis, 'ResizeObserver', savedRO);
+    else delete globalThis.ResizeObserver;
+    if (savedWin) Object.defineProperty(globalThis, 'window', savedWin);
+    else delete globalThis.window;
+    if (savedPerf) Object.defineProperty(globalThis, 'performance', savedPerf);
+    else delete globalThis.performance;
+  });
+
+  let rectCalls = 0;
+  let rect = {left: 0, top: 0, width: 0, height: 0};
+  const events = [];
+  const video = Object.assign(new EventTarget(), {
+    videoWidth: 1920, videoHeight: 1080, clientHeight: 800,
+    getBoundingClientRect() { rectCalls++; return rect; },
+    focus() {}, setPointerCapture() {}, hasPointerCapture: () => false, releasePointerCapture() {}
+  });
+  const reset = attachInput(video, data => events.push(data), {moveIntervalMs: 1});
+  assert.equal(observers.length, 1);
+  assert.deepEqual(observers[0].observed, [video]);
+
+  const sendMove = clientX => {
+    nowMs += 5;
+    video.dispatchEvent(Object.assign(new Event('pointermove'), {
+      pointerId: 1, buttons: 0, button: -1, clientX, clientY: 400
+    }));
+  };
+
+  // Zero-sized rect (hidden stage) is never cached.
+  sendMove(100);
+  assert.equal(rectCalls, 1);
+  rect = {left: 0, top: 0, width: 800, height: 800};
+  sendMove(200);
+  sendMove(300);
+  sendMove(400);
+  assert.equal(rectCalls, 2);
+
+  // ResizeObserver invalidates cache.
+  rect = {left: 100, top: 0, width: 800, height: 800};
+  observers[0].cb();
+  sendMove(500);
+  assert.equal(rectCalls, 3);
+  assert.deepEqual(events.at(-1), {type: 'move', x: 0.5, y: 0.5});
+
+  // window resize and scroll invalidate cache.
+  win.dispatchEvent(new Event('resize'));
+  sendMove(500);
+  assert.equal(rectCalls, 4);
+  win.dispatchEvent(new Event('scroll'));
+  sendMove(500);
+  assert.equal(rectCalls, 5);
+
+  // reset() invalidates cache; reset.stop() disconnects ResizeObserver.
+  reset();
+  sendMove(500);
+  assert.equal(rectCalls, 6);
+  reset.stop();
+  assert.equal(observers[0].disconnected, true);
 });

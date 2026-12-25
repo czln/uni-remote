@@ -189,10 +189,18 @@ async function makePairing(config) {
     let state = 'tls';
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
     let display=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
-    let connected=incoming, connectionRefused=false;
+    let connected=incoming, connectionRefused=false, qosChecked=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
     const decoder = new TextDecoder('utf-8', { fatal: true });
+
+    function applyControlQos() {
+      if (qosChecked || typeof config.classifyControl !== 'function' || socket.destroyed) return;
+      const fd = socket._handle?.fd;
+      if (!Number.isInteger(fd) || fd < 0) return;
+      qosChecked = true;
+      try { config.classifyControl(fd); } catch {}
+    }
 
     function stop(reason, notify = true) {
       if (state === 'closed') return;
@@ -365,6 +373,7 @@ async function makePairing(config) {
 
     function start() {
       if (state !== 'tls') return;
+      applyControlQos();
       try {
         if (socket.alpnProtocol !== ALPN || socket.isSessionReused()) throw new Error();
         peerId = fingerprint(socket.getPeerX509Certificate());
@@ -425,7 +434,8 @@ async function makePairing(config) {
     sessions.add(session);
     timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : '连接或配对超时'), timeoutMs);
     socket.setNoDelay(true);
-    if (!incoming) socket.once('connect',()=>{connected=true;});
+    if (incoming) applyControlQos();
+    else socket.once('connect',()=>{connected=true;applyControlQos();});
     function disconnected(reason) {
       // A missing hello does not tell us whether the peer is locked. Offer
       // local troubleshooting only after TLS, without signalling back.

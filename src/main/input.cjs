@@ -59,12 +59,13 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
       displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error('登录窗口不可用。');
   let frozen=false;
+  let turn;
   // Latch the first unsafe sample for this session. A later disconnect
   // retry must not replay key releases into a newly active console.
   function canPost() {
     if (frozen) return false;
     if (outputReady) {
-      try {frozen=outputReady()!==true;} catch {frozen=true;}
+      try {frozen=outputReady(turn)!==true;} catch {frozen=true;}
     }
     return !frozen;
   }
@@ -125,43 +126,50 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
     if (!valid(event)) return false;
     if (event.type === 'reset') return releaseAll();
     if (frozen) throw Error('显示输出已暂停，已停止键鼠输入。');
-    if (authorize && !authorize()) throw Error('系统状态已改变，输入已停止。');
-    if (loginOwner) {
-      if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
-      if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert)/.test(event.code)) return false;
-      if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
-      if (!(loginOwner()>1)) throw Error('系统登录界面已失效。');
-    }
-    // A hot-plug may change the primary monitor between environment checks.
-    // Only reset/release is still safe before a new capture is negotiated.
-    // Only a native-verified login window can supply non-primary coordinates.
-    // The owner is checked again at the point of event delivery.
-    const display = loginSurface || screen.getPrimaryDisplay();
-    if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
-      throw new Error('主显示器不可用，请重新连接显示器后重试');
-    }
-    if (displayId !== undefined && display.id !== displayId) {
-      throw new Error('主显示器已更换，已停止控制。请确认主屏后重新连接。');
-    }
-    if (event.type === 'key') {
-      setKey(keys.get(event.code), event.down);
-      return true;
-    }
-    point = native.position(event, display.bounds);
-    if (event.type === 'button') {
-      setButton(event.button, event.down);
-    } else {
-      native.move(point, buttons.values().next().value, modifiers());
-      if (event.type === 'wheel') {
-        dx += event.dx;
-        dy += event.dy;
-        const x = Math.trunc(dx), y = Math.trunc(dy);
-        if (x || y) native.wheel(x, y, modifiers());
-        dx -= x;
-        dy -= y;
+    const currentTurn = {};
+    turn = currentTurn;
+    try {
+      if (authorize && !authorize(currentTurn)) throw Error('系统状态已改变，输入已停止。');
+      if (loginOwner) {
+        if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
+        if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert)/.test(event.code)) return false;
+        if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
+        if (!(loginOwner()>1)) throw Error('系统登录界面已失效。');
       }
+      // A hot-plug may change the primary monitor between environment checks.
+      // Only reset/release is still safe before a new capture is negotiated.
+      // Only a native-verified login window can supply non-primary coordinates.
+      // The owner is checked again at the point of event delivery.
+      const display = loginSurface || screen.getPrimaryDisplay();
+      if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
+        throw new Error('主显示器不可用，请重新连接显示器后重试');
+      }
+      if (displayId !== undefined && display.id !== displayId) {
+        throw new Error('主显示器已更换，已停止控制。请确认主屏后重新连接。');
+      }
+      currentTurn.display = display;
+      if (event.type === 'key') {
+        setKey(keys.get(event.code), event.down);
+        return true;
+      }
+      point = native.position(event, display.bounds);
+      if (event.type === 'button') {
+        setButton(event.button, event.down);
+      } else {
+        native.move(point, buttons.values().next().value, modifiers());
+        if (event.type === 'wheel') {
+          dx += event.dx;
+          dy += event.dy;
+          const x = Math.trunc(dx), y = Math.trunc(dy);
+          if (x || y) native.wheel(x, y, modifiers());
+          dx -= x;
+          dy -= y;
+        }
+      }
+      return true;
+    } finally {
+      turn = undefined;
     }
-    return true;
   }
   return { handle, releaseAll, freeze(){frozen=true;releaseAll();} };
 }

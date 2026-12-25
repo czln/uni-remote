@@ -143,6 +143,7 @@ async function boot() {
   const canAuthenticate=!!(native && machine?.inventory);
   const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,localPath:machine?.localPath,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
+    classifyControl:native?.classifyControl,
     lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
   const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
   let canChoose=()=>false;
@@ -167,6 +168,7 @@ async function boot() {
   const trialPeer=trialRole?pairing.trusted()[0].id:null;
   state.flashAvailable=trialRole==='viewer';
   let server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0;
+  let permissionsPending=false,permissionEpoch=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
   const standardProfile=isMac && app.isPackaged && dir===defaultDir && !viewerProfile;
@@ -272,6 +274,7 @@ async function boot() {
     const detachedLogin=detachedHost && independentLogin;
     let provision=independentLogin && !output.ready() && machine?.loginOutput?.eligible()===true;
     if (!provision && !detachedLogin) output.requireReady(needsLayout || independentLogin);
+    permissionEpoch++;
     state.permissions=permissions();
     if (!state.permissions.screen) throw Error('请在被控 Mac 上允许屏幕录制，再退出并重新打开应用。');
     if (!state.permissions.input) throw Error('请在被控 Mac 的辅助功能中授权 Uni Remote。');
@@ -305,22 +308,27 @@ async function boot() {
         throw Error('系统登录窗口已失效。');
       const bound=loginWindow;
       const input=createInput(screen,{displayId:0,loginSurface:display,
-        outputReady:()=>loginWindow===bound && mode()==='login' && bound.bound() && output.ready(),
-        authorize:()=>alive() && saved.link.ready && saved.link.trustedReconnect &&
-          saved.view.loginControl===true && saved.view.phase==='streaming' &&
-          permissions().screen && permissions().input && access.canPost()===true,
+        outputReady:turn=>loginWindow===bound && (turn?.consoleLogin===true || mode()==='login') && bound.bound() && output.ready(),
+        authorize:turn=>{
+          const ok=alive() && saved.link.ready && saved.link.trustedReconnect &&
+            saved.view.loginControl===true && saved.view.phase==='streaming' &&
+            permissions().screen && permissions().input && access.canPost()===true;
+          if (turn && ok) turn.consoleLogin=true;
+          return ok;
+        },
         loginOwner:()=>saved.video?.loginOwner?.()??0});
       activeDisplay=display;
       win.setTitle('系统登录 · Uni Remote');
       return {input,display,virtual:false};
     }
     display=await selectHostDisplay({screen,primary,settings,alive});
-    if (saved.trial) {
-      const hz=primary?.verifiedHz;
-      if (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())
-        throw Error('未能独立确认 4K 120 Hz 主屏。');
-      // Chromium may round 119.88 to 119. Only use the separate mode
-      // verification result for the lab's fixed source and capture pacing.
+    const hz=primary?.verifiedHz;
+    if (saved.trial && (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())) {
+      throw Error('未能独立确认 4K 120 Hz 主屏。');
+    }
+    if (primary?.valid() && Number.isFinite(hz)) {
+      // Chromium may round 119.88 to 119. Apply the independently verified
+      // mode refresh rate to desktop capture pacing, not only lab trials.
       display={...display,displayFrequency:hz};
     }
     output.requireReady();
@@ -334,8 +342,14 @@ async function boot() {
     }
     if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
       throw Error('准备期间权限或显示模式已改变。');
-    const input=createInput(screen,{displayId:display.id,authorize:inSession,
-      outputReady:()=>mode()==='desktop' && sameScreen(display,currentPrimary(screen)) && output.ready()});
+    const input=createInput(screen,{displayId:display.id,
+      authorize:turn=>{
+        const ok=inSession();
+        if (turn && ok) turn.consoleDesktop=true;
+        return ok;
+      },
+      outputReady:turn=>(turn?.consoleDesktop===true || mode()==='desktop') &&
+        sameScreen(display,turn?.display ?? currentPrimary(screen)) && output.ready()});
     activeDisplay=display;
     if (!authentication) blocker=powerSaveBlocker.start('prevent-app-suspension');
     win.setTitle(authentication?'系统登录 · Uni Remote':'正在共享主屏 · Uni Remote');
@@ -429,25 +443,56 @@ async function boot() {
     }
     readStartup();update();lan?.refresh();
   }
+  function enforceHostPermissions() {
+    if (state.session?.role==='host' && activeDisplay &&
+        (!state.permissions.screen || !state.permissions.input || state.canPost===false)) {
+      if (isMac) controller.active?.input?.freeze?.();
+      controller.stop('系统权限已更改，请重新检查并连接。');
+      return true;
+    }
+    return false;
+  }
+  function checkDisplayAndNetwork() {
+    if (state.session?.role==='host' && activeDisplay && !state.session.authentication &&
+        (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
+      if (isMac) controller.active?.input?.freeze?.();
+      controller.stop('主屏已更改，请重新检查并连接。');
+    }
+    if (state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
+  }
   function checkEnvironment() {
     if (disposed) return;
     const before=JSON.stringify([state.permissions,state.canPost,state.addresses]);
-    state.permissions=permissions();
-    state.canPost=access.canPost();
+    if (state.session?.role!=='viewer') {
+      permissionEpoch++;
+      state.permissions=permissions();
+      state.canPost=access.canPost();
+    }
     state.addresses=interfaces().map(i=>i.address);
     reconcileConsole();
-    if (state.session?.role==='host' && activeDisplay) {
-      if (!state.permissions.screen || !state.permissions.input || state.canPost===false) {
-        if (isMac) controller.active?.input?.freeze?.();
-        controller.stop('系统权限已更改，请重新检查并连接。');
-      } else if (!state.session.authentication &&
-          (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
-        if (isMac) controller.active?.input?.freeze?.();
-        controller.stop('主屏已更改，请重新检查并连接。');
-      }
-    }
-    if(state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
-    if(before!==JSON.stringify([state.permissions,state.canPost,state.addresses])) update();
+    if (!enforceHostPermissions()) checkDisplayAndNetwork();
+    else if (state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
+    if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses])) update();
+  }
+  function pollEnvironment() {
+    if (disposed) return;
+    const beforeAddresses=JSON.stringify(state.addresses);
+    state.addresses=interfaces().map(i=>i.address);
+    reconcileConsole();
+    checkDisplayAndNetwork();
+    if (!disposed && beforeAddresses!==JSON.stringify(state.addresses)) update();
+    if (disposed || viewerProfile || state.session?.role==='viewer' || permissionsPending) return;
+    const sessionAtStart=state.session;
+    const epoch=permissionEpoch;
+    permissionsPending=true;
+    Promise.all([access.checkAsync(),access.canPostAsync()]).then(([nextPermissions,nextCanPost])=>{
+      if (disposed || state.session!==sessionAtStart || epoch!==permissionEpoch) return;
+      const before=JSON.stringify([state.permissions,state.canPost]);
+      state.permissions=nextPermissions;
+      state.canPost=nextCanPost;
+      enforceHostPermissions();
+      if (!disposed && before!==JSON.stringify([state.permissions,state.canPost])) update();
+    },()=>{}).finally(()=>{permissionsPending=false;});
   }
   function reconcileConsole() {
     if (disposed || !state.session) return;
@@ -589,7 +634,7 @@ async function boot() {
     } catch(error) {warn(error.message || '操作失败，请重试。');}
   }
   ipcMain.on('uni:cmd',handle);
-  const check=setInterval(checkEnvironment,2500);
+  const check=setInterval(pollEnvironment,2500);
   const gate=setInterval(reconcileConsole,250);
   const powerEvents={
     'suspend':()=>{suspended=true;},
@@ -675,7 +720,7 @@ async function boot() {
               link.peerId!==pins[0].id) link.close('目标不是已受信的系统登录窗口。');
         });
         const independent=app.commandLine.hasSwitch('review-headless');
-        controller.attach(link,'viewer',host,{width:3840,height:2160,fps:60,
+        controller.attach(link,'viewer',host,{width:3840,height:2160,fps:120,cursorMode:'local',
           ...(independent?{virtual:true}:{})},PORT);
       } catch {warn('无法启动登录预览，请重新连接。');}
     });
