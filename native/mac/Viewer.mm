@@ -152,6 +152,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     bool _hudRedraw;
 #ifndef UR_RENDER_COMPARE
     ur::Image _lastImage;
+    uint64_t _lastVideoUs;
 #endif
 #endif
 #ifndef UR_RENDER_COMPARE
@@ -259,7 +260,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             _hudHole=nextHole;
             _boundsSize=bounds.size;
 #ifndef UR_RENDER_COMPARE
-            if ((changed || hudChanged) && !isTrial && _lastImage) {
+            const auto now=ur::nowUS();
+            const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
+            if ((changed || hudChanged) && !isTrial && _lastImage && !_latest && streamStatic) {
                 _hudRedraw=true;
                 [self scheduleLocked:false];
             }
@@ -352,6 +355,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _hudRedraw=false;
 #ifndef UR_RENDER_COMPARE
     _lastImage.reset();
+    _lastVideoUs=0;
 #endif
 #endif
     _login.emplace();
@@ -396,7 +400,13 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         _hudTexture=tex;
         _hudRect=nextRect;
 #ifndef UR_RENDER_COMPARE
-        if (_fullscreenFill && (hasTex || hadTex) && _lastImage) {
+        // During active 60/120 FPS streaming the next decoded frame (<8-16 ms
+        // away) automatically composites the updated HUD texture; only trigger
+        // a dedicated HUD-only redraw when the desktop has been static >=50 ms
+        // so we never steal a CAMetalDrawable slot from live video frames.
+        const auto now=ur::nowUS();
+        const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
+        if (_fullscreenFill && (hasTex || hadTex) && _lastImage && !_latest && streamStatic) {
             _hudRedraw=true;
             [self scheduleLocked:false];
         }
@@ -647,6 +657,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _latest=std::move(image);
     _seq=seq;
     _timing=stamp;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+    if (!_login) _lastVideoUs=ur::nowUS();
+#endif
     [self scheduleLocked:false];
 }
 

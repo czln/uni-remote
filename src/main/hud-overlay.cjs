@@ -2,7 +2,7 @@
 
 const MAX_TEX_DIM = 4096;
 const MAX_COORD = 32768;
-const DEFAULT_MIN_INTERVAL_MS = 60;
+const DEFAULT_MIN_INTERVAL_MS = 180;
 
 function validDim(n) {
   return Number.isInteger(n) && n >= 1 && n <= MAX_TEX_DIM;
