@@ -4,6 +4,15 @@ const $ = id => document.getElementById(id);
 const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || '电脑';
 const osIcon = os => ({darwin: 'mac', win32: 'windows'})[os] || 'display';
 const trustedMac = peer => peer?.platform==='darwin' && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
+const validTheme = value => value === 'system' || value === 'dark' || value === 'light';
+const normalizeTheme = value => validTheme(value) ? value : 'system';
+const insideNode = (target, node, selector) => {
+  if (!target || !node) return false;
+  if (target === node) return true;
+  if (typeof node.contains === 'function' && node.contains(target)) return true;
+  if (selector && typeof target.closest === 'function' && target.closest(selector)) return true;
+  return false;
+};
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -35,6 +44,15 @@ export function createUI(actions) {
   let preferSlots = '2';
   try { preferSlots = window.localStorage.getItem(slotsKey) === '1' ? '1' : '2'; }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  const themeSelect = $('theme-mode');
+  const themeKey = 'uni-remote.theme';
+  let themeMode = 'system';
+  try { themeMode = normalizeTheme(window.localStorage.getItem(themeKey)); }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  let lastServerTheme;
+  let permsPopoverOpen = false;
+  let permsInlineMode = false;
+  let advancedPopoverOpen = false;
   let state, toastTimer, refreshTimer, loginTimer, pendingDial;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
@@ -170,6 +188,65 @@ export function createUI(actions) {
     if (text) toastTimer = setTimeout(() => notify(''), 6500);
   }
 
+  function applyTheme(mode, {persist = false, notifyMain = false, silentPersist = false} = {}) {
+    const next = normalizeTheme(mode);
+    themeMode = next;
+    if (themeSelect) themeSelect.value = next;
+    const root = document.documentElement;
+    if (next === 'dark' || next === 'light') root?.setAttribute?.('data-theme', next);
+    else root?.removeAttribute?.('data-theme');
+    if (persist) {
+      try { window.localStorage.setItem(themeKey, next); }
+      catch { if (!silentPersist) notify('无法保存外观主题，当前窗口内仍可使用。'); }
+    }
+    if (notifyMain) {
+      try {
+        const result = actions?.setTheme?.(next);
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch { /* Keep the local theme active even if main-process IPC fails. */ }
+    }
+  }
+
+  function syncPermissionsPanel() {
+    const panel = $('permissions');
+    const trigger = $('permissions-trigger');
+    if (!panel) return;
+    if (permsInlineMode) {
+      permsPopoverOpen = false;
+      panel.setAttribute('data-mode', 'inline');
+      panel.setAttribute('data-open', 'true');
+      trigger?.setAttribute?.('aria-expanded', 'false');
+    } else {
+      panel.setAttribute('data-mode', 'popover');
+      panel.setAttribute('data-open', String(permsPopoverOpen));
+      trigger?.setAttribute?.('aria-expanded', String(permsPopoverOpen));
+    }
+  }
+
+  function syncAdvancedPanel() {
+    if (state && (state.nativeVideo !== true || state.session)) advancedPopoverOpen = false;
+    $('advanced-panel')?.setAttribute?.('data-open', String(advancedPopoverOpen));
+    $('advanced-trigger')?.setAttribute?.('aria-expanded', String(advancedPopoverOpen));
+  }
+
+  function closePopovers() {
+    if (permsPopoverOpen) {
+      permsPopoverOpen = false;
+      syncPermissionsPanel();
+    }
+    if (advancedPopoverOpen) {
+      advancedPopoverOpen = false;
+      syncAdvancedPanel();
+    }
+  }
+
+  function updateAdvancedSummary() {
+    const summary = $('advanced-summary');
+    if (!summary) return;
+    const slots = encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1' ? '1帧' : '2帧';
+    summary.textContent = !latestFrame.disabled && latestFrame.checked ? `${slots} · 最新` : slots;
+  }
+
   // Keep connection failures by the field until the user edits or retries.
   // A network failure doesn't imply that the address is malformed.
   function connectionError(text='', invalid=false) {
@@ -180,10 +257,16 @@ export function createUI(actions) {
     if (invalid) $('host').focus();
   }
 
+  const MISSING_NATIVE_ERROR = '当前设备缺少原生视频组件，无法连接。';
+
   async function call(action, ...args) {
     if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
     if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen'].includes(action)) return;
+    if (action==='connect' && state?.nativeVideo!==true) {
+      connectionError(MISSING_NATIVE_ERROR);
+      return;
+    }
     let attempt;
     if (action==='connect') {
       connectionError();
@@ -203,12 +286,10 @@ export function createUI(actions) {
   function updateFrameLimit() {
     const native = state?.nativeVideo === true;
     const large = $('res-near4k');
-    large.hidden = large.disabled = !native;
-    if (!native && $('resolution').value === '3520x1980') $('resolution').value = '2560x1600';
-    $('res-4k').textContent = native ? '3840 × 2160' : '3840 × 2160 · 最高 60 FPS';
-    const is4K = !native && $('resolution').value === '3840x2160';
-    $('fps-120').disabled = is4K;
-    if (is4K && $('fps').value==='120') $('fps').value = '60';
+    large.hidden = false;
+    large.disabled = false;
+    $('res-4k').textContent = '3840 × 2160';
+    $('fps-120').disabled = false;
     // A temporary switch to 30 FPS must not erase the user's preference.
     latestFrame.disabled = !native || !['60','120'].includes($('fps').value);
     latestFrame.checked = !latestFrame.disabled && preferLatest;
@@ -216,23 +297,23 @@ export function createUI(actions) {
       encoderSlots.disabled = latestFrame.disabled;
       encoderSlots.value = encoderSlots.disabled ? '2' : preferSlots;
     }
+    updateAdvancedSummary();
   }
 
   function quality() {
     const [width, height] = $('resolution').value.split('x').map(Number);
     const fps = Number($('fps').value);
-    const native = state?.nativeVideo === true;
-    const opts = {width, height, fps: !native && width === 3840 ? Math.min(fps, 60) : fps};
-    if (native && $('display-virtual').checked) opts.virtual = true;
-    if (native) opts.cursorMode = $('local-cursor').checked ? 'local' : 'remote';
-    if (native && fps >= 60 && latestFrame.checked) opts.latestFrame = true;
-    if (native && fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
+    const opts = {width, height, fps, cursorMode: $('local-cursor').checked ? 'local' : 'remote'};
+    if ($('display-virtual').checked) opts.virtual = true;
+    if (fps >= 60 && !latestFrame.disabled && latestFrame.checked) opts.latestFrame = true;
+    if (fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
     return opts;
   }
 
   function manual(event) {
     event.preventDefault();
     if (state?.session) return;
+    if (state?.nativeVideo !== true) return connectionError(MISSING_NATIVE_ERROR);
     const match = $('host').value.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
     const port = Number(match?.[2] || state?.port);
     if (!match || match[1].split('.').some(x => Number(x) > 255 || String(Number(x)) !== x) ||
@@ -292,8 +373,10 @@ export function createUI(actions) {
     if (trustedList) {
       btn.onclick = () => call('forget', device.id);
     } else {
+      btn.disabled = state?.nativeVideo !== true;
       btn.append(icon('right'));
       btn.onclick = () => {
+        if (state?.nativeVideo !== true) return connectionError(MISSING_NATIVE_ERROR);
         if (!connectionBlock(device.host,device.port,device)) call('connect', device.host, device.port, quality());
       };
     }
@@ -355,26 +438,29 @@ export function createUI(actions) {
 
   const permissionHelp=$('permission-tip').textContent;
   function renderHome(s) {
-    const lab=s.flashAvailable===true && !s.enabled && !!s.reviewTarget;
+    const nativeReady=s.nativeVideo===true;
+    const lab=nativeReady && s.flashAvailable===true && !s.enabled && !!s.reviewTarget;
     $('flash-lab').hidden=!lab;
     $('flash-start').disabled=!lab || !!s.session;
     $('flash-peer').textContent=lab?s.reviewTarget:'';
     const fullscreen=s.fullscreen===true;
+    document.body?.classList?.toggle?.('platform-darwin', s.platform === 'darwin');
+    document.body?.classList?.toggle?.('is-fullscreen', fullscreen);
     $('home-exit-fullscreen').hidden=!fullscreen || !!s.session;
     $('fullscreen-icon').setAttribute('href',fullscreen?'#i-contract':'#i-expand');
     const label=fullscreen?'退出全屏':'进入全屏';
     $('fullscreen').title=label;
     $('fullscreen').setAttribute('aria-label',label);
     $('local-name').textContent = s.name;
-    $('local-name').title = s.name;
-    $('local-platform').textContent = osName(s.platform) + (s.version ? '  ·  v' + s.version : '');
+    $('local-name').title = `${s.name} · ${osName(s.platform)}`;
+    $('local-platform').textContent = s.version ? 'v' + s.version : osName(s.platform);
     $('local-os').setAttribute('href', '#i-' + osIcon(s.platform));
     const {addresses = [], trusted = []} = s;
     const restricted=s.localNetworkDenied===true;
     // Addresses only describe interfaces. A cached beacon can outlive a denial.
     const devices=restricted ? [] : s.devices || [];
     const readonly=viewerOnly();
-    $('connect').disabled=readonly && !trusted.length;
+    $('connect').disabled=!nativeReady || (readonly && !trusted.length);
     $('viewer-profile').hidden=!readonly;
     $('addresses').hidden=$('access').hidden=readonly;
     $('trust-hint').hidden=readonly;
@@ -408,14 +494,31 @@ export function createUI(actions) {
     $('startup-probe').hidden=!readiness;
     $('startup-probe').textContent=readiness;
     $('display-mode-row').hidden = s.nativeVideo !== true;
+    syncAdvancedPanel();
     const postingDenied=s.platform==='darwin' && s.permissions?.input && s.canPost===false;
-    const missing=s.platform==='darwin' && (!s.permissions?.screen || !s.permissions?.input || postingDenied);
+    const screenMissing=s.platform==='darwin' && !s.permissions?.screen;
+    const inputMissing=s.platform==='darwin' && (!s.permissions?.input || postingDenied);
+    const missingCount=(screenMissing ? 1 : 0) + (inputMissing ? 1 : 0);
+    const missing=missingCount > 0;
     $('access-hint').textContent = !s.enabled ? '关闭时仍可连接其他电脑。' : missing
       ? '接入已开启，补全下方权限后才能共享。' : '已开启。新设备连接时需核对配对码。';
     $('permission-tip').hidden=readonly || !(s.enabled && missing);
     $('permission-tip').textContent=postingDenied
       ?'辅助功能已允许，系统仍拒绝键鼠投递。请核对授权的应用路径，退出后重开。':permissionHelp;
-    $('permissions').hidden = readonly || s.platform !== 'darwin';
+    const permsAvailable = !readonly && s.platform === 'darwin';
+    permsInlineMode = permsAvailable && Boolean(s.enabled) && missingCount > 0;
+    if (!permsAvailable || permsInlineMode) permsPopoverOpen = false;
+    $('permissions').hidden = !permsAvailable;
+    const permsTrigger = $('permissions-trigger');
+    if (permsTrigger) {
+      permsTrigger.hidden = !permsAvailable;
+      permsTrigger.classList?.toggle?.('needs-grant', missingCount > 0);
+    }
+    const permsTriggerLabel = $('permissions-trigger-label');
+    if (permsTriggerLabel) {
+      permsTriggerLabel.textContent = missingCount > 0 ? `待授权 (${missingCount})` : '权限';
+    }
+    syncPermissionsPanel();
     for (const kind of ['screen', 'input']) {
       const btn = $('permit-' + kind);
       const blocked = kind==='input' && postingDenied;
@@ -434,7 +537,7 @@ export function createUI(actions) {
       '在这台电脑的「系统设置 → 隐私与安全性 → 本地网络」中打开 Uni Remote 的开关，然后返回此处点「刷新」或重新连接。' :
       hasAddress ? '在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。' :
         '接入 Wi-Fi 或网线后，设备列表会自动更新。';
-    const newDevices = JSON.stringify(readonly ? [devices,trusted.map(peer=>peer.id)] : devices);
+    const newDevices = JSON.stringify([nativeReady, ...(readonly ? [devices,trusted.map(peer=>peer.id)] : [devices])]);
     if (devicesKey !== newDevices) {
       devicesKey = newDevices;
       $('devices').replaceChildren(...devices.map(device => row(device, false)));
@@ -448,18 +551,17 @@ export function createUI(actions) {
     }
   }
 
-  function stats({width, height, fps, presentFps, transport, mbps, rtt, loss, frameAgeMs} = {}) {
+  function stats({width, height, presentFps, mbps, rtt, frameAgeMs} = {}) {
     const format = (v, decimals = 0) => Number.isFinite(v) ? v.toFixed(decimals) : '—';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
-    const native=transport==='metal';
-    $('fps-stat').textContent = format(native ? presentFps : fps) + ' FPS';
-    $('fps-stat').title = native ? 'Metal 实际呈现帧率' : '视频解码帧率';
+    $('fps-stat').textContent = format(presentFps) + ' FPS';
+    $('fps-stat').title = 'Metal 实际呈现帧率';
     $('age-stat').textContent = Number.isFinite(frameAgeMs) ? '延迟 ≈ ' + format(frameAgeMs) + ' ms' : '延迟 —';
-    $('age-stat').title=native?'最近 10 秒采集回调至 Metal 呈现的估算中位数':'采集至预计显示的估算中位数';
+    $('age-stat').title = '最近 10 秒采集回调至 Metal 呈现的估算中位数';
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
-    $('rtt-stat').textContent = 'RTT ' + format(rtt,rtt<10?1:0) + ' ms';
-    $('loss-stat').textContent = native ? 'Metal' : '丢包 ' + format(loss, 1) + '%';
-    $('loss-stat').title = native ? '原生视频通过 TLS 传输，无法从应用获取底层丢包率' : 'WebRTC 丢包率';
+    $('rtt-stat').textContent = 'RTT ' + format(rtt, rtt < 10 ? 1 : 0) + ' ms';
+    $('loss-stat').textContent = 'Metal';
+    $('loss-stat').title = '原生视频通过 TLS 传输，无法从应用获取底层丢包率';
   }
 
   function renderSession(s) {
@@ -591,9 +693,15 @@ export function createUI(actions) {
     const wasViewer = state?.session?.role==='viewer';
     const switched = state && viewerOnly()!==(next.viewerProfile===true);
     if (switched && $('trust').open) $('trust').close();
+    if (switched || next.session) closePopovers();
     const resetDenied=state?.localNetworkDenied===true && next.localNetworkDenied!==true && !pendingDial;
-    if (switched || resetDenied || (next.session && !state?.session)) connectionError();
+    const nativeRestored=state?.nativeVideo===false && next.nativeVideo===true && !pendingDial;
+    if (switched || resetDenied || nativeRestored || (next.session && !state?.session)) connectionError();
     state = next;
+    if (validTheme(next.theme) && next.theme !== lastServerTheme) {
+      lastServerTheme = next.theme;
+      applyTheme(next.theme, {persist: true, notifyMain: false, silentPersist: true});
+    }
     updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
@@ -611,6 +719,7 @@ export function createUI(actions) {
   latestFrame.onchange = () => {
     if (latestFrame.disabled || state?.session) return;
     preferLatest = latestFrame.checked;
+    updateAdvancedSummary();
     try { window.localStorage.setItem(latestKey, preferLatest ? '1' : '0'); }
     catch { notify('无法保存最新帧策略，当前窗口内仍可使用。'); }
   };
@@ -619,10 +728,81 @@ export function createUI(actions) {
       if (encoderSlots.disabled || state?.session) return;
       preferSlots = encoderSlots.value === '1' ? '1' : '2';
       encoderSlots.value = preferSlots;
+      updateAdvancedSummary();
       try { window.localStorage.setItem(slotsKey, preferSlots); }
       catch { notify('无法保存编码流水模式，当前窗口内仍可使用。'); }
     };
   }
+  applyTheme(themeMode);
+  if (themeSelect) {
+    themeSelect.onchange = () => {
+      applyTheme(themeSelect.value, {persist: true, notifyMain: true});
+    };
+  }
+  const permsTrigger = $('permissions-trigger');
+  if (permsTrigger) {
+    permsTrigger.onclick = () => {
+      if (!state || state.session || viewerOnly() || state.platform !== 'darwin') return;
+      if (advancedPopoverOpen) {
+        advancedPopoverOpen = false;
+        syncAdvancedPanel();
+      }
+      if (permsInlineMode) {
+        const panel = $('permissions');
+        panel?.scrollIntoView?.({block: 'nearest'});
+        const target = !$('permit-screen').disabled ? $('permit-screen')
+          : !$('permit-input').disabled ? $('permit-input') : panel;
+        target?.focus?.({preventScroll: true});
+        return;
+      }
+      permsPopoverOpen = !permsPopoverOpen;
+      syncPermissionsPanel();
+    };
+  }
+  const permsClose = $('permissions-close');
+  if (permsClose) {
+    permsClose.onclick = () => {
+      if (!permsPopoverOpen) return;
+      permsPopoverOpen = false;
+      syncPermissionsPanel();
+      permsTrigger?.focus?.({preventScroll: true});
+    };
+  }
+  const advancedTrigger = $('advanced-trigger');
+  if (advancedTrigger) {
+    advancedTrigger.onclick = () => {
+      if (state && (state.nativeVideo !== true || state.session)) return;
+      if (permsPopoverOpen) {
+        permsPopoverOpen = false;
+        syncPermissionsPanel();
+      }
+      advancedPopoverOpen = !advancedPopoverOpen;
+      syncAdvancedPanel();
+    };
+  }
+  const advancedClose = $('advanced-close');
+  if (advancedClose) {
+    advancedClose.onclick = () => {
+      if (!advancedPopoverOpen) return;
+      advancedPopoverOpen = false;
+      syncAdvancedPanel();
+      advancedTrigger?.focus?.({preventScroll: true});
+    };
+  }
+  document.addEventListener('click', event => {
+    if (!permsPopoverOpen && !advancedPopoverOpen) return;
+    const target = event?.target;
+    if (permsPopoverOpen && !insideNode(target, $('permissions'), '#permissions') &&
+        !insideNode(target, permsTrigger, '#permissions-trigger')) {
+      permsPopoverOpen = false;
+      syncPermissionsPanel();
+    }
+    if (advancedPopoverOpen && !insideNode(target, $('advanced-panel'), '#advanced-panel') &&
+        !insideNode(target, advancedTrigger, '#advanced-trigger')) {
+      advancedPopoverOpen = false;
+      syncAdvancedPanel();
+    }
+  });
   for (const area of [$('session'), $('stage'), $('trust')]) {
     area.addEventListener('keydown', event => {
       if (event.repeat && event.target.closest?.('button') &&
@@ -667,6 +847,7 @@ export function createUI(actions) {
   };
   $('manage').onclick = () => {
     if (!state || state.session || $('trust').open) return;
+    closePopovers();
     permissionsOpened=false;
     $('first-login-peer').value='';
     renderFirstLogin(state);
@@ -710,6 +891,13 @@ export function createUI(actions) {
     if (!homeActive() || event.defaultPrevented || event.repeat || event.isComposing ||
         event.metaKey || event.shiftKey || event.ctrlKey || event.altKey) return;
     const escape=event.key==='Escape' || event.code==='Escape';
+    if (escape && (permsPopoverOpen || advancedPopoverOpen)) {
+      const returnFocus = permsPopoverOpen ? permsTrigger : advancedTrigger;
+      closePopovers();
+      returnFocus?.focus?.({preventScroll: true});
+      event.preventDefault();
+      return;
+    }
     const f11=state.platform==='win32' && (event.key==='F11' || event.code==='F11');
     if (!(escape && state.fullscreen) && !f11) return;
     event.preventDefault();

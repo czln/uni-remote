@@ -10,11 +10,12 @@ const { setImmediate, setTimeout: sleep } = require('node:timers/promises');
 const { makePairing } = require('../src/main/pairing.cjs');
 const { Controller } = require('../src/main/session.cjs');
 const emptyHostStats = Object.fromEntries(require('../src/main/metrics.cjs').HOST_STATS_KEYS.map(key=>[key,null]));
-test('4K negotiates at most 60 fps, preserving lower frame rates and smaller high-refresh modes',()=>{
+test('quality allows native 4K 120 fps, preserves lower frame rates, and rejects non-native mode',()=>{
   const select=require('../src/main/session.cjs').quality;
-  assert.deepEqual(select({width:3840,height:2160,fps:120}),{width:3840,height:2160,fps:60});
+  assert.deepEqual(select({width:3840,height:2160,fps:120}),{width:3840,height:2160,fps:120});
   assert.equal(select({width:3840,height:2160,fps:30}).fps,30);
   assert.equal(select({width:2560,height:1600,fps:120}).fps,120);
+  assert.throws(()=>select({width:3840,height:2160,fps:60},false),/仅支持原生视频链路/);
 });
 
 // Real encrypted loopback with two independent identities. Only the OS capture,
@@ -41,6 +42,7 @@ async function until(predicate, description) {
 async function setup(t,native) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'uni-session-'));
   const nodes = [];
+  const hasNative = native !== false && native !== null;
   t.after(async () => {
     for (const side of nodes) side.controller.stop();
     await Promise.all(nodes.map(side => new Promise(resolve => side.listener.close(resolve))));
@@ -49,23 +51,38 @@ async function setup(t,native) {
 
   async function endpoint(name, platform, enabled) {
     const state = { enabled, session: null, error: '', devices: [] };
-    const pairing = await makePairing({ dir: path.join(dir, name), name, platform, timeoutMs: 4000, nativeVideo:!!native });
+    const pairing = await makePairing({ dir: path.join(dir, name), name, platform, timeoutMs: 4000, nativeVideo: hasNative });
     const side = {
-      state, pairing, phases: [], events: [], ends: [], preparations: 0, inputs: [], releases: 0,
+      state, pairing, phases: [], events: [], ends: [], preparations: 0, opens: 0, inputs: [], releases: 0,
       get id() { return state.session?.id; },
       get phase() { return state.session?.phase; },
+      get video() { return side.controller.active?.video; },
       command(action, payload) { side.controller.command(side.id, action, payload); },
       eventsOf(type) { return side.events.filter(event => event.type === type).map(event => event.body); },
-      source(sourceId = 'screen:7:0') {
-        return { sourceId, input: {
-          handle(event) { side.inputs.push(event); },
-          releaseAll() { side.releases++; },
-        } };
+      source(displayId = 7) {
+        return {
+          display: { id: displayId, bounds: { width: 1512, height: 982 }, scaleFactor: 2, displayFrequency: 120 },
+          input: {
+            handle(event) { side.inputs.push(event); },
+            releaseAll() { side.releases++; },
+          },
+        };
       },
       prepare: () => side.source(),
     };
+    const nativeFactory = !hasNative ? null
+      : typeof native === 'function' ? native
+      : options => {
+          side.opens++;
+          return {
+            ...options, stops: 0, layouts: 0, syncs: [],
+            stop() { this.stops++; },
+            layout() { this.layouts++; },
+            sync(v) { this.syncs.push(v); },
+          };
+        };
     side.controller = new Controller({
-      pairing, state, isLocal, native,
+      pairing, state, isLocal, native: nativeFactory,
       update() { side.phases.push(side.phase); },
       emit(type, body) { side.events.push({ type, body }); },
       onEnd(role) { side.ends.push(role); },
@@ -81,7 +98,7 @@ async function setup(t,native) {
     return side;
   }
   const viewer = await endpoint('控制电脑', 'darwin', false);
-  const host = await endpoint('共享电脑', native?'darwin':'win32', true);
+  const host = await endpoint('共享电脑', 'darwin', true);
   return { viewer, host };
 }
 
@@ -100,45 +117,36 @@ function approve(viewer, host, remember = false) {
 }
 
 async function begin(viewer, host) {
-  await until(() => host.eventsOf('begin').some(event => event.id === host.id) &&
-    viewer.eventsOf('begin').some(event => event.id === viewer.id), 'both session starts');
-  assert.deepEqual(host.eventsOf('begin').at(-1), {
-    id: host.id, role: 'host', settings: quality, sourceId: 'screen:7:0',
+  await until(() =>
+    viewer.eventsOf('begin').some(event => event.id === viewer.id) &&
+    host.video && viewer.video,
+    'both native session starts');
+  assert.equal(host.eventsOf('begin').some(event => event.id === host.id), false);
+  assert.deepEqual(viewer.eventsOf('begin').at(-1), {
+    id: viewer.id, role: 'viewer', settings: quality, native: true,
   });
-  assert.deepEqual(viewer.eventsOf('begin').at(-1), { id: viewer.id, role: 'viewer', settings: quality });
 }
 
 async function negotiate(viewer, host, watchingFirst = false) {
   await begin(viewer, host);
   const before = host.inputs.length;
   viewer.command('input', key);
-  host.command('signal', offer);
-  host.command('signal', ice);
-  await until(() => viewer.eventsOf('signal').some(event => event.id === viewer.id && event.signal.type === 'ice'),
-    'offer and ICE');
-  assert.deepEqual(viewer.eventsOf('signal').slice(-2), [
-    { id: viewer.id, signal: offer }, { id: viewer.id, signal: ice },
-  ]);
-  viewer.command('signal', answer);
-  await until(() => host.eventsOf('signal').some(event => event.id === host.id && event.signal.type === 'answer'),
-    'answer');
   assert.equal(host.phase, 'negotiating');
+  assert.equal(viewer.phase, 'negotiating');
   assert.equal(host.inputs.length, before);
   if (watchingFirst) {
-    viewer.command('watching');
+    viewer.video.onReady();
+    await until(() => host.controller.active?.watching === true, 'viewer watching notification');
+    assert.equal(host.phase, 'negotiating');
+    const earlyInput = once(host.controller.active.link, 'message');
     viewer.command('input', key);
-    // Same-channel ICE supplies an ordering barrier for the early input packet.
-    viewer.command('signal', ice);
-    await until(() => host.eventsOf('signal').some(e => e.id === host.id && e.signal.type === 'ice'),
-      'packets following early viewer input');
+    await earlyInput;
     assert.equal(host.inputs.length, before);
-    host.controller.command('expired-id', 'mediaReady');
-    assert.equal(host.phase, 'negotiating');
-    host.command('mediaReady');
+    host.video.onReady();
   } else {
-    host.command('mediaReady');
+    host.video.onReady();
     assert.equal(host.phase, 'negotiating');
-    viewer.command('watching');
+    viewer.video.onReady();
   }
   await until(() => viewer.phase === 'streaming' && host.phase === 'streaming', 'first frame notification');
 }
@@ -155,7 +163,7 @@ test('both users must approve before preparation, signaling or input; cancellati
   const oldId = viewer.id;
   const oldHost = host.id;
   const transport = viewer.controller.active.link;
-  assert.equal(transport.send({ type: 'start', settings: quality }), false);
+  assert.equal(transport.send({ type: 'start', settings: quality, video: 'metal' }), false);
   host.command('signal', offer);
   viewer.command('watching');
   viewer.command('input', key);
@@ -278,23 +286,25 @@ test('late resolution and rejection of a cancelled prepare cannot start or end i
   approve(viewer, host);
   await negotiate(viewer, host);
   const current = host.id;
-  pending[0].resolve(host.source('stale-screen'));
+  pending[0].resolve(host.source(99));
   pending[1].reject(Error('stale error'));
   await setImmediate();
   viewer.command('input', key);
   await until(() => host.inputs.length === 1, 'input still active after stale prepare');
   assert.equal(host.id, current);
   assert.equal(host.phase, 'streaming');
-  assert.equal(host.eventsOf('begin').length, 1);
-  assert.equal(host.eventsOf('begin')[0].sourceId, 'screen:7:0');
+  assert.equal(host.eventsOf('begin').length, 0);
+  assert.equal(host.opens, 1);
+  assert.equal(host.video.displayId, 7);
   assert.equal(host.state.error, '');
 });
 
 for (const [name, packet] of [
-  ['duplicate start', { type: 'start', settings: quality }],
+  ['duplicate start', { type: 'start', settings: quality, video: 'metal' }],
   ['premature input', { type: 'input', event: key }],
-  ['premature first-frame notification', { type: 'watching' }],
-  ['answer before an offer', { type: 'signal', signal: answer }],
+  ['WebRTC offer signal', { type: 'signal', signal: offer }],
+  ['WebRTC answer signal', { type: 'signal', signal: answer }],
+  ['WebRTC ICE signal', { type: 'signal', signal: ice }],
   ['SDP with multiple media tracks', { type: 'signal', signal: { type: 'answer', sdp: sdp + 'm=audio 9 RTP/AVP 0\r\n' } }],
 ]) {
   test('rejects ' + name + ' without applying input', async t => {
@@ -310,7 +320,21 @@ for (const [name, packet] of [
   });
 }
 
-test('duplicate SDP and repeated watching notifications cannot reopen streaming', async t => {
+test('rejects premature first-frame notification before host prepares without applying input', async t => {
+  const { viewer, host } = await setup(t);
+  const pending = Promise.withResolvers();
+  host.prepare = () => pending.promise;
+  await pair(viewer, host);
+  approve(viewer, host);
+  await until(() => host.preparations === 1, 'host prepare started');
+  assert.equal(viewer.controller.active.link.send({ type: 'watching' }), true);
+  await ended(viewer, host);
+  pending.resolve(host.source());
+  assert.equal(host.preparations, 1);
+  assert.deepEqual(host.inputs, []);
+});
+
+test('incoming WebRTC signal and repeated watching notifications cannot reopen streaming', async t => {
   const { viewer, host } = await setup(t);
   for (const packet of [{ type: 'signal', signal: answer }, { type: 'watching' }]) {
     await pair(viewer, host);
@@ -410,10 +434,10 @@ test('hostStats forwards allowlisted samples while streaming, strips extras, and
 
   // Rate-limited on host command and also on viewer receive if pushed directly over link.
   clock += 100;
+  const droppedOnViewer = once(viewer.controller.active.link, 'message');
   host.command('hostStats', { ...sample, captureFps: 30 });
   host.controller.active.link.send({ type: 'hostStats', sample: { ...sample, captureFps: 30 } });
-  host.command('signal', ice);
-  await until(() => viewer.eventsOf('signal').filter(s => s.signal.type === 'ice').length === 2, 'barrier ICE');
+  await droppedOnViewer;
   assert.equal(viewer.eventsOf('hostStats').length, 1);
 
   // Accepted once interval elapses.
@@ -454,13 +478,11 @@ test('hostStats stays silent for old viewers that do not request stats, and old 
   host.command('approve', false);
   await readyPromise;
 
-  assert.equal(oldViewer.send({ type: 'start', settings: quality }), true);
-  await until(() => host.eventsOf('begin').some(e => e.id === host.id), 'host begin for old viewer');
-  host.command('signal', offer);
-  await until(() => received.some(m => m.type === 'signal' && m.signal.type === 'offer'), 'old viewer offer');
-  assert.equal(oldViewer.send({ type: 'signal', signal: answer }), true);
-  await until(() => host.eventsOf('signal').some(e => e.signal.type === 'answer'), 'host answer');
-  host.command('mediaReady');
+  assert.equal(oldViewer.send({ type: 'start', settings: quality, video: 'metal' }), true);
+  await until(() => received.some(m => m.type === 'videoReady'), 'host videoReady for old viewer');
+  assert.equal(oldViewer.openVideo(sock => { t.after(() => sock.destroy()); }), true);
+  await until(() => host.video, 'host native endpoint for old viewer');
+  host.video.onReady();
   assert.equal(oldViewer.send({ type: 'watching' }), true);
   await until(() => host.phase === 'streaming', 'host streaming to old viewer');
 
@@ -473,7 +495,7 @@ test('hostStats stays silent for old viewers that do not request stats, and old 
   oldViewer.close();
   await until(() => !host.controller.active, 'old viewer closed');
 
-  // Updated viewer sends stats:true in start; an old host that ignores extra start keys still works.
+  // Updated viewer sends stats:true in start; a native host that ignores extra start keys still works.
   let startMsg = null;
   const oldHostListener = await host.pairing.listen({
     host: address,
@@ -484,7 +506,8 @@ test('hostStats stays silent for old viewers that do not request stats, and old 
       session.on('message', msg => {
         if (msg.type === 'start') {
           startMsg = msg;
-          session.send({ type: 'signal', signal: offer });
+          session.openVideo(sock => { t.after(() => sock.destroy()); });
+          session.send({ type: 'videoReady', format: { ...quality, codec: 'H265', kbps: 100000 } });
         }
       });
       t.after(() => session.close());
@@ -495,10 +518,9 @@ test('hostStats stays silent for old viewers that do not request stats, and old 
   viewer.controller.connect(address, oldHostListener.address().port, quality);
   await until(() => viewer.phase === 'pairing', 'viewer pairing with old host');
   viewer.command('approve', false);
-  await until(() => startMsg !== null && viewer.eventsOf('signal').some(s => s.signal.type === 'offer'), 'old host offer');
-  assert.deepEqual(startMsg, { type: 'start', settings: quality, stats: true });
-  viewer.command('signal', answer);
-  viewer.command('watching');
+  await until(() => startMsg !== null && viewer.video, 'viewer native endpoint with old host');
+  assert.deepEqual(startMsg, { type: 'start', settings: quality, stats: true, video: 'metal' });
+  viewer.video.onReady();
   assert.equal(viewer.phase, 'streaming');
   assert.deepEqual(viewer.eventsOf('hostStats'), []);
 });
@@ -516,17 +538,14 @@ test('hostStats enforces role, state, session id, and malformed payload validati
   await begin(viewer, host);
 
   // Negotiating phase: host command and raw link message are both ignored without closing session.
+  const ignoredOnViewer = once(viewer.controller.active.link, 'message');
   host.command('hostStats', { captureFps: 60 });
   host.controller.active.link.send({ type: 'hostStats', sample: { captureFps: 60 } });
-  host.command('signal', offer);
-  host.command('signal', ice);
-  await until(() => viewer.eventsOf('signal').some(e => e.signal.type === 'ice'), 'negotiating barrier');
+  await ignoredOnViewer;
   assert.deepEqual(viewer.eventsOf('hostStats'), []);
 
-  viewer.command('signal', answer);
-  await until(() => host.eventsOf('signal').some(e => e.signal.type === 'answer'), 'answer');
-  host.command('mediaReady');
-  viewer.command('watching');
+  host.video.onReady();
+  viewer.video.onReady();
   await until(() => viewer.phase === 'streaming' && host.phase === 'streaming', 'streaming');
 
   // Stale ID and viewer-side hostStats command are ignored.

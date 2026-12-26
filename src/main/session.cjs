@@ -1,7 +1,7 @@
 'use strict';
 
 const {randomUUID} = require('node:crypto');
-const {allowed,privateIP,PORT} = require('./discovery.cjs');
+const {allowed,PORT} = require('./discovery.cjs');
 const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
 const {resolveFormat,validateFormat,LOGIN_FRAME_UNAVAILABLE}=require('./native-video.cjs');
 const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
@@ -44,11 +44,11 @@ function displayChoices(codes,request) {
   return {requested:{width,height,fps},alternatives};
 }
 
-function quality(q,native=false) {
+function quality(q,native=true) {
+  if (native!==true) throw Error('仅支持原生视频链路。');
   if (!q || !SIZES.some(([w,h]) => w === q.width && h === q.height) ||
       ![30,60,120].includes(q.fps)) throw Error('请选择支持的画质和帧率');
-  if (q.width===NEAR_4K[0] && native!==true) throw Error(NEAR_4K_ERROR);
-  if (q.virtual!==undefined && (q.virtual!==true || !native))
+  if (q.virtual!==undefined && q.virtual!==true)
     throw Error('独立主屏需要双方使用支持该功能的原生版本。');
   if (q.cursorMode!==undefined && !['local','remote'].includes(q.cursorMode))
     throw Error('鼠标显示模式无效。');
@@ -56,26 +56,10 @@ function quality(q,native=false) {
     throw Error('最新帧策略设置无效。');
   if (q.encoderSlots!==undefined && q.encoderSlots!==1 && q.encoderSlots!==2)
     throw Error('编码流水模式设置无效。');
-  // The compatibility path cannot deliver RTP video on M4 with a 4K120 request.
-  return {width:q.width,height:q.height,fps:!native && q.width===3840?Math.min(60,q.fps):q.fps,
-    ...(native && q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
-    ...(native && q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
-    ...(q.virtual?{virtual:true}:{}),...(native && q.cursorMode?{cursorMode:q.cursorMode}:{})};
-}
-function validSignal(s, type) {
-  if (!s || typeof s !== 'object') return false;
-  if (s.type === 'ice') {
-    const c = s.candidate;
-    if (typeof c?.candidate!=='string' || c.candidate.length>2000 ||
-        !/^candidate:[\w+/.-]+ 1 udp \d+ [\w.-]+ \d+ typ host(?: [\w+/.-]+)*$/i.test(c.candidate) ||
-        c.sdpMLineIndex!==0 || /[\r\n]/.test(c.candidate)) return false;
-    const [, , , ,addr,port]=c.candidate.split(' ');
-    return (privateIP(addr) || addr==='127.0.0.1' || /^[a-f0-9-]{36}\.local\.?$/i.test(addr)) &&
-      Number(port)>=1024 && Number(port)<=65535;
-  }
-  return s.type === type && typeof s.sdp === 'string' && s.sdp.length < 65536 &&
-    s.sdp.startsWith('v=0') && (s.sdp.match(/^m=/gm)||[]).length === 1 &&
-    /^m=video /m.test(s.sdp) && /^a=fingerprint:/m.test(s.sdp) && !/^a=candidate:/im.test(s.sdp);
+  return {width:q.width,height:q.height,fps:q.fps,
+    ...(q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
+    ...(q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
+    ...(q.virtual?{virtual:true}:{}),...(q.cursorMode?{cursorMode:q.cursorMode}:{})};
 }
 
 // Retry immediately, while this session still owns its input object. No delayed
@@ -105,10 +89,11 @@ class Controller {
   }
   connect(host,port,q,profileName) {
     if (this.active) throw Error('已有连接，请先断开');
+    if (!this.native) throw Error('当前设备缺少原生视频组件，无法发起连接。');
     if (!this.isLocal(host) || !Number.isInteger(port) || port<1024 || port>65535) {
       throw Error('仅可连接同一局域网内的其他电脑，请检查 IP 和端口');
     }
-    const settings = quality(q,!!this.native);
+    const settings = quality(q,true);
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
       if (settings.latestFrame) throw Error('性能对照不能混用连接偏好的最新帧策略。');
@@ -264,17 +249,17 @@ class Controller {
         const received=role==='viewer' && current.gotDescription;
         if (view.authentication) return link.close(role==='viewer' && received ? LOGIN_FRAME_UNAVAILABLE : '系统登录窗口暂不可用，已停止连接。');
         if (current.trial) return link.close('对照未能呈现首帧，请保持窗口可见后重试。');
-        if (current.native) return link.close('原生视频未能呈现首帧，请检查主屏、授权和硬件编解码。');
-        link.close(received
-          ?'已配对，但未收到可显示的首帧。请降低分辨率或帧率，并检查局域网 UDP 通信。'
-          :'等待视频超时，请检查被控端主屏、系统授权与网络。');
+        link.close('原生视频未能呈现首帧，请检查主屏、授权和硬件编解码。');
       },current.trial && !view.authentication ? 85000 : 25000);
     };
     const startViewer=()=>{
       if (this.active!==current || !link.ready || role!=='viewer' || current.requested) return;
+      if (!this.native || link.nativeVideo!==true)
+        return link.close('对方未启用原生视频链路，无法建立连接。');
+      current.native=true;
       if (view.authentication && !authorizeLogin()) return link.close('设备信任已失效。');
       if (unsupported()) return link.close(NEAR_4K_ERROR);
-      if (requested.virtual && (!current.native || !link.independentDisplay))
+      if (requested.virtual && !link.independentDisplay)
         return link.close('对方不支持独立主屏，请更新应用或选择原主屏。');
       current.requested=true;
       if (!view.authentication && requested.latestFrame===true && !requested.trial)
@@ -283,7 +268,7 @@ class Controller {
         view.encoderSlotsRequested=1;
       show('negotiating');
       startDeadline();
-      settings=view.authentication?{width:1920,height:1080,fps:30}:quality(requested,current.native);
+      settings=view.authentication?{width:1920,height:1080,fps:30}:quality(requested,true);
       const auth=view.authentication?{authentication:true}:{};
       const fallback={};
       if (view.authentication && requested.virtual===true && link.independentDisplay===true) {
@@ -292,18 +277,18 @@ class Controller {
           m.fps===(requested.fps===120?120:60));
       }
       if (!view.authentication && requested.trial!==undefined) {
-        if (!current.native || !canTrial(requested.trial,settings))
+        if (!canTrial(requested.trial,settings))
           return link.close('仅已配对 Mac 的 4K120 独立主屏支持本次性能对照。');
         current.trial=requested.trial;
         startDeadline();
       }
-      const wantDirectTls=current.native && !view.authentication && !current.trial &&
+      const wantDirectTls=!view.authentication && !current.trial &&
         this.native?.directTls===true && typeof link.directMediaMaterial==='function';
       if (wantDirectTls) current.directTlsRequested=true;
       link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
-        ...(current.trial?{trial:current.trial}:{}),...(current.native?{video:'metal'}:{}),
+        ...(current.trial?{trial:current.trial}:{}),video:'metal',
         ...(wantDirectTls?{directTls:true}:{})});
-      this.emit('begin',{id,role,settings,...auth,...(current.native?{native:true}:{})});
+      this.emit('begin',{id,role,settings,...auth,native:true});
     };
     link.on('ready',()=>{
       if (this.active!==current) return;
@@ -322,16 +307,17 @@ class Controller {
         delete view.authentication;
         delete view.firstLogin;
       }
-      if (role==='viewer') current.native=!!(this.native && link.nativeVideo);
+      if (!this.native || link.nativeVideo!==true)
+        return link.close('对方未启用原生视频链路，无法建立连接。');
+      current.native=true;
       if (link.loginRequired) {
-        if (!this.native || !authorizeLogin()) return link.close('锁屏连接需要双方已记住的设备。');
+        if (!authorizeLogin()) return link.close('锁屏连接需要双方已记住的设备。');
         if (unsupported()) return link.close(NEAR_4K_ERROR);
         view.authentication=true;
         if (link.firstLogin===true) {
           view.firstLogin=true;
           current.addresses=JSON.stringify([...(this.state.addresses||[])].sort());
         }
-        current.native=true;
         view.loginDeadlineMs=Date.now()+LOGIN_MS;
         if (this.manualLoginConfirmation) {
           current.manualLogin=true;
@@ -593,13 +579,14 @@ class Controller {
           show('negotiating');
           startDeadline();
         }
+        if (msg.video!=='metal' || link.nativeVideo!==true || !this.native)
+          return fail(Error('仅支持原生视频链路，拒绝兼容回退连接。'));
         Promise.resolve().then(async()=>{
-          current.native=msg.video==='metal';
-          if (current.native && (!link.nativeVideo || !this.native)) throw Error('未协商原生视频。');
-          const settings=quality(msg.settings,current.native);
+          current.native=true;
+          const settings=quality(msg.settings,true);
           if (this.active!==current) return;
           if (msg.trial!==undefined) {
-            if (!current.native || !canTrial(msg.trial,settings) || this.native.localCursor!==true)
+            if (!canTrial(msg.trial,settings) || this.native.localCursor!==true)
               throw Error('当前会话不能参与无屏对照。');
             current.trial=msg.trial;
             startDeadline();
@@ -607,56 +594,36 @@ class Controller {
           if (settings.virtual && !link.independentDisplay) throw Error('双方未协商独立主屏。');
           // The host must verify an empty console locally. Asking for an
           // independent desktop never grants permission to wake a monitor.
-          const source=await this.prepare(current.native,settings,!!view.authentication,!!loginMode,loginMode);
+          const source=await this.prepare(true,settings,!!view.authentication,!!loginMode,loginMode);
           if (this.active!==current) return;
           current.input=source.input;
-          if (current.native) {
-            const format=resolveFormat(settings,source.display);
-            if (settings.virtual) {
-              if (!source.virtual || format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps)
-                throw Error('系统没有应用请求的独立主屏模式。');
-              view.video={width:format.width,height:format.height,fps:format.fps,virtual:true};
-            }
-            current.gotDescription=current.offered=true;
-            const cursorMode=!view.authentication && this.native.localCursor===true ? settings.cursorMode : undefined;
-            const latestFrame=settings.latestFrame===true && this.native.latestFrame===true &&
-              !view.authentication && !current.trial && [60,120].includes(format.fps);
-            const encoderSlots=settings.encoderSlots===1 && this.native.singleSlotEncoder===true &&
-              !view.authentication && !current.trial && [60,120].includes(format.fps) ? 1 : undefined;
-            const directMaterial=msg.directTls===true && this.native.directTls===true &&
-              !view.authentication && !current.trial && typeof link.directMediaMaterial==='function'
-              ? link.directMediaMaterial() : null;
-            const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial);
-            if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
-              throw Error('原生直连端口无效。');
-            if (this.active!==current || !link.ready) return;
-            link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
-              ...(latestFrame?{latestFrame:true}:{}),
-              ...(encoderSlots===1?{encoderSlots:1}:{}),
-              ...(directMaterial?{directPort}:{}),
-              ...(current.trial?{trial:current.trial}:{}),
-              ...(cursorMode?{cursorMode}:{}),
-              ...(view.authentication?{authentication:true}:{})});
-          } else this.emit('begin',{id,role,settings,sourceId:source.sourceId});
+          const format=resolveFormat(settings,source.display);
+          if (settings.virtual) {
+            if (!source.virtual || format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps)
+              throw Error('系统没有应用请求的独立主屏模式。');
+            view.video={width:format.width,height:format.height,fps:format.fps,virtual:true};
+          }
+          current.gotDescription=current.offered=true;
+          const cursorMode=!view.authentication && this.native.localCursor===true ? settings.cursorMode : undefined;
+          const latestFrame=settings.latestFrame===true && this.native.latestFrame===true &&
+            !view.authentication && !current.trial && [60,120].includes(format.fps);
+          const encoderSlots=settings.encoderSlots===1 && this.native.singleSlotEncoder===true &&
+            !view.authentication && !current.trial && [60,120].includes(format.fps) ? 1 : undefined;
+          const directMaterial=msg.directTls===true && this.native.directTls===true &&
+            !view.authentication && !current.trial && typeof link.directMediaMaterial==='function'
+            ? link.directMediaMaterial() : null;
+          const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial);
+          if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
+            throw Error('原生直连端口无效。');
+          if (this.active!==current || !link.ready) return;
+          link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
+            ...(latestFrame?{latestFrame:true}:{}),
+            ...(encoderSlots===1?{encoderSlots:1}:{}),
+            ...(directMaterial?{directPort}:{}),
+            ...(current.trial?{trial:current.trial}:{}),
+            ...(cursorMode?{cursorMode}:{}),
+            ...(view.authentication?{authentication:true}:{})});
         }).catch(fail);
-        return;
-      }
-      if (!current.native && msg.type==='signal' && validSignal(msg.signal,role==='host'?'answer':'offer')) {
-        if (msg.signal.type==='ice') {
-          const fields=msg.signal.candidate.candidate.split(' ');
-          // Restrict the video destination to the authenticated TLS peer. Chromium
-          // sometimes supplies a random mDNS name instead of its private address.
-          if (/\.local\.?$/i.test(fields[4])) {
-            fields[4]=host;
-            msg.signal.candidate.candidate=fields.join(' ');
-          } else if (fields[4]!==host) return;
-        }
-        if (role==='host' && (!current.input || !current.offered)) return link.close('尚未准备好共享');
-        if (msg.signal.type!=='ice') {
-          if (current.gotDescription) return link.close('重复的视频协商');
-          current.gotDescription=true;
-        }
-        this.emit('signal',{id,signal:msg.signal});
         return;
       }
       if (role==='host' && view.phase==='negotiating' && msg.type==='watching' && current.input && current.gotDescription && current.offered) {
@@ -740,14 +707,6 @@ class Controller {
       this.update();
       return;
     }
-    if (c.native && ['mediaReady','signal','watching'].includes(action)) return;
-    if (view.role==='host' && action==='mediaReady' && c.input && c.offered && c.gotDescription) {
-      c.mediaReady=true;
-      if (c.watching && view.phase==='negotiating') {
-        clearTimeout(c.timeout);
-        view.phase='streaming'; this.update();
-      }
-    }
     if (view.role==='host' && action==='hostStats' && view.phase==='streaming' && c.statsRequested && this.state.enabled) {
       const sample=sanitizeHostStats(payload);
       if (!sample) return;
@@ -757,13 +716,7 @@ class Controller {
       // Generate a per-session ordinal here. The renderer cannot choose a
       // sequence number, and host clocks never cross the wire.
       sample.hostSampleId=c.hostSampleId=(c.hostSampleId??0)+1;
-      if (!c.native && Number.isFinite(payload.intervalMs) && payload.intervalMs>=1 && payload.intervalMs<=60000)
-        sample.hostIntervalMs=payload.intervalMs;
       link.send({type:'hostStats',sample});
-    }
-    if (action==='signal' && validSignal(payload,view.role==='host'?'offer':'answer')) {
-      if (payload.type==='offer') c.offered=true;
-      link.send({type:'signal',signal:payload});
     }
     if (action==='failure') {
       const message=String(payload).slice(0,160);
@@ -771,11 +724,6 @@ class Controller {
       link.close(message);
     }
     if (view.role!=='viewer') return;
-    if (action==='watching' && view.phase==='negotiating' && c.gotDescription) {
-      clearTimeout(c.timeout);
-      view.phase='streaming';
-      link.send({type:'watching'}); this.update();
-    }
     if (view.phase==='streaming' && c.native) {
       if (action==='layout') c.video?.layout(payload,this.state.fullscreen===true && !view.authentication);
       if (action==='displaySync' && !view.authentication && typeof payload==='boolean') c.video?.sync(payload);
@@ -849,4 +797,4 @@ class Controller {
     }
   }
 }
-module.exports={Controller,quality,validSignal,PORT};
+module.exports={Controller,quality,PORT};

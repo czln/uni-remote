@@ -83,8 +83,14 @@ test('latest frame persists across windows and applies to both connection paths 
   device(0).onclick();
   assert.deepEqual(calls[2][3],{width:3840,height:2160,fps:120,cursorMode:'local',latestFrame:true});
   render({nativeVideo:false});
+  assert.equal(box.disabled,true);
+  assert.equal(get('connect').disabled,true);
   manual(peer.host);
-  assert(!('latestFrame' in calls[3][3]));
+  assert.equal(calls.length,3);
+  assert.match(get('connect-error').textContent,/缺少原生视频组件/);
+  render({nativeVideo:true});
+  assert.equal(get('connect-error').textContent,'');
+  assert.equal(box.checked,true);
   const next=await setup(t,{},storage);
   next.render();
   const restored=next.get('latest-frame');

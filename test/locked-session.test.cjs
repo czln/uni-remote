@@ -709,7 +709,7 @@ test('near-4K is opt-in on native links, including hosts without independent dis
   const {quality}=require('../src/main/session.cjs');
   for (const fps of [30,60,120]) {
     const settings={...near,fps};
-    assert.throws(()=>quality(settings,false),/3520 × 1980/);
+    assert.throws(()=>quality(settings,false),/仅支持原生视频链路/);
     assert.deepEqual(quality(settings,true),settings);
     const flags={loginRequired:false,independentDisplay:false};
     const viewer=fixture(t,'viewer',{...flags,near4k:true},settings);
@@ -743,7 +743,8 @@ test('near-4K rejects legacy and compatibility peers before any login prompt or 
       assert.equal(f.phases.includes('login'),false);
       assert.equal(f.link.opens,0);
       assert.deepEqual(f.link.sent,[]);
-      if (!loginRequired || flags.nativeVideo!==false) assert.match(f.state.error,/3520 × 1980/);
+      if (flags.nativeVideo===false) assert.match(f.state.error,/原生视频链路/);
+      else assert.match(f.state.error,/3520 × 1980/);
     }
   }
   for (const near4k of [undefined,true]) {
@@ -1121,9 +1122,9 @@ test('a local pointer only changes a negotiated native desktop capture, never th
   assert.equal(mismatch.state.session,null);
 });
 
-test('cursor preference is stripped for compatibility and malformed values cannot start capture',async t=>{
+test('cursor preference rejects non-native quality and malformed values cannot start capture',async t=>{
   const {quality}=require('../src/main/session.cjs');
-  assert.deepEqual(quality({...login,cursorMode:'local'},false),login);
+  assert.throws(()=>quality({...login,cursorMode:'local'},false),/仅支持原生视频链路/);
   for(const cursorMode of [false,'',null,'unexpected',{},1]) {
     assert.throws(()=>quality({...login,cursorMode},true));
     const f=fixture(t,'host',{loginRequired:false});

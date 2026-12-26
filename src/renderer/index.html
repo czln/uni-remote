@@ -13,9 +13,13 @@
 <body>
   <svg id="symbols" aria-hidden="true" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
     <symbol id="i-display" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></symbol>
-    <symbol id="i-mac" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="15" rx="2"/><path d="M3 14h18m-9 4v3m-4 0h8"/></symbol>
+    <symbol id="i-mac" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 19h20"/></symbol>
     <symbol id="i-windows" viewBox="0 0 24 24"><path d="M3 5l18-3v20L3 19zm8-1v16M3 12h18"/></symbol>
     <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-return" viewBox="0 0 24 24"><path d="M18 6v6a3 3 0 0 1-3 3H6"/><path d="m10 11-4 4 4 4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.8"/><circle cx="5" cy="18" r="2.8"/><circle cx="19" cy="18" r="2.8"/><path d="M12 8v3M5 15v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></symbol>
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></symbol>
@@ -36,65 +40,96 @@
   </svg>
 
   <div id="home" class="layout">
-    <aside>
-      <header class="brand"><img src="./icon.svg" alt="" width="35" height="35">Uni Remote</header>
-      <div class="section-label">这台电脑</div>
-      <section class="local">
-        <div class="local-head">
-          <div class="device-icon"><svg class="icon"><use id="local-os" href="#i-display"/></svg></div>
-          <div class="flexible"><h2 id="local-name" class="truncate">正在读取…</h2><p id="local-platform"></p></div>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-name">Uni Remote</span>
+        <span class="topbar-sep" aria-hidden="true"></span>
+        <div class="local-chip">
+          <svg class="icon local-os-icon" aria-hidden="true"><use id="local-os" href="#i-display"/></svg>
+          <span id="local-name" class="truncate">正在读取…</span>
+          <span id="local-platform" class="version-tag"></span>
         </div>
-        <div id="addresses"></div>
-      </section>
-      <section id="viewer-profile" aria-labelledby="viewer-profile-label" hidden>
+      </div>
+
+      <div class="topbar-right">
+        <div id="addresses" class="topbar-addresses"></div>
+
+        <div class="access-pill" id="access">
+          <span id="access-label">被控</span>
+          <button type="button" id="allow" role="switch" aria-checked="false" aria-labelledby="access-label" disabled></button>
+        </div>
+
+        <button type="button" id="permissions-trigger" class="topbar-btn" aria-expanded="false" aria-controls="permissions" hidden>
+          <span class="perm-dot" aria-hidden="true"></span>
+          <span id="permissions-trigger-label">权限</span>
+        </button>
+
+        <button id="manage" type="button" class="topbar-btn manage">
+          <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+          <span id="manage-label">信任管理</span>
+          <span id="trust-count">0</span>
+        </button>
+
+        <label class="theme-picker" title="外观主题">
+          <svg class="icon" aria-hidden="true"><use href="#i-theme"/></svg>
+          <select id="theme-mode" aria-label="外观主题">
+            <option value="system" selected>跟随系统</option>
+            <option value="dark">深色</option>
+            <option value="light">浅色</option>
+          </select>
+          <svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg>
+        </label>
+
+        <button type="button" id="home-exit-fullscreen" class="topbar-btn" title="退出全屏 (Esc)" aria-keyshortcuts="Escape" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-contract"/></svg>退出全屏
+        </button>
+      </div>
+    </header>
+
+    <section id="viewer-profile" class="notice-strip" aria-labelledby="viewer-profile-label" hidden>
+      <div class="notice-strip-inner">
         <h2 id="viewer-profile-label"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>仅作主控</h2>
         <p>当前配对资料只读，只能连接双方都已记住的设备。这台电脑不接受控制。</p>
         <p>选择「连接」→「返回默认资料」可恢复常规模式。</p>
-      </section>
-      <div class="access" id="access">
-        <div class="row">
-          <h2 id="access-label">允许被控</h2>
-          <button type="button" id="allow" role="switch" aria-checked="false" aria-labelledby="access-label" disabled></button>
-        </div>
-        <p id="access-hint">关闭时仍可连接其他电脑。</p>
       </div>
-      <section id="permissions" hidden>
-        <h3 class="section-label">被控权限</h3>
+    </section>
+
+    <section id="permissions" class="permissions-panel" data-mode="popover" data-open="false" hidden>
+      <div class="permissions-head">
+        <div class="permissions-title-wrap">
+          <span class="perm-dot" aria-hidden="true"></span>
+          <h3 class="permissions-title">被控权限</h3>
+          <p id="access-hint" class="permissions-hint">关闭时仍可连接其他电脑。</p>
+        </div>
+        <button type="button" id="permissions-close" class="square permissions-close" aria-label="关闭权限面板">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+      <div class="permissions-actions">
         <button id="permit-screen" type="button" class="permission">
-          <svg class="icon"><use href="#i-display"/></svg>屏幕录制
-          <span class="grant"><span></span><svg class="icon"><use/></svg></span>
+          <svg class="icon" aria-hidden="true"><use href="#i-display"/></svg>
+          <span class="perm-name">屏幕录制</span>
+          <span class="grant"><span></span><svg class="icon" aria-hidden="true"><use/></svg></span>
         </button>
         <button id="permit-input" type="button" class="permission">
-          <svg class="icon"><use href="#i-keyboard"/></svg>辅助功能
-          <span class="grant"><span></span><svg class="icon"><use/></svg></span>
+          <svg class="icon" aria-hidden="true"><use href="#i-keyboard"/></svg>
+          <span class="perm-name">辅助功能</span>
+          <span class="grant"><span></span><svg class="icon" aria-hidden="true"><use/></svg></span>
         </button>
-        <p id="permission-tip" hidden>若系统开关已开启，请退出重开。升级后仍无效时，移除旧授权并重新添加本应用。</p>
-      </section>
-      <button id="manage" type="button" class="manage">
-        <svg class="icon"><use href="#i-shield"/></svg><span id="manage-label">信任管理</span>
-        <span id="trust-count">0</span>
-        <svg class="icon"><use href="#i-chevron"/></svg>
-      </button>
-    </aside>
+      </div>
+      <p id="permission-tip" hidden>若系统开关已开启，请退出重开。升级后仍无效时，移除旧授权并重新添加本应用。</p>
+    </section>
 
-    <main>
-      <header class="row">
-        <h1>远程连接</h1>
-        <div class="home-tools">
-          <span class="status" id="lan" role="status"><span class="dot"></span><span id="lan-status">检查局域网</span></span>
-          <button type="button" id="home-exit-fullscreen" class="secondary" title="退出全屏 (Esc)" aria-keyshortcuts="Escape" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#i-contract"/></svg>退出全屏
-          </button>
-        </div>
-      </header>
+    <main class="workspace">
       <form class="manual" id="manual" novalidate>
         <label class="endpoint">
-          <svg class="icon"><use href="#i-network"/></svg>
-          <input id="host" aria-label="目标电脑局域网 IP 地址" aria-describedby="connect-error" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口" required>
+          <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="host" aria-label="目标电脑局域网 IP 地址" aria-describedby="connect-error" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口（回车直连）" required>
+          <button class="primary" id="connect" type="submit">连接<svg class="icon" aria-hidden="true"><use href="#i-return"/></svg></button>
         </label>
-        <button class="primary" id="connect" type="submit">连接<svg class="icon"><use href="#i-right"/></svg></button>
       </form>
       <p id="connect-error" role="alert" aria-atomic="true"></p>
+
       <section id="flash-lab" hidden aria-label="独立主屏性能对照">
         <div class="row">
           <strong>4K 独立主屏对照</strong>
@@ -108,72 +143,109 @@
         </div>
         <p>仅连接已配对的 <span id="flash-peer"></span>。登录后暂停桌面键鼠，只保存性能数字。请保持窗口可见，被遮挡时会等待并重测。可随时断开。</p>
       </section>
+
       <div class="row list-heading">
-        <h2>附近的设备 <span id="device-count">0</span></h2>
-        <button type="button" id="refresh"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button>
+        <div class="list-heading-left">
+          <h2>局域网设备 <span id="device-count">0</span></h2>
+          <span class="status" id="lan" role="status"><span class="dot"></span><span id="lan-status">检查局域网</span></span>
+        </div>
+        <button type="button" id="refresh" class="ghost-btn"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
       </div>
+
       <div id="devices" hidden></div>
       <div id="empty">
-        <img src="./devices.svg" width="310" height="141" alt="">
-        <svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+        <div class="empty-glyph" aria-hidden="true">
+          <svg class="icon radar-icon"><use href="#i-radar"/></svg>
+          <svg class="icon alert-icon"><use href="#i-alert"/></svg>
+        </div>
         <h2 id="empty-title">正在寻找附近的设备</h2>
         <p id="empty-desc">在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。</p>
       </div>
-      <footer class="quality">
-        <div class="quality-row">
-          <h3><svg class="icon"><use href="#i-sliders"/></svg>连接偏好</h3>
-          <label>分辨率
+    </main>
+
+    <footer class="quality">
+      <div class="quality-row">
+        <div class="spec-group">
+          <span class="spec-label">串流规格</span>
+          <label class="spec-control">
+            <span class="sr-only">分辨率</span>
             <span class="select">
               <select id="resolution" aria-label="目标分辨率">
                 <option value="1920x1080">1920 × 1080</option>
                 <option value="2560x1600" selected>2560 × 1600</option>
                 <option value="3024x1964">3024 × 1964</option>
-                <option id="res-near4k" value="3520x1980" hidden disabled>3520 × 1980</option>
-                <option id="res-4k" value="3840x2160">3840 × 2160 · 最高 60 FPS</option>
+                <option id="res-near4k" value="3520x1980">3520 × 1980</option>
+                <option id="res-4k" value="3840x2160">3840 × 2160</option>
               </select>
-              <svg class="icon"><use href="#i-down"/></svg>
+              <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
             </span>
           </label>
-          <label>帧率
+          <label class="spec-control">
+            <span class="sr-only">帧率</span>
             <span class="select">
               <select id="fps" aria-label="目标帧率">
                 <option value="30">30 FPS</option>
                 <option value="60" selected>60 FPS</option>
                 <option id="fps-120" value="120">120 FPS · 实验</option>
               </select>
-              <svg class="icon"><use href="#i-down"/></svg>
+              <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
             </span>
           </label>
         </div>
+
         <div id="display-mode-row" class="display-mode" hidden>
           <div class="display-mode-bar">
-            <span id="display-mode-label" class="display-mode-label">主屏模式</span>
+            <span id="display-mode-label" class="sr-only">主屏模式</span>
             <div class="segmented" role="radiogroup" aria-labelledby="display-mode-label" aria-describedby="display-mode-hint">
               <label class="segment"><input type="radio" id="display-original" name="display-mode" value="original" checked><span>原主屏</span></label>
               <label class="segment"><input type="radio" id="display-virtual" name="display-mode" value="virtual"><span>独立主屏</span></label>
             </div>
-            <label class="video-choice" id="latest-frame-choice" title="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
-              <input type="checkbox" id="latest-frame" aria-description="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
-              最新帧策略
-            </label>
-            <label class="video-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
-              <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
-              本机指针
-            </label>
-            <label class="video-choice" id="encoder-slots-choice" title="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
-              <span class="select">
-                <select id="encoder-slots" aria-label="编码流水模式" aria-description="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
-                  <option value="2" selected>2 帧流水 · 追帧率</option>
-                  <option value="1">1 帧零排队 · 追延迟</option>
-                </select>
-                <svg class="icon"><use href="#i-down"/></svg>
-              </span>
-            </label>
+            <div class="advanced-wrap">
+              <button type="button" id="advanced-trigger" class="spec-btn" aria-expanded="false" aria-controls="advanced-panel">
+                <svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>
+                <span>微调</span>
+                <span id="advanced-summary" class="spec-summary">2帧</span>
+              </button>
+              <div id="advanced-panel" class="popover-panel" data-open="false">
+                <div class="popover-head">
+                  <span>高级串流参数</span>
+                  <button type="button" id="advanced-close" class="square" aria-label="关闭高级参数">
+                    <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+                  </button>
+                </div>
+                <label class="video-choice" id="latest-frame-choice" title="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+                  <span class="choice-copy">
+                    <strong>最新帧策略</strong>
+                    <small>画面积压时优先编码最新帧</small>
+                  </span>
+                  <input type="checkbox" id="latest-frame" aria-description="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+                </label>
+                <label class="video-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
+                  <span class="choice-copy">
+                    <strong>本机指针</strong>
+                    <small>零等待移动，不显示远端光标形状</small>
+                  </span>
+                  <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
+                </label>
+                <label class="video-choice slot-choice" id="encoder-slots-choice" title="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+                  <span class="choice-copy">
+                    <strong>编码流水</strong>
+                  </span>
+                  <span class="select">
+                    <select id="encoder-slots" aria-label="编码流水模式" aria-description="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+                      <option value="2" selected>2 帧流水 · 追帧率</option>
+                      <option value="1">1 帧零排队 · 追延迟</option>
+                    </select>
+                    <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+                  </span>
+                </label>
+                <p id="display-mode-hint" class="display-mode-hint">无屏 Mac 可选「独立主屏」。接有外屏时不切换布局，外屏休眠时会停止连接。</p>
+              </div>
+            </div>
           </div>
-          <p id="display-mode-hint" class="display-mode-hint">无屏 Mac 可选「独立主屏」。接有外屏时不切换布局，外屏休眠时会停止连接。</p>
         </div>
-      </footer>
-    </main>
+      </div>
+    </footer>
   </div>
 
   <dialog id="trust" aria-labelledby="trust-title">
@@ -224,11 +296,11 @@
       <span id="stream-timer" class="login-timer" role="timer" aria-atomic="true" hidden></span>
       <div class="metrics" id="session-metrics" aria-label="实际接收统计">
         <span id="size-stat" title="实际分辨率"></span>
-        <span id="fps-stat" title="解码帧率"></span>
-        <span id="age-stat" title="采集到预计显示的延迟估算 · 近 10 秒中位数"></span>
+        <span id="fps-stat" title="Metal 实际呈现帧率"></span>
+        <span id="age-stat" title="最近 10 秒采集回调至 Metal 呈现的估算中位数"></span>
         <span id="rate-stat" title="接收码率"></span>
         <span id="rtt-stat" title="网络往返时间"></span>
-        <span id="loss-stat" title="丢包率"></span>
+        <span id="loss-stat" title="原生视频传输通道"></span>
       </div>
       <button type="button" id="perf-toggle" class="perf-toggle" aria-pressed="false" aria-controls="perf-hud" title="显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)"><svg class="icon"><use href="#i-activity"/></svg><span>性能</span></button>
       <button type="button" id="fullscreen" class="square" title="进入全屏" aria-label="进入全屏"><svg class="icon" aria-hidden="true"><use id="fullscreen-icon" href="#i-expand"/></svg></button>
@@ -266,6 +338,7 @@
       </div>
     </div>
   </section>
+
   <div id="toast" role="status" hidden>
     <span id="notice"></span>
     <button type="button" id="dismiss" class="square" aria-label="关闭提示"><svg class="icon"><use href="#i-close"/></svg></button>

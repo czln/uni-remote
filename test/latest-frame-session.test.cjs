@@ -49,7 +49,7 @@ test('latest frame is an opt-in boolean for 60/120 FPS native desktops only',()=
     const base={...desktop,fps};
     assert.deepEqual(quality({...base,latestFrame:false},true),base);
     assert.deepEqual(quality({...base,latestFrame:true},true),fps===30?base:{...base,latestFrame:true});
-    assert.deepEqual(quality({...base,latestFrame:true},false),quality(base,false));
+    assert.throws(()=>quality({...base,latestFrame:true},false),/仅支持原生视频链路/);
   }
   for (const latestFrame of [null,1,'false','true',{}]) assert.throws(()=>quality({...desktop,latestFrame},true));
 });
@@ -78,11 +78,12 @@ test('only a requested and supported host enables latest frame, and a legacy rep
   }
 });
 
-test('a 120 FPS preference follows a 60 Hz native negotiation but stays off the WebRTC wire',async t=>{
+test('a 120 FPS preference follows a 60 Hz native negotiation and rejects non-native peers',async t=>{
   const request={...desktop,latestFrame:true};
   const compatible=setup(t,{request,metal:false});
-  assert.deepEqual(compatible.link.sent,[{type:'start',settings:{...desktop,fps:60},stats:true}]);
-  assert.equal(compatible.state.session.latestFrameRequested,true);
+  assert.deepEqual(compatible.link.sent,[]);
+  assert.equal(compatible.state.session,null);
+  assert.match(compatible.state.error,/原生视频链路/);
   const viewer=setup(t,{request}),server=setup(t,{hz:60});
   server.link.emit('message',viewer.link.sent[0]);
   await drain();

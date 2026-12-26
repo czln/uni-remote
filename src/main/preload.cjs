@@ -18,6 +18,9 @@ contextBridge.exposeInMainWorld('uni',{
       if (action==='firstLogin' && payload!==null &&
           (typeof payload!=='string' || !/^[0-9a-f]{64}$/.test(payload))) return;
     }
+    if (action==='theme') {
+      if (id!==undefined || !['system','dark','light'].includes(payload)) return;
+    }
     ipcRenderer.send('uni:cmd',action,payload,id);
   }
 });

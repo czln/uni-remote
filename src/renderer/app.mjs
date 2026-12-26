@@ -1,5 +1,4 @@
 import {createUI} from './ui.mjs';
-import {startMedia} from './media.mjs';
 import {attachInput} from './pointer.mjs';
 import {createPerformancePanel} from './performance.mjs';
 import {createHistory} from './history.mjs';
@@ -237,7 +236,8 @@ export function bootApp() {
     stop:()=>command('stop',null,session?.id),
     fullscreen:enabled=>command('fullscreen',enabled,session?.id),
     refresh:()=>command('refresh'),
-    permission:kind=>command('permission',kind)
+    permission:kind=>command('permission',kind),
+    setTheme:mode=>command('theme',mode)
   });
   const watching=()=>session?.role==='viewer' && session.phase==='streaming';
   const diagnostics=()=>watching() && !session.authentication;
@@ -364,8 +364,8 @@ export function bootApp() {
       return;
     }
     if(!session || session.id!==payload.id) return;
-    // Login has a separate native-only stream. No WebRTC fallback, session
-    // metrics, history, export callbacks or diagnostics are active on it.
+    // Login has a separate native-only stream. No session metrics,
+    // history, export callbacks or diagnostics are active on it.
     if(session.authentication || (type==='begin' && payload.authentication)) {
       if (type!=='begin') return;
       if (session.authentication!==true || payload.authentication!==true || payload.native!==true ||
@@ -382,18 +382,20 @@ export function bootApp() {
       return;
     }
     if(type==='begin') {
+      if (payload.native!==true) {
+        command('failure','当前会话未启用原生视频链路，已断开。',payload.id);
+        return;
+      }
       try {
         if(payload.role==='viewer') {
           history=createHistory();
-          panel.setTarget(payload.settings,payload.native===true);
+          panel.setTarget(payload.settings,true);
         }
-        media=payload.native ? nativeView(payload.id)
-          : startMedia(payload,ui.video,command,sample=>sampleRow(payload.id,{...sample,transport:'webrtc'}));
+        media=nativeView(payload.id);
       }
       catch { command('failure','无法创建本地视频连接，请重启。',session.id); }
     }
     if(type==='nativeStats' && session.video) sampleRow(payload.id,payload.sample);
-    if(type==='signal') media?.signal?.(payload.signal);
     if(type==='controlRtt') history?.ping(payload.ms);
     if(type==='hostStats') history?.host(payload.sample);
     if(type==='exportPull' && diagnostics()) exporter.pull(payload);

@@ -1,7 +1,8 @@
 'use strict';
-const {app,BrowserWindow,Menu,ipcMain,desktopCapturer,screen,systemPreferences,shell,
-  powerSaveBlocker,powerMonitor,dialog,globalShortcut} = require('electron');
+const {app,BrowserWindow,Menu,ipcMain,screen,systemPreferences,shell,
+  powerSaveBlocker,powerMonitor,dialog,globalShortcut,nativeTheme} = require('electron');
 const {sharingPreference}=require('./sharing-preference.cjs');
+const {themePreference,normalizeTheme,windowBackground}=require('./theme-preference.cjs');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 const os=require('node:os');
@@ -30,12 +31,6 @@ const {createInput}=require('./input.cjs');
 const {createHudOverlayController}=require('./hud-overlay.cjs');
 const {createWifiProbe}=require('./wifi-probe.cjs');
 
-// A desktop responds to user input. Prefer the latest decoded frame over
-// regular video cadence on a private LAN. See docs/validation.md for A/B data.
-if(!app.commandLine.hasSwitch('force-fieldtrials')) {
-  app.commandLine.appendSwitch('force-fieldtrials','WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/');
-}
-
 const page=path.join(__dirname,'../renderer/index.html');
 const isMac=process.platform==='darwin';
 const review=isMac && app.isPackaged && app.commandLine.hasSwitch('review-login');
@@ -48,30 +43,24 @@ function status(phase) {
   try {require('node:fs').writeSync(1,JSON.stringify({phase,pid:process.pid,version:app.getVersion()})+'\n');}
   catch {}
 }
-function installPermissions(wc,controller,state,outputReady) {
+function installPermissions(wc,controller,state) {
   const origin=pathToFileURL(page).href;
-  function permitted(sender,name,details,consume) {
+  function permitted(sender,name,details) {
     if (sender!==wc || sender.isDestroyed() || !details?.isMainFrame ||
         sender.getURL()!==origin || (details.requestingUrl && details.requestingUrl!==origin)) return false;
     if (name==='clipboard-sanitized-write') return !state.session;
     const c=controller.active;
     if (!c?.link.ready || state.session!==c.view) return false;
-    if (name==='local-network' || name==='local-network-access') return true;
-    if (c.native || name!=='display-capture' || c.view.role!=='host' || c.view.phase!=='negotiating' ||
-        !state.enabled || !c.input || c.captureGranted || !state.permissions.screen || !state.permissions.input ||
-        (isMac && outputReady?.()!==true)) return false;
-    if (consume) {
-      if (details.mediaTypes?.length!==1 || details.mediaTypes[0]!=='video') return false;
-      c.captureGranted=true;
-    }
-    return true;
+    return name==='local-network' || name==='local-network-access';
   }
-  wc.session.setPermissionCheckHandler((w,n,_o,d)=>permitted(w,n,d,false));
-  wc.session.setPermissionRequestHandler((w,n,cb,d)=>cb(permitted(w,n,d,true)));
+  wc.session.setPermissionCheckHandler((w,n,_o,d)=>permitted(w,n,d));
+  wc.session.setPermissionRequestHandler((w,n,cb,d)=>cb(permitted(w,n,d)));
 }
 function buildWindow({show=true,partition}={}) {
-  const win=new BrowserWindow({title:'Uni Remote',width:1020,height:708,minWidth:860,minHeight:640,
-    backgroundColor:'#f7f9fb',show,autoHideMenuBar:true,
+  const dark=nativeTheme?.shouldUseDarkColors===true;
+  const win=new BrowserWindow({title:'Uni Remote',width:960,height:640,minWidth:840,minHeight:560,
+    backgroundColor:windowBackground(dark),show,autoHideMenuBar:true,
+    ...(isMac ? {titleBarStyle:'hiddenInset',trafficLightPosition:{x:16,y:18}} : {}),
     ...(!isMac && app.isPackaged ? {icon:path.join(process.resourcesPath,'uni-remote.png')} : {}),
     webPreferences:{partition,preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,
       sandbox:true,contextIsolation:true,webSecurity:true,backgroundThrottling:false,
@@ -134,6 +123,9 @@ async function diagnostic() {
 async function boot() {
   const dir=app.getPath('userData');
   const pref=sharingPreference(dir);
+  const themePref=themePreference(dir);
+  let themeMode=themePref.read();
+  if (nativeTheme) nativeTheme.themeSource=themeMode;
   const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
   const platform=process.platform;
   const machine=macConsole(app.isPackaged);
@@ -158,7 +150,7 @@ async function boot() {
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
-  const state={name,platform,version:app.getVersion(),nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
+  const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
   if (review && app.commandLine.hasSwitch('review-headless') && native) {
     const target=app.commandLine.getSwitchValue('review-login');
@@ -273,6 +265,7 @@ async function boot() {
     }
   };
   async function prepare(useNative,settings,authentication=false,mayCreateLoginDisplay=false,loginMode) {
+    if (useNative!==true) throw Error('仅支持原生视频链路，拒绝兼容回退连接。');
     const saved=controller.active;
     const inSession=()=>saved===controller.active && state.enabled && mode()===(authentication?'login':'desktop');
     const needsLayout=!authentication && settings.virtual===true;
@@ -281,7 +274,7 @@ async function boot() {
     // No capture or input is granted until an independent final read below.
     const alive=()=>inSession() && (needsLayout || output.ready());
     if (!inSession()) throw Error('系统会话已改变，请重新连接。');
-    if (authentication && (!useNative || !saved.link.loginRequired || !saved.link.trustedReconnect))
+    if (authentication && (!saved.link.loginRequired || !saved.link.trustedReconnect))
       throw Error('系统登录仅向双方已记住的设备开放。');
     const independentLogin=authentication && mayCreateLoginDisplay===true && !!loginMode && !!primary;
     // A missing output is distinct from a sleeping physical display. The
@@ -297,7 +290,7 @@ async function boot() {
     if (!state.permissions.input) throw Error('请在被控 Mac 的辅助功能中授权 Uni Remote。');
     state.canPost=access.canPost();
     if (state.canPost===false) throw Error('macOS 未允许 Uni Remote 投递键鼠事件。请检查辅助功能权限后重开应用。');
-    if (settings.virtual && (authentication || !useNative || !primary))
+    if (settings.virtual && (authentication || !primary))
       throw Error('当前系统不能创建独立主屏。');
     let display;
     if (authentication) {
@@ -351,10 +344,7 @@ async function boot() {
     output.requireReady();
     if (needsLayout) output.requireReady(true);
     if (!alive()) throw Error('会话已结束');
-    const sources=useNative ? [] : await desktopCapturer.getSources({types:['screen'],thumbnailSize:{width:0,height:0}});
-    if (!alive()) throw Error('会话已结束');
-    const source=sources.find(s=>s.display_id===String(display.id));
-    if ((!useNative && !source) || currentPrimary(screen)?.id!==display.id) {
+    if (currentPrimary(screen)?.id!==display.id) {
       throw Error('未找到可共享的主屏，请检查录屏权限和显示器连接。');
     }
     if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
@@ -379,7 +369,7 @@ async function boot() {
       }
       saved.view.shortcut=globalShortcut.register('CommandOrControl+Alt+Shift+Escape',()=>controller.stop());
     }
-    return {sourceId:source?.id,input,display,virtual:settings.virtual===true};
+    return {input,display,virtual:settings.virtual===true};
   }
   async function inspectDisplays() {
     // Read only active Uni Remote mode codes. This helper cannot change
@@ -401,7 +391,7 @@ async function boot() {
       win.showInactive();
     }
   }});
-  installPermissions(wc,controller,state,output.ready);
+  installPermissions(wc,controller,state);
   hudOverlay=createHudOverlayController({
     win,
     getViewer:()=>controller.active?.view?.role==='viewer' && controller.active.native ? controller.active.video : null,
@@ -618,6 +608,16 @@ async function boot() {
           if (controller.active?.id===id) hudOverlay?.markDirty();
           return;
         case 'fullscreen': return setFullscreen(payload,id);
+        case 'theme':
+          if (id===undefined && ['system','dark','light'].includes(payload)) {
+            themeMode=normalizeTheme(payload);
+            state.theme=themeMode;
+            if (nativeTheme) nativeTheme.themeSource=themeMode;
+            if (!win.isDestroyed()) win.setBackgroundColor(windowBackground(nativeTheme?.shouldUseDarkColors===true));
+            try { themePref.save(themeMode); } catch {}
+            update();
+          }
+          return;
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
             state.error=''; void enable(payload).catch(()=>warn('无法保存接入设置'));
@@ -714,11 +714,16 @@ async function boot() {
     }
   });
   wc.on('did-start-loading',()=>controller.stop());
+  const onThemeUpdated=()=>{
+    if (!disposed && !win.isDestroyed()) win.setBackgroundColor(windowBackground(nativeTheme?.shouldUseDarkColors===true));
+  };
+  nativeTheme?.on?.('updated',onThemeUpdated);
   win.once('closed',()=>{
     disposed=true; ++listenEpoch;
     hudOverlay?.clear();
     endActivity();
     ipcMain.off('uni:cmd',handle);
+    nativeTheme?.off?.('updated',onThemeUpdated);
     clearInterval(check);
     clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);

@@ -109,7 +109,7 @@ test('quality validates encoderSlots, omits default 2, and includes 1 on 60/120 
     assert.deepEqual(quality({...base,encoderSlots:2},true),base);
     assert.equal('encoderSlots' in quality({...base,encoderSlots:2},true),false);
     assert.deepEqual(quality({...base,encoderSlots:1},true),fps===30?base:{...base,encoderSlots:1});
-    assert.deepEqual(quality({...base,encoderSlots:1},false),quality(base,false));
+    assert.throws(()=>quality({...base,encoderSlots:1},false),/仅支持原生视频链路/);
   }
   for (const encoderSlots of [0,3,-1,1.5,'1','2',null,true,false,{}]) {
     assert.throws(()=>quality({...desktop,encoderSlots},true),/编码流水模式/);
@@ -139,11 +139,12 @@ test('session negotiates 1-slot when requested and supported, falls back on lega
   }
 });
 
-test('1-slot preference follows 60 Hz negotiation, stays off WebRTC, and rejects login/trial/30fps/unsolicited replies',async t=>{
+test('1-slot preference follows 60 Hz negotiation, rejects non-native peers, and rejects login/trial/30fps/unsolicited replies',async t=>{
   const request={...desktop,encoderSlots:1};
   const compatible=setupSession(t,{request,metal:false});
-  assert.deepEqual(compatible.link.sent,[{type:'start',settings:{...desktop,fps:60},stats:true}]);
-  assert.equal(compatible.state.session.encoderSlotsRequested,1);
+  assert.deepEqual(compatible.link.sent,[]);
+  assert.equal(compatible.state.session,null);
+  assert.match(compatible.state.error,/原生视频链路/);
 
   const viewer60=setupSession(t,{request}),server60=setupSession(t,{hz:60});
   server60.link.emit('message',viewer60.link.sent[0]);
@@ -353,11 +354,13 @@ test('UI persists encoderSlots, preserves preference across 30 FPS toggles, and 
   first.device();
   assert.deepEqual(first.calls[3][2],{width:3840,height:2160,fps:120,cursorMode:'local',encoderSlots:1});
 
-  // Non-native omits encoderSlots
+  // Non-native disables encoderSlots and blocks connection without fallback
   first.render({nativeVideo:false});
   assert.equal(sel.disabled,true);
+  assert.equal(first.get('connect').disabled,true);
   first.manual();
-  assert.equal('encoderSlots' in first.calls[4][2],false);
+  assert.equal(first.calls.length,4);
+  assert.match(first.get('connect-error').textContent,/缺少原生视频组件/);
 
   // Restored across windows
   const second=await mount(storage);

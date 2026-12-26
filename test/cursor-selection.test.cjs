@@ -44,7 +44,7 @@ async function setup(t) {
   return {state,move,video,get,calls,hidden:()=>video.classList.has('remote-pointer')};
 }
 
-test('native cursor preference defaults to local for both connection methods and is absent on the compatibility path',async t=>{
+test('native cursor preference defaults to local for both connection methods and non-native UI blocks connection',async t=>{
   const {state,get,calls}=await setup(t);
   state(null);
   get('fps').value='120';
@@ -57,8 +57,15 @@ test('native cursor preference defaults to local for both connection methods and
   assert.deepEqual(calls[1][2],{width:3840,height:2160,fps:120,cursorMode:'remote',virtual:true});
   state(null,false);
   assert(get('display-mode-row').hidden);
+  assert.equal(get('connect').disabled,true);
+  assert.equal(get('devices').children[0].children.at(-1).disabled,true);
   get('manual').onsubmit({preventDefault(){}});
-  assert.deepEqual(calls[2][2],{width:3840,height:2160,fps:60});
+  get('devices').children[0].children.at(-1).onclick();
+  assert.equal(calls.length,2);
+  assert.match(get('connect-error').textContent,/缺少原生视频组件/);
+  state(null,true);
+  assert.equal(get('connect-error').textContent,'');
+  assert.equal(get('connect').disabled,false);
 });
 
 test('local cursor is only hidden inside the focused video image and never over letterbox bars',async t=>{
@@ -116,11 +123,17 @@ test('3520 × 1980 is explicit, native-only, and preserved in a virtual desktop 
   get('manual').onsubmit({preventDefault(){}});
   assert.deepEqual(calls[0][2],{width:3520,height:1980,fps:120,virtual:true,cursorMode:'local'});
   state(null,false);
-  assert(near.hidden && near.disabled);
-  assert.equal(get('resolution').value,'2560x1600');
+  assert(!near.hidden && !near.disabled);
+  assert.equal(get('resolution').value,'3520x1980');
+  assert.equal(get('connect').disabled,true);
+  get('manual').onsubmit({preventDefault(){}});
+  assert.equal(calls.length,1);
+  assert.match(get('connect-error').textContent,/缺少原生视频组件/);
   state(null);
   assert(!near.hidden && !near.disabled);
-  assert.equal(get('resolution').value,'2560x1600');
+  assert.equal(get('resolution').value,'3520x1980');
+  assert.equal(get('connect').disabled,false);
+  assert.equal(get('connect-error').textContent,'');
 });
 
 test('remote pointer hit-testing caches video rect via ResizeObserver and invalidates on resize',async t=>{

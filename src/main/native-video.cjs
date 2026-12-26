@@ -377,7 +377,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
 }
 function nativeVideo(win,packaged) {
   if (process.platform!=='darwin' || process.arch!=='arm64' ||
-      parseInt(os.release(),10)<23 || process.argv.includes('--compatible-video')) return null;
+      parseInt(os.release(),10)<23) return null;
   const file=packaged ? path.join(process.resourcesPath,'../Frameworks/UniVideo.dylib')
     : path.resolve(__dirname,'../../work/native/UniVideo.dylib');
   try { return loadVideo(file,win,1,{flashLab:packaged && process.argv.includes('--flash-lab')}); }

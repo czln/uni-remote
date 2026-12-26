@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 458" width="860" height="458" role="img" aria-labelledby="title desc">
+  <title id="title">与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</title>
+  <desc id="desc">Uni Remote 与 Sunshine、Moonlight Qt 在相同 M4 / M5 Pro 硬件上的 Metal 呈现延迟、4K120 HEVC 编码延迟与同链路 1600p120 画面 P95 对照水平柱状图。</desc>
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+    }
+    .title { font-size: 17px; font-weight: 600; fill: #111827; }
+    .legend { font-size: 12px; font-weight: 500; }
+    .cat { font-size: 12px; font-weight: 500; fill: #374151; }
+    .tick { font-size: 11px; fill: #6b7280; font-variant-numeric: tabular-nums; }
+    .val-uni {
+      font-size: 11.5px; font-weight: 600; fill: #111827;
+      font-variant-numeric: tabular-nums;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .val-ref {
+      font-size: 11.5px; font-weight: 500; fill: #6b7280;
+      font-variant-numeric: tabular-nums;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .val-note {
+      font-size: 11px; font-weight: 400; fill: #6b7280;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .footnote { font-size: 10.5px; fill: #6b7280; }
+  </style>
+
+  <rect width="860" height="458" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</text>
+
+  <!-- Legend -->
+  <rect x="36" y="59" width="11" height="11" rx="2" fill="#1e293b"/>
+  <text x="53" y="68.5" class="legend" fill="#111827">Uni Remote</text>
+  <rect x="142" y="59" width="11" height="11" rx="2" fill="#cbd5e1"/>
+  <text x="159" y="68.5" class="legend" fill="#6b7280">Sunshine / Moonlight Qt</text>
+
+  <!-- Vertical gridlines (0 to 50 ms, 10.8 px/ms, x=232..772) -->
+  <g stroke="#e5e7eb" stroke-width="1">
+    <line x1="340" y1="86" x2="340" y2="396"/>
+    <line x1="448" y1="86" x2="448" y2="396"/>
+    <line x1="556" y1="86" x2="556" y2="396"/>
+    <line x1="664" y1="86" x2="664" y2="396"/>
+    <line x1="772" y1="86" x2="772" y2="396"/>
+  </g>
+  <line x1="232" y1="86" x2="232" y2="396" stroke="#9ca3af" stroke-width="1"/>
+
+  <!-- Subtle group separator between Metal Present and Encode/Link -->
+  <line x1="36" y1="254" x2="824" y2="254" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Category labels -->
+  <g class="cat" text-anchor="end">
+    <text x="220" y="112.5">Metal 呈现 · 4K60 窗口</text>
+    <text x="220" y="156.5">Metal 呈现 · 4K120 窗口</text>
+    <text x="220" y="200.5">Metal 呈现 · 4K120 垂直同步</text>
+    <text x="220" y="236.5">Metal 呈现 · 4K120 全屏直出</text>
+    <text x="220" y="287.5">M4 4K120 编码 · 2帧流水</text>
+    <text x="220" y="331.5">M4 4K120 编码 · 1帧零排队</text>
+    <text x="220" y="375.5">1600p120 同链路画面 P95</text>
+  </g>
+
+  <!-- Uni Remote bars (#1e293b) -->
+  <g fill="#1e293b">
+    <!-- Row 1: 8.5 ms (w=91.80, x2=323.80) -->
+    <path d="M232,94 H321.3 Q323.8,94 323.8,96.5 V104.5 Q323.8,107 321.3,107 H232 Z"/>
+    <!-- Row 2: 6.1 ms (w=65.88, x2=297.88) -->
+    <path d="M232,138 H295.38 Q297.88,138 297.88,140.5 V148.5 Q297.88,151 295.38,151 H232 Z"/>
+    <!-- Row 3: 23.3 ms (w=251.64, x2=483.64) -->
+    <path d="M232,182 H481.14 Q483.64,182 483.64,184.5 V192.5 Q483.64,195 481.14,195 H232 Z"/>
+    <!-- Row 4: 3.6 ms (w=38.88, x2=270.88) -->
+    <path d="M232,226 H268.38 Q270.88,226 270.88,228.5 V236.5 Q270.88,239 268.38,239 H232 Z"/>
+    <!-- Row 5: 17.9 ms (w=193.32, x2=425.32) -->
+    <path d="M232,269 H422.82 Q425.32,269 425.32,271.5 V279.5 Q425.32,282 422.82,282 H232 Z"/>
+    <!-- Row 6: 11.1 ms (w=119.88, x2=351.88) -->
+    <path d="M232,313 H349.38 Q351.88,313 351.88,315.5 V323.5 Q351.88,326 349.38,326 H232 Z"/>
+    <!-- Row 7: 30.1 ms (w=325.08, x2=557.08) -->
+    <path d="M232,357 H554.58 Q557.08,357 557.08,359.5 V367.5 Q557.08,370 554.58,370 H232 Z"/>
+  </g>
+
+  <!-- Sunshine / Moonlight Qt bars (#cbd5e1) -->
+  <g fill="#cbd5e1">
+    <!-- Row 1: 21.0 ms (w=226.80, x2=458.80) -->
+    <path d="M232,110 H456.3 Q458.8,110 458.8,112.5 V120.5 Q458.8,123 456.3,123 H232 Z"/>
+    <!-- Row 2: 17.4 ms (w=187.92, x2=419.92) -->
+    <path d="M232,154 H417.42 Q419.92,154 419.92,156.5 V164.5 Q419.92,167 417.42,167 H232 Z"/>
+    <!-- Row 3: 41.6 ms (w=449.28, x2=681.28) -->
+    <path d="M232,198 H678.78 Q681.28,198 681.28,200.5 V208.5 Q681.28,211 678.78,211 H232 Z"/>
+    <!-- Row 5: 25.0 ms (w=270.00, x2=502.00) -->
+    <path d="M232,285 H499.5 Q502,285 502,287.5 V295.5 Q502,298 499.5,298 H232 Z"/>
+    <!-- Row 6: 25.0 ms (w=270.00, x2=502.00) -->
+    <path d="M232,329 H499.5 Q502,329 502,331.5 V339.5 Q502,342 499.5,342 H232 Z"/>
+    <!-- Row 7: 48.9 ms (w=528.12, x2=760.12) -->
+    <path d="M232,373 H757.62 Q760.12,373 760.12,375.5 V383.5 Q760.12,386 757.62,386 H232 Z"/>
+  </g>
+
+  <!-- Direct bar values -->
+  <g>
+    <text x="331" y="104.5" class="val-uni">8.5 ms</text>
+    <text x="466" y="120.5" class="val-ref">21.0 ms</text>
+
+    <text x="305" y="148.5" class="val-uni">6.1 ms</text>
+    <text x="427" y="164.5" class="val-ref">17.4 ms</text>
+
+    <text x="491" y="192.5" class="val-uni">23.3 ms</text>
+    <text x="689" y="208.5" class="val-ref">41.6 ms</text>
+
+    <text x="278" y="236.5" class="val-uni">3.6 ms <tspan class="val-note">(Direct-to-Display)</tspan></text>
+
+    <text x="433" y="279.5" class="val-uni">17.9 ms</text>
+    <text x="509" y="295.5" class="val-ref">25.0 ms</text>
+
+    <text x="359" y="323.5" class="val-uni">11.1 ms</text>
+    <text x="509" y="339.5" class="val-ref">25.0 ms</text>
+
+    <text x="564" y="367.5" class="val-uni">30.1 ms</text>
+    <text x="767" y="383.5" class="val-ref">48.9 ms</text>
+  </g>
+
+  <!-- X-axis tick labels -->
+  <g class="tick" text-anchor="middle">
+    <text x="232" y="414">0</text>
+    <text x="340" y="414">10</text>
+    <text x="448" y="414">20</text>
+    <text x="556" y="414">30</text>
+    <text x="664" y="414">40</text>
+    <text x="772" y="414">50</text>
+  </g>
+
+  <text x="36" y="440" class="footnote">同机分项/同链路对照（上游未改源码：Sunshine vt_encoder.mm / Moonlight Qt vt_metal.mm，测试平台 M4 / M5 Pro）· docs/mac-comparison.md</text>
+</svg>
