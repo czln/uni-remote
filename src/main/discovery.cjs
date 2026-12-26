@@ -43,17 +43,50 @@ function prune(peers, now) {
   for (const [id,val] of peers) if (now - val.time > TTL) { peers.delete(id); changed = true; }
   return changed;
 }
+// dgram.send() dispatches asynchronously while setMulticastInterface() mutates
+// the socket synchronously. Chain sends one interface at a time so trailing
+// virtual bridges (VM/Docker/OrbStack) never overwrite IP_MULTICAST_IF before
+// earlier LAN interfaces actually transmit their beacon.
+function sendMulticastAcross(socket, packet, addresses, port = PORT, group = GROUP,
+    isAlive = () => true, onDone = () => {}) {
+  const unique = [...new Set(addresses)];
+  let index = 0;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    onDone();
+  };
+  function next() {
+    if (finished) return;
+    while (index < unique.length) {
+      if (!isAlive()) { finish(); return; }
+      const addr = unique[index++];
+      try {
+        socket.setMulticastInterface(addr);
+        socket.send(packet, port, group, () => { next(); });
+        return;
+      } catch {
+        /* An interface can disappear during wake or reject multicast; continue. */
+      }
+    }
+    finish();
+  }
+  next();
+}
 // Only the sender's observed address can be dialled. A beacon is a hint, never a grant.
 function discover({identity, advertise, update, warn}) {
   const peers = new Map();
   const packet = Buffer.from(JSON.stringify({ ...identity, service: SERVICE, port: PORT }));
-  let sock, timer, previous;
+  let sock, timer, previous, bound = false, sending = false;
   const emit = () => update([...peers.values()].map(x => x.device));
   function tick() {
     const list = interfaces();
     const fingerprint = JSON.stringify(list.map(i => i.address + '/' + i.netmask));
     if (!sock || previous !== fingerprint) {
       if (sock) sock.close();
+      bound = false;
+      sending = false;
       if (peers.size) { peers.clear(); emit(); }
       previous = fingerprint;
       const socket = sock = dgram.createSocket({type: 'udp4', reuseAddr: true});
@@ -61,6 +94,8 @@ function discover({identity, advertise, update, warn}) {
         if (socket !== sock) return;
         try { socket.close(); } catch {}
         sock = null;
+        bound = false;
+        sending = false;
         warn('局域网发现不可用，可手动输入 IP 连接。');
       });
       socket.on('message', (msg,remote) => {
@@ -74,21 +109,28 @@ function discover({identity, advertise, update, warn}) {
       });
       socket.bind(PORT, '0.0.0.0', () => {
         if (socket !== sock) return;
+        bound = true;
         socket.setMulticastTTL(1);
         for (const i of list) {
           try { socket.addMembership(GROUP,i.address); } catch {}
         }
-        send();
+        send(socket, list);
       });
-    } else send();
+    } else if (bound) send(sock, list);
     if (prune(peers, Date.now())) emit();
 
-    function send() {
-      if (!sock || !advertise()) return;
-      for (const i of list) {
-        try { sock.setMulticastInterface(i.address); sock.send(packet, PORT, GROUP, () => {}); }
-        catch { /* An interface can disappear during wake. Reconcile next tick. */ }
-      }
+    function send(socket, currentList) {
+      if (!socket || socket !== sock || !bound || sending || !advertise()) return;
+      sending = true;
+      sendMulticastAcross(
+        socket,
+        packet,
+        currentList.map(i => i.address),
+        PORT,
+        GROUP,
+        () => socket === sock && bound && advertise(),
+        () => { if (socket === sock) sending = false; }
+      );
     }
   }
   tick();
@@ -96,7 +138,9 @@ function discover({identity, advertise, update, warn}) {
   return {refresh:tick,close() {
     clearInterval(timer);
     const s = sock; sock = null;
+    bound = false;
+    sending = false;
     if (s) s.close();
   }};
 }
-module.exports = {interfaces,privateIP,allowed,beacon,prune,discover,PORT,TTL};
+module.exports = {interfaces,privateIP,allowed,beacon,prune,sendMulticastAcross,discover,PORT,TTL};
