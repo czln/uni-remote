@@ -5,6 +5,7 @@
 #import <Security/Security.h>
 #include "Config.h"
 #include "MacWindow.h"
+#include "OverlayPolicy.hpp"
 #include "../OutputPower.h"
 #include <atomic>
 #include <unistd.h>
@@ -53,22 +54,44 @@ bool appleLogin(pid_t pid) {
     return appleSigned(pid,CFSTR("anchor apple and identifier \"com.apple.loginwindow\""));
 }
 
-// SCK excludes the pointer. Only a small cursor-level layer owned by
-// Apple's signed WindowServer is allowed. The sleep mask, security dialogs
-// and all application windows still stop selection and delivery.
-bool systemCursor(NSDictionary *item,CGRect f,CGRect content) {
-    if ([item[(__bridge id)kCGWindowLayer] longLongValue]!=CGWindowLevelForKey(kCGCursorWindowLevelKey) ||
-        f.size.width<1 || f.size.height<1 || f.size.width>64 || f.size.height>64 ||
-        content.size.width<640 || content.size.height<480) return false;
+// SCK excludes the pointer and filters to the verified loginwindow only.
+// Only a small cursor-level layer owned by Apple's signed WindowServer, or
+// on a locked Aqua session the full-display lock-screen NotificationCenter
+// overlay owned by Apple's signed notificationcenterui, is allowed.
+// Sleep shields, security dialogs, TCC prompts, and all other windows still
+// stop selection and delivery. Never inspect window titles or UI text.
+bool allowedOverlay(NSDictionary *item,CGRect f,CGRect content,Role role) {
+    NSNumber *layerNum=item[(__bridge id)kCGWindowLayer];
+    if (!layerNum || CFGetTypeID((__bridge CFTypeRef)layerNum)!=CFNumberGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)layerNum)) return false;
+    const OverlayWindow overlay{
+        rect(f),
+        static_cast<int64_t>(layerNum.longLongValue),
+        boolean(item[(__bridge id)kCGWindowIsOnscreen])==true
+    };
+    const auto kind=classifyOverlay(
+        role,overlay,rect(content),
+        static_cast<int64_t>(CGWindowLevelForKey(kCGCursorWindowLevelKey)),
+        static_cast<int64_t>(CGWindowLevelForKey(kCGDockWindowLevelKey)),
+        static_cast<int64_t>(CGWindowLevelForKey(kCGStatusWindowLevelKey)));
+    if (kind==OverlayKind::none) return false;
     const auto pid=[item[(__bridge id)kCGWindowOwnerPID] intValue];
-    if (!appleSigned(pid,CFSTR("anchor apple and identifier \"com.apple.WindowServer\""))) return false;
-    steps|=512;
-    return true;
+    if (kind==OverlayKind::systemCursor) {
+        if (!appleSigned(pid,CFSTR("anchor apple and identifier \"com.apple.WindowServer\""))) return false;
+        steps|=512;
+        return true;
+    }
+    if (kind==OverlayKind::lockScreenNotification) {
+        if (!appleSigned(pid,CFSTR("anchor apple and identifier \"com.apple.notificationcenterui\""))) return false;
+        steps|=1024;
+        return true;
+    }
+    return false;
 }
 
 // Read geometry and ownership only. Never inspect window titles or UI text.
-// Reject overlap except the verified system cursor above.
-bool isolated(SCWindow *window) {
+// Reject overlap except the verified system overlays above.
+bool isolated(SCWindow *window,Role role) {
     NSArray *above=CFBridgingRelease(CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenAboveWindow|kCGWindowListOptionIncludingWindow,window.windowID));
     bool found=false;
@@ -82,7 +105,8 @@ bool isolated(SCWindow *window) {
                 [item[(__bridge id)kCGWindowOwnerPID] intValue]!=window.owningApplication.processID ||
                 boolean(item[(__bridge id)kCGWindowIsOnscreen])!=true) return false;
             found=true;
-        } else if (CGRectIntersectsRect(frame,window.frame) && !systemCursor(item,frame,window.frame)) return false;
+        } else if (CGRectIntersectsRect(frame,window.frame) &&
+                   !allowedOverlay(item,frame,window.frame,role)) return false;
     }
     return found;
 }
@@ -133,7 +157,7 @@ int checkBoundWindow(const Source& expected) {
         } else {
             const auto r=expected.window.bounds;
             const auto bounds=CGRectMake(r.x,r.y,r.w,r.h);
-            if (CGRectIntersectsRect(f,bounds) && !systemCursor(item,f,bounds)) overlap=true;
+            if (CGRectIntersectsRect(f,bounds) && !allowedOverlay(item,f,bounds,expected.role)) overlap=true;
         }
     }
     if (!seen) return -24;
@@ -175,7 +199,7 @@ Result observe(Role role,SCShareableContent *inventory,Strategy strategy) {
         if (!appleLogin(pid)) continue;
         steps|=4;
         if (item.active) steps|=8;
-        const bool clear=isolated(item);
+        const bool clear=isolated(item,role);
         if (clear) steps|=16;
         if (item.active) windows.push_back({item.windowID,pid,rect(item.frame),true,true,clear});
     }

@@ -61,6 +61,7 @@ set(UR_GPU_SOURCES
 
 set(UR_HOST_SOURCES
     ${UR_GPU_SOURCES}
+    AudioWin.cpp
     DirectTlsWin.cpp
     DisplayWin.cpp
     UniVddBackend.cpp

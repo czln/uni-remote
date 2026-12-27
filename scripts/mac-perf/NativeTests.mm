@@ -3,6 +3,7 @@
 #include "ConfirmClock.hpp"
 #include "VisibleAge.hpp"
 #include <cassert>
+#include <sys/ioctl.h>
 #include <thread>
 
 using namespace ur;
@@ -904,6 +905,180 @@ static void checkTransport() {
     close(fd);
 }
 
+static void checkAudioDecoderAndMetrics() {
+    // 1. Host & viewer audio metrics: absent when disabled, delta-reported when enabled.
+    {
+        Metrics host(format);
+        auto off=host.report(true);
+        assert(!off[@"audioHostActive"] && !off[@"audioSendPps"] && !off[@"audioSendDropped"]);
+        host.setHostAudioEnabled(true);
+        host.setHostAudioActive(true);
+        for (int i=0;i<10;++i) host.recordAudioSent();
+        for (int i=0;i<3;++i) host.recordAudioDropped();
+        auto on=host.report(true);
+        assert([on[@"audioHostActive"] boolValue]==YES);
+        assert([on[@"audioSendPps"] doubleValue]>0.0);
+        assert([on[@"audioSendDropped"] unsignedLongLongValue]==3ULL);
+        // Next interval reports 0 deltas while still active.
+        auto next=host.report(true);
+        assert([next[@"audioHostActive"] boolValue]==YES);
+        assert([next[@"audioSendPps"] doubleValue]==0.0);
+        assert([next[@"audioSendDropped"] unsignedLongLongValue]==0ULL);
+
+        Metrics viewer(format);
+        auto vOff=viewer.report(false);
+        assert(!vOff[@"audioActive"] && !vOff[@"audioRcvPps"] && !vOff[@"audioBufMs"] &&
+               !vOff[@"audioUnderruns"] && !vOff[@"audioOverruns"]);
+        viewer.setViewerAudioSampler([](double) {
+            return ViewerAudioMetrics{true,true,100.0,18.5,2,1};
+        });
+        auto vOn=viewer.report(false);
+        assert([vOn[@"audioActive"] boolValue]==YES);
+        assert([vOn[@"audioRcvPps"] doubleValue]==100.0);
+        assert([vOn[@"audioBufMs"] doubleValue]==18.5);
+        assert([vOn[@"audioUnderruns"] unsignedLongLongValue]==2ULL);
+        assert([vOn[@"audioOverruns"] unsignedLongLongValue]==1ULL);
+    }
+
+    auto makeAudioPkt=[](uint64_t seq,uint32_t flags=0) {
+        const uint64_t now=nowUS();
+        Packet p{};
+        p.kind=audio;
+        p.seq=seq;
+        p.capture=now;
+        p.encoded=now;
+        p.sets[0]=audioSampleRate;
+        p.sets[1]=audioChannels;
+        p.sets[2]=audioCodecPcm16|flags;
+        p.size=audioFrameBytes;
+        assert(p.validAudio());
+        return p;
+    };
+
+    // 2. Decoder with OnAudio receives monotonic audio (with silence-gate seq gaps)
+    //    AND >512 combined msg/s (300 audio + 300 pong) without tripping badMessage,
+    //    never sends ACK, and never touches video receive metrics.
+    {
+        auto link=std::make_shared<Channel>(format);
+        int peerFd=link->openPair();
+        assert(peerFd>=0);
+        std::vector<uint64_t> receivedSeqs;
+        std::vector<uint8_t> firstPayload;
+        Decoder dec(link,[](Image,Timing,uint64_t){},{},
+            [&](const Packet& pkt,const uint8_t *bytes,size_t len) {
+                receivedSeqs.push_back(pkt.seq);
+                if (firstPayload.empty()) firstPayload.assign(bytes,bytes+len);
+            });
+        std::thread worker([&]{ dec.run(); });
+
+        std::array<uint8_t,audioFrameBytes> payload{};
+        for (size_t i=0;i<payload.size();++i) payload[i]=uint8_t((i*13+7)&0xff);
+        const uint64_t base=nowUS();
+        for (unsigned i=1;i<=300;++i) {
+            // Include a silence-gate gap on seq 150 -> 160.
+            const uint64_t seq=i<150 ? i : (i+10);
+            const auto ap=makeAudioPkt(seq,i==1 || i==150 ? audioFlagDiscontinuity : 0u);
+            assert(write(peerFd,&ap,sizeof ap)==sizeof ap);
+            assert(write(peerFd,payload.data(),payload.size())==ssize_t(payload.size()));
+            Packet pongPkt{.kind=pong,.seq=base,.display=base,.capture=base};
+            assert(write(peerFd,&pongPkt,sizeof pongPkt)==sizeof pongPkt);
+        }
+        shutdown(peerFd,SHUT_WR);
+        worker.join();
+        assert(receivedSeqs.size()==300 && receivedSeqs.front()==1 && receivedSeqs.back()==310);
+        assert(firstPayload.size()==payload.size() && memcmp(firstPayload.data(),payload.data(),payload.size())==0);
+        // Zero ACKs must have been written back onto peerFd.
+        int readable=0;
+        assert(ioctl(peerFd,FIONREAD,&readable)==0 && readable==0);
+        auto vStats=link->stats.report(false);
+        assert([vStats[@"receiveFps"] doubleValue]==0.0);
+        close(peerFd);
+    }
+
+    // 3. Decoder WITHOUT OnAudio rejects Kind::audio with badMessage.
+    {
+        auto link=std::make_shared<Channel>(format);
+        int peerFd=link->openPair();
+        assert(peerFd>=0);
+        Decoder dec(link,[](Image,Timing,uint64_t){});
+        std::thread worker([&]{ dec.run(); });
+        const auto ap=makeAudioPkt(1);
+        std::array<uint8_t,audioFrameBytes> zeros{};
+        assert(write(peerFd,&ap,sizeof ap)==sizeof ap);
+        assert(write(peerFd,zeros.data(),zeros.size())==ssize_t(zeros.size()));
+        worker.join();
+        assert(link->status()==badMessage);
+        close(peerFd);
+    }
+
+    // 4. Decoder rejects non-monotonic audio seq (seq <= lastAudioSeq) with badMessage.
+    {
+        auto link=std::make_shared<Channel>(format);
+        int peerFd=link->openPair();
+        assert(peerFd>=0);
+        unsigned got=0;
+        Decoder dec(link,[](Image,Timing,uint64_t){},{},
+            [&](const Packet&,const uint8_t*,size_t){ ++got; });
+        std::thread worker([&]{ dec.run(); });
+        std::array<uint8_t,audioFrameBytes> zeros{};
+        const auto p1=makeAudioPkt(5);
+        const auto p2=makeAudioPkt(5); // duplicate seq -> reject!
+        assert(write(peerFd,&p1,sizeof p1)==sizeof p1);
+        assert(write(peerFd,zeros.data(),zeros.size())==ssize_t(zeros.size()));
+        assert(write(peerFd,&p2,sizeof p2)==sizeof p2);
+        assert(write(peerFd,zeros.data(),zeros.size())==ssize_t(zeros.size()));
+        worker.join();
+        assert(got==1 && link->status()==badMessage);
+        close(peerFd);
+    }
+}
+
+static void checkViewerDiagCounters() {
+    Metrics m(format);
+    const auto t=nowUS();
+    m.recordViewerDropDecode();
+    m.recordViewerDropOutOfOrder();
+    m.recordViewerDropOverwrite();
+    m.recordViewerDropOverwrite();
+    m.recordViewerDropDiscard();
+    m.recordViewerGateHeld();
+    m.recordViewerGateGuardTimeout();
+    m.recordViewerHudDeferred();
+    m.recordViewerNilDrawable();
+    m.recordViewerGpuUS(420);
+    m.recordViewerGpuUS(910);
+    m.recordViewerNextDrawableUS(150);
+    m.recordViewerNextDrawableUS(320);
+    m.recordViewerCbLagUS(5200);
+    m.recordViewerCbLagUS(7800);
+    // Duplicate presentedTime (both == lastPresent and earlier duplicate in window).
+    m.present({},t-100);
+    m.present({},t);
+    m.present({},t);       // dedup #1 (== lastPresent)
+    m.present({},t-100);   // dedup #2 (duplicate in presentationTimes)
+    const auto d=m.viewerDiagTotals();
+    assert(d.dropDecode==1 && d.dropOutOfOrder==1 && d.dropOverwrite==2 &&
+           d.dropDiscard==1 && d.dropDedup==2);
+    assert(d.gateHeld==1 && d.gateGuardTimeouts==1 &&
+           d.hudDeferred==1 && d.nilDrawable==1);
+    assert(d.gpuCount==2 && d.gpuSumUs==1330 && d.gpuMaxUs==910);
+    assert(d.nextDrawableCount==2 && d.nextDrawableSumUs==470 && d.nextDrawableMaxUs==320);
+    assert(d.cbLagCount==2 && d.cbLagSumUs==13000 && d.cbLagMaxUs==7800);
+
+    // Disabled diagnostics (login) records nothing.
+    Metrics disabled(format,Diagnostics::disabled);
+    disabled.recordViewerDropDecode();
+    disabled.recordViewerDropOverwrite();
+    disabled.recordViewerGateHeld();
+    disabled.recordViewerGpuUS(500);
+    disabled.recordViewerCbLagUS(6000);
+    disabled.present({},t);
+    disabled.present({},t);
+    const auto dd=disabled.viewerDiagTotals();
+    assert(dd.dropDecode==0 && dd.dropOverwrite==0 && dd.dropDedup==0 &&
+           dd.gateHeld==0 && dd.gpuCount==0 && dd.cbLagCount==0);
+}
+
 int main() {
     @autoreleasepool {
         checkCadence();
@@ -923,6 +1098,8 @@ int main() {
         checkPresentIntervals();
         checkVisibleAge();
         checkTransport();
+        checkAudioDecoderAndMetrics();
+        checkViewerDiagCounters();
         puts("Native media checks passed");
     }
 }

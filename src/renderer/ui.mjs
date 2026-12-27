@@ -54,6 +54,16 @@ export function createUI(actions) {
   }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
   if (virtualExclusive) virtualExclusive.checked = preferVirtualExclusive;
+  const audioStream = $('audio-stream');
+  const audioKey = 'uni-remote.audio';
+  let preferAudio = true;
+  try {
+    const saved = window.localStorage.getItem(audioKey);
+    if (saved === '0') preferAudio = false;
+    else if (saved === '1') preferAudio = true;
+  }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  if (audioStream) audioStream.checked = preferAudio;
   const themeSelect = $('theme-mode');
   const themeKey = 'uni-remote.theme';
   let themeMode = 'system';
@@ -254,7 +264,10 @@ export function createUI(actions) {
     const summary = $('advanced-summary');
     if (!summary) return;
     const slots = encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1' ? '1帧' : '2帧';
-    summary.textContent = !latestFrame.disabled && latestFrame.checked ? `${slots} · 最新` : slots;
+    const parts = [slots];
+    if (!latestFrame.disabled && latestFrame.checked) parts.push('最新');
+    if (state?.nativeAudio === true && audioStream && !audioStream.checked) parts.push('静音');
+    summary.textContent = parts.join(' · ');
   }
 
   // Keep connection failures by the field until the user edits or retries.
@@ -270,9 +283,9 @@ export function createUI(actions) {
   const MISSING_NATIVE_ERROR = '当前设备缺少原生视频组件，无法连接。';
 
   async function call(action, ...args) {
-    if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface'].includes(action)) return;
+    if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface','setAudio'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
-    if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen'].includes(action)) return;
+    if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
     if (action==='connect' && state?.nativeVideo!==true) {
       connectionError(MISSING_NATIVE_ERROR);
       return;
@@ -320,6 +333,7 @@ export function createUI(actions) {
     }
     if (fps >= 60 && !latestFrame.disabled && latestFrame.checked) opts.latestFrame = true;
     if (fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
+    if (audioStream && audioStream.checked === false) opts.audio = false;
     return opts;
   }
 
@@ -507,6 +521,8 @@ export function createUI(actions) {
     $('startup-probe').hidden=!readiness;
     $('startup-probe').textContent=readiness;
     $('display-mode-row').hidden = s.nativeVideo !== true;
+    const audioChoice = $('audio-stream-choice');
+    if (audioChoice) audioChoice.hidden = s.nativeAudio !== true;
     syncAdvancedPanel();
     const postingDenied=s.platform==='darwin' && s.permissions?.input && s.canPost===false;
     const screenMissing=s.platform==='darwin' && !s.permissions?.screen;
@@ -624,6 +640,20 @@ export function createUI(actions) {
     $('login-control-on').hidden = !control;
     // Keep pointer capture and held keys out of a view-only login stream.
     const trial=watching && !authentication && s.trial;
+    const audioBtn=$('audio-toggle');
+    const audioIcon=$('audio-icon');
+    const hasAudio=watching && !authentication && !trial && s.video?.audio===true;
+    const audioMuted=s?.audioMuted===true;
+    if (audioBtn) {
+      audioBtn.hidden=!hasAudio;
+      audioBtn.disabled=!hasAudio;
+      audioBtn.setAttribute('aria-pressed',String(audioMuted));
+      audioBtn.classList?.toggle?.('muted',audioMuted);
+      const audioLabel=audioMuted ? '取消静音' : '静音';
+      audioBtn.title=audioLabel;
+      audioBtn.setAttribute('aria-label',audioLabel);
+    }
+    if (audioIcon) audioIcon.setAttribute('href',audioMuted ? '#i-volume-off' : '#i-volume');
     $('flash-progress').hidden=!trial;
     $('flash-progress').textContent=!trial ? '' : trial.paused
       ? '已暂停 · 等待窗口可见'
@@ -755,6 +785,15 @@ export function createUI(actions) {
       preferVirtualExclusive = virtualExclusive.checked;
       try { window.localStorage.setItem(virtualExclusiveKey, preferVirtualExclusive ? '1' : '0'); }
       catch { notify('无法保存独立主屏关闭物理屏设置，当前窗口内仍可使用。'); }
+    };
+  }
+  if (audioStream) {
+    audioStream.onchange = () => {
+      if (audioStream.disabled || state?.session) return;
+      preferAudio = audioStream.checked;
+      updateAdvancedSummary();
+      try { window.localStorage.setItem(audioKey, preferAudio ? '1' : '0'); }
+      catch { notify('无法保存声音传输设置，当前窗口内仍可使用。'); }
     };
   }
   applyTheme(themeMode);
@@ -927,6 +966,23 @@ export function createUI(actions) {
     event.preventDefault();
     call('fullscreen',!state.fullscreen);
   });
+  const audioToggle = $('audio-toggle');
+  if (audioToggle) {
+    audioToggle.addEventListener('mousedown', event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    audioToggle.addEventListener('pointerdown', event => {
+      event.stopPropagation();
+    });
+    audioToggle.onclick = () => {
+      const s = state?.session;
+      if (s?.role !== 'viewer' || s.phase !== 'streaming' || s.authentication === true ||
+          s.trial || s.video?.audio !== true) return;
+      call('setAudio', s.audioMuted === true);
+      if (!video.inert) video.focus({preventScroll: true});
+    };
+  }
   $('fullscreen').onclick = () => {
     if (state?.session?.role!=='viewer' || state.session.phase!=='streaming') return;
     call('fullscreen',!state.fullscreen);

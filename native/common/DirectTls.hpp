@@ -19,7 +19,14 @@ inline constexpr uint64_t listenTimeoutSec = 2;
 inline constexpr uint64_t handshakeTimeoutSec = 8;
 inline constexpr uint64_t readSilenceTimeoutSec = 8;
 inline constexpr uint64_t sendTimeoutSec = 2;
+inline constexpr size_t maxQueuedAudio = 4;
 } // namespace direct_tls
+
+// Transport priority lanes: control (ping/pong/ack) > audio > bulk (video).
+enum class SendLane : uint8_t { bulk = 0, control = 1, audio = 2 };
+
+// Non-blocking audio enqueue result; congestion drops never tear down the link.
+enum class AudioSendResult : uint8_t { sent = 0, dropped = 1, closed = 2 };
 
 // Direct in-process mutual TLS 1.3 media transport configuration.
 // All IPv4 addresses are in host byte order.
@@ -49,6 +56,17 @@ public:
     virtual bool sendOwned(std::vector<uint8_t> &&framed, bool priority = false) {
         (void)priority;
         return send(framed.data(), framed.size(), nullptr, 0);
+    }
+    virtual AudioSendResult trySendAudio(const void *head, size_t headSize,
+                                         const void *body, size_t bodySize) {
+        if ((headSize && !head) || (bodySize && !body)) return AudioSendResult::dropped;
+        if (headSize + bodySize < headSize) return AudioSendResult::dropped;
+        return send(head, headSize, static_cast<const uint8_t *>(body), bodySize)
+            ? AudioSendResult::sent
+            : AudioSendResult::closed;
+    }
+    virtual AudioSendResult trySendAudioOwned(std::vector<uint8_t> &&framed) {
+        return trySendAudio(framed.data(), framed.size(), nullptr, 0);
     }
     virtual void stop(int reason) = 0;
     static std::shared_ptr<DirectTls> create();

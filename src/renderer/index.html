@@ -37,6 +37,8 @@
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/></symbol>
     <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19h14"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4Z"/><path d="m22 9-6 6m0-6 6 6"/></symbol>
   </svg>
 
   <div id="home" class="layout">
@@ -246,6 +248,13 @@
                   </span>
                   <input type="checkbox" id="virtual-exclusive" checked aria-description="使用独立主屏时临时停用被控端的其他物理显示器，断开后自动恢复原布局。仅对 Windows 有效，下次连接生效。">
                 </label>
+                <label class="video-choice" id="audio-stream-choice" title="连接支持原生音频的设备时，同步将远端系统声音传输到本机。下次连接生效。" hidden>
+                  <span class="choice-copy">
+                    <strong>同步传输声音</strong>
+                    <small>将远端系统声音同步到本机播放</small>
+                  </span>
+                  <input type="checkbox" id="audio-stream" checked aria-description="连接支持原生音频的设备时，同步将远端系统声音传输到本机。下次连接生效。">
+                </label>
                 <p id="display-mode-hint" class="display-mode-hint">支持独立主屏的 Mac 与 Windows 可选「独立主屏」。原主屏模式不切换布局，主屏休眠时会停止连接。</p>
               </div>
             </div>
@@ -309,6 +318,7 @@
         <span id="rtt-stat" title="网络往返时间"></span>
         <span id="loss-stat" title="原生视频传输通道"></span>
       </div>
+      <button type="button" id="audio-toggle" class="square" aria-pressed="false" title="静音" aria-label="静音" hidden><svg class="icon" aria-hidden="true"><use id="audio-icon" href="#i-volume"/></svg></button>
       <button type="button" id="perf-toggle" class="perf-toggle" aria-pressed="false" aria-controls="perf-hud" title="显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)"><svg class="icon"><use href="#i-activity"/></svg><span>性能</span></button>
       <button type="button" id="fullscreen" class="square" title="进入全屏" aria-label="进入全屏"><svg class="icon" aria-hidden="true"><use id="fullscreen-icon" href="#i-expand"/></svg></button>
       <button type="button" id="end" class="danger"><svg class="icon"><use href="#i-end"/></svg>断开</button>

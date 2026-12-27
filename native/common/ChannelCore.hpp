@@ -7,9 +7,11 @@
 #include <cstdint>
 #ifdef UR_DIRECT_TLS
 #include <concepts>
+#include <cstring>
 #include <mutex>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #endif
 
 namespace ur {
@@ -54,11 +56,14 @@ private:
     std::atomic<int> state_{waiting};
 };
 
-// Shared wire header validation: magic must match "URV1" and non-video control
-// packets must carry zero payload length and zero parameter-set lengths.
+// Shared wire header validation: magic must match "URV1"; video packets carry
+// frame payloads validated by Packet::validFrame(), audio packets must satisfy
+// Packet::validAudio(), and control/ack packets must carry zero payload length
+// and zero parameter-set lengths.
 inline constexpr bool validPacketHeader(const Packet &p) noexcept {
     return p.magic == packetMagic &&
-           (p.kind == video || (!p.size && !p.sets[0] && !p.sets[1] && !p.sets[2]));
+           (p.kind == video || p.validAudio() ||
+            (p.kind != audio && !p.size && !p.sets[0] && !p.sets[1] && !p.sets[2]));
 }
 
 inline constexpr bool needsControlTimestamp(Kind kind) noexcept {
@@ -146,6 +151,37 @@ inline bool sendDirectPacket(DirectTls &tls,
         stampControlPacket(p, static_cast<uint64_t>(std::forward<NowFn>(nowFn)()));
     }
     return detail::sendDirectLocked(tls, state, p, bytes);
+}
+
+// Non-blocking audio send helpers shared by macOS Channel and Windows ChannelWin.
+// Callers MUST serialize with a dedicated audioWriteLock (distinct from video
+// writeLock and controlWriteLock) so audio never contends with video or control
+// writes. Congestion drops (AudioSendResult::dropped) and closed checks NEVER
+// call stopDirect() so audio backpressure can never stall or kill video.
+inline AudioSendResult sendDirectAudio(DirectTls &tls,
+                                       ChannelState &state,
+                                       std::mutex &audioWriteLock,
+                                       const Packet &p,
+                                       const void *bytes) {
+    if (!p.validAudio() || !bytes) return AudioSendResult::dropped;
+    std::lock_guard<std::mutex> lock(audioWriteLock);
+    if (!state.alive()) return AudioSendResult::closed;
+    return tls.trySendAudio(&p, sizeof(p), bytes, static_cast<size_t>(p.size));
+}
+
+inline AudioSendResult sendDirectAudioOwned(DirectTls &tls,
+                                            ChannelState &state,
+                                            std::mutex &audioWriteLock,
+                                            std::vector<uint8_t> &&framed) {
+    if (framed.size() < sizeof(Packet)) return AudioSendResult::dropped;
+    Packet p{};
+    std::memcpy(&p, framed.data(), sizeof(p));
+    if (!p.validAudio() || framed.size() != sizeof(Packet) + static_cast<size_t>(p.size)) {
+        return AudioSendResult::dropped;
+    }
+    std::lock_guard<std::mutex> lock(audioWriteLock);
+    if (!state.alive()) return AudioSendResult::closed;
+    return tls.trySendAudioOwned(std::move(framed));
 }
 
 #endif // UR_DIRECT_TLS

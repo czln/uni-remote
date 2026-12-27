@@ -128,6 +128,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
 #endif
                     if (still) still->finished(seq,false,nowUS());
                     link->stats.skip();
+                    link->stats.recordViewerDropDecode();
                     return;
                 }
                 if (CVPixelBufferGetWidth(img)!=size_t(link->format.width) ||
@@ -216,14 +217,30 @@ bool Decoder::readPatch(const Packet& p,uint64_t first) {
 }
 #endif
 
+bool Decoder::readAudio(const Packet& p) {
+    // Reused fixed-capacity member buffer: zero per-packet heap allocation.
+    // Audio packets NEVER send ACK, NEVER acquire DecodeSlots, and NEVER touch
+    // video Metrics::receive() or StillFeedback.
+    if (!link->read(audioBuf.data(),p.size)) return false;
+    onAudio(p,audioBuf.data(),p.size);
+    return true;
+}
+
 void Decoder::run() {
     Packet p;
-    uint64_t next=1, epoch=0;
-    unsigned messages=0;
+    uint64_t next=1, lastAudioSeq=0, epoch=0;
+    unsigned videoCtrlMessages=0, audioMessages=0;
     while (link->header(p)) @autoreleasepool {
         uint64_t first=nowUS();
-        if (first-epoch>1000000) { epoch=first; messages=0; }
-        if (++messages>512) { link->stop(badMessage); return; }
+        if (first-epoch>1000000) { epoch=first; videoCtrlMessages=0; audioMessages=0; }
+        if (p.kind==audio) {
+            if (++audioMessages>512) { link->stop(badMessage); return; }
+            if (!onAudio || !p.validAudio() || p.seq<=lastAudioSeq) { link->stop(badMessage); return; }
+            lastAudioSeq=p.seq;
+            if (!readAudio(p)) return;
+            continue;
+        }
+        if (++videoCtrlMessages>512) { link->stop(badMessage); return; }
         if (p.kind==pong) {
             link->stats.sync(p.seq,p.display,p.capture,first);
 #ifdef UR_FLASH_LAB

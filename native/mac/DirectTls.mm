@@ -22,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <vector>
 
 namespace ur {
@@ -34,7 +35,9 @@ constexpr uint32_t kRawKeyLen = 97;
 constexpr uint32_t kRecvChunkSize = 256 * 1024;
 constexpr size_t kRecvHighWater = 2 * 1024 * 1024;
 constexpr size_t kRecvLowWater = 1 * 1024 * 1024;
-constexpr unsigned kMaxInflightSends = 8;
+constexpr unsigned kMaxNwInflight = 2;
+constexpr size_t kMaxInflightSends = 8;
+constexpr size_t kMaxControlInflightSends = 16;
 constexpr uint64_t kListenTimeoutSec = 2;
 constexpr uint64_t kHandshakeTimeoutSec = 8;
 constexpr uint64_t kReadSilenceTimeoutSec = 8;
@@ -292,6 +295,35 @@ struct RecvChunk {
     size_t size = 0;
 };
 
+struct SendItem {
+    dispatch_data_t data = nil;
+    SendLane lane = SendLane::bulk;
+};
+
+dispatch_data_t makeDispatchDataCopy(const void *head, size_t headSize,
+                                     const void *body, size_t bodySize) {
+    const size_t total = headSize + bodySize;
+    if (total == 0) return nil;
+    uint8_t *buf = static_cast<uint8_t *>(std::malloc(total));
+    if (!buf) return nil;
+    if (headSize) std::memcpy(buf, head, headSize);
+    if (bodySize) std::memcpy(buf + headSize, body, bodySize);
+    dispatch_data_t data = dispatch_data_create(buf, total, nullptr, DISPATCH_DATA_DESTRUCTOR_FREE);
+    if (!data) std::free(buf);
+    return data;
+}
+
+dispatch_data_t makeDispatchDataOwned(std::vector<uint8_t> &&framed) {
+    if (framed.empty()) return nil;
+    auto *owned = new (std::nothrow) std::vector<uint8_t>(std::move(framed));
+    if (!owned) return nil;
+    dispatch_data_t data = dispatch_data_create(owned->data(), owned->size(), nullptr, ^{
+        delete owned;
+    });
+    if (!data) delete owned;
+    return data;
+}
+
 class DirectTlsImpl final : public DirectTls, public std::enable_shared_from_this<DirectTlsImpl> {
     dispatch_queue_t queue_ = nil;
 
@@ -335,7 +367,104 @@ class DirectTlsImpl final : public DirectTls, public std::enable_shared_from_thi
     size_t recvQueuedBytes_ = 0;
     bool recvArmed_ = false;
     bool recvPaused_ = false;
-    unsigned inflightSends_ = 0;
+
+    std::deque<SendItem> controlQueue_;
+    std::deque<SendItem> audioQueue_;
+    std::deque<SendItem> bulkQueue_;
+    unsigned nwInflight_ = 0;
+    unsigned nwInflightBulk_ = 0;
+    unsigned nwInflightControl_ = 0;
+    unsigned nwInflightAudio_ = 0;
+    bool sendDrainScheduled_ = false;
+    bool drainingOnQueue_ = false; // Accessed exclusively on serial queue_.
+
+    size_t bulkInflightLocked() const noexcept {
+        return bulkQueue_.size() + nwInflightBulk_;
+    }
+
+    size_t controlInflightLocked() const noexcept {
+        return controlQueue_.size() + nwInflightControl_;
+    }
+
+    size_t audioInflightLocked() const noexcept {
+        return audioQueue_.size() + nwInflightAudio_;
+    }
+
+    void drainSendsOnQueue() {
+        if (drainingOnQueue_) return;
+        drainingOnQueue_ = true;
+        for (;;) {
+            nw_connection_t c = nil;
+            SendItem item{};
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                sendDrainScheduled_ = false;
+                if (closed_ || failed_ || !handshakeComplete_ || !connection_) break;
+                if (nwInflight_ >= kMaxNwInflight) break;
+                if (!controlQueue_.empty()) {
+                    item = std::move(controlQueue_.front());
+                    controlQueue_.pop_front();
+                } else if (!audioQueue_.empty()) {
+                    item = std::move(audioQueue_.front());
+                    audioQueue_.pop_front();
+                } else if (!bulkQueue_.empty()) {
+                    item = std::move(bulkQueue_.front());
+                    bulkQueue_.pop_front();
+                } else {
+                    break;
+                }
+                c = connection_;
+                ++nwInflight_;
+                switch (item.lane) {
+                    case SendLane::control: ++nwInflightControl_; break;
+                    case SendLane::audio:   ++nwInflightAudio_;   break;
+                    case SendLane::bulk:    ++nwInflightBulk_;    break;
+                }
+            }
+            std::weak_ptr<DirectTlsImpl> weak = shared_from_this();
+            const SendLane lane = item.lane;
+            nw_connection_send(c, item.data, NW_CONNECTION_DEFAULT_STREAM_CONTEXT, false, ^(nw_error_t error) {
+                auto self = weak.lock();
+                if (!self) return;
+                bool shouldDrain = false;
+                {
+                    std::lock_guard<std::mutex> lock(self->mu_);
+                    if (self->nwInflight_ > 0) --self->nwInflight_;
+                    switch (lane) {
+                        case SendLane::control:
+                            if (self->nwInflightControl_ > 0) --self->nwInflightControl_;
+                            break;
+                        case SendLane::audio:
+                            if (self->nwInflightAudio_ > 0) --self->nwInflightAudio_;
+                            break;
+                        case SendLane::bulk:
+                            if (self->nwInflightBulk_ > 0) --self->nwInflightBulk_;
+                            break;
+                    }
+                    shouldDrain = !error && !self->closed_ && !self->failed_ &&
+                                  self->handshakeComplete_ && self->connection_ &&
+                                  self->nwInflight_ < kMaxNwInflight &&
+                                  (!self->controlQueue_.empty() || !self->audioQueue_.empty() ||
+                                   !self->bulkQueue_.empty());
+                }
+                self->cv_.notify_all();
+                if (error) {
+                    self->fail(ioError);
+                } else if (shouldDrain) {
+                    self->drainSendsOnQueue();
+                }
+            });
+        }
+        drainingOnQueue_ = false;
+    }
+
+    void scheduleDrainIfNeeded(bool shouldSchedule) {
+        if (!shouldSchedule) return;
+        std::weak_ptr<DirectTlsImpl> weak = shared_from_this();
+        dispatch_async(queue_, ^{
+            if (auto self = weak.lock()) self->drainSendsOnQueue();
+        });
+    }
 
     void wipeSecretsLocked() {
         memset_s(sendProof_.data(), sendProof_.size(), 0, sendProof_.size());
@@ -372,6 +501,7 @@ class DirectTlsImpl final : public DirectTls, public std::enable_shared_from_thi
         nw_connection_t c = nil;
         dispatch_source_t timer = nil;
         std::deque<RecvChunk> drained;
+        std::deque<SendItem> drainedCtrl, drainedAudio, drainedBulk;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_ || failed_) return;
@@ -385,6 +515,10 @@ class DirectTlsImpl final : public DirectTls, public std::enable_shared_from_thi
             timer = handshakeTimer_;
             handshakeTimer_ = nil;
             drained.swap(recvQueue_);
+            drainedCtrl.swap(controlQueue_);
+            drainedAudio.swap(audioQueue_);
+            drainedBulk.swap(bulkQueue_);
+            sendDrainScheduled_ = false;
             recvQueuedBytes_ = 0;
             recvArmed_ = false;
             recvPaused_ = false;
@@ -994,13 +1128,13 @@ public:
         return true;
     }
 
-    bool send(const void *hdr, size_t hdrLen, const uint8_t *payload, size_t payloadLen) override {
-        if ((hdrLen && !hdr) || (payloadLen && !payload)) return false;
-        const size_t total = hdrLen + payloadLen;
-        if (total < hdrLen) return false;
-
-        std::lock_guard<std::mutex> orderLock(sendOrderMu_);
-        nw_connection_t c = nil;
+    bool enqueueBlocking(dispatch_data_t data, SendLane lane) {
+        const bool isControl = (lane == SendLane::control);
+        std::unique_lock<std::mutex> orderLock(sendOrderMu_, std::defer_lock);
+        if (!isControl) {
+            orderLock.lock();
+        }
+        bool shouldSchedule = false;
         {
             std::unique_lock<std::mutex> lock(mu_);
             if (!handshakeComplete_) {
@@ -1010,62 +1144,123 @@ public:
                 if (closed_ || failed_) return false;
                 if (!handshakeComplete_) {
                     lock.unlock();
+                    if (orderLock.owns_lock()) orderLock.unlock();
                     stop(stalled);
                     return false;
                 }
             }
-            if (total == 0) return !closed_ && !failed_;
-            if (inflightSends_ >= kMaxInflightSends) {
+            if (!data) return !closed_ && !failed_;
+            const size_t limit = isControl ? kMaxControlInflightSends : kMaxInflightSends;
+            auto laneCount = [&]() noexcept {
+                return isControl ? controlInflightLocked() : bulkInflightLocked();
+            };
+            if (laneCount() >= limit) {
                 const auto deadline = SteadyClock::now() + std::chrono::seconds(kSendTimeoutSec);
                 cv_.wait_until(lock, deadline, [&] {
-                    return inflightSends_ < kMaxInflightSends || closed_ || failed_;
+                    return laneCount() < limit || closed_ || failed_;
                 });
                 if (closed_ || failed_) return false;
-                if (inflightSends_ >= kMaxInflightSends) {
+                if (laneCount() >= limit) {
                     lock.unlock();
+                    if (orderLock.owns_lock()) orderLock.unlock();
                     stop(ioError);
                     return false;
                 }
             }
             if (closed_ || failed_ || !connection_) return false;
-            c = connection_;
-            ++inflightSends_;
-        }
-
-        uint8_t *buf = static_cast<uint8_t *>(std::malloc(total));
-        if (!buf) {
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                if (inflightSends_ > 0) --inflightSends_;
+            if (isControl) {
+                controlQueue_.push_back(SendItem{data, SendLane::control});
+            } else {
+                bulkQueue_.push_back(SendItem{data, SendLane::bulk});
             }
-            cv_.notify_all();
-            return false;
-        }
-        if (hdrLen) std::memcpy(buf, hdr, hdrLen);
-        if (payloadLen) std::memcpy(buf + hdrLen, payload, payloadLen);
-        dispatch_data_t data = dispatch_data_create(buf, total, nullptr, DISPATCH_DATA_DESTRUCTOR_FREE);
-        if (!data) {
-            std::free(buf);
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                if (inflightSends_ > 0) --inflightSends_;
+            if (!sendDrainScheduled_ && nwInflight_ < kMaxNwInflight) {
+                sendDrainScheduled_ = true;
+                shouldSchedule = true;
             }
-            cv_.notify_all();
-            return false;
         }
-
-        std::weak_ptr<DirectTlsImpl> weak = shared_from_this();
-        nw_connection_send(c, data, NW_CONNECTION_DEFAULT_STREAM_CONTEXT, false, ^(nw_error_t error) {
-            auto self = weak.lock();
-            if (!self) return;
-            {
-                std::lock_guard<std::mutex> lock(self->mu_);
-                if (self->inflightSends_ > 0) --self->inflightSends_;
-            }
-            self->cv_.notify_all();
-            if (error) self->fail(ioError);
-        });
+        scheduleDrainIfNeeded(shouldSchedule);
         return true;
+    }
+
+    bool send(const void *hdr, size_t hdrLen, const uint8_t *payload, size_t payloadLen) override {
+        if ((hdrLen && !hdr) || (payloadLen && !payload)) return false;
+        const size_t total = hdrLen + payloadLen;
+        if (total < hdrLen) return false;
+        dispatch_data_t data = nil;
+        if (total > 0) {
+            data = makeDispatchDataCopy(hdr, hdrLen, payload, payloadLen);
+            if (!data) return false;
+        }
+        return enqueueBlocking(data, SendLane::bulk);
+    }
+
+    bool sendOwned(std::vector<uint8_t> &&framed, bool priority = false) override {
+        dispatch_data_t data = nil;
+        if (!framed.empty()) {
+            data = makeDispatchDataOwned(std::move(framed));
+            if (!data) return false;
+        }
+        return enqueueBlocking(data, priority ? SendLane::control : SendLane::bulk);
+    }
+
+    AudioSendResult trySendAudio(const void *head, size_t headSize,
+                                 const void *body, size_t bodySize) override {
+        if ((headSize && !head) || (bodySize && !body)) return AudioSendResult::dropped;
+        const size_t total = headSize + bodySize;
+        if (total < headSize || total == 0) return AudioSendResult::dropped;
+
+        // Non-blocking fast check before allocating so congestion drops perform zero mallocs.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_ || !connection_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            if (audioInflightLocked() >= direct_tls::maxQueuedAudio) return AudioSendResult::dropped;
+        }
+
+        dispatch_data_t data = makeDispatchDataCopy(head, headSize, body, bodySize);
+        if (!data) return AudioSendResult::dropped;
+
+        bool shouldSchedule = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_ || !connection_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            if (audioInflightLocked() >= direct_tls::maxQueuedAudio) return AudioSendResult::dropped;
+            audioQueue_.push_back(SendItem{data, SendLane::audio});
+            if (!sendDrainScheduled_ && nwInflight_ < kMaxNwInflight) {
+                sendDrainScheduled_ = true;
+                shouldSchedule = true;
+            }
+        }
+        scheduleDrainIfNeeded(shouldSchedule);
+        return AudioSendResult::sent;
+    }
+
+    AudioSendResult trySendAudioOwned(std::vector<uint8_t> &&framed) override {
+        if (framed.empty()) return AudioSendResult::dropped;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_ || !connection_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            if (audioInflightLocked() >= direct_tls::maxQueuedAudio) return AudioSendResult::dropped;
+        }
+        dispatch_data_t data = makeDispatchDataOwned(std::move(framed));
+        if (!data) return AudioSendResult::dropped;
+
+        bool shouldSchedule = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_ || !connection_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            if (audioInflightLocked() >= direct_tls::maxQueuedAudio) return AudioSendResult::dropped;
+            audioQueue_.push_back(SendItem{data, SendLane::audio});
+            if (!sendDrainScheduled_ && nwInflight_ < kMaxNwInflight) {
+                sendDrainScheduled_ = true;
+                shouldSchedule = true;
+            }
+        }
+        scheduleDrainIfNeeded(shouldSchedule);
+        return AudioSendResult::sent;
     }
 
     void stop(int reason) override {
@@ -1073,6 +1268,7 @@ public:
         nw_connection_t c = nil;
         dispatch_source_t timer = nil;
         std::deque<RecvChunk> drained;
+        std::deque<SendItem> drainedCtrl, drainedAudio, drainedBulk;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_) return;
@@ -1086,6 +1282,10 @@ public:
             timer = handshakeTimer_;
             handshakeTimer_ = nil;
             drained.swap(recvQueue_);
+            drainedCtrl.swap(controlQueue_);
+            drainedAudio.swap(audioQueue_);
+            drainedBulk.swap(bulkQueue_);
+            sendDrainScheduled_ = false;
             recvQueuedBytes_ = 0;
             recvArmed_ = false;
             recvPaused_ = false;

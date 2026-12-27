@@ -305,6 +305,11 @@ export function bootApp() {
     },
     stop:()=>command('stop',null,session?.id),
     fullscreen:enabled=>command('fullscreen',enabled,session?.id),
+    setAudio:(enabled,volume)=>{
+      if (!diagnostics() || session.trial || session.video?.audio!==true) return;
+      const payload=volume===undefined ? {enabled:Boolean(enabled)} : {enabled:Boolean(enabled),volume};
+      command('setAudio',payload,session.id);
+    },
     refresh:()=>command('refresh'),
     permission:kind=>command('permission',kind),
     setTheme:mode=>command('theme',mode)

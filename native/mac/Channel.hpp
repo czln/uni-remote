@@ -29,6 +29,8 @@ class Channel final {
     int fd=-1;
 #ifdef UR_DIRECT_TLS
     std::shared_ptr<DirectTls> direct;
+    std::mutex controlWriteLock;
+    std::mutex audioWriteLock;
 #endif
     std::mutex writeLock;
     ChannelState state;
@@ -71,6 +73,9 @@ public:
     bool read(void *data,size_t length);
     bool header(Packet &packet);
     bool send(Packet packet,const uint8_t *bytes=nullptr);
+#ifdef UR_DIRECT_TLS
+    AudioSendResult sendAudio(const Packet &packet,const void *bytes);
+#endif
 };
 using Link=std::shared_ptr<Channel>;
 }

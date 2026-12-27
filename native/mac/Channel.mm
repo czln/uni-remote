@@ -119,7 +119,28 @@ bool Channel::header(Packet &p) {
 }
 bool Channel::send(Packet p,const uint8_t *bytes) {
 #ifdef UR_DIRECT_TLS
-    if (direct) return sendDirectPacket(*direct,state,writeLock,p,bytes,nowUS);
+    if (direct) {
+        const bool control=(p.kind==ping || p.kind==pong || p.kind==ack
+#ifdef UR_FLASH_LAB
+                            || p.kind==canvasReady
+#endif
+        );
+        if (control) {
+            const size_t payloadLen=bytes ? static_cast<size_t>(p.size) : 0;
+            std::vector<uint8_t> framed(sizeof(Packet)+payloadLen);
+            std::lock_guard<std::mutex> lock(controlWriteLock);
+            if (!state.alive()) return false;
+            if (needsControlTimestamp(p.kind)) stampControlPacket(p,nowUS());
+            std::memcpy(framed.data(),&p,sizeof(p));
+            if (payloadLen) std::memcpy(framed.data()+sizeof(p),bytes,payloadLen);
+            if (!direct->sendOwned(std::move(framed),/*priority=*/true)) {
+                stopDirect(*direct,state,ioError);
+                return false;
+            }
+            return state.alive();
+        }
+        return sendDirectPacket(*direct,state,writeLock,p,bytes,nowUS);
+    }
 #endif
     std::lock_guard lock(writeLock);
     if (needsControlTimestamp(p.kind)) stampControlPacket(p,nowUS());
@@ -138,4 +159,42 @@ bool Channel::send(Packet p,const uint8_t *bytes) {
     }
     return index==count;
 }
+#ifdef UR_DIRECT_TLS
+AudioSendResult Channel::sendAudio(const Packet &p,const void *bytes) {
+    if (!p.validAudio() || !bytes) return AudioSendResult::dropped;
+    if (direct) return sendDirectAudio(*direct,state,audioWriteLock,p,bytes);
+    if (!state.alive() || fd<0) return AudioSendResult::closed;
+    // Legacy AF_UNIX socketpair fallback: drop without blocking if the video
+    // writer currently holds writeLock or if the socket send buffer is backed up.
+    std::unique_lock<std::mutex> lock(writeLock,std::try_to_lock);
+    if (!lock.owns_lock()) return AudioSendResult::dropped;
+    if (!state.alive() || fd<0) return AudioSendResult::closed;
+    int queued=0;
+    socklen_t qlen=sizeof(queued);
+    if (getsockopt(fd,SOL_SOCKET,SO_NWRITE,&queued,&qlen)==0 && queued>64*1024) {
+        return AudioSendResult::dropped;
+    }
+    Packet hdr=p;
+    struct iovec vec[]={{&hdr,sizeof hdr},{const_cast<void*>(bytes),hdr.size}};
+    int index=0;
+    while (alive() && index<2) {
+        ssize_t written=writev(fd,vec+index,2-index);
+        if (written<0 && errno==EINTR) continue;
+        if (written<=0) {
+            if (index==0 && vec[0].iov_len==sizeof(hdr) && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+                return AudioSendResult::dropped;
+            }
+            stop(ioError);
+            return AudioSendResult::closed;
+        }
+        size_t n=static_cast<size_t>(written);
+        while (index<2 && n>=vec[index].iov_len) n-=vec[index++].iov_len;
+        if (index<2 && n) {
+            vec[index].iov_base=static_cast<uint8_t*>(vec[index].iov_base)+n;
+            vec[index].iov_len-=n;
+        }
+    }
+    return index==2 ? AudioSendResult::sent : AudioSendResult::closed;
+}
+#endif
 }

@@ -12,6 +12,9 @@ namespace {
 int reads=0,writes=0;
 bool failRead=false;
 NSNumber *observed=nil;
+int hostAudioEnableCalls=0, viewerAudioEnableCalls=0, viewerSetAudioCalls=0;
+bool lastAudioEnabled=false;
+float lastAudioVolume=-1.0f;
 
 NSDictionary *sample(Endpoint& endpoint) {
     char raw[4096];
@@ -29,6 +32,7 @@ NSDictionary *sample(Endpoint& endpoint) {
               authentication:(bool)authentication { return nil; }
 - (pid_t)loginOwnerPID { return 0; }
 - (BOOL)useLocalCursor { return NO; }
+- (BOOL)enableAudio { ++hostAudioEnableCalls; return YES; }
 - (void)start {}
 - (void)stop {}
 @end
@@ -42,6 +46,13 @@ NSDictionary *sample(Endpoint& endpoint) {
     ++reads;
     if (failRead) [NSException raise:NSInternalInconsistencyException format:@"Test read failure"];
     return observed;
+}
+- (BOOL)enableAudio { ++viewerAudioEnableCalls; return YES; }
+- (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume {
+    ++viewerSetAudioCalls;
+    lastAudioEnabled=bool(enabled);
+    lastAudioVolume=volume;
+    return YES;
 }
 - (void)start {}
 - (void)stop {}
@@ -65,9 +76,58 @@ static void testLatestFrame() {
     std::puts("PASS opt-in latest frame host and login isolation");
 }
 
+static void testAudioBridgeGuards() {
+    hostAudioEnableCalls=0;
+    viewerAudioEnableCalls=0;
+    viewerSetAudioCalls=0;
+    assert(!ur_enable_audio(nullptr));
+    assert(!ur_viewer_set_audio(nullptr,true,1.0f));
+
+    auto ch=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
+    auto disabledCh=std::make_shared<ur::Channel>(ur::StreamFormat{1920,1080,30,40000,true},ur::Diagnostics::disabled);
+    Endpoint host{ch,[URHost new],true,false};
+    Endpoint viewer{ch,[URViewer new],false,false};
+    Endpoint loginHost{ch,[URHost new],true,true};
+    Endpoint loginViewer{ch,[URViewer new],false,true};
+    Endpoint disabledHost{disabledCh,[URHost new],true,false};
+
+    // Login, disabled-stats, and off-main-thread calls must be rejected.
+    assert(!ur_enable_audio(&loginHost) && !ur_enable_audio(&loginViewer) && !ur_enable_audio(&disabledHost));
+    assert(!ur_viewer_set_audio(&host,true,1.0f) && !ur_viewer_set_audio(&loginViewer,true,1.0f));
+    std::thread bg([&] {
+        assert(!ur_enable_audio(&host));
+        assert(!ur_enable_audio(&viewer));
+        assert(!ur_viewer_set_audio(&viewer,true,0.5f));
+    });
+    bg.join();
+    assert(hostAudioEnableCalls==0 && viewerAudioEnableCalls==0 && viewerSetAudioCalls==0);
+
+    // Pre-start desktop host & viewer succeed.
+    assert(ur_enable_audio(&host) && hostAudioEnableCalls==1);
+    assert(ur_enable_audio(&viewer) && viewerAudioEnableCalls==1);
+
+    // Non-finite volume is rejected; finite volume clamps to [0, 1].
+    assert(!ur_viewer_set_audio(&viewer,true,NAN));
+    assert(!ur_viewer_set_audio(&viewer,true,INFINITY));
+    assert(viewerSetAudioCalls==0);
+    assert(ur_viewer_set_audio(&viewer,false,-0.5f) && viewerSetAudioCalls==1 && !lastAudioEnabled && lastAudioVolume==0.0f);
+    assert(ur_viewer_set_audio(&viewer,true,2.5f) && viewerSetAudioCalls==2 && lastAudioEnabled && lastAudioVolume==1.0f);
+    assert(ur_viewer_set_audio(&viewer,true,0.4f) && viewerSetAudioCalls==3 && lastAudioEnabled && std::abs(lastAudioVolume-0.4f)<1e-6f);
+
+    // Post-start ur_enable_audio is rejected; live ur_viewer_set_audio stays allowed until stopped.
+    ur_start(&host);
+    ur_start(&viewer);
+    assert(!ur_enable_audio(&host) && !ur_enable_audio(&viewer));
+    assert(ur_viewer_set_audio(&viewer,false,0.25f) && viewerSetAudioCalls==4 && !lastAudioEnabled);
+    ch->stop();
+    assert(!ur_viewer_set_audio(&viewer,true,1.0f) && viewerSetAudioCalls==4);
+    std::puts("PASS ur_enable_audio & ur_viewer_set_audio bridge guards");
+}
+
 int main() {
     @autoreleasepool {
         testLatestFrame();
+        testAudioBridgeGuards();
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
         Endpoint viewer{link,[URViewer new],false,false};
         Endpoint host{link,[URHost new],true,false};

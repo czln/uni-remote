@@ -131,6 +131,14 @@ UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *ep) {
     (void)ep;
 }
 
+UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *ep) {
+    if (!ep || ep->started || !ep->host || !ep->link ||
+        !ep->link->stats.enabled() || ep->link->status() != ur::waiting) {
+        return false;
+    }
+    return ep->host->enableAudio();
+}
+
 // Safe stubs for koffi unconditional / optional bindings on Milestone 1 host DLL.
 // Note: ur_open_direct_viewer is deliberately omitted until Milestone 2 so
 // native-video.cjs sets directTlsHost=true and directTlsViewer=false.

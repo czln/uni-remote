@@ -189,10 +189,10 @@ int alpnSelectCb(SSL *, const uint8_t **out, uint8_t *outLen,
     return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
-struct SendBuffer {
-    std::vector<uint8_t> bytes;
-    bool priority = false;
-};
+// Outgoing packets are dispatched strictly in lane priority order:
+// SendLane::control -> SendLane::audio -> SendLane::bulk.
+// Active packet transmission (activeBuf/activeOffset) completes atomically
+// before popping the next lane so packets never interleave mid-frame.
 
 // Contiguous power-of-two circular byte ring buffer. Eliminates per-read heap
 // allocations for high-frequency 72B ACK/Ping traffic while growing cleanly up
@@ -715,17 +715,48 @@ public:
         }
         if (closed_ || failed_) return false;
 
-        if (priority) {
-            auto it = sendQueue_.begin();
-            while (it != sendQueue_.end() && it->priority) ++it;
-            sendQueue_.insert(it, SendBuffer{std::move(framed), true});
-        } else {
-            sendQueue_.push_back(SendBuffer{std::move(framed), false});
-        }
+        const SendLane lane = priority ? SendLane::control : SendLane::bulk;
+        queueForLaneLocked(lane).push_back(std::move(framed));
         lock.unlock();
 
         signalWake();
         return true;
+    }
+
+    AudioSendResult trySendAudio(const void *head, size_t headSize,
+                                 const void *body, size_t bodySize) override {
+        if ((headSize && !head) || (bodySize && !body)) return AudioSendResult::dropped;
+        const size_t total = headSize + bodySize;
+        if (total < headSize) return AudioSendResult::dropped;
+        if (total == 0) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            return AudioSendResult::sent;
+        }
+
+        std::vector<uint8_t> framed(total);
+        if (headSize) std::memcpy(framed.data(), head, headSize);
+        if (bodySize) std::memcpy(framed.data() + headSize, body, bodySize);
+        return trySendAudioOwned(std::move(framed));
+    }
+
+    AudioSendResult trySendAudioOwned(std::vector<uint8_t> &&framed) override {
+        // Skip sendOrderMu_ so audio never waits behind blocked video sends.
+        // Never blocks and never calls stop(ioError) on audio congestion.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (closed_ || failed_) return AudioSendResult::closed;
+            if (!handshakeComplete_) return AudioSendResult::dropped;
+            if (framed.empty()) return AudioSendResult::sent;
+            auto &audioQueue = queueForLaneLocked(SendLane::audio);
+            if (audioQueue.size() >= direct_tls::maxQueuedAudio) {
+                return AudioSendResult::dropped;
+            }
+            audioQueue.push_back(std::move(framed));
+        }
+        signalWake();
+        return AudioSendResult::sent;
     }
 
     void stop(int reason) override {
@@ -735,7 +766,7 @@ public:
             closed_ = true;
             if (!failReason_) failReason_ = reason ? reason : stopped;
             recvRing_.release();
-            sendQueue_.clear();
+            clearSendQueuesLocked();
             wipeSecretsLocked();
         }
         signalWake();
@@ -822,8 +853,27 @@ private:
         OPENSSL_cleanse(challenge_.data(), challenge_.size());
     }
 
+    std::deque<std::vector<uint8_t>> &queueForLaneLocked(SendLane lane) noexcept {
+        switch (lane) {
+            case SendLane::control: return controlSendQueue_;
+            case SendLane::audio:   return audioSendQueue_;
+            case SendLane::bulk:    return bulkSendQueue_;
+        }
+        return bulkSendQueue_;
+    }
+
+    bool hasQueuedSendsLocked() const noexcept {
+        return !controlSendQueue_.empty() || !audioSendQueue_.empty() || !bulkSendQueue_.empty();
+    }
+
+    void clearSendQueuesLocked() noexcept {
+        controlSendQueue_.clear();
+        audioSendQueue_.clear();
+        bulkSendQueue_.clear();
+    }
+
     size_t inflightSendsLocked() const noexcept {
-        return sendQueue_.size() + (sendActive_ ? 1u : 0u);
+        return controlSendQueue_.size() + bulkSendQueue_.size() + (sendActive_ ? 1u : 0u);
     }
 
     void failInternal(int reason) {
@@ -834,7 +884,7 @@ private:
                 if (!failReason_) failReason_ = reason ? reason : ioError;
             }
             recvRing_.release();
-            sendQueue_.clear();
+            clearSendQueuesLocked();
             sendActive_ = false;
             wipeSecretsLocked();
         }
@@ -1321,16 +1371,21 @@ private:
                 recvCv_.notify_one();
             }
 
-            // 2. Drain at most one outgoing packet per outer-loop iteration so
-            //    newly arrived ACKs/Pings are drained between queued video frames.
+            // 2. Drain at most one outgoing packet per outer-loop iteration in strict
+            //    lane priority (control -> audio -> bulk) so newly arrived ACKs/Pings
+            //    and low-latency audio packets jump ahead of queued bulk video frames.
             if (activeBuf.empty()) {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (closed_ || failed_) return;
-                if (!sendQueue_.empty()) {
-                    activeBuf = std::move(sendQueue_.front().bytes);
-                    activeOffset = 0;
-                    sendQueue_.pop_front();
-                    sendActive_ = true;
+                for (SendLane lane : {SendLane::control, SendLane::audio, SendLane::bulk}) {
+                    auto &q = queueForLaneLocked(lane);
+                    if (!q.empty()) {
+                        activeBuf = std::move(q.front());
+                        activeOffset = 0;
+                        q.pop_front();
+                        sendActive_ = true;
+                        break;
+                    }
                 }
             }
 
@@ -1383,7 +1438,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (closed_ || failed_) return;
-                hasPendingWork = ((!activeBuf.empty() || !sendQueue_.empty()) && !writeBlocked) ||
+                hasPendingWork = ((!activeBuf.empty() || hasQueuedSendsLocked()) && !writeBlocked) ||
                                  (!eof_ && !recvPaused_ && (recvResumed_ || SSL_pending(ssl_) > 0));
             }
             if (hasPendingWork) continue;
@@ -1526,7 +1581,9 @@ private:
     Digest expectedProof_{};
     Digest challenge_{};
 
-    std::deque<SendBuffer> sendQueue_;
+    std::deque<std::vector<uint8_t>> controlSendQueue_;
+    std::deque<std::vector<uint8_t>> audioSendQueue_;
+    std::deque<std::vector<uint8_t>> bulkSendQueue_;
     bool sendActive_ = false;
     size_t sendWaiters_ = 0;
     ByteRingBuffer recvRing_;

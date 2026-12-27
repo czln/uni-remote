@@ -9,6 +9,7 @@ const schema = require('../src/main/report.cjs');
 const {parseSession} = require('../scripts/diagnostics/parse.cjs');
 const parse = csv => parseSession(csv, schema);
 const nativeKeys = ['hostCpuPct','viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs'];
+const audioKeys = ['audioHostActive','audioSendPps','audioSendDropped','audioActive','audioRcvPps','audioBufMs','audioUnderruns','audioOverruns'];
 const flowKeys = ['skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
   'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
   'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount'];
@@ -79,8 +80,8 @@ test('0.4.4 records preserve all 71 columns and leave late backfills unknown',()
   assert(rows.some(r=>r.drawableWidth>0 && r.hostSampleAgeMs>500));
   assert(rows.every(r=>r.hostLateMs===null));
   const restored=schema.serializeCsv(rows).trimEnd().split(/\r?\n/);
-  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync,'+[...flowKeys,...nativeKeys].join(','));
-  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','.repeat(6+flowKeys.length+nativeKeys.length)));
+  assert.equal(restored[0],lines[0]+',hostLateMs,visibleAgeP95Ms,visibleAgeOver50Pct,visibleAgeOver100Pct,visibleAgeDurationMs,displaySync,'+[...flowKeys,...nativeKeys,...audioKeys].join(','));
+  assert.deepEqual(restored.slice(1),lines.slice(1).map(line=>line+','.repeat(6+flowKeys.length+nativeKeys.length+audioKeys.length)));
 });
 
 test('0.4.7 exports retain visible age and leave the new synchronization reading unknown',()=>{
@@ -96,7 +97,7 @@ test('0.4.7 exports retain visible age and leave the new synchronization reading
   const rows=parse(oldHeader+'\n'+oldLine);
   assert.equal(rows[0].displaySync,null);
   assert.equal(rows[0].visibleAgeDurationMs,996.25);
-  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+','.repeat(1+flowKeys.length+nativeKeys.length)+'\r\n');
+  assert.equal(schema.serializeCsv(rows),header+'\r\n'+oldLine+','.repeat(1+flowKeys.length+nativeKeys.length+audioKeys.length)+'\r\n');
   assert.throws(()=>parse(oldHeader+'\n'+oldLine+',false'),/采样格式无效/);
   assert.throws(()=>parse(header+'\n'+oldLine),/采样格式无效/);
 });
@@ -118,12 +119,14 @@ test('94-column v13 exports stay readable and native tail/CPU fields validate bo
   const native={elapsedMs:0,transport:'metal',controlRttCount:0};
   const [header,line]=schema.serializeCsv([native]).split('\r\n');
   const columns=header.split(','), base=line.split(',');
-  assert.deepEqual(columns.slice(94),nativeKeys);
+  assert.deepEqual(columns.slice(94,94+nativeKeys.length),nativeKeys);
+  assert.deepEqual(columns.slice(94+nativeKeys.length),audioKeys);
   const prefix=n=>[columns,base].map(row=>row.slice(0,n).join(',')).join('\n');
   const [old]=parse(prefix(94));
   assert.equal(old.controlRttCount,0);
   assert(nativeKeys.every(key=>old[key]===null));
-  for (let n=95;n<columns.length;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
+  assert(audioKeys.every(key=>old[key]===null));
+  for (let n=95;n<94+nativeKeys.length;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
   for (const key of nativeKeys) {
     const max=key.endsWith('CpuPct')?6400:60000;
     const at=columns.indexOf(key);
@@ -137,6 +140,97 @@ test('94-column v13 exports stay readable and native tail/CPU fields validate bo
     for (const bad of [max+1,-1,'0.0','true','NaN','Infinity','@x'])
       assert.throws(()=>read(bad),/采样格式无效/,key);
     for (const type of ['webrtc','']) assert.throws(()=>read(0,type),/采样格式无效/,key);
+  }
+});
+
+test('101-column v14 exports stay readable and 109-column v15 audio fields validate types, bounds, and native transport',()=>{
+  const v14Sample={elapsedMs:1000,transport:'metal',hostCpuPct:42.5,viewerCpuPct:18.25,
+    intervalP99Ms:17.5,visibleAgeP50Ms:12.5,visibleAgeP99Ms:30.25,inputFrameP99Ms:44.5,freezeMaxMs:95.5};
+  const audioSample={audioHostActive:true,audioSendPps:99.5,audioSendDropped:2,
+    audioActive:true,audioRcvPps:100.25,audioBufMs:18.5,audioUnderruns:1,audioOverruns:0};
+  const [header,line]=schema.serializeCsv([{...v14Sample,...audioSample}]).split('\r\n');
+  const columns=header.split(','), cells=line.split(',');
+  assert.equal(columns.length,109);
+  assert.equal(columns[100],'freezeMaxMs');
+  assert.deepEqual(columns.slice(101),audioKeys);
+
+  // 101-column v14 CSVs parse cleanly and leave all 8 audio columns null.
+  const prefix=n=>[columns,cells].map(row=>row.slice(0,n).join(',')).join('\n');
+  const [v14Row]=parse(prefix(101));
+  assert.equal(v14Row.hostCpuPct,42.5);
+  assert.equal(v14Row.freezeMaxMs,95.5);
+  assert(audioKeys.every(key=>v14Row[key]===null));
+  const reserialized=schema.serializeCsv([v14Row]).trimEnd().split('\r\n');
+  assert.equal(reserialized[1],cells.slice(0,101).join(',')+','.repeat(audioKeys.length));
+
+  // Partial v15 headers (102..108) and reordered audio columns are rejected.
+  for (let n=102;n<columns.length;n++) assert.throws(()=>parse(prefix(n)),/列名不匹配/);
+  assert.throws(()=>parse(header.replace('audioHostActive,audioSendPps','audioSendPps,audioHostActive')+'\n'+line),/列名不匹配/);
+  assert.throws(()=>parse(header.replace('audioUnderruns,audioOverruns','audioOverruns,audioUnderruns')+'\n'+line),/列名不匹配/);
+
+  // Full 109-column v15 CSV round-trips on both native transports (metal & d3d11).
+  for (const transport of ['metal','d3d11']) {
+    const encoded=schema.serializeCsv([
+      {...v14Sample,transport,...audioSample},
+      {elapsedMs:2000,transport,audioHostActive:false,audioSendPps:0,audioSendDropped:0,
+        audioActive:false,audioRcvPps:0,audioBufMs:0,audioUnderruns:0,audioOverruns:0},
+      {elapsedMs:3000,transport},
+    ]);
+    const rows=parse(encoded);
+    assert.equal(schema.serializeCsv(rows),encoded);
+    assert.equal(rows[0].transport,transport);
+    assert.equal(rows[0].audioHostActive,true);
+    assert.equal(rows[0].audioSendPps,99.5);
+    assert.equal(rows[0].audioSendDropped,2);
+    assert.equal(rows[0].audioActive,true);
+    assert.equal(rows[0].audioRcvPps,100.25);
+    assert.equal(rows[0].audioBufMs,18.5);
+    assert.equal(rows[0].audioUnderruns,1);
+    assert.equal(rows[0].audioOverruns,0);
+    assert.equal(rows[1].audioHostActive,false);
+    assert.equal(rows[1].audioActive,false);
+    assert.equal(rows[1].audioBufMs,0);
+    assert(audioKeys.every(key=>rows[2][key]===null));
+  }
+
+  // Blank audio cells remain allowed on webrtc/empty transport.
+  const blankWebrtc=parse(schema.serializeCsv([{elapsedMs:0,transport:'webrtc'},{elapsedMs:1000}]));
+  assert(blankWebrtc.every(r=>audioKeys.every(key=>r[key]===null)));
+
+  // Per-column validation: exact booleans, bounds, integer checks, and native transport enforcement.
+  const baseLine=schema.serializeCsv([{elapsedMs:0,transport:'metal'}]).split('\r\n')[1].split(',');
+  const read=(key,value,transport='metal')=>{
+    const copy=baseLine.slice();
+    copy[columns.indexOf(key)]=value;
+    copy[columns.indexOf('transport')]=transport;
+    return parse(header+'\n'+copy.join(','))[0];
+  };
+  for (const key of ['audioHostActive','audioActive']) {
+    for (const transport of ['metal','d3d11']) {
+      assert.equal(read(key,'true',transport)[key],true,key);
+      assert.equal(read(key,'false',transport)[key],false,key);
+    }
+    for (const bad of ['1','0','TRUE','FALSE','False','on',' true','false ','=TRUE()'])
+      assert.throws(()=>read(key,bad),/采样格式无效/,key);
+    for (const transport of ['webrtc','']) {
+      for (const val of ['true','false']) assert.throws(()=>read(key,val,transport),/采样格式无效/,key);
+    }
+  }
+  const numericSpec=[
+    ['audioSendPps',2000,false],
+    ['audioRcvPps',2000,false],
+    ['audioBufMs',60000,false],
+    ['audioSendDropped',65535,true],
+    ['audioUnderruns',65535,true],
+    ['audioOverruns',65535,true],
+  ];
+  for (const [key,max,integral] of numericSpec) {
+    const okValues=integral?[0,1,max]:[0,0.125,max];
+    for (const val of okValues) assert.equal(read(key,String(val))[key],val,key);
+    assert.equal(read(key,String(max),'d3d11')[key],max,key);
+    const badValues=[String(max+1),'-1','0.0','true','NaN','Infinity','=1',...(integral?['0.5','1.5']:[String(max+0.01)])];
+    for (const bad of badValues) assert.throws(()=>read(key,bad),/采样格式无效/,key);
+    for (const transport of ['webrtc','']) assert.throws(()=>read(key,'0',transport),/采样格式无效/,key);
   }
 });
 
@@ -194,7 +288,7 @@ test('late samples require precise whole milliseconds and a complete native host
   ]);
   assert.deepEqual(parse(encoded).map(r=>r.hostLateMs),[1,500,null]);
   const [header,line]=encoded.split('\r\n');
-  assert.equal(header.split(',').length,101);
+  assert.equal(header.split(',').length,101+audioKeys.length);
   const edit=(key,value)=>{
     const cells=line.split(',');
     cells[header.split(',').indexOf(key)]=value;

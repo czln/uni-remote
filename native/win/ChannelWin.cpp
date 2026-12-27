@@ -69,6 +69,16 @@ bool ChannelWin::sendOwned(std::vector<uint8_t> &&framed, bool priority) {
     return state_.alive();
 }
 
+AudioSendResult ChannelWin::sendAudio(const Packet &p, const void *bytes) {
+    if (!direct_) return AudioSendResult::closed;
+    return sendDirectAudio(*direct_, state_, audioWriteLock_, p, bytes);
+}
+
+AudioSendResult ChannelWin::sendAudioOwned(std::vector<uint8_t> &&framed) {
+    if (!direct_) return AudioSendResult::closed;
+    return sendDirectAudioOwned(*direct_, state_, audioWriteLock_, std::move(framed));
+}
+
 bool ChannelWin::waitHandshake(uint32_t timeoutMs) const {
     if (!direct_ || !alive()) return false;
     return waitDirectTlsHandshake(direct_, timeoutMs);

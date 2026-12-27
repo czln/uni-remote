@@ -32,6 +32,13 @@ contextBridge.exposeInMainWorld('uni',{
           !(payload.rect[2]>0) || !(payload.rect[3]>0)) return;
     }
     if (action==='hudClear' && (typeof id!=='string' || (payload!==null && payload!==undefined))) return;
+    if (action==='setAudio') {
+      if (typeof id!=='string' || !id || !payload || typeof payload!=='object' || Array.isArray(payload) ||
+          typeof payload.enabled!=='boolean' ||
+          (payload.volume!==undefined &&
+            (typeof payload.volume!=='number' || !Number.isFinite(payload.volume) ||
+             payload.volume<0 || payload.volume>1))) return;
+    }
     ipcRenderer.send('uni:cmd',action,payload,id);
   }
 });

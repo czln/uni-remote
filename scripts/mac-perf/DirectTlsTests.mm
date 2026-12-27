@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -517,6 +518,162 @@ void testMidStreamStopWakesBlockedReadAndSend(const TestIdentity &hostId, const 
     std::puts("PASS DirectTls mid-stream stop() wakes blocked read() and send() cleanly");
 }
 
+void testAudioLanePriorityAndNonBlockingDrop(const TestIdentity &hostId, const TestIdentity &viewerId) {
+    const auto proof = makeProof(0xcd);
+    auto host = std::make_shared<ur::Channel>(kFormat);
+    auto viewer = std::make_shared<ur::Channel>(kFormat);
+
+    uint16_t port = 0;
+    assert(host->openDirectHost(makeConfig(hostId, viewerId.pin, proof, 0), &port));
+    assert(viewer->openDirectViewer(makeConfig(viewerId, hostId.pin, proof, port)));
+
+    // Establish handshake before testing lanes.
+    assert(viewer->send(ur::Packet{.kind = ur::ping}));
+    ur::Packet p{};
+    assert(host->header(p) && p.kind == ur::ping);
+    assert(host->send(ur::Packet{.kind = ur::pong, .seq = p.seq, .display = ur::nowUS()}));
+    assert(viewer->header(p) && p.kind == ur::pong);
+
+    auto makeAudio = [](uint64_t seq) {
+        const uint64_t now = ur::nowUS();
+        ur::Packet pkt{};
+        pkt.kind = ur::audio;
+        pkt.seq = seq;
+        pkt.capture = now;
+        pkt.encoded = now;
+        pkt.sets[0] = ur::audioSampleRate;
+        pkt.sets[1] = ur::audioChannels;
+        pkt.sets[2] = ur::audioCodecPcm16 | (seq == 1 ? ur::audioFlagDiscontinuity : 0u);
+        pkt.size = ur::audioFrameBytes;
+        assert(pkt.validAudio());
+        return pkt;
+    };
+
+    // 1. Clean-pipe audio delivery integrity alongside video.
+    {
+        std::vector<uint8_t> pcm(ur::audioFrameBytes);
+        for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = uint8_t((i * 19 + 3) & 0xff);
+        for (uint64_t seq = 1; seq <= 4; ++seq) {
+            assert(host->sendAudio(makeAudio(seq), pcm.data()) == ur::AudioSendResult::sent);
+        }
+        std::vector<uint8_t> rx(ur::audioFrameBytes);
+        for (uint64_t seq = 1; seq <= 4; ++seq) {
+            ur::Packet hdr{};
+            assert(viewer->header(hdr) && hdr.kind == ur::audio && hdr.validAudio() && hdr.seq == seq);
+            assert(viewer->read(rx.data(), hdr.size));
+            assert(std::memcmp(rx.data(), pcm.data(), pcm.size()) == 0);
+        }
+    }
+
+    // 2. Saturate TCP send buffer while viewer pauses reading so bulk video frames queue
+    //    behind kMaxNwInflight=2. Verify:
+    //    (a) control (pong) & audio jump ahead of queued bulk frames,
+    //    (b) >4 audio packets drop immediately WITHOUT blocking and WITHOUT killing the link!
+    constexpr uint32_t kBigFrameBytes = 512 * 1024;
+    std::vector<uint8_t> bigFrame(kBigFrameBytes, 0x3c);
+    std::vector<uint8_t> audioBytes(ur::audioFrameBytes, 0x7a);
+
+    // Fill socket buffers + DirectTls bulkQueue_ from a background writer so the writer blocks
+    // at kMaxInflightSends (8) with 2 in nw_connection_send and 6 queued in bulkQueue_.
+    std::atomic<uint64_t> bulkAttempted{0};
+    std::atomic<bool> stopBulk{false};
+    std::thread bulkFlood([&] {
+        for (uint64_t seq = 1; seq <= 64 && !stopBulk.load(); ++seq) {
+            const uint64_t now = ur::nowUS();
+            ur::Packet frame{.kind = ur::video, .seq = seq, .display = now, .capture = now,
+                             .submit = now, .encoded = now, .size = kBigFrameBytes};
+            if (seq == 1) { frame.sets[0] = 16; frame.sets[1] = 16; frame.sets[2] = 16; }
+            bulkAttempted.store(seq, std::memory_order_release);
+            if (!host->send(frame, bigFrame.data())) break;
+        }
+    });
+
+    // Wait briefly for the TCP send window + kRecvHighWater + bulkQueue_ to saturate.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    // Send 12 audio packets back-to-back while bulk is stalled:
+    // MUST return in milliseconds (zero blocking), hit AudioSendResult::dropped on cap-4,
+    // and MUST NOT kill the link!
+    unsigned audioSent = 0, audioDropped = 0;
+    const auto audioT0 = std::chrono::steady_clock::now();
+    for (uint64_t i = 0; i < 12; ++i) {
+        const auto res = host->sendAudio(makeAudio(100 + i), audioBytes.data());
+        assert(res != ur::AudioSendResult::closed);
+        if (res == ur::AudioSendResult::sent) ++audioSent;
+        else if (res == ur::AudioSendResult::dropped) ++audioDropped;
+    }
+    const double audioElapsedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - audioT0).count();
+    assert(audioElapsedMs < 100.0);
+    assert(audioSent >= 1 && audioSent <= ur::direct_tls::maxQueuedAudio);
+    assert(audioDropped >= 12 - ur::direct_tls::maxQueuedAudio);
+    assert(host->alive());
+
+    // Enqueue a high-priority control pong AFTER bulk video frames are already queued.
+    const uint64_t priorityTag = 0x12345678ULL;
+    assert(host->send(ur::Packet{.kind = ur::pong, .seq = priorityTag, .display = ur::nowUS()}));
+
+    // Tell bulkFlood to stop queuing new frames after its current blocked send completes,
+    // then drain everything on the viewer and verify ordering + zero corruption!
+    stopBulk.store(true);
+    std::vector<uint8_t> drainBuf(kBigFrameBytes);
+    uint64_t videosSeen = 0;
+    uint64_t videoBeforePong = UINT64_MAX;
+    uint64_t videoBeforeFirstAudio = UINT64_MAX;
+    unsigned audioSeen = 0;
+    bool pongSeen = false;
+
+    std::thread viewerDrainer([&] {
+        ur::Packet hdr{};
+        while (!pongSeen || audioSeen < audioSent || videosSeen < bulkAttempted.load(std::memory_order_acquire)) {
+            assert(viewer->header(hdr));
+            if (hdr.kind == ur::video) {
+                assert(hdr.size == kBigFrameBytes);
+                assert(viewer->read(drainBuf.data(), hdr.size));
+                ++videosSeen;
+            } else if (hdr.kind == ur::audio) {
+                assert(hdr.validAudio() && hdr.size == ur::audioFrameBytes);
+                assert(viewer->read(drainBuf.data(), hdr.size));
+                if (audioSeen == 0) videoBeforeFirstAudio = videosSeen;
+                ++audioSeen;
+            } else if (hdr.kind == ur::pong) {
+                if (hdr.seq == priorityTag) {
+                    pongSeen = true;
+                    videoBeforePong = videosSeen;
+                }
+            } else {
+                assert(false && "unexpected packet kind during priority drain");
+            }
+        }
+    });
+
+    bulkFlood.join();
+    viewerDrainer.join();
+
+    const uint64_t totalVideos = bulkAttempted.load(std::memory_order_acquire);
+    assert(pongSeen && audioSeen == audioSent && videosSeen == totalVideos);
+    // Priority proof: both control pong and audio overtook queued bulk frames!
+    assert(videoBeforePong < totalVideos);
+    assert(videoBeforeFirstAudio < totalVideos);
+    assert(videoBeforePong <= videoBeforeFirstAudio);
+    assert(host->alive() && viewer->alive());
+
+    // Link remains healthy after congestion drops: verify fresh ping/pong + audio.
+    assert(viewer->send(ur::Packet{.kind = ur::ping}));
+    assert(host->header(p) && p.kind == ur::ping);
+    assert(host->send(ur::Packet{.kind = ur::pong, .seq = p.seq, .display = ur::nowUS()}));
+    assert(viewer->header(p) && p.kind == ur::pong);
+    assert(host->sendAudio(makeAudio(999), audioBytes.data()) == ur::AudioSendResult::sent);
+    assert(viewer->header(p) && p.kind == ur::audio && p.seq == 999);
+    assert(viewer->read(drainBuf.data(), p.size));
+
+    host->stop(ur::stopped);
+    viewer->stop(ur::stopped);
+    assert(host->sendAudio(makeAudio(1000), audioBytes.data()) == ur::AudioSendResult::closed);
+    std::printf("PASS DirectTls 3-lane priority (pong@vid %llu, audio@vid %llu / %llu) & cap-4 drop (%u sent, %u dropped in %.2f ms)\n",
+                videoBeforePong, videoBeforeFirstAudio, totalVideos, audioSent, audioDropped, audioElapsedMs);
+}
+
 } // namespace
 
 int main() {
@@ -529,6 +686,7 @@ int main() {
         testWrongPeerPin(hostId, viewerId);
         testWrongProof(hostId, viewerId);
         testMidStreamStopWakesBlockedReadAndSend(hostId, viewerId);
+        testAudioLanePriorityAndNonBlockingDrop(hostId, viewerId);
     }
     return 0;
 }

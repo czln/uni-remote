@@ -30,7 +30,13 @@ const viewerNative={
   viewerCpuPct:35.5, intervalP99Ms:42.75, visibleAgeP50Ms:42.5,
   visibleAgeP99Ms:91.1, inputFrameP99Ms:117.5, freezeMaxMs:80
 };
-const missingFlow=Object.fromEntries(Object.keys({...hostFlow,...hostNative}).map(key=>[key,null]));
+const hostAudio={
+  audioHostActive:true, audioSendPps:100, audioSendDropped:0
+};
+const viewerAudio={
+  audioActive:true, audioRcvPps:100, audioBufMs:18.5, audioUnderruns:0, audioOverruns:0
+};
+const missingFlow=Object.fromEntries(Object.keys({...hostFlow,...hostNative,...hostAudio}).map(key=>[key,null]));
 
 test('shared metric schema defines the exact flat keys and null defaults', () => {
   const expected = [
@@ -56,6 +62,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'displaySync',
   ...Object.keys(hostFlow), ...Object.keys(viewerFlow),
   ...Object.keys(hostNative), ...Object.keys(viewerNative),
+  ...Object.keys(hostAudio), ...Object.keys(viewerAudio),
   ];
   assert.deepEqual([...METRIC_KEYS], expected);
   assert.deepEqual([...HOST_STATS_KEYS], [
@@ -67,6 +74,7 @@ test('shared metric schema defines the exact flat keys and null defaults', () =>
   'hostIntervalMs','hostSampleId',
   ...Object.keys(hostFlow),
   ...Object.keys(hostNative),
+  ...Object.keys(hostAudio),
   ]);
   assert.deepEqual([...CODECS], ['H264', 'H265', 'VP8', 'VP9', 'AV1']);
   assert.deepEqual([...LIMITATIONS], ['none', 'cpu', 'bandwidth', 'other']);

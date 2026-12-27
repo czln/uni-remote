@@ -1,4 +1,9 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <mach/mach_time.h>
 #include "Endpoints.hpp"
 #include "Console.h"
@@ -39,6 +44,17 @@ uint64_t displayUS(uint64_t ticks) {
     mach_timebase_info(&ratio);
     return (uint64_t)((__uint128_t)ticks*ratio.numer/ratio.denom/1000);
 }
+#ifdef UR_DESKTOP_AUDIO
+inline int16_t floatSampleToInt16(float x) noexcept {
+    if (!std::isfinite(x)) return 0;
+    if (x>=1.0f) return 32767;
+    if (x<=-1.0f) return -32767;
+    return static_cast<int16_t>(std::lrintf(x*32767.0f));
+}
+inline int32_t absInt16(int16_t v) noexcept {
+    return v<0 ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
+}
+#endif
 #ifdef UR_DESKTOP_ALLOWED_CACHE
 // Process-wide invalidation epoch for desktop _writer [self allowed] checks.
 // Live [self allowed] still runs on every capture callback, authentication
@@ -170,6 +186,24 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     std::unique_ptr<URPattern> _fixture;
     dispatch_source_t _timer;
 #endif
+#ifdef UR_DESKTOP_AUDIO
+    bool _audioEnabled;
+    bool _audioFallbackAttempted;
+    std::atomic<bool> _audioActive;
+    dispatch_queue_t _audioQueue;
+    // Accessed exclusively on serial _audioQueue:
+    std::array<int16_t,ur::audioFrameSamples*ur::audioChannels> _audioAccum;
+    uint32_t _audioAccumFrames;
+    int32_t _audioAccumPeak;
+    uint64_t _audioSeq;
+    unsigned _audioSilentPackets;
+    bool _audioGated;
+    bool _audioDiscontinuity;
+    double _audioResamplePhase;
+    float _audioPrevL;
+    float _audioPrevR;
+    bool _audioHasPrev;
+#endif
 }
 
 - (instancetype)initWithLink:(ur::Link)link display:(CGDirectDisplayID)display authentication:(bool)authentication {
@@ -196,6 +230,10 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     auto qos=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
     _queue=dispatch_queue_create("local.uniremote.capture",qos);
     _writer=dispatch_queue_create("local.uniremote.upload",qos);
+#ifdef UR_DESKTOP_AUDIO
+    _audioGated=true;
+    _audioDiscontinuity=true;
+#endif
     return self;
 }
 
@@ -214,6 +252,21 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     const auto& f=_link->format;
     if (!f.hevc || (f.fps!=60 && f.fps!=120)) return NO;
     _singleSlot=true;
+    return YES;
+}
+#endif
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio {
+    if (!NSThread.isMainThread || _authentication || _started || _stream || _audioEnabled ||
+        !_link->stats.enabled() || _link->status()!=ur::waiting) return NO;
+#ifdef UR_WINDOW_PREVIEW
+    if (_windowSource) return NO;
+#endif
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return NO;
+#endif
+    _audioEnabled=true;
+    _link->stats.setHostAudioEnabled(true);
     return YES;
 }
 #endif
@@ -566,7 +619,20 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     config.showsCursor=!_authentication && !_localCursor;
 #endif
     if (@available(macOS 14.2,*)) config.includeChildWindows=_authentication;
+#ifdef UR_DESKTOP_AUDIO
+    if (_audioEnabled && !_authentication) {
+        config.capturesAudio=YES;
+        config.excludesCurrentProcessAudio=YES;
+        config.sampleRate=ur::audioSampleRate;
+        config.channelCount=ur::audioChannels;
+        if (@available(macOS 15.0,*)) config.captureMicrophone=NO;
+    } else {
+        config.capturesAudio=NO;
+        if (@available(macOS 15.0,*)) config.captureMicrophone=NO;
+    }
+#else
     config.capturesAudio=NO;
+#endif
     config.shouldBeOpaque=YES;
     config.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     config.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
@@ -597,15 +663,277 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         _link->stop(ur::noCapture);
         return;
     }
+#ifdef UR_DESKTOP_AUDIO
+    const bool wantAudio=config.capturesAudio && _audioEnabled && !_authentication;
+    if (wantAudio) {
+        if (!_audioQueue) {
+            auto audioQos=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
+            _audioQueue=dispatch_queue_create("local.uniremote.audio.capture",audioQos);
+        }
+        NSError *audioError=nil;
+        if ([_stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_audioQueue error:&audioError]) {
+            _audioActive.store(true,std::memory_order_release);
+            _link->stats.setHostAudioActive(true);
+        } else {
+            // Fail-safe: audio output registration failed; retry once video-only
+            // so capturesAudio=YES cannot also cause startCapture to fail (-3818).
+            _audioActive.store(false,std::memory_order_release);
+            _link->stats.setHostAudioActive(false);
+            if (!_audioFallbackAttempted) {
+                _audioFallbackAttempted=true;
+                [_stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+                _stream=nil;
+                config.capturesAudio=NO;
+                if (@available(macOS 15.0,*)) config.captureMicrophone=NO;
+                [self installFilter:filter configuration:config];
+                return;
+            }
+        }
+    }
+#endif
     auto link=_link;
     if (![self allowed]) return;
+#ifdef UR_DESKTOP_AUDIO
+    __weak URHost *weakSelf=self;
+    SCStream *startedStream=_stream;
+    [_stream startCaptureWithCompletionHandler:^(NSError *failure) {
+        if (!failure) return;
+        URHost *host=weakSelf;
+        if (wantAudio && host && !host->_audioFallbackAttempted) {
+            dispatch_async(host->_queue,^{
+                if (!host->_link->alive() || host->_stream!=startedStream || host->_audioFallbackAttempted) return;
+                host->_audioFallbackAttempted=true;
+                host->_audioActive.store(false,std::memory_order_release);
+                host->_link->stats.setHostAudioActive(false);
+                [startedStream removeStreamOutput:host type:SCStreamOutputTypeAudio error:nil];
+                [startedStream removeStreamOutput:host type:SCStreamOutputTypeScreen error:nil];
+                host->_stream=nil;
+                config.capturesAudio=NO;
+                if (@available(macOS 15.0,*)) config.captureMicrophone=NO;
+                [host installFilter:filter configuration:config];
+            });
+            return;
+        }
+        link->stop(ur::noCapture);
+    }];
+#else
     [_stream startCaptureWithCompletionHandler:^(NSError *failure) {
         if (failure) link->stop(ur::noCapture);
     }];
+#endif
+}
+#endif
+
+#ifdef UR_DESKTOP_AUDIO
+- (void)handleAudioSample:(CMSampleBufferRef)sample {
+    if (!_audioActive.load(std::memory_order_acquire) || !_link->alive()) return;
+    if (![self allowedForWriter:NO]) return;
+    if (!sample || !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return;
+    const CMItemCount rawCount=CMSampleBufferGetNumSamples(sample);
+    if (rawCount<=0 || rawCount>65536) return;
+    const uint32_t rawFrames=static_cast<uint32_t>(rawCount);
+
+    CMFormatDescriptionRef fmt=CMSampleBufferGetFormatDescription(sample);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd=CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mFormatID!=kAudioFormatLinearPCM || asbd->mChannelsPerFrame==0) return;
+    if (!(asbd->mSampleRate>=8000.0 && asbd->mSampleRate<=384000.0)) return;
+
+    const bool isFloat=(asbd->mFormatFlags&kAudioFormatFlagIsFloat)!=0 && asbd->mBitsPerChannel==32;
+    const bool isInt16=!isFloat && (asbd->mFormatFlags&kAudioFormatFlagIsSignedInteger)!=0 && asbd->mBitsPerChannel==16;
+    if (!isFloat && !isInt16) return;
+    const bool isNonInterleaved=(asbd->mFormatFlags&kAudioFormatFlagIsNonInterleaved)!=0;
+    const uint32_t channels=asbd->mChannelsPerFrame;
+
+    // Stack-allocate up to 8 AudioBuffers, querying the exact required size first:
+    // CoreMedia rejects oversized bufferListSize values with -12737.
+    alignas(AudioBufferList) uint8_t ablStorage[offsetof(AudioBufferList,mBuffers)+sizeof(AudioBuffer)*8];
+    size_t neededSize=0;
+    const OSStatus sizeStatus=CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample,&neededSize,nullptr,0,nullptr,nullptr,0,nullptr);
+    if (sizeStatus!=noErr || neededSize<sizeof(AudioBufferList) || neededSize>sizeof(ablStorage)) return;
+
+    auto *abl=reinterpret_cast<AudioBufferList *>(ablStorage);
+    CMBlockBufferRef blockBuf=nullptr;
+    const OSStatus status=CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample,nullptr,abl,neededSize,nullptr,nullptr,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,&blockBuf);
+    struct BlockGuard {
+        CMBlockBufferRef buf;
+        ~BlockGuard() { if (buf) CFRelease(buf); }
+    } blockGuard{blockBuf};
+    if (status!=noErr || abl->mNumberBuffers==0) return;
+
+    const float *fL=nullptr, *fR=nullptr, *fInter=nullptr;
+    const int16_t *iL=nullptr, *iR=nullptr, *iInter=nullptr;
+    if (isFloat && isNonInterleaved) {
+        const size_t need=static_cast<size_t>(rawFrames)*sizeof(float);
+        if (channels>=2 && abl->mNumberBuffers>=2) {
+            if (!abl->mBuffers[0].mData || !abl->mBuffers[1].mData ||
+                abl->mBuffers[0].mDataByteSize<need || abl->mBuffers[1].mDataByteSize<need) return;
+            fL=static_cast<const float *>(abl->mBuffers[0].mData);
+            fR=static_cast<const float *>(abl->mBuffers[1].mData);
+        } else {
+            if (!abl->mBuffers[0].mData || abl->mBuffers[0].mDataByteSize<need) return;
+            fL=fR=static_cast<const float *>(abl->mBuffers[0].mData);
+        }
+    } else if (isFloat && !isNonInterleaved) {
+        const size_t need=static_cast<size_t>(rawFrames)*channels*sizeof(float);
+        if (!abl->mBuffers[0].mData || abl->mBuffers[0].mDataByteSize<need) return;
+        fInter=static_cast<const float *>(abl->mBuffers[0].mData);
+    } else if (isInt16 && isNonInterleaved) {
+        const size_t need=static_cast<size_t>(rawFrames)*sizeof(int16_t);
+        if (channels>=2 && abl->mNumberBuffers>=2) {
+            if (!abl->mBuffers[0].mData || !abl->mBuffers[1].mData ||
+                abl->mBuffers[0].mDataByteSize<need || abl->mBuffers[1].mDataByteSize<need) return;
+            iL=static_cast<const int16_t *>(abl->mBuffers[0].mData);
+            iR=static_cast<const int16_t *>(abl->mBuffers[1].mData);
+        } else {
+            if (!abl->mBuffers[0].mData || abl->mBuffers[0].mDataByteSize<need) return;
+            iL=iR=static_cast<const int16_t *>(abl->mBuffers[0].mData);
+        }
+    } else {
+        const size_t need=static_cast<size_t>(rawFrames)*channels*sizeof(int16_t);
+        if (!abl->mBuffers[0].mData || abl->mBuffers[0].mDataByteSize<need) return;
+        iInter=static_cast<const int16_t *>(abl->mBuffers[0].mData);
+    }
+
+    const uint64_t callbackNow=ur::nowUS();
+    auto flushPacket=[&](uint64_t tailFrames48k) {
+        const bool silent=(_audioAccumPeak<=1);
+        bool sendNow=false;
+        if (!silent) {
+            _audioGated=false;
+            _audioSilentPackets=0;
+            sendNow=true;
+        } else if (!_audioGated) {
+            // 200 ms trailing silence holdover (20 x 10 ms packets) preserves
+            // natural decay and ensures viewer drains on zeros (zero false underrun).
+            if (++_audioSilentPackets<=20u) {
+                sendNow=true;
+            } else {
+                _audioGated=true;
+                _audioDiscontinuity=true;
+            }
+        }
+        if (sendNow) {
+            const uint64_t ageFrames=tailFrames48k+ur::audioFrameSamples;
+            const uint64_t ageUs=std::min<uint64_t>(ageFrames*1000000ULL/ur::audioSampleRate,500000ULL);
+            const uint64_t captureUs=(callbackNow>ageUs) ? (callbackNow-ageUs) : 1ULL;
+            const uint64_t encodedUs=std::max(captureUs,ur::nowUS());
+            ur::Packet pkt{};
+            pkt.kind=ur::audio;
+            pkt.seq=++_audioSeq;
+            pkt.capture=captureUs ? captureUs : 1ULL;
+            pkt.encoded=encodedUs;
+            pkt.display=0;
+            pkt.submit=0;
+            pkt.input=0;
+            pkt.sets[0]=ur::audioSampleRate;
+            pkt.sets[1]=ur::audioChannels;
+            pkt.sets[2]=ur::audioCodecPcm16|(_audioDiscontinuity ? ur::audioFlagDiscontinuity : 0u);
+            pkt.size=ur::audioFrameBytes;
+            const auto res=_link->sendAudio(pkt,_audioAccum.data());
+            if (res==ur::AudioSendResult::sent) {
+                _audioDiscontinuity=false;
+                _link->stats.recordAudioSent();
+            } else if (res==ur::AudioSendResult::dropped) {
+                _audioDiscontinuity=true;
+                _link->stats.recordAudioDropped();
+            }
+        }
+        _audioAccumFrames=0;
+        _audioAccumPeak=0;
+    };
+
+    auto pushStereo=[&](int16_t l,int16_t r,uint64_t tailFrames48k) {
+        const uint32_t idx=_audioAccumFrames++;
+        _audioAccum[static_cast<size_t>(idx)*2u]=l;
+        _audioAccum[static_cast<size_t>(idx)*2u+1u]=r;
+        const int32_t pk=std::max(absInt16(l),absInt16(r));
+        if (pk>_audioAccumPeak) _audioAccumPeak=pk;
+        if (_audioAccumFrames==ur::audioFrameSamples) {
+            flushPacket(tailFrames48k);
+        }
+    };
+
+    if (std::fabs(asbd->mSampleRate-static_cast<double>(ur::audioSampleRate))<=1.0) {
+        _audioHasPrev=false;
+        _audioResamplePhase=0.0;
+        if (fL) {
+            for (uint32_t i=0;i<rawFrames;++i) {
+                pushStereo(floatSampleToInt16(fL[i]),floatSampleToInt16(fR[i]),rawFrames-1u-i);
+            }
+        } else if (fInter) {
+            for (uint32_t i=0;i<rawFrames;++i) {
+                const float l=fInter[static_cast<size_t>(i)*channels];
+                const float r=channels>=2 ? fInter[static_cast<size_t>(i)*channels+1u] : l;
+                pushStereo(floatSampleToInt16(l),floatSampleToInt16(r),rawFrames-1u-i);
+            }
+        } else if (iL) {
+            for (uint32_t i=0;i<rawFrames;++i) {
+                pushStereo(iL[i],iR[i],rawFrames-1u-i);
+            }
+        } else if (iInter) {
+            for (uint32_t i=0;i<rawFrames;++i) {
+                const int16_t l=iInter[static_cast<size_t>(i)*channels];
+                const int16_t r=channels>=2 ? iInter[static_cast<size_t>(i)*channels+1u] : l;
+                pushStereo(l,r,rawFrames-1u-i);
+            }
+        }
+        return;
+    }
+
+    // Rare off-rate fallback (e.g. transient Bluetooth HFP 16 kHz / 44.1 kHz):
+    // zero-allocation linear resampler to 48 kHz so viewer never pitch-shifts.
+    const double ratio=asbd->mSampleRate/static_cast<double>(ur::audioSampleRate);
+    constexpr float kInt16ToFloat=1.0f/32768.0f;
+    auto readFloatFrame=[&](uint32_t i,float &fl,float &fr) noexcept {
+        if (fL) { fl=fL[i]; fr=fR[i]; }
+        else if (fInter) {
+            fl=fInter[static_cast<size_t>(i)*channels];
+            fr=channels>=2 ? fInter[static_cast<size_t>(i)*channels+1u] : fl;
+        } else if (iL) {
+            fl=static_cast<float>(iL[i])*kInt16ToFloat;
+            fr=static_cast<float>(iR[i])*kInt16ToFloat;
+        } else {
+            fl=static_cast<float>(iInter[static_cast<size_t>(i)*channels])*kInt16ToFloat;
+            fr=static_cast<float>(channels>=2 ? iInter[static_cast<size_t>(i)*channels+1u] : iInter[static_cast<size_t>(i)*channels])*kInt16ToFloat;
+        }
+    };
+
+    for (uint32_t i=0;i<rawFrames;++i) {
+        float curL=0.0f, curR=0.0f;
+        readFloatFrame(i,curL,curR);
+        if (!_audioHasPrev) {
+            _audioPrevL=curL;
+            _audioPrevR=curR;
+            _audioHasPrev=true;
+            _audioResamplePhase=0.0;
+            continue;
+        }
+        const uint64_t rem48k=static_cast<uint64_t>(static_cast<double>(rawFrames-1u-i)/ratio);
+        while (_audioResamplePhase<1.0) {
+            const float t=static_cast<float>(_audioResamplePhase);
+            const float outL=_audioPrevL*(1.0f-t)+curL*t;
+            const float outR=_audioPrevR*(1.0f-t)+curR*t;
+            pushStereo(floatSampleToInt16(outL),floatSampleToInt16(outR),rem48k);
+            _audioResamplePhase+=ratio;
+        }
+        _audioResamplePhase-=1.0;
+        _audioPrevL=curL;
+        _audioPrevR=curR;
+    }
 }
 #endif
 
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+#ifdef UR_DESKTOP_AUDIO
+    if (type==SCStreamOutputTypeAudio) {
+        [self handleAudioSample:sample];
+        return;
+    }
+#endif
 #ifdef UR_WINDOW_DIAGNOSTIC
     using ur::window_test::Status;
     const auto callback=ur::nowUS();
@@ -1138,12 +1466,20 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             });
             ur::Packet reply{.kind=ur::pong,.seq=p.seq,.display=now};
             auto link=_link;
+#ifdef UR_DIRECT_TLS
+            if (link->isDirectTls()) link->send(reply);
+            else
+#endif
             dispatch_async(_writer,^{ link->send(reply); });
         } else { _link->stop(ur::badMessage); return; }
     }
 }
 
 - (void)stop {
+#ifdef UR_DESKTOP_AUDIO
+    _audioActive.store(false,std::memory_order_release);
+    _link->stats.setHostAudioActive(false);
+#endif
 #ifdef UR_DESKTOP_ALLOWED_CACHE
     _allowedEpoch.store(0,std::memory_order_release);
 #endif
@@ -1164,6 +1500,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         SCStream *stream=self->_stream;
         self->_stream=nil;
         if (stream) {
+#ifdef UR_DESKTOP_AUDIO
+            if (self->_audioEnabled) [stream removeStreamOutput:self type:SCStreamOutputTypeAudio error:nil];
+#endif
             [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
             [stream stopCaptureWithCompletionHandler:^(NSError *error){}];
         }

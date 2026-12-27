@@ -146,7 +146,7 @@ async function boot() {
   const primary=native && displayApi ? createVirtualDisplay({api:displayApi,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
-  const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,localPath:machine?.localPath,
+  const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
     lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
@@ -162,6 +162,7 @@ async function boot() {
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,
+    nativeAudio:native?.audioViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
   if (review && app.commandLine.hasSwitch('review-headless') && native) {

@@ -4,6 +4,7 @@
 namespace ur {
 using Image=std::shared_ptr<__CVBuffer>;
 using Display=std::function<void(Image,Timing,uint64_t)>;
+using OnAudio=std::function<void(const Packet&,const uint8_t*,size_t)>;
 
 // Wait for one completion, never drain the entire decoder to admit a frame.
 // The short polling interval lets a closed session wake a blocked reader.
@@ -29,6 +30,8 @@ class Decoder final {
     Link link;
     Display display;
     std::shared_ptr<StillFeedback> still;
+    OnAudio onAudio;
+    std::array<uint8_t,maxAudioPayload> audioBuf{};
     VTDecompressionSessionRef session=nullptr;
     CMVideoFormatDescriptionRef desc=nullptr;
     DecodeSlots capacity;
@@ -41,11 +44,12 @@ class Decoder final {
 #endif
     bool configure(const Packet &p);
     bool readFrame(const Packet &p,uint64_t first);
+    bool readAudio(const Packet &p);
     bool accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_t bytes);
     void reset();
 public:
-    Decoder(Link link,Display display,std::shared_ptr<StillFeedback> still={})
-        : link(link),display(std::move(display)),still(std::move(still)) {}
+    Decoder(Link link,Display display,std::shared_ptr<StillFeedback> still={},OnAudio onAudio={})
+        : link(link),display(std::move(display)),still(std::move(still)),onAudio(std::move(onAudio)) {}
     ~Decoder() { reset(); }
     Decoder(const Decoder&)=delete;
     Decoder& operator=(const Decoder&)=delete;

@@ -58,6 +58,8 @@ function quality(q,native=true) {
     throw Error('最新帧策略设置无效。');
   if (q.encoderSlots!==undefined && q.encoderSlots!==1 && q.encoderSlots!==2)
     throw Error('编码流水模式设置无效。');
+  if (q.audio!==undefined && typeof q.audio!=='boolean')
+    throw Error('音频传输设置无效。');
   return {width:q.width,height:q.height,fps:q.fps,
     ...(q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
     ...(q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
@@ -98,6 +100,7 @@ class Controller {
       throw Error('仅可连接同一局域网内的其他电脑，请检查 IP 和端口');
     }
     const settings = quality(q,true);
+    if (q.audio===false) settings.audio=false;
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
       if (settings.latestFrame) throw Error('性能对照不能混用连接偏好的最新帧策略。');
@@ -294,9 +297,13 @@ class Controller {
         (this.native?.directTlsViewer ?? this.native?.directTls)===true &&
         typeof link.directMediaMaterial==='function';
       if (wantDirectTls) current.directTlsRequested=true;
+      const wantAudio=!view.authentication && !current.trial && requested.audio!==false &&
+        this.native?.audioViewer===true && link.nativeAudio===true;
+      if (wantAudio) current.audioRequested=true;
       link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
         ...(current.trial?{trial:current.trial}:{}),video:'metal',
-        ...(wantDirectTls?{directTls:true}:{})});
+        ...(wantDirectTls?{directTls:true}:{}),
+        ...(wantAudio?{audio:true}:{})});
       this.emit('begin',{id,role,settings,...auth,native:true});
     };
     link.on('ready',()=>{
@@ -409,6 +416,15 @@ class Controller {
             view.authentication || link.loginRequired || current.directTlsRequested!==true ||
             !Number.isInteger(msg.directPort) || msg.directPort<1024 || msg.directPort>65535)))
         return fail(Error('未协商原生直连传输。'));
+      if (msg.settings?.audio!==undefined ||
+          (msg.audio!==undefined && (
+            role==='host'
+              ? (msg.type!=='start' || msg.video!=='metal' || view.authentication ||
+                 link.loginRequired || msg.trial!==undefined || msg.audio!==true)
+              : (msg.type!=='videoReady' || !current.native || !current.requested ||
+                 current.gotDescription || current.trial || view.authentication ||
+                 link.loginRequired || current.audioRequested!==true || msg.audio!==true))))
+        return fail(Error('未协商音频传输。'));
       // Login always has a local pointer. A separate desktop exchange must
       // explicitly confirm which end draws it, including after a handoff.
       if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
@@ -479,11 +495,12 @@ class Controller {
         if (role==='host' && current.consoleAnnounced && msg.type==='consoleConfirmed') this.stop();
         return; // Discard in-flight input and media messages from the old surface.
       }
-      const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort)=>{
+      const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort,audio)=>{
         const alive=()=>this.active===current && link.ready;
         const makeOptions=extra=>({role,format,
           ...(latestFrame?{latestFrame:true}:{}),
           ...(encoderSlots===1?{encoderSlots:1}:{}),
+          ...(audio===true && !view.authentication && !current.trial?{audio:true}:{}),
           ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
           displayId:display?.id,sourceHz:display?.displayFrequency,authentication:!!view.authentication,
           ...extra,
@@ -560,12 +577,19 @@ class Controller {
             directMaterial=link.directMediaMaterial?.();
             if (!directMaterial) throw Error('无法获取原生直连凭证。');
           }
+          const audio=msg.audio===true && current.audioRequested===true &&
+            !view.authentication && !current.trial;
           view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{}),
             ...(msg.latestFrame?{latestFrame:true}:{}),
             ...(msg.encoderSlots===1?{encoderSlots:1}:{}),
             ...(directPort!==undefined?{directTls:true}:{}),
+            ...(audio?{audio:true}:{}),
             ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
-          startNative(format,undefined,undefined,undefined,undefined,directMaterial,directPort);
+          if (audio) {
+            view.audioMuted=false;
+            view.audioVolume=1;
+          }
+          startNative(format,undefined,undefined,undefined,undefined,directMaterial,directPort,audio);
         } catch (error) { fail(error); }
         return;
       }
@@ -622,7 +646,9 @@ class Controller {
             (this.native.directTlsHost ?? this.native.directTls)===true &&
             !view.authentication && !current.trial && typeof link.directMediaMaterial==='function'
             ? link.directMediaMaterial() : null;
-          const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial);
+          const audio=msg.audio===true && this.native.audioHost===true &&
+            !view.authentication && !current.trial;
+          const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial,undefined,audio);
           if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
             throw Error('原生直连端口无效。');
           if (this.active!==current || !link.ready) return;
@@ -630,6 +656,7 @@ class Controller {
             ...(latestFrame?{latestFrame:true}:{}),
             ...(encoderSlots===1?{encoderSlots:1}:{}),
             ...(directMaterial?{directPort}:{}),
+            ...(audio?{audio:true}:{}),
             ...(current.trial?{trial:current.trial}:{}),
             ...(cursorMode?{cursorMode}:{}),
             ...(view.authentication?{authentication:true}:{})});
@@ -737,6 +764,17 @@ class Controller {
     if (view.phase==='streaming' && c.native) {
       if (action==='layout') c.video?.layout(payload,this.state.fullscreen===true && !view.authentication);
       if (action==='displaySync' && !view.authentication && typeof payload==='boolean') c.video?.sync(payload);
+      if (action==='setAudio' && !view.authentication && !c.trial && view.video?.audio===true &&
+          payload && typeof payload==='object' && !Array.isArray(payload) && typeof payload.enabled==='boolean') {
+        const volume=payload.volume===undefined ? (view.audioVolume ?? 1)
+          : (typeof payload.volume==='number' && Number.isFinite(payload.volume) &&
+             payload.volume>=0 && payload.volume<=1 ? payload.volume : null);
+        if (volume===null) return;
+        c.video?.setAudio?.(payload.enabled,volume);
+        view.audioMuted=!payload.enabled;
+        view.audioVolume=volume;
+        this.update();
+      }
     }
     if (action==='input' && view.phase==='streaming') {
       if (c.trial) return;

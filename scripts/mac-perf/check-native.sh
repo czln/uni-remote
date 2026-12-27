@@ -51,6 +51,16 @@ xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=a
     -o work/native/byte-credit
 work/native/byte-credit
 
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -Inative/mac -mmacosx-version-min=14.0 scripts/mac-perf/OverlayPolicyTests.cpp \
+    -o work/native/overlay-policy
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 work/native/overlay-policy
+
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -Inative/mac -mmacosx-version-min=14.0 scripts/mac-perf/PresentGateTests.cpp \
+    -o work/native/present-gate
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 work/native/present-gate
+
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -fobjc-arc -fsanitize=address,undefined -fno-omit-frame-pointer -DUR_DIRECT_TLS_TEST \
     -Inative/mac -mmacosx-version-min=14.0 native/mac/{Channel,DirectTls,Metrics}.mm \
@@ -90,6 +100,7 @@ NSRect gLastRect=NSZeroRect;
               authentication:(bool)authentication { return nil; }
 - (pid_t)loginOwnerPID { return 0; }
 - (BOOL)useLocalCursor { return NO; }
+- (BOOL)enableAudio { return NO; }
 - (void)start {}
 - (void)stop {}
 @end
@@ -100,6 +111,8 @@ NSRect gLastRect=NSZeroRect;
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {}
 - (void)setDisplaySync:(BOOL)enabled {}
 - (NSNumber *)sampleDisplaySync { return nil; }
+- (BOOL)enableAudio { return NO; }
+- (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume { return NO; }
 - (void)setHudOverlay:(const uint8_t *)bgra width:(int)width height:(int)height rect:(NSRect)rect {
     ++gHudCalls;
     if (!bgra || width<=0 || height<=0) ++gClearCalls;
@@ -242,10 +255,11 @@ work/native/hud-overlay-check
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -Wno-deprecated-declarations -fobjc-arc -DUR_FLASH_LAB=1 -Inative/mac \
     -mmacosx-version-min=14.0 -x objective-c++ \
-    native/mac/{Channel,Decoder,Metrics}.mm native/mac/flash/{Stats,Tiles}.mm - \
+    native/mac/{AudioOutMac,Channel,Decoder,Metrics}.mm native/mac/flash/{Stats,Tiles}.mm - \
     -lz -framework Foundation -framework CoreFoundation \
     -framework AppKit -framework Metal -framework QuartzCore -framework CoreVideo \
     -framework CoreMedia -framework VideoToolbox -framework CoreGraphics \
+    -framework AudioToolbox -framework CoreAudio \
     -o work/native/viewer-hud-ring-check <<'EOF'
 #import <AppKit/AppKit.h>
 #include "Viewer.mm"
@@ -275,6 +289,8 @@ uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
 - (int)testHudSlot;
 - (id<MTLTexture>)testHudRingAt:(int)idx;
 - (void)testSetHudInFlight:(uint32_t)val at:(int)idx;
+- (bool)testPresentGateEnabled;
+- (uint64_t)testPresentGatePending;
 @end
 @implementation URViewer (URViewerUnitTest)
 - (CAMetalLayer *)testLayer { return _layer; }
@@ -283,6 +299,14 @@ uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
 - (id<MTLTexture>)testHudRingAt:(int)idx { return _hudRing[idx]; }
 - (void)testSetHudInFlight:(uint32_t)val at:(int)idx {
     (*_hudInFlight)[size_t(idx)].store(val, std::memory_order_release);
+}
+- (bool)testPresentGateEnabled {
+    std::lock_guard lock(_mutex);
+    return _presentGate.enabled;
+}
+- (uint64_t)testPresentGatePending {
+    std::lock_guard lock(_mutex);
+    return _presentGate.pendingTicket;
 }
 @end
 
@@ -300,11 +324,14 @@ int main() {
         URViewer *viewer = [[URViewer alloc] initWithLink:link view:win.contentView];
         assert(viewer != nil);
 
-        // 1. Windowed mode invariants: maximumDrawableCount == 2, SDR dynamic range.
+        // 1. Windowed mode invariants: maximumDrawableCount == 2, SDR dynamic range,
+        // and PresentGate enabled for non-login desktop displaySync == NO.
         CAMetalLayer *layer = [viewer testLayer];
         assert(layer != nil);
         assert(layer.maximumDrawableCount == 2);
         assert(!layer.displaySyncEnabled);
+        assert([viewer testPresentGateEnabled]);
+        assert([viewer testPresentGatePending] == 0);
         assert(!layer.wantsExtendedDynamicRangeContent);
 #if defined(__MAC_26_0)
         if (@available(macOS 26.0, *)) {
@@ -397,16 +424,18 @@ int main() {
         [viewer layout:win.contentView.bounds exclude:NSZeroRect];
         assert(layer.maximumDrawableCount == 3);
 
-        // 4. Fullscreen Direct-to-Display && displaySync == YES -> strictly 2;
-        // toggling displaySync back to NO in fullscreen restores 3.
+        // 4. Fullscreen Direct-to-Display && displaySync == YES -> strictly 2 & gate bypassed;
+        // toggling displaySync back to NO in fullscreen restores 3 & re-enables gate.
         [viewer setDisplaySync:YES];
         assert(layer.displaySyncEnabled == YES);
         assert(layer.maximumDrawableCount == 2);
+        assert(![viewer testPresentGateEnabled]);
         [viewer layout:win.contentView.bounds exclude:NSZeroRect];
         assert(layer.maximumDrawableCount == 2);
         [viewer setDisplaySync:NO];
         assert(layer.displaySyncEnabled == NO);
         assert(layer.maximumDrawableCount == 3);
+        assert([viewer testPresentGateEnabled]);
 
         // 5. Exiting fullscreen back to windowed strictly reverts to 2 & SDR dynamic range.
         win.fakeFullScreen = NO;
@@ -420,19 +449,25 @@ int main() {
 #endif
         [viewer setDisplaySync:NO];
         assert(layer.maximumDrawableCount == 2);
+        assert([viewer testPresentGateEnabled]);
         [viewer stop];
+        assert(![viewer testPresentGateEnabled] && [viewer testPresentGatePending] == 0);
 
-        // 6. Login surface strictly stays at maximumDrawableCount == 2 even in fullscreen.
+        // 6. Login surface strictly stays at maximumDrawableCount == 2 and PresentGate
+        // disabled even in fullscreen with displaySync == NO.
         auto loginLink = std::make_shared<ur::Channel>(ur::StreamFormat{1920, 1080, 120, 40000, true});
         URViewer *loginViewer = [[URViewer alloc] initWithLink:loginLink view:win.contentView];
         assert(loginViewer != nil);
         [loginViewer requireLoginSurface];
+        assert(![loginViewer testPresentGateEnabled]);
         CAMetalLayer *loginLayer = [loginViewer testLayer];
         win.fakeFullScreen = YES;
         [loginViewer layout:win.contentView.bounds exclude:NSZeroRect];
         assert(loginLayer.maximumDrawableCount == 2);
+        [loginViewer setDisplaySync:YES];
         [loginViewer setDisplaySync:NO];
         assert(loginLayer.maximumDrawableCount == 2);
+        assert(![loginViewer testPresentGateEnabled]);
 #if defined(__MAC_26_0)
         if (@available(macOS 26.0, *)) {
             assert([loginLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
@@ -470,3 +505,241 @@ int main() {
 }
 EOF
 work/native/viewer-hud-ring-check
+
+# Pure-CPU unit test for AudioOutMac SPSC ring buffer, 5 ms fade/crossfade,
+# silent-gap no-underrun, mute/volume ramp, and clock-drift nudging (zero audio HW opened).
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fobjc-arc -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -Inative/mac -mmacosx-version-min=14.0 -x objective-c++ \
+    native/mac/AudioOutMac.mm - -framework Foundation -framework AudioToolbox -framework CoreAudio \
+    -o work/native/audio-out-mac-check <<'EOF'
+#include "AudioOutMac.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+using namespace ur;
+
+static std::vector<int16_t> makeTone(uint32_t frames, int16_t ampL, int16_t ampR) {
+    std::vector<int16_t> pcm(frames * 2u);
+    for (uint32_t i = 0; i < frames; ++i) {
+        pcm[i * 2u] = ampL;
+        pcm[i * 2u + 1u] = ampR;
+    }
+    return pcm;
+}
+
+static void testPrimingFadeInAndWraparound() {
+    AudioOutMac out;
+    std::vector<float> L(480), R(480);
+
+    // Priming: below targetFrames (864) must output silence and stay priming.
+    auto tone = makeTone(480, 16384, -8192);
+    out.push(tone.data(), 480);
+    assert(out.renderFrames(L.data(), R.data(), 480)); // silent while priming
+    assert(out.isPrimingForTest());
+    for (uint32_t i = 0; i < 480; ++i) assert(L[i] == 0.0f && R[i] == 0.0f);
+
+    // Push 2nd 480-frame packet -> 960 >= 864 -> enters Playing with 240-frame (5 ms) fade-in!
+    out.push(tone.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    assert(!out.isPrimingForTest());
+    assert(L[0] == 0.0f && R[0] == 0.0f);
+    assert(L[120] > 0.24f && L[120] < 0.26f); // half of 0.5 at mid-ramp
+    assert(std::fabs(L[240] - 0.5f) < 1e-4f && std::fabs(R[240] + 0.25f) < 1e-4f);
+    for (uint32_t i = 1; i < 240; ++i) assert(L[i] >= L[i - 1]);
+
+    // Wrap around kRingCapacity (16384) multiple times and verify exact FIFO sample continuity.
+    // Note: 480 frames of `tone` remain buffered after the first renderFrames call, so iter==0
+    // drains the 2nd packet of `tone` and iter>=1 drains the ramp packet pushed on iter-1.
+    std::vector<int16_t> ramp(480 * 2u);
+    uint32_t pushSeq = 0;
+    uint32_t readSeq = 0;
+    for (int iter = 0; iter < 50; ++iter) { // 24000 frames > 16384 wrap
+        for (uint32_t i = 0; i < 480; ++i) {
+            const int16_t v = static_cast<int16_t>(1000 + ((pushSeq++) % 10000));
+            ramp[i * 2u] = v;
+            ramp[i * 2u + 1u] = static_cast<int16_t>(-v);
+        }
+        out.push(ramp.data(), 480);
+        assert(!out.renderFrames(L.data(), R.data(), 480));
+        if (iter == 0) {
+            for (uint32_t i = 0; i < 480; ++i) {
+                assert(std::fabs(L[i] - 0.5f) < 1e-4f && std::fabs(R[i] + 0.25f) < 1e-4f);
+            }
+        } else {
+            for (uint32_t i = 0; i < 480; ++i) {
+                const int16_t expected = static_cast<int16_t>(1000 + ((readSeq++) % 10000));
+                const float want = static_cast<float>(expected) / 32768.0f;
+                assert(std::fabs(L[i] - want) < 1e-5f && std::fabs(R[i] + want) < 1e-5f);
+            }
+        }
+    }
+    assert(out.totalUnderrunsForTest() == 0 && out.totalOverrunsForTest() == 0);
+    std::puts("PASS AudioOutMac priming, 5 ms fade-in & SPSC wraparound");
+}
+
+static void testOverrunCrossfade() {
+    AudioOutMac out;
+    std::vector<float> L(480), R(480);
+
+    // Enter Playing with constant +16384 (+0.5f).
+    auto pos = makeTone(480, 16384, 16384);
+    out.push(pos.data(), 480);
+    out.push(pos.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    assert(!out.isPrimingForTest());
+
+    // Push a burst exceeding kMaxBufferFrames (2880) with new signal -16384 (-0.5f).
+    auto neg = makeTone(480, -16384, -16384);
+    for (int i = 0; i < 6; ++i) out.push(neg.data(), 480); // total 480 + 2880 = 3360 > 2880
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    assert(out.totalOverrunsForTest() == 1);
+    assert(out.bufferedFrames() <= AudioOutMac::kBaseTargetFrames);
+
+    // Verify smooth 240-frame linear crossfade from +0.5f to -0.5f (no single-sample jump!).
+    assert(std::fabs(L[0] - 0.5f) < 1e-3f);
+    assert(std::fabs(L[120]) < 0.02f); // crosses zero at midpoint
+    assert(std::fabs(L[240] + 0.5f) < 1e-3f);
+    for (uint32_t i = 1; i < 480; ++i) {
+        assert(std::fabs(L[i] - L[i - 1]) < 0.01f);
+    }
+    std::puts("PASS AudioOutMac 60 ms overrun clamp & 5 ms crossfade");
+}
+
+static void testSilentGapNoUnderrunVsActiveUnderrun() {
+    AudioOutMac out;
+    std::vector<float> L(480), R(480);
+
+    // Play active audio, then 20 packets (200 ms) of trailing silence (<= 1 LSB), then stop pushing.
+    auto active = makeTone(480, 20000, 20000);
+    auto quiet = makeTone(480, 1, -1); // <= 1 LSB dither
+    out.push(active.data(), 480);
+    out.push(active.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    const uint32_t baseTarget = out.targetFramesForTest();
+
+    for (int i = 0; i < 20; ++i) {
+        out.push(quiet.data(), 480);
+        (void)out.renderFrames(L.data(), R.data(), 480);
+    }
+    // Drain remaining buffered silence -> transitions to Priming with ZERO underruns & unchanged target!
+    for (int i = 0; i < 4; ++i) (void)out.renderFrames(L.data(), R.data(), 480);
+    assert(out.isPrimingForTest());
+    assert(out.totalUnderrunsForTest() == 0);
+    assert(out.targetFramesForTest() == baseTarget);
+
+    // Also verify shorter 4-packet (40 ms) Windows WASAPI idle-suspension silence tail triggers ZERO underruns!
+    out.push(active.data(), 480);
+    out.push(active.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    for (int i = 0; i < 4; ++i) {
+        out.push(quiet.data(), 480);
+        (void)out.renderFrames(L.data(), R.data(), 480);
+    }
+    for (int i = 0; i < 4; ++i) (void)out.renderFrames(L.data(), R.data(), 480);
+    assert(out.isPrimingForTest());
+    assert(out.totalUnderrunsForTest() == 0);
+    assert(out.targetFramesForTest() == baseTarget);
+
+    // Now test a REAL active underrun with avail > 0 (partial buffer fade-out):
+    out.push(active.data(), 480);
+    out.push(active.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480)); // 480 left
+    // Render 300 -> 180 left (< 480), then render 480 -> fades 180 frames cleanly to 0!
+    assert(!out.renderFrames(L.data(), R.data(), 300));
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    assert(out.isPrimingForTest());
+    assert(out.totalUnderrunsForTest() == 1);
+    assert(out.targetFramesForTest() == baseTarget + AudioOutMac::kUnderrunBumpFrames);
+    assert(L[179] == 0.0f && L[180] == 0.0f && L[479] == 0.0f);
+    for (uint32_t i = 1; i < 180; ++i) assert(L[i] <= L[i - 1] + 1e-5f);
+
+    // Now test an abrupt 0-frame underrun (avail == 0): decays lastOutL/R smoothly to 0!
+    const uint32_t target2 = out.targetFramesForTest();
+    while (out.bufferedFrames() < target2) out.push(active.data(), 480);
+    const uint32_t availExact = out.bufferedFrames();
+    std::vector<float> bigL(availExact), bigR(availExact);
+    assert(!out.renderFrames(bigL.data(), bigR.data(), availExact)); // drains to exactly 0
+    assert(!out.isPrimingForTest() && out.bufferedFrames() == 0);
+    assert(!out.renderFrames(L.data(), R.data(), 480)); // 0-frame underrun decays smoothly
+    assert(out.isPrimingForTest());
+    assert(out.totalUnderrunsForTest() == 2);
+    assert(L[0] > 0.5f && L[239] == 0.0f && L[479] == 0.0f);
+    for (uint32_t i = 1; i < 240; ++i) assert(L[i] <= L[i - 1] + 1e-5f);
+    std::puts("PASS AudioOutMac silent-gap discrimination & active underrun fade/decay");
+}
+
+static void testMuteVolumeRampAndLiveDrain() {
+    AudioOutMac out;
+    std::vector<float> L(480), R(480);
+    auto tone = makeTone(480, 16384, 16384); // +0.5f
+
+    out.push(tone.data(), 480);
+    out.push(tone.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+
+    // Mute live: must smoothly ramp down over 240 frames (5 ms) AND keep draining readPos_!
+    out.setMuted(true);
+    out.push(tone.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480)); // ramps down during frames 0..239
+    assert(L[0] > 0.45f && L[120] > 0.2f && L[120] < 0.3f && L[240] == 0.0f && L[479] == 0.0f);
+
+    // While muted, push & render 10 more packets: must output silence (true) AND NOT grow lag!
+    for (int i = 0; i < 10; ++i) {
+        out.push(tone.data(), 480);
+        assert(out.renderFrames(L.data(), R.data(), 480)); // pure silence
+    }
+    assert(out.totalOverrunsForTest() == 0);
+    assert(out.bufferedFrames() == 480); // live pace preserved!
+
+    // Unmute at 50% volume: smooth 5 ms ramp to 0.5 * 0.5 = 0.25f.
+    out.setVolume(0.5f);
+    out.setMuted(false);
+    out.push(tone.data(), 480);
+    assert(!out.renderFrames(L.data(), R.data(), 480));
+    assert(L[0] < 0.01f && std::fabs(L[240] - 0.25f) < 1e-3f && std::fabs(L[479] - 0.25f) < 1e-3f);
+
+    // Verify sampleMetrics deltas & stop().
+    auto m1 = out.sampleMetrics(1.0);
+    assert(m1.enabled && !m1.active && m1.rcvPps == 14.0 && m1.bufMs > 0.0 && m1.underruns == 0 && m1.overruns == 0);
+    auto m2 = out.sampleMetrics(1.0);
+    assert(m2.rcvPps == 0.0);
+    out.stop();
+    out.push(tone.data(), 480);
+    assert(out.renderFrames(L.data(), R.data(), 480));
+    auto m3 = out.sampleMetrics(1.0);
+    assert(!m3.active && m3.bufMs == 0.0 && m3.rcvPps == 0.0);
+    std::puts("PASS AudioOutMac mute/volume 5 ms ramp, live drain & metrics");
+}
+
+static void testClockDriftNudging() {
+    AudioOutMac out;
+    std::vector<float> L(480), R(480);
+    auto tone = makeTone(480, 10000, -10000);
+
+    // Prime and push sustained fill > target + 480 (e.g. ~1600 frames) for > 2.5 s.
+    for (int i = 0; i < 4; ++i) out.push(tone.data(), 480); // 1920 frames
+    assert(!out.renderFrames(L.data(), R.data(), 480));     // ~1440 left
+    out.push(tone.data(), 480);                             // ~1920 left
+    for (int i = 0; i < 260; ++i) { // 2.6 s of balanced 480 in / 480 out while sitting high
+        out.push(tone.data(), 480);
+        assert(!out.renderFrames(L.data(), R.data(), 480));
+    }
+    assert(out.driftDirForTest() == +1);
+    assert(out.totalOverrunsForTest() == 0 && out.totalUnderrunsForTest() == 0);
+    std::puts("PASS AudioOutMac +/-0.1% fractional clock-drift nudging");
+}
+
+int main() {
+    testPrimingFadeInAndWraparound();
+    testOverrunCrossfade();
+    testSilentGapNoUnderrunVsActiveUnderrun();
+    testMuteVolumeRampAndLiveDrain();
+    testClockDriftNudging();
+    return 0;
+}
+EOF
+ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 work/native/audio-out-mac-check

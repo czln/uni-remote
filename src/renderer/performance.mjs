@@ -34,6 +34,10 @@ const FLOW_FIELDS = [
   ['intervalP99Ms','帧间隔 P99','近 10 秒内相邻两帧实际呈现间隔的第 99 百分位。'],
   ['hostCpuPct','被控 CPU','本期被控端进程 CPU 占用率（多核可超过 100%）。'],
   ['viewerCpuPct','主控 CPU','本期主控端进程 CPU 占用率（多核可超过 100%）。'],
+  ['audioRcvPps','音频包率','本期主控端每秒收到的原生 PCM 音频包数（静音门控期间为 0）。'],
+  ['audioBufMs','音频缓冲','主控端原生音频抖动缓冲当前深度（毫秒）。'],
+  ['audioUnderruns','音频欠载','本期播放回调因音频缓冲耗尽触发的欠载次数。'],
+  ['audioOverruns','音频溢出','本期音频缓冲积压过深触发的平滑跳帧次数。'],
 ];
 
 const LIMITATION_INFO = {
@@ -1367,13 +1371,16 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       if (flowVisible && skip && value > 0) flowCause.push([label, value]);
       const text = value == null ? '—' : key === 'tcpPeakBufferedBytes' ? fmtMs(value / 1024) + ' KiB' :
         key.endsWith('Pct') ? fmtPct(value) :
-        key.endsWith('Ms') ? fmtMsUnit(value) : fmtCount(value);
+        key.endsWith('Ms') ? fmtMsUnit(value) :
+        key.endsWith('Pps') ? fmtFps(value) + ' pps' : fmtCount(value);
       return {
         key,
         label,
         val: text,
         missing: value == null,
-        tone: (skip && value > 0) || (key.endsWith('Ms') && value >= 40) ? 'warn' : ''
+        tone: (skip && value > 0) ||
+          ((key === 'audioUnderruns' || key === 'audioOverruns') && value > 0) ||
+          (key.endsWith('Ms') && value >= 40) ? 'warn' : ''
       };
     });
     flowCause.sort((a, b) => b[1] - a[1]);

@@ -3,6 +3,8 @@
 #include <mach/mach.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ur {
 static constexpr size_t maxIntervals=2048;
@@ -99,7 +101,11 @@ void Metrics::present(Timing t,uint64_t when) {
     // The same Metal presentation can complete twice, even across reports.
     // Admit each exact local microsecond once for all metrics and markers.
     const auto now=nowUS();
-    if (!when || when==lastPresent || (when>now ? when-now>1000 : now-when>presentationWindowUS)) return;
+    if (!when || (when>now ? when-now>1000 : now-when>presentationWindowUS)) return;
+    if (when==lastPresent) {
+        viewerDiag_.dropDedup.fetch_add(1,std::memory_order_relaxed);
+        return;
+    }
     if (when>lastPresent) {
         const bool measured=t.drawableWidth && t.drawableHeight &&
             t.drawableWidth<=uint32_t(format.width) && t.drawableHeight<=uint32_t(format.height);
@@ -115,7 +121,11 @@ void Metrics::present(Timing t,uint64_t when) {
         if (presentationTimes.empty() || lastPresent-when>presentationWindowUS ||
             (presentationTimes.size()==maxIntervals+1 && when<presentationTimes.front())) return;
         auto it=std::lower_bound(presentationTimes.begin(),presentationTimes.end(),when);
-        if (it==presentationTimes.end() || *it==when) return;
+        if (it==presentationTimes.end() || *it==when) {
+            if (it!=presentationTimes.end() && *it==when)
+                viewerDiag_.dropDedup.fetch_add(1,std::memory_order_relaxed);
+            return;
+        }
         presentationTimes.insert(it,when);
     }
     if (presentationTimes.size()>maxIntervals+1) presentationTimes.pop_front();
@@ -210,9 +220,23 @@ NSDictionary *Metrics::report(bool host) {
     marks.prune(now);
     if (host) {
         const int target=targetKbps;
+        HostAudioMetrics hostAudio{};
+        if (hostAudioEnabled_.load(std::memory_order_acquire)) {
+            const uint64_t sentNow=hostAudioSent_.load(std::memory_order_relaxed);
+            const uint64_t dropNow=hostAudioDropped_.load(std::memory_order_relaxed);
+            const uint64_t dSent=sentNow-prevHostAudioSent_;
+            const uint64_t dDrop=dropNow-prevHostAudioDropped_;
+            prevHostAudioSent_=sentNow;
+            prevHostAudioDropped_=dropNow;
+            hostAudio.enabled=true;
+            hostAudio.active=hostAudioActive_.load(std::memory_order_acquire);
+            hostAudio.sendPps=static_cast<double>(dSent)/seconds;
+            hostAudio.sendDropped=dDrop;
+        }
         lock.unlock();
         // Reflects hardware-accelerated encoding (RequireHardwareAcceleratedVideoEncoder), not MaximizePowerEfficiency.
-        const std::string json=formatHostMetricsJson(c,seconds,target,cpuPct);
+        const std::string json=formatHostMetricsJson(
+            c,seconds,target,cpuPct,nullptr,true,hostAudio.enabled ? &hostAudio : nullptr);
         NSData *data=[[NSData alloc] initWithBytesNoCopy:const_cast<char *>(json.data())
                                                   length:json.size()
                                             freeWhenDone:NO];
@@ -255,9 +279,70 @@ NSDictionary *Metrics::report(bool host) {
         measured.assign(ages.begin(),ages.end());
     if (c.newPresentation)
         times.assign(presentationTimes.begin(),presentationTimes.end());
+    auto viewerAudioSampler=viewerAudioSampler_;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    static const bool diagLog=[]() {
+        const char *v=std::getenv("UR_VIEWER_DIAG");
+        return v && v[0]=='1' && v[1]=='\0';
+    }();
+    ViewerDiagSnapshot diagDelta{};
+    if (diagLog) {
+        const ViewerDiagSnapshot cur=viewerDiagTotals();
+        diagDelta.dropDecode=cur.dropDecode-prevViewerDiag_.dropDecode;
+        diagDelta.dropOutOfOrder=cur.dropOutOfOrder-prevViewerDiag_.dropOutOfOrder;
+        diagDelta.dropOverwrite=cur.dropOverwrite-prevViewerDiag_.dropOverwrite;
+        diagDelta.dropDiscard=cur.dropDiscard-prevViewerDiag_.dropDiscard;
+        diagDelta.dropDedup=cur.dropDedup-prevViewerDiag_.dropDedup;
+        diagDelta.gateHeld=cur.gateHeld-prevViewerDiag_.gateHeld;
+        diagDelta.gateGuardTimeouts=cur.gateGuardTimeouts-prevViewerDiag_.gateGuardTimeouts;
+        diagDelta.hudDeferred=cur.hudDeferred-prevViewerDiag_.hudDeferred;
+        diagDelta.nilDrawable=cur.nilDrawable-prevViewerDiag_.nilDrawable;
+        diagDelta.gpuCount=cur.gpuCount-prevViewerDiag_.gpuCount;
+        diagDelta.gpuSumUs=cur.gpuSumUs-prevViewerDiag_.gpuSumUs;
+        diagDelta.gpuMaxUs=viewerDiag_.gpuMaxUs.exchange(0,std::memory_order_relaxed);
+        diagDelta.nextDrawableCount=cur.nextDrawableCount-prevViewerDiag_.nextDrawableCount;
+        diagDelta.nextDrawableSumUs=cur.nextDrawableSumUs-prevViewerDiag_.nextDrawableSumUs;
+        diagDelta.nextDrawableMaxUs=viewerDiag_.nextDrawableMaxUs.exchange(0,std::memory_order_relaxed);
+        diagDelta.cbLagCount=cur.cbLagCount-prevViewerDiag_.cbLagCount;
+        diagDelta.cbLagSumUs=cur.cbLagSumUs-prevViewerDiag_.cbLagSumUs;
+        diagDelta.cbLagMaxUs=viewerDiag_.cbLagMaxUs.exchange(0,std::memory_order_relaxed);
+        prevViewerDiag_=cur;
+    }
+#endif
     while (!ages.empty() && ages.front().first<cutoff) ages.pop_front();
     while (!presentationTimes.empty() && presentationTimes.front()<cutoff) presentationTimes.pop_front();
     lock.unlock();
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    if (diagLog) {
+        const double gpuAvgMs=diagDelta.gpuCount
+            ? (double(diagDelta.gpuSumUs)/double(diagDelta.gpuCount))/1000.0 : 0.0;
+        const double nextDrwAvgMs=diagDelta.nextDrawableCount
+            ? (double(diagDelta.nextDrawableSumUs)/double(diagDelta.nextDrawableCount))/1000.0 : 0.0;
+        const double cbLagAvgMs=diagDelta.cbLagCount
+            ? (double(diagDelta.cbLagSumUs)/double(diagDelta.cbLagCount))/1000.0 : 0.0;
+        const double rndAvgMs=computeAverage(c.gpu).value_or(0.0);
+        const double pWtAvgMs=computeAverage(c.present).value_or(0.0);
+        std::fprintf(stderr,
+            "[ur-viewer-diag] dec=%.1f prs=%.1f drp=%u (dec=%llu ooo=%llu ovw=%llu dsc=%llu dedup=%llu) "
+            "gateHeld=%llu guard=%llu hudDef=%llu nilDrw=%llu "
+            "gpuMs=%.2f/%.2f nextDrwMs=%.2f/%.2f cbLagMs=%.2f/%.2f rndMs=%.2f pWtMs=%.2f\n",
+            c.decoded/seconds,c.presented/seconds,c.skipped(),
+            static_cast<unsigned long long>(diagDelta.dropDecode),
+            static_cast<unsigned long long>(diagDelta.dropOutOfOrder),
+            static_cast<unsigned long long>(diagDelta.dropOverwrite),
+            static_cast<unsigned long long>(diagDelta.dropDiscard),
+            static_cast<unsigned long long>(diagDelta.dropDedup),
+            static_cast<unsigned long long>(diagDelta.gateHeld),
+            static_cast<unsigned long long>(diagDelta.gateGuardTimeouts),
+            static_cast<unsigned long long>(diagDelta.hudDeferred),
+            static_cast<unsigned long long>(diagDelta.nilDrawable),
+            gpuAvgMs,diagDelta.gpuMaxUs/1000.0,
+            nextDrwAvgMs,diagDelta.nextDrawableMaxUs/1000.0,
+            cbLagAvgMs,diagDelta.cbLagMaxUs/1000.0,
+            rndAvgMs,pWtAvgMs);
+        std::fflush(stderr);
+    }
+#endif
 
     // No sorting or time-weighted calculation on the presentation thread.
     c.age.reserve(measured.size());
@@ -315,6 +400,22 @@ NSDictionary *Metrics::report(bool host) {
              @"transitP95Ms":percentile(c.transit,.95),
              @"assemblyMs":average(c.assembly),@"decodeMs":average(c.decode),@"processingMs":average(c.processing)} mutableCopy];
     if (cpuPct) out[@"viewerCpuPct"]=@(*cpuPct);
+    if (viewerAudioSampler) {
+        const ViewerAudioMetrics va=viewerAudioSampler(seconds);
+        if (va.enabled) {
+            std::string audioJson;
+            audioJson.reserve(160);
+            audioJson.push_back('{');
+            appendViewerAudioMetricsFields(audioJson,va,false);
+            audioJson.push_back('}');
+            NSData *audioData=[[NSData alloc] initWithBytesNoCopy:const_cast<char *>(audioJson.data())
+                                                           length:audioJson.size()
+                                                     freeWhenDone:NO];
+            NSDictionary *audioDict=[NSJSONSerialization JSONObjectWithData:audioData options:0 error:nil];
+            audioData=nil;
+            if ([audioDict isKindOfClass:NSDictionary.class]) [out addEntriesFromDictionary:audioDict];
+        }
+    }
     return out;
 }
 }

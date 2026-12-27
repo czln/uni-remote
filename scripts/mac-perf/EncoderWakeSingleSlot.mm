@@ -173,6 +173,9 @@ unsigned gHostSingleSlotCalls=0;
     ++gHostSingleSlotCalls;
     return gHostAcceptsSingleSlot ? YES : NO;
 }
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio { return NO; }
+#endif
 - (void)start {}
 - (void)stop {}
 @end
@@ -183,6 +186,10 @@ unsigned gHostSingleSlotCalls=0;
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {}
 - (void)setDisplaySync:(BOOL)enabled {}
 - (NSNumber *)sampleDisplaySync { return nil; }
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio { return NO; }
+- (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume { return NO; }
+#endif
 - (void)start {}
 - (void)stop {}
 @end

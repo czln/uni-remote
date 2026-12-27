@@ -25,17 +25,23 @@
 #include <openssl/sha.h>
 #include <openssl/x509.h>
 
+#include "AudioWin.hpp"
 #include "DirectTls.hpp"
 #include "DirectTlsWin.hpp"
 #include "HevcBitstream.hpp"
 #include "LocalNetworkWin.hpp"
+#include "MetricsCore.hpp"
 #include "Packet.hpp"
 
 #include <array>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -613,6 +619,428 @@ bool testLocalNetworkWin() {
     return true;
 }
 
+bool testAudioPcmConverter() {
+    using namespace ur::win::audio;
+
+    // 1. Native 48 kHz Int16 stereo fast path.
+    AudioPcmConverter conv;
+    PcmInputFormat fmt{};
+    fmt.sampleFormat = AudioSampleFormat::Int16;
+    fmt.sampleRate = 48000u;
+    fmt.channels = 2u;
+    fmt.blockAlign = 4u;
+    if (!conv.configure(fmt)) {
+        std::fprintf(stderr, "FAIL: configure(Int16 48k stereo) failed\n");
+        return false;
+    }
+    const std::array<int16_t, 8> src16 = {0, 1, -1, 12345, -12345, 32767, -32768, 500};
+    std::vector<int16_t> out;
+    const size_t n16 = conv.convert(
+        reinterpret_cast<const uint8_t *>(src16.data()), 4u, false, out);
+    if (n16 != 4u || out.size() != src16.size() ||
+        std::memcmp(out.data(), src16.data(), sizeof(src16)) != 0) {
+        std::fprintf(stderr, "FAIL: Int16 48k fast path mismatch\n");
+        return false;
+    }
+    // Silent flag must ignore nullptr srcData and output exact zeros.
+    const size_t nSil = conv.convert(nullptr, 4u, true, out);
+    if (nSil != 4u || out.size() != 8u || peakAbsInt16(out.data(), out.size()) != 0) {
+        std::fprintf(stderr, "FAIL: Int16 silent fast path mismatch\n");
+        return false;
+    }
+
+    // 2. Float32 stereo clamping (including >1.0, <-1.0, NaN, +Inf, -Inf).
+    fmt.sampleFormat = AudioSampleFormat::Float32;
+    fmt.sampleRate = 48000u;
+    fmt.channels = 2u;
+    fmt.blockAlign = 8u;
+    if (!conv.configure(fmt)) return false;
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    const std::array<float, 8> srcF32 = {
+        1.75f, -2.5f,
+        0.5f, -0.5f,
+        nanVal, infVal,
+        -infVal, 0.0f
+    };
+    const size_t nF32 = conv.convert(
+        reinterpret_cast<const uint8_t *>(srcF32.data()), 4u, false, out);
+    if (nF32 != 4u || out.size() != 8u ||
+        out[0] != 32767 || out[1] != -32767 ||
+        std::abs(static_cast<int32_t>(out[2]) - 16384) > 1 ||
+        std::abs(static_cast<int32_t>(out[3]) + 16384) > 1 ||
+        out[4] != 0 || out[5] != 0 || out[6] != 0 || out[7] != 0) {
+        std::fprintf(stderr, "FAIL: Float32 stereo clamping mismatch (%d,%d,%d,%d,%d,%d,%d,%d)\n",
+                     out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]);
+        return false;
+    }
+
+    // 3. Packed 24-bit signed little-endian PCM stereo.
+    fmt.sampleFormat = AudioSampleFormat::Int24;
+    fmt.sampleRate = 48000u;
+    fmt.channels = 2u;
+    fmt.blockAlign = 6u;
+    if (!conv.configure(fmt)) return false;
+    const std::array<uint8_t, 12> src24 = {
+        0xFFu, 0xFFu, 0x7Fu,  // +8388607 -> +32767
+        0x00u, 0x00u, 0x80u,  // -8388608 -> -32767
+        0x00u, 0x00u, 0x40u,  // +4194304 (+0.5) -> +16384
+        0xFFu, 0xFFu, 0xFFu   // -1 -> 0
+    };
+    const size_t n24 = conv.convert(src24.data(), 2u, false, out);
+    if (n24 != 2u || out.size() != 4u ||
+        out[0] != 32767 || out[1] != -32767 ||
+        std::abs(static_cast<int32_t>(out[2]) - 16384) > 1 || out[3] != 0) {
+        std::fprintf(stderr, "FAIL: Int24 conversion mismatch (%d,%d,%d,%d)\n",
+                     out[0], out[1], out[2], out[3]);
+        return false;
+    }
+
+    // 4. 5.1 ITU-R BS.775 stereo downmix + overflow clamping.
+    fmt.sampleFormat = AudioSampleFormat::Float32;
+    fmt.sampleRate = 48000u;
+    fmt.channels = 6u;
+    fmt.channelMask = kSpeakerFrontLeft | kSpeakerFrontRight | kSpeakerFrontCenter |
+                      kSpeakerLowFrequency | kSpeakerBackLeft | kSpeakerBackRight;
+    fmt.blockAlign = 24u;
+    if (!conv.configure(fmt)) return false;
+    const std::array<float, 18> src51 = {
+        // Frame 0: Center-only 0.5 -> L=R=0.5*0.707107*32767 ~= 11585
+        0.0f, 0.0f, 0.5f, 0.9f, 0.0f, 0.0f,
+        // Frame 1: BackLeft=0.5, BackRight=-0.5 -> L ~= +11585, R ~= -11585
+        0.0f, 0.0f, 0.0f, 0.0f, 0.5f, -0.5f,
+        // Frame 2: Full-scale sum (FL+BL > 1.0, FR+BR < -1.0) -> clamp +/-32767
+        0.9f, -0.9f, 0.0f, 1.0f, 0.9f, -0.9f
+    };
+    const size_t n51 = conv.convert(
+        reinterpret_cast<const uint8_t *>(src51.data()), 3u, false, out);
+    const int32_t expectC = static_cast<int32_t>(std::lround(0.5f * kInvSqrt2 * 32767.0f));
+    if (n51 != 3u || out.size() != 6u ||
+        std::abs(static_cast<int32_t>(out[0]) - expectC) > 2 ||
+        std::abs(static_cast<int32_t>(out[1]) - expectC) > 2 ||
+        std::abs(static_cast<int32_t>(out[2]) - expectC) > 2 ||
+        std::abs(static_cast<int32_t>(out[3]) + expectC) > 2 ||
+        out[4] != 32767 || out[5] != -32767) {
+        std::fprintf(stderr, "FAIL: 5.1 ITU downmix mismatch (%d,%d,%d,%d,%d,%d)\n",
+                     out[0], out[1], out[2], out[3], out[4], out[5]);
+        return false;
+    }
+
+    // 5. Continuous linear resampling: 44100 Hz -> 48000 Hz across 10 x 441-frame chunks.
+    fmt.sampleFormat = AudioSampleFormat::Float32;
+    fmt.sampleRate = 44100u;
+    fmt.channels = 2u;
+    fmt.channelMask = kSpeakerFrontLeft | kSpeakerFrontRight;
+    fmt.blockAlign = 8u;
+    if (!conv.configure(fmt)) return false;
+
+    size_t totalResampled441 = 0;
+    bool rampContinuous = true;
+    int16_t prevRampL = -1;
+    for (size_t chunk = 0; chunk < 10u; ++chunk) {
+        std::vector<float> inChunk(441u * 2u);
+        for (size_t i = 0; i < 441u; ++i) {
+            const float v = static_cast<float>(chunk * 441u + i) / 5000.0f;
+            inChunk[i * 2u] = v;
+            inChunk[i * 2u + 1u] = -v;
+        }
+        const size_t produced = conv.convert(
+            reinterpret_cast<const uint8_t *>(inChunk.data()), 441u, false, out);
+        totalResampled441 += produced;
+        for (size_t i = 0; i < produced; ++i) {
+            if (out[i * 2u] < prevRampL) {
+                rampContinuous = false;
+            }
+            prevRampL = out[i * 2u];
+        }
+    }
+    if (!rampContinuous || totalResampled441 < 4798u || totalResampled441 > 4801u) {
+        std::fprintf(stderr, "FAIL: 44.1k->48k resampler continuous=%d total=%zu\n",
+                     rampContinuous ? 1 : 0, totalResampled441);
+        return false;
+    }
+
+    // 6. Downsampling: 96000 Hz -> 48000 Hz (960 frames -> 480 frames).
+    fmt.sampleRate = 96000u;
+    if (!conv.configure(fmt)) return false;
+    std::vector<float> in96k(960u * 2u, 0.25f);
+    const size_t n96 = conv.convert(
+        reinterpret_cast<const uint8_t *>(in96k.data()), 960u, false, out);
+    if (n96 != 480u || std::abs(static_cast<int32_t>(out[0]) - 8192) > 2) {
+        std::fprintf(stderr, "FAIL: 96k->48k downsampler mismatch (n=%zu s0=%d)\n",
+                     n96, out.empty() ? 0 : out[0]);
+        return false;
+    }
+
+    std::printf("PASS: AudioPcmConverter (Int16/Float32/Int24/5.1 downmix/clamping/44.1k&96k SRC)\n");
+    return true;
+}
+
+bool testAudioPacketizerAndSilenceGate() {
+    using namespace ur::win::audio;
+
+    struct CapturedPkt {
+        ur::Packet hdr{};
+        std::vector<int16_t> pcm;
+    };
+
+    AudioPacketizer pktz;
+    std::vector<CapturedPkt> emitted;
+    ur::AudioSendResult nextResult = ur::AudioSendResult::sent;
+
+    auto emit = [&](const ur::Packet &pkt, const int16_t *pcm, size_t byteLen) -> ur::AudioSendResult {
+        CapturedPkt item{};
+        item.hdr = pkt;
+        item.pcm.assign(pcm, pcm + byteLen / sizeof(int16_t));
+        emitted.push_back(std::move(item));
+        return nextResult;
+    };
+
+    auto makeTone = [](size_t frames, int16_t val) {
+        return std::vector<int16_t>(frames * 2u, val);
+    };
+
+    // 1. Variable chunk accumulation: 200 + 280 + 500 + 460 = 1440 frames -> 3 x 480-frame packets.
+    const uint64_t t0 = 10'000'000ULL;
+    auto c200 = makeTone(200u, 1000);
+    auto c280 = makeTone(280u, 2000);
+    auto c500 = makeTone(500u, 3000);
+    auto c460 = makeTone(460u, 4000);
+
+    // Chunk 1: 200 frames -> buffered only, 0 packets emitted.
+    pktz.pushSamples(c200.data(), 200u, (t0 - 4166ULL) * 10ULL, false, false, t0, emit);
+    if (!emitted.empty() || pktz.bufferedFrames() != 200u) {
+        std::fprintf(stderr, "FAIL: unexpected emission after 200 frames\n");
+        return false;
+    }
+
+    // Chunk 2: 280 frames -> completes 480 frames, emits seq=1 with discontinuity flag.
+    // QPC back-dates by 200 buffered frames (~4166 us).
+    const uint64_t t1 = t0 + 5833ULL;
+    const uint64_t chunk2StartUs = t1 - 5833ULL;
+    pktz.pushSamples(c280.data(), 280u, chunk2StartUs * 10ULL, false, false, t1, emit);
+    if (emitted.size() != 1u || !emitted[0].hdr.validAudio() ||
+        emitted[0].hdr.seq != 1u || emitted[0].hdr.size != ur::audioFrameBytes ||
+        (emitted[0].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u ||
+        emitted[0].hdr.capture >= chunk2StartUs) {
+        std::fprintf(stderr, "FAIL: packet 1 validation/QPC back-date failed\n");
+        return false;
+    }
+
+    // Chunk 3 & 4: 500 + 460 frames -> emits seq=2 (no disc) and seq=3 (TIMESTAMP_ERROR fallback).
+    pktz.pushSamples(c500.data(), 500u, (t1 + 10000ULL - 10416ULL) * 10ULL,
+                     false, false, t1 + 10000ULL, emit);
+    pktz.pushSamples(c460.data(), 460u, 999ULL /*garbage*/, true /*tsError*/,
+                     false, t1 + 20000ULL, emit);
+    if (emitted.size() != 3u ||
+        !emitted[1].hdr.validAudio() || emitted[1].hdr.seq != 2u ||
+        (emitted[1].hdr.sets[2] & ur::audioFlagDiscontinuity) != 0u ||
+        !emitted[2].hdr.validAudio() || emitted[2].hdr.seq != 3u ||
+        emitted[2].hdr.capture == 99ULL) {
+        std::fprintf(stderr, "FAIL: packet 2/3 validation or tsError fallback failed\n");
+        return false;
+    }
+
+    // 2. Dropped send sets discontinuity on the next delivered packet; DATA_DISCONTINUITY does too.
+    auto c480 = makeTone(480u, 5000);
+    nextResult = ur::AudioSendResult::dropped;
+    pktz.pushSamples(c480.data(), 480u, 0ULL, false, false, t1 + 30000ULL, emit); // seq=4 dropped
+    nextResult = ur::AudioSendResult::sent;
+    pktz.pushSamples(c480.data(), 480u, 0ULL, false, false, t1 + 40000ULL, emit); // seq=5 must carry disc
+    pktz.pushSamples(c480.data(), 480u, 0ULL, false, true /*dataDisc*/, t1 + 50000ULL, emit); // seq=6 disc
+    if (emitted.size() != 6u ||
+        (emitted[4].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u ||
+        (emitted[5].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u) {
+        std::fprintf(stderr, "FAIL: drop/DATA_DISCONTINUITY flag propagation failed\n");
+        return false;
+    }
+
+    // 3. Dual-Trigger Silence Gate — Trigger 1 (active-zero 20-packet / 200 ms trail).
+    emitted.clear();
+    auto ditherQuiet = makeTone(480u, 1); // abs == 1 <= kSilencePeakThreshold -> quiet!
+    for (uint32_t i = 0; i < 25u; ++i) {
+        pktz.pushSamples(ditherQuiet.data(), 480u, 0ULL, false, false,
+                         t1 + 60000ULL + i * 10000ULL, emit);
+    }
+    if (emitted.size() != kActiveSilenceTrailPackets || !pktz.inSilence()) {
+        std::fprintf(stderr, "FAIL: active-zero silence gate emitted %zu (want %u), inSilence=%d\n",
+                     emitted.size(), kActiveSilenceTrailPackets, pktz.inSilence() ? 1 : 0);
+        return false;
+    }
+
+    // Wake from silence with abs(sample) == 2 (> 1) -> must emit with discontinuity!
+    emitted.clear();
+    auto wakeTone = makeTone(480u, -2);
+    pktz.pushSamples(wakeTone.data(), 480u, 0ULL, false, false, t1 + 400000ULL, emit);
+    if (emitted.size() != 1u || pktz.inSilence() ||
+        (emitted[0].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u) {
+        std::fprintf(stderr, "FAIL: wake from active silence gate failed\n");
+        return false;
+    }
+
+    // 4. Dual-Trigger Silence Gate — Trigger 2 (WASAPI idle suspension flush).
+    // Feed 200 partial audible frames -> call onIdleTimeout -> 1 zero-padded + 4 zero packets.
+    emitted.clear();
+    auto partial200 = makeTone(200u, 7777);
+    pktz.pushSamples(partial200.data(), 200u, 0ULL, false, false, t1 + 410000ULL, emit);
+    if (!emitted.empty() || pktz.bufferedFrames() != 200u) {
+        std::fprintf(stderr, "FAIL: partial 200 frames should stay buffered before idle timeout\n");
+        return false;
+    }
+    pktz.onIdleTimeout(t1 + 435000ULL, emit);
+    if (emitted.size() != 1u + kIdleFlushZeroPackets || !pktz.inSilence() ||
+        pktz.bufferedFrames() != 0u) {
+        std::fprintf(stderr, "FAIL: idle suspension flush emitted %zu (want %u), inSilence=%d\n",
+                     emitted.size(), 1u + kIdleFlushZeroPackets, pktz.inSilence() ? 1 : 0);
+        return false;
+    }
+    // Verify first flush packet preserved all 200 audible frames and zero-padded the remaining 280.
+    bool padOk = true;
+    for (size_t i = 0; i < 400u; ++i) {
+        if (emitted[0].pcm[i] != 7777) padOk = false;
+    }
+    for (size_t i = 400u; i < kAudioPacketSamples; ++i) {
+        if (emitted[0].pcm[i] != 0) padOk = false;
+    }
+    for (size_t k = 1u; k < emitted.size(); ++k) {
+        if (!emitted[k].hdr.validAudio() ||
+            peakAbsInt16(emitted[k].pcm.data(), emitted[k].pcm.size()) != 0) {
+            padOk = false;
+        }
+    }
+    if (!padOk) {
+        std::fprintf(stderr, "FAIL: idle flush zero-padding or synthetic zero packets corrupted\n");
+        return false;
+    }
+
+    // Repeated idle timeout while already silent must emit 0 packets.
+    emitted.clear();
+    pktz.onIdleTimeout(t1 + 935000ULL, emit);
+    if (!emitted.empty()) {
+        std::fprintf(stderr, "FAIL: idle timeout while inSilence emitted %zu packets\n", emitted.size());
+        return false;
+    }
+
+    // Stream reset (hot-swap) preserves monotonic seq and arms discontinuity.
+    const uint64_t seqBeforeReset = pktz.lastSeq();
+    pktz.onStreamReset();
+    pktz.pushSamples(wakeTone.data(), 480u, 0ULL, false, false, t1 + 1000000ULL, emit);
+    if (emitted.size() != 1u || emitted[0].hdr.seq != seqBeforeReset + 1ULL ||
+        (emitted[0].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u) {
+        std::fprintf(stderr, "FAIL: hot-swap stream reset broke monotonic seq or discontinuity\n");
+        return false;
+    }
+
+    // 5. HostAudioMetrics JSON formatting check.
+    ur::HostCounts hc{};
+    ur::HostAudioMetrics am{};
+    am.enabled = true;
+    am.active = true;
+    am.sendPps = 100.0;
+    am.sendDropped = 3;
+    const std::string json = ur::formatHostMetricsJson(hc, 1.0, 20000, std::nullopt, nullptr, true, &am);
+    if (json.find("\"audioHostActive\":true") == std::string::npos ||
+        json.find("\"audioSendPps\":100.000") == std::string::npos ||
+        json.find("\"audioSendDropped\":3") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: formatHostMetricsJson missing audio fields: %s\n", json.c_str());
+        return false;
+    }
+
+    std::printf("PASS: AudioPacketizer (480f framing, QPC timestamp, dual-trigger silence gate, metrics JSON)\n");
+    return true;
+}
+
+bool testDirectTlsAudioLane() {
+    TestIdentity hostId, viewerId;
+    if (!generateSelfSignedP256("UniRemoteAudioHost", hostId) ||
+        !generateSelfSignedP256("UniRemoteAudioViewer", viewerId)) {
+        return false;
+    }
+
+    std::array<uint8_t, 32> proof{};
+    if (RAND_bytes(proof.data(), static_cast<int>(proof.size())) != 1) return false;
+
+    auto server = ur::DirectTls::create();
+    auto client = ur::DirectTls::create();
+
+    ur::DirectTlsConfig sCfg{};
+    sCfg.localIPv4 = 0x7f000001u;
+    sCfg.remoteIPv4 = 0x7f000001u;
+    sCfg.certDer = hostId.certDer.data();
+    sCfg.certLen = static_cast<uint32_t>(hostId.certDer.size());
+    sCfg.rawKey = hostId.rawKey.data();
+    sCfg.rawKeyLen = 97;
+    sCfg.peerPin = viewerId.pin.data();
+    sCfg.proof = proof.data();
+    sCfg.allowLoopback = true;
+
+    uint16_t port = 0;
+    if (!server->openServer(sCfg, &port) || port < 1024) return false;
+
+    // Pre-handshake trySendAudio must drop non-blockingly without killing the listener.
+    ur::Packet audioPkt{};
+    audioPkt.kind = ur::audio;
+    audioPkt.seq = 1;
+    audioPkt.capture = 10000;
+    audioPkt.encoded = 20000;
+    audioPkt.sets[0] = ur::audioSampleRate;
+    audioPkt.sets[1] = ur::audioChannels;
+    audioPkt.sets[2] = ur::audioCodecPcm16 | ur::audioFlagDiscontinuity;
+    audioPkt.size = ur::audioFrameBytes;
+    const std::vector<uint8_t> pcmBytes(ur::audioFrameBytes, 0x33u);
+
+    if (server->trySendAudio(&audioPkt, sizeof(audioPkt), pcmBytes.data(), pcmBytes.size()) !=
+        ur::AudioSendResult::dropped) {
+        std::fprintf(stderr, "FAIL: pre-handshake trySendAudio did not return dropped\n");
+        server->stop(ur::stopped);
+        return false;
+    }
+
+    ur::DirectTlsConfig cCfg{};
+    cCfg.localIPv4 = 0x7f000001u;
+    cCfg.remoteIPv4 = 0x7f000001u;
+    cCfg.port = port;
+    cCfg.certDer = viewerId.certDer.data();
+    cCfg.certLen = static_cast<uint32_t>(viewerId.certDer.size());
+    cCfg.rawKey = viewerId.rawKey.data();
+    cCfg.rawKeyLen = 97;
+    cCfg.peerPin = hostId.pin.data();
+    cCfg.proof = proof.data();
+    cCfg.allowLoopback = true;
+
+    if (!client->openClient(cCfg) ||
+        !ur::win::waitDirectTlsHandshake(server, 5000) ||
+        !ur::win::waitDirectTlsHandshake(client, 5000)) {
+        client->stop(ur::stopped);
+        server->stop(ur::stopped);
+        return false;
+    }
+
+    const ur::AudioSendResult sendRes =
+        server->trySendAudio(&audioPkt, sizeof(audioPkt), pcmBytes.data(), pcmBytes.size());
+    ur::Packet rxHdr{};
+    std::vector<uint8_t> rxBody(ur::audioFrameBytes);
+    int errReason = 0;
+    const bool rxOk = sendRes == ur::AudioSendResult::sent &&
+                      client->read(&rxHdr, sizeof(rxHdr), &errReason) &&
+                      rxHdr.validAudio() && rxHdr.seq == 1u &&
+                      client->read(rxBody.data(), rxBody.size(), &errReason) &&
+                      rxBody == pcmBytes;
+
+    server->stop(ur::stopped);
+    client->stop(ur::stopped);
+
+    const ur::AudioSendResult closedRes =
+        server->trySendAudio(&audioPkt, sizeof(audioPkt), pcmBytes.data(), pcmBytes.size());
+    if (!rxOk || closedRes != ur::AudioSendResult::closed) {
+        std::fprintf(stderr, "FAIL: DirectTls audio lane send/receive or closed check failed\n");
+        return false;
+    }
+
+    std::printf("PASS: DirectTls 3-lane trySendAudio (pre-handshake drop, live delivery, post-stop closed)\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -622,6 +1050,9 @@ int main() {
     if (!testDirectTlsRejectsBadPin()) return 1;
     if (!testWaitDirectTlsHandshake()) return 1;
     if (!testLocalNetworkWin()) return 1;
+    if (!testAudioPcmConverter()) return 1;
+    if (!testAudioPacketizerAndSilenceGate()) return 1;
+    if (!testDirectTlsAudioLane()) return 1;
     std::printf("ALL WIN UNIT TESTS PASSED!\n");
     return 0;
 }

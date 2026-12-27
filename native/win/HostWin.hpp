@@ -2,6 +2,7 @@
 #include "AdaptiveRate.hpp"
 #include "AdmissionPressure.hpp"
 #include "AdmissionTiming.hpp"
+#include "AudioWin.hpp"
 #include "ByteCredit.hpp"
 #include "CaptureRate.hpp"
 #include "CaptureWin.hpp"
@@ -36,6 +37,7 @@ public:
     void setSourceHz(double hz) noexcept;
     bool useLocalCursor() noexcept;
     bool useSingleSlotEncoder() noexcept;
+    bool enableAudio() noexcept;
 
     void start();
     void stop();
@@ -74,6 +76,7 @@ private:
     bool localCursor_ = false;
     bool singleSlot_ = false;
     bool adaptive_ = true;
+    bool audioEnabled_ = false;
 
     std::unique_ptr<ByteCredit> byteCredit_;
     ConfirmClock confirm_;
@@ -99,6 +102,7 @@ private:
     std::unique_ptr<CaptureWin> capture_;
     std::unique_ptr<ColorConvertWin> converter_;
     std::unique_ptr<IEncoderWin> encoder_;
+    std::unique_ptr<AudioWin> audio_;
 
     std::mutex writeMu_;
     std::condition_variable writeCv_;

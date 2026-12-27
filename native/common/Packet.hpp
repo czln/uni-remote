@@ -27,6 +27,19 @@ inline constexpr uint32_t packetMagic = 0x31565255u;         // "URV1" little en
 inline constexpr uint64_t stillTag = 0x31524C4954535255ULL;  // "URSTILR1" little endian
 inline constexpr uint64_t StillTag = stillTag;
 
+enum AudioCodec : uint32_t {
+    audioCodecPcm16 = 1
+};
+
+inline constexpr uint32_t audioFlagDiscontinuity = 0x100u;
+inline constexpr uint32_t audioSampleRate = 48000u;
+inline constexpr uint32_t audioChannels = 2u;
+inline constexpr uint32_t audioFrameSamples = 480u; // 10 ms @ 48 kHz
+inline constexpr uint32_t audioFrameBytes = audioFrameSamples * audioChannels * 2u; // 1920 B
+inline constexpr size_t maxAudioPayload = 16384u; // ~85 ms cap, multiple of 4
+static_assert(audioFrameBytes == 1920u);
+static_assert(maxAudioPayload >= audioFrameBytes && (maxAudioPayload % 4u) == 0);
+
 struct StreamFormat {
     int width = 0, height = 0, fps = 0, kbps = 0;
     bool hevc = false;
@@ -49,11 +62,12 @@ enum Kind : uint32_t {
     video = 1,
     ack = 2,
     ping = 3,
-    pong = 4
+    pong = 4,
 #ifdef UR_FLASH_LAB
-    , patch = 5,
-    canvasReady = 6
+    patch = 5,
+    canvasReady = 6,
 #endif
+    audio = 7
 };
 
 struct Packet {
@@ -71,6 +85,15 @@ struct Packet {
             (!display || display <= capture) && size >= prefix + 5 && size <= prefix + maxPayload &&
             sets[0] <= maxParameter && sets[1] <= maxParameter && sets[2] <= maxParameter &&
             ((sets[0] && sets[1] && (hevc ? !!sets[2] : !sets[2])) || (!prefix && expected != 1));
+    }
+
+    constexpr bool validAudio() const noexcept {
+        return magic == packetMagic && kind == audio && seq > 0 && capture > 0 &&
+            encoded >= capture && (encoded - capture) < 30'000'000ULL &&
+            display == 0 && submit == 0 && input == 0 &&
+            sets[0] == audioSampleRate && sets[1] == audioChannels &&
+            (sets[2] & 0xFFu) == audioCodecPcm16 && (sets[2] & ~0x1FFu) == 0 &&
+            size >= 4u && size <= maxAudioPayload && (size % 4u) == 0;
     }
 };
 

@@ -58,7 +58,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   try {tcp=lib.func('bool ur_tcp(int, void *)');} catch {}
-  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay,enableAudio,viewerSetAudio;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
@@ -69,6 +69,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');} catch {}
     try {openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');} catch {}
     try {hudOverlay=lib.func('void ur_hud_overlay(void *, const uint8_t *, int, int, double, double, double, double)');} catch {}
+    try {enableAudio=lib.func('bool ur_enable_audio(void *)');} catch {}
+    try {viewerSetAudio=lib.func('bool ur_viewer_set_audio(void *, bool, float)');} catch {}
   }
   const hasDirectHost=typeof openDirectHost==='function';
   const hasDirectViewer=typeof openDirectViewer==='function';
@@ -93,7 +95,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       enableTrial=lib.func('bool ur_flash_enable(void *,uint32_t)');
     } catch { /* An ordinary build deliberately omits experimental symbols. */ }
   }
-  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode})=>{
+  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio})=>{
     const viewer=role==='viewer';
     const directMode=directTls!==undefined;
     const wipeDirect=()=>{
@@ -295,6 +297,9 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       // This also guards the pre-login and ordinary lock-screen viewers.
       // Their relay permits only the original, zero-padded ping and ACK.
       if (viewer && authentication===false) enableStillRecovery?.(pointer);
+      if (audio===true && authentication===false && trialMode===undefined && enableAudio) {
+        try { enableAudio(pointer); } catch { /* Audio is non-fatal to video. */ }
+      }
       start(pointer);
       poll=setInterval(()=>check(),20);
       const buffer=authentication?null:Buffer.alloc(4096);
@@ -359,6 +364,12 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         return input(pointer,mark);
       },
       sync(enabled) { if (pointer && viewer && !authentication && typeof enabled==='boolean') sync(pointer,enabled); },
+      setAudio(enabled,volume=1) {
+        if (!pointer || !viewer || authentication || trialMode!==undefined || !viewerSetAudio) return false;
+        const clamped=typeof volume==='number' && Number.isFinite(volume)
+          ? Math.min(1,Math.max(0,volume)) : 1;
+        try { return viewerSetAudio(pointer,Boolean(enabled),clamped)===true; } catch { return false; }
+      },
       layout(rect,allowFullscreen=false) {
         if (pointer && viewer && validLayout(rect,allowFullscreen===true && !authentication)) layout(pointer,...rect);
       },
@@ -391,6 +402,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'directTlsViewer',{value:hasDirectViewer});
   Object.defineProperty(launch,'directTls',{value:hasDirectHost || hasDirectViewer});
   Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
+  Object.defineProperty(launch,'audioHost',{value:typeof enableAudio==='function'});
+  Object.defineProperty(launch,'audioViewer',{value:typeof enableAudio==='function' && typeof viewerSetAudio==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideoPath({packaged=false,platform=hostPlatform(),arch=hostArch(),

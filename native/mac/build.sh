@@ -4,7 +4,7 @@ cd "$(dirname "$0")/../.."
 out=$1
 options=()
 case "$2" in
-    production) options+=(-DUR_WINDOW_PREVIEW=1 native/mac/first-login/PeerCode.mm native/mac/network/LocalNetwork.mm native/mac/preview/{MacWindow,Trial,Lease,Receiver,Detached}.mm -framework Network -framework IOKit)
+    production) options+=(-DUR_WINDOW_PREVIEW=1 native/mac/first-login/PeerCode.mm native/mac/network/LocalNetwork.mm native/mac/preview/{MacWindow,Trial,Lease,Receiver,Detached}.mm -framework Network -framework IOKit -framework AudioToolbox -framework CoreAudio)
         if [[ "${UNI_FLASH_LAB:-0}" == 1 ]]; then
             options+=(-DUR_FLASH_LAB=1 native/mac/flash/{Scene,Stats,Tiles,Wire}.mm -lz)
         fi

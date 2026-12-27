@@ -16,7 +16,9 @@ const FLOW_COLUMNS=[
   'skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
   'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
   'ackWaitP95Ms','videoRttMaxMs','viewerLoopLagMaxMs','controlRttMaxMs','controlRttAgeMs','controlRttCount',
-  'hostCpuPct','viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs'
+  'hostCpuPct','viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs',
+  'audioHostActive','audioSendPps','audioSendDropped',
+  'audioActive','audioRcvPps','audioBufMs','audioUnderruns','audioOverruns'
 ];
 
 const EXPECTED_COLUMNS = [
@@ -220,6 +222,9 @@ test('continuous presentation timing round-trips while previous native exports k
   assert.equal(active.hostSampleAgeMs,8.5);
   assert.equal(active.hostSampleId,1);
   assert.equal(active.hostLateMs,null);
+  const v14=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('freezeMaxMs')+1));
+  assert.equal(v14[0].length,101);
+  assert.deepEqual(parseSession(v14.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
   const v13=lines.map(l=>l.split(',').slice(0,EXPECTED_COLUMNS.indexOf('controlRttCount')+1));
   assert.equal(v13[0].length,94);
   assert.deepEqual(parseSession(v13.map(cells=>cells.join(',')).join('\n'),schema),[active,idle]);
@@ -272,7 +277,7 @@ test('continuous presentation timing round-trips while previous native exports k
   const v3Length=EXPECTED_COLUMNS.indexOf('tcpBufferedBytes')+1;
   for (const key of EXPECTED_COLUMNS.slice(v3Length)) assert.equal(legacy[key],null);
   for (let n=v3Length+1;n<EXPECTED_COLUMNS.length;n++) {
-    if ([v4,v5,v6,v7,v8,v9,v10,v11,v12,v13].some(version=>version[0].length===n)) continue;
+    if ([v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14].some(version=>version[0].length===n)) continue;
     const partial=lines.map(l=>l.split(',').slice(0,n).join(',')).join('\n');
     assert.throws(()=>parseSession(partial,schema));
   }

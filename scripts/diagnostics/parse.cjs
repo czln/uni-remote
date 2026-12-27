@@ -12,9 +12,13 @@ function parseSession(text, schema) {
     skipAdmission:65535,skipCodec:65535,tcpPeakBufferedBytes:0xffffffff,controlRttCount:1000};
   const flowTimes = {packetQueueP95Ms:30000,encodeP95Ms:30000,hostLoopLagMaxMs:30000,relayBlockedMs:30000,
     ackWaitP95Ms:60000,videoRttMaxMs:60000,viewerLoopLagMaxMs:60000,controlRttMaxMs:60000,controlRttAgeMs:60000};
+  const audioCounts = {audioSendDropped:65535,audioUnderruns:65535,audioOverruns:65535};
+  const audioRates = {audioSendPps:2000,audioRcvPps:2000};
+  const nativeTransport = t => t === 'metal' || t === 'd3d11';
   const nativeStart = CSV_COLUMNS.indexOf('hostCpuPct');
   const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
     Number.isSafeInteger(source) && size <= source;
+  const v14 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('freezeMaxMs')+1);
   const v13 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('controlRttCount')+1);
   const v12 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('displaySync')+1);
   const v11 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('visibleAgeDurationMs')+1);
@@ -33,6 +37,7 @@ function parseSession(text, schema) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/, MAX_ROWS + 3);
   const header = lines.shift();
   const columns = header === CSV_COLUMNS.join(',') ? CSV_COLUMNS
+    : header === v14.join(',') ? v14
     : header === v13.join(',') ? v13
     : header === v12.join(',') ? v12
     : header === v11.join(',') ? v11
@@ -60,12 +65,12 @@ function parseSession(text, schema) {
       const key = columns[i], value = cells[i];
       if (value === '') continue;
       if (key === 'hardware' || key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder' ||
-          key === 'displaySync') {
+          key === 'displaySync' || key === 'audioHostActive' || key === 'audioActive') {
         if (value !== 'true' && value !== 'false') fail();
         // The early hardware flag and the final energy efficiency flag differ.
         if (key !== 'hardware') row[key] = value === 'true';
       } else if (key === 'transport') {
-        if (value!=='metal' && value!=='webrtc') fail();
+        if (!nativeTransport(value) && value!=='webrtc') fail();
         row[key]=value;
       } else if (key === 'codec' || key === 'limitation') {
         const allowed = key === 'codec' ? APPROVED_CODECS : APPROVED_LIMITATIONS;
@@ -82,11 +87,15 @@ function parseSession(text, schema) {
         if (Object.hasOwn(flowCounts,key) && (!Number.isInteger(number) || number > flowCounts[key])) fail();
         if (Object.hasOwn(flowTimes,key) && number > flowTimes[key]) fail();
         if (nativeStart >= 0 && i >= nativeStart) {
-          if (row.transport !== 'metal') fail();
+          if (!nativeTransport(row.transport)) fail();
           if (key.endsWith('Ms')) {
             if (number > 60000) fail();
           } else if (key.endsWith('CpuPct')) {
             if (number > 6400) fail();
+          } else if (Object.hasOwn(audioCounts, key)) {
+            if (!Number.isInteger(number) || number > audioCounts[key]) fail();
+          } else if (Object.hasOwn(audioRates, key)) {
+            if (number > audioRates[key]) fail();
           } else fail();
         }
         if (key === 'rttSamples' && (!Number.isInteger(number) || number > 64)) fail();
@@ -100,19 +109,20 @@ function parseSession(text, schema) {
       }
     }
     if (row.elapsedMs == null || row.elapsedMs < previous) fail();
-    if (row.displaySync != null && row.transport !== 'metal') fail();
+    if ((row.displaySync != null || row.audioHostActive != null || row.audioActive != null) &&
+        !nativeTransport(row.transport)) fail();
     if (row.drawableWidth != null || row.drawableHeight != null) {
       if (!validAxis(row.drawableWidth,row.width) || !validAxis(row.drawableHeight,row.height)) fail();
     }
     if (row.hostLateMs!=null && (
       !Number.isInteger(row.hostLateMs) || row.hostLateMs<1 || row.hostLateMs>500 ||
-      row.transport!=='metal' || row.hostSampleId==null || row.hostSampleAgeMs==null || row.hostIntervalMs==null
+      !nativeTransport(row.transport) || row.hostSampleId==null || row.hostSampleAgeMs==null || row.hostIntervalMs==null
     )) fail();
     // Match the viewer-only export contract, leaving older columns untouched.
     const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
       visibleAgeOver100Pct:over100, visibleAgeDurationMs:span}=row;
     if (p95!=null || over50!=null || over100!=null || span!=null) {
-      if (row.transport!=='metal' || row.clockBoundMs==null || !(row.presentFps>0) ||
+      if (!nativeTransport(row.transport) || row.clockBoundMs==null || !(row.presentFps>0) ||
           !Number.isInteger(row.ageSamples) || row.ageSamples<1 || row.ageSamples>2048 ||
           !Number.isInteger(row.presentIntervalSamples) || row.presentIntervalSamples<1 || row.presentIntervalSamples>2048 ||
           p95==null || p95>10500 || over50==null || over50>100 || over100==null || over100>over50 ||

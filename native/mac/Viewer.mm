@@ -7,12 +7,16 @@
 #include <memory>
 #include "Decoder.hpp"
 #include "Endpoints.hpp"
+#ifdef UR_DESKTOP_AUDIO
+#include "AudioOutMac.hpp"
+#endif
 #ifdef UR_FLASH_LAB
 namespace ur::flash {
 uint32_t readPresentedScene(CVPixelBufferRef image,double& contrast);
 }
 #endif
 #include "LoginVisibility.hpp"
+#include "PresentGate.hpp"
 #include "Shader.h"
 #ifdef UR_RENDER_COMPARE
 extern "C" void displayed(uint64_t index,double time);
@@ -140,6 +144,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     dispatch_source_t _pulse;
     std::mutex _mutex;
     ur::Image _latest;
+    ur::PresentGate _presentGate;
     std::optional<ur::LoginVisibility> _login;
     ur::Timing _timing;
     uint64_t _seq;
@@ -171,6 +176,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     __weak NSWindow *_observedWindow;
     uint32_t _flashVisibilityEpoch;
 #endif
+#ifdef UR_DESKTOP_AUDIO
+    std::shared_ptr<ur::AudioOutMac> _audio;
+    bool _audioEnabled;
+#endif
 }
 
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view {
@@ -198,6 +207,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _layer.opaque=YES;
     _layer.wantsExtendedDynamicRangeContent=NO;
     _layer.maximumDrawableCount=2;
+    _presentGate.setEnabled(true);
     _direct=dispatch_queue_create("local.uniremote.present",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
     _surface.layer=_layer;
@@ -339,6 +349,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     {
         std::lock_guard lock(_mutex);
         _fullscreenFill=false;
+        _presentGate.clearDeferredHud();
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         _hudHole=NSZeroRect;
         _hudRedraw=false;
@@ -407,6 +418,41 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 
 - (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
 
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio {
+    if (!NSThread.isMainThread || _login || _streaming || _audioEnabled ||
+        !_link->stats.enabled() || _link->status()!=ur::waiting) return NO;
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return NO;
+#endif
+    auto audio=std::make_shared<ur::AudioOutMac>();
+    {
+        std::lock_guard lock(_mutex);
+        if (_streaming || _audioEnabled) return NO;
+        _audioEnabled=true;
+        _audio=audio;
+    }
+    _link->stats.setViewerAudioSampler([audio](double seconds) {
+        return audio->sampleMetrics(seconds);
+    });
+    return YES;
+}
+
+- (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume {
+    if (!NSThread.isMainThread || _login || !_link->alive()) return NO;
+    std::shared_ptr<ur::AudioOutMac> audio;
+    {
+        std::lock_guard lock(_mutex);
+        audio=_audio;
+    }
+    if (!audio) return NO;
+    const float clamped=std::isfinite(volume) ? std::clamp(volume,0.0f,1.0f) : 1.0f;
+    audio->setVolume(clamped);
+    audio->setMuted(!enabled);
+    return YES;
+}
+#endif
+
 // Called only by the login viewer bridge, before workers start.
 - (void)requireLoginSurface {
     {
@@ -425,6 +471,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
 #endif
         _login.emplace();
+        _presentGate.reset();
+        _presentGate.setEnabled(false);
+#ifdef UR_DESKTOP_AUDIO
+        _audioEnabled=false;
+        _audio.reset();
+#endif
     }
     if (NSThread.isMainThread && _layer && _layer.maximumDrawableCount!=2) {
         [CATransaction begin];
@@ -554,6 +606,15 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     }
     [self syncPromotionLock];
 #endif
+#ifdef UR_DESKTOP_AUDIO
+    std::shared_ptr<ur::AudioOutMac> audio;
+    {
+        std::lock_guard lock(_mutex);
+        audio=_audio;
+    }
+    // Fail-soft: leaves active=false if no output device exists so video never fails.
+    if (audio) (void)audio->start();
+#endif
     auto link=_link;
     auto global=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
     _pulse=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,global);
@@ -580,10 +641,25 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         // Move the desktop timer's initial pulse here so it always precedes
         // the first video ACK on the same socket, including a static screen.
         if (still && !link->send(still->heartbeat(ur::nowUS()))) return;
+#ifdef UR_DESKTOP_AUDIO
+        ur::OnAudio onAudio;
+        if (audio) {
+            onAudio=[audio](const ur::Packet& pkt,const uint8_t *bytes,size_t size) {
+                const uint32_t frames=static_cast<uint32_t>(size/(ur::audioChannels*sizeof(int16_t)));
+                const bool disc=(pkt.sets[2]&ur::audioFlagDiscontinuity)!=0;
+                audio->push(reinterpret_cast<const int16_t *>(bytes),frames,disc);
+            };
+        }
+        ur::Decoder decoder(link,[weakSelf](ur::Image image,ur::Timing stamp,uint64_t index) {
+            URViewer *viewer=weakSelf;
+            if (viewer) [viewer publish:std::move(image) stamp:stamp seq:index];
+        },still,std::move(onAudio));
+#else
         ur::Decoder decoder(link,[weakSelf](ur::Image image,ur::Timing stamp,uint64_t index) {
             URViewer *viewer=weakSelf;
             if (viewer) [viewer publish:std::move(image) stamp:stamp seq:index];
         },still);
+#endif
         decoder.run();
     });
 }
@@ -710,23 +786,64 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
 }
 
+- (void)restoreDeferredHudLocked {
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+    bool isTrial=false;
+#ifdef UR_FLASH_LAB
+    isTrial=bool(_link->trial);
+#endif
+    if (_presentGate.takeDeferredHud() && _fullscreenFill && bool(_lastImage) && !_login && !isTrial)
+        _hudRedraw=true;
+#else
+    (void)_presentGate.takeDeferredHud();
+#endif
+}
+
+- (void)completePresentTicket:(uint64_t)ticket fromGuard:(bool)fromGuard {
+    if (!ticket) return;
+    std::lock_guard lock(_mutex);
+    if (!_presentGate.completePresent(ticket)) return;
+    if (fromGuard) _link->stats.recordViewerGateGuardTimeout();
+    [self restoreDeferredHudLocked];
+    [self scheduleLocked:false];
+}
+
 // Acquire a drawable before choosing an image. If the compositor is busy,
 // intermediate frames can be replaced while nextDrawable is waiting. Retry
 // a transient nil result even if the remote desktop has since become static.
 - (void)scheduleLocked:(bool)retry {
+    const bool haveVideo=bool(_latest);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
-    const bool hasWork=bool(_latest) || (_hudRedraw && _fullscreenFill && bool(_lastImage) && !_login);
-#else
-    const bool hasWork=bool(_latest);
+    bool isTrial=false;
+#ifdef UR_FLASH_LAB
+    isTrial=bool(_link->trial);
 #endif
-    if (_enqueued || !_visible || !hasWork || !_link->alive()) return;
+    const bool haveHud=!haveVideo && _hudRedraw && _fullscreenFill &&
+        bool(_lastImage) && !_login && !isTrial;
+#else
+    const bool haveHud=false;
+#endif
+    if (_enqueued || !_visible || (!haveVideo && !haveHud) || !_link->alive()) return;
+    if (haveVideo && !_presentGate.canSubmitVideo()) {
+        _link->stats.recordViewerGateHeld();
+        return;
+    }
+    if (haveHud && !_presentGate.canSubmitHud()) {
+        if (!_presentGate.hudDeferred) _link->stats.recordViewerHudDeferred();
+        _presentGate.deferHud();
+        return;
+    }
     if (retry) {
         if (!_retryScheduled) {
             _retryScheduled=true;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,50*NSEC_PER_MSEC),_direct,^{
-                std::lock_guard lock(self->_mutex);
-                self->_retryScheduled=false;
-                [self scheduleLocked:false];
+            const int64_t retryMs=_link->format.fps>=100 ? 4 : 8;
+            __weak URViewer *weakSelf=self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,retryMs*NSEC_PER_MSEC),_direct,^{
+                URViewer *viewer=weakSelf;
+                if (!viewer) return;
+                std::lock_guard lock(viewer->_mutex);
+                viewer->_retryScheduled=false;
+                [viewer scheduleLocked:false];
             });
         }
         return;
@@ -735,7 +852,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     dispatch_async(_direct,^{
         @autoreleasepool {
             if (!self->_link->alive()) return;
-            [self draw:[self->_layer nextDrawable]];
+            const uint64_t t0=ur::nowUS();
+            id<CAMetalDrawable> drawable=[self->_layer nextDrawable];
+            self->_link->stats.recordViewerNextDrawableUS(ur::nowUS()-t0);
+            [self draw:drawable];
         }
     });
 }
@@ -743,7 +863,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 - (void)publish:(ur::Image)image stamp:(ur::Timing)stamp seq:(uint64_t)seq {
     const bool usable=!_login || ur::loginDetail(image.get());
     std::lock_guard lock(_mutex);
-    if (seq<=_seq) { _link->stats.skip(); return; }
+    if (seq<=_seq) { _link->stats.skip(); _link->stats.recordViewerDropOutOfOrder(); return; }
     if (_login) {
         if (!_link->alive()) return;
         using Action=ur::LoginVisibility::Action;
@@ -768,6 +888,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     }
     if (_latest) {
         _link->stats.skip();
+        _link->stats.recordViewerDropOverwrite();
 #ifdef UR_FLASH_LAB
         if (_link->trial) _link->trial->stats.count("skippedPresent");
 #endif
@@ -785,6 +906,8 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     ur::Image image;
     ur::Timing stamp;
     uint64_t seq=0;
+    uint64_t presentTicket=0;
+    uint64_t guardTimeoutMs=0;
     bool fullscreenFill=false;
     bool hudOnly=false;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -813,11 +936,22 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         const bool haveHudRedraw=false;
 #endif
         if (!_visible || (!haveLatest && !haveHudRedraw) || !link->alive()) return;
-        if (!drawable) { [self scheduleLocked:true]; return; }
+        if (haveLatest && !_presentGate.canSubmitVideo()) return;
+        if (!haveLatest && haveHudRedraw && !_presentGate.canSubmitHud()) {
+            _presentGate.deferHud();
+            return;
+        }
+        if (!drawable) {
+            link->stats.recordViewerNilDrawable();
+            [self scheduleLocked:true];
+            return;
+        }
         if (haveLatest) {
             image=std::move(_latest);
             stamp=_timing;
             seq=_seq;
+            presentTicket=_presentGate.beginVideoPresent();
+            guardTimeoutMs=_presentGate.guardTimeoutMs(link->format.fps);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
             if (!_login && !isTrial) _lastImage=image;
             _hudRedraw=false;
@@ -841,6 +975,14 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         boundsSize=_boundsSize;
 #endif
     }
+    struct PresentTicketGuard {
+        URViewer *viewer;
+        uint64_t ticket;
+        void dismiss() noexcept { ticket=0; }
+        ~PresentTicketGuard() {
+            if (ticket && viewer) [viewer completePresentTicket:ticket fromGuard:false];
+        }
+    } ticketGuard{self, presentTicket};
     auto raw=image.get();
     CVMetalTextureRef y=nullptr,uv=nullptr;
     auto make=[&](CVMetalTextureRef *dst,int plane,MTLPixelFormat type) {
@@ -946,8 +1088,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             displayed(stamp.capture,presented.presentedTime);
 #endif
             // Check before converting. Discarded drawables can lack a valid time.
+            const uint64_t cbNowUS=ur::nowUS();
             const auto us=presented.presentedTime*1e6+0.5;
-            const uint64_t shown=us>=1 && us<double(ur::nowUS()+1001) ? uint64_t(us) : 0;
+            const uint64_t shown=us>=1 && us<double(cbNowUS+1001) ? uint64_t(us) : 0;
             if (shown && shown>=stamp.decoded) {
                 if (login) {
                     URViewer *viewer=weakSelf;
@@ -956,6 +1099,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
                     if (viewer->_login->presented(seq)) link->ready();
                     return;
                 }
+                if (cbNowUS>=shown) link->stats.recordViewerCbLagUS(cbNowUS-shown);
                 link->stats.present(stamp,shown);
 #ifdef UR_FLASH_LAB
                 if (auto t=link->trial.get()) {
@@ -972,6 +1116,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
                 }
 #endif
                 link->ready();
+                if (presentTicket) {
+                    URViewer *viewer=weakSelf;
+                    if (viewer) [viewer completePresentTicket:presentTicket fromGuard:false];
+                }
             } else {
                 // A drawable can be discarded when the window is hidden between
                 // commit and presentation. An idle desktop may never send another
@@ -979,12 +1127,26 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
                 URViewer *viewer=weakSelf;
                 if (!viewer) return;
                 std::lock_guard lock(viewer->_mutex);
-                if (seq!=viewer->_seq) { link->stats.skip(); return; }
-                viewer->_latest=image;
-                [viewer scheduleLocked:true];
+                const bool superseded=(seq!=viewer->_seq);
+                if (superseded) {
+                    link->stats.skip();
+                    link->stats.recordViewerDropDiscard();
+                } else {
+                    viewer->_latest=image;
+                }
+                const bool released=viewer->_presentGate.completePresent(presentTicket);
+                if (superseded) {
+                    if (released) {
+                        [viewer restoreDeferredHudLocked];
+                        [viewer scheduleLocked:false];
+                    }
+                } else {
+                    [viewer scheduleLocked:true];
+                }
             }
         }];
     }
+    __weak URViewer *weakCompletedSelf=self;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> command){
         (void)image;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -992,16 +1154,32 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         if (hudSlot>=0 && hudInFlight)
             (*hudInFlight)[size_t(hudSlot)].fetch_sub(1,std::memory_order_release);
 #endif
+        if (command.status==MTLCommandBufferStatusCompleted &&
+            command.GPUEndTime>command.GPUStartTime && command.GPUStartTime>0) {
+            const double gpuMs=(command.GPUEndTime-command.GPUStartTime)*1000.0;
+            link->stats.recordViewerGpuUS(uint64_t(gpuMs*1000.0+0.5));
 #ifdef UR_FLASH_LAB
-        if (link->trial && command.status==MTLCommandBufferStatusCompleted &&
-            command.GPUEndTime>command.GPUStartTime && command.GPUStartTime>0)
-            link->trial->stats.sample("gpuMs",(command.GPUEndTime-command.GPUStartTime)*1000.0);
+            if (link->trial) link->trial->stats.sample("gpuMs",gpuMs);
 #endif
+        }
         CFRelease(y); CFRelease(uv);
-        if (command.status==MTLCommandBufferStatusError) link->stop(ur::noRenderer);
+        if (command.status==MTLCommandBufferStatusError) {
+            link->stop(ur::noRenderer);
+            URViewer *viewer=weakCompletedSelf;
+            if (viewer) [viewer completePresentTicket:presentTicket fromGuard:false];
+        }
     }];
+    ticketGuard.dismiss();
     [cb presentDrawable:drawable];
     [cb commit];
+    if (presentTicket) {
+        __weak URViewer *weakGuardSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,int64_t(guardTimeoutMs*NSEC_PER_MSEC)),_direct,^{
+            URViewer *viewer=weakGuardSelf;
+            if (!viewer || !link->alive()) return;
+            [viewer completePresentTicket:presentTicket fromGuard:true];
+        });
+    }
     if (++_drawCount%60==0) CVMetalTextureCacheFlush(_cache,0);
 }
 
@@ -1010,11 +1188,25 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     bool wantThree=false;
     {
         std::lock_guard lock(_mutex);
-        _displaySyncEnabled=bool(enabled);
+        const bool nextSync=bool(enabled);
+        const bool toggled=(_displaySyncEnabled!=nextSync);
+        _displaySyncEnabled=nextSync;
         bool isTrial=false;
 #ifdef UR_FLASH_LAB
         isTrial=bool(_link->trial);
 #endif
+        if (toggled) {
+            const bool hadDeferredHud=_presentGate.hudDeferred;
+            _presentGate.reset();
+            _presentGate.setEnabled(!_displaySyncEnabled && !_login);
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+            if (hadDeferredHud && _fullscreenFill && bool(_lastImage) && !_login && !isTrial)
+                _hudRedraw=true;
+#else
+            (void)hadDeferredHud;
+#endif
+            [self scheduleLocked:false];
+        }
         wantThree=!enabled && _fullscreenFill && !_login && !isTrial;
     }
     const NSUInteger wantDrawables=wantThree ? 3u : 2u;
@@ -1040,12 +1232,20 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _link->stop();
     if (_pulse) dispatch_source_cancel(_pulse);
     [NSNotificationCenter.defaultCenter removeObserver:self];
+#ifdef UR_DESKTOP_AUDIO
+    std::shared_ptr<ur::AudioOutMac> audio;
+#endif
     {
         std::lock_guard lock(_mutex);
 #ifndef UR_RENDER_COMPARE
         _streaming=false;
 #endif
+#ifdef UR_DESKTOP_AUDIO
+        audio=std::move(_audio);
+#endif
         _fullscreenFill=false;
+        _presentGate.reset();
+        _presentGate.setEnabled(false);
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         _hudTexture=nil;
         _hudSlot=-1;
@@ -1057,6 +1257,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
 #endif
     }
+#ifdef UR_DESKTOP_AUDIO
+    if (audio) audio->stop();
+#endif
 #ifndef UR_RENDER_COMPARE
     auto teardown=^{
         if (self->_promotionLink) {

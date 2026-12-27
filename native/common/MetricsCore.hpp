@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -223,6 +224,24 @@ struct TcpTelemetry {
     bool valid = false;
 };
 
+// Zero-allocation host-side audio telemetry matching src/main/metrics.cjs.
+struct HostAudioMetrics {
+    bool enabled = false;
+    bool active = false;
+    double sendPps = 0.0;
+    uint64_t sendDropped = 0;
+};
+
+// Zero-allocation viewer-side audio telemetry matching src/main/metrics.cjs.
+struct ViewerAudioMetrics {
+    bool enabled = false;
+    bool active = false;
+    double rcvPps = 0.0;
+    double bufMs = 0.0;
+    uint64_t underruns = 0;
+    uint64_t overruns = 0;
+};
+
 // Computed host metrics snapshot for one reporting interval.
 struct HostMetricsSnapshot {
     std::optional<double> hostIntervalMs;
@@ -374,9 +393,30 @@ inline void appendJsonString(std::string &out, const char *key, const char *val,
     out.push_back('"');
 }
 
+inline void appendHostAudioMetricsFields(std::string &out,
+                                         const HostAudioMetrics &audio,
+                                         bool comma = true) {
+    if (!audio.enabled) return;
+    appendJsonBool(out, "audioHostActive", audio.active, comma);
+    appendJsonNumber(out, "audioSendPps", audio.sendPps);
+    appendJsonUint(out, "audioSendDropped", audio.sendDropped);
+}
+
+inline void appendViewerAudioMetricsFields(std::string &out,
+                                           const ViewerAudioMetrics &audio,
+                                           bool comma = true) {
+    if (!audio.enabled) return;
+    appendJsonBool(out, "audioActive", audio.active, comma);
+    appendJsonNumber(out, "audioRcvPps", audio.rcvPps);
+    appendJsonNumber(out, "audioBufMs", audio.bufMs);
+    appendJsonUint(out, "audioUnderruns", audio.underruns);
+    appendJsonUint(out, "audioOverruns", audio.overruns);
+}
+
 inline void appendHostMetricsFields(std::string &out,
                                     const HostMetricsSnapshot &s,
-                                    const TcpTelemetry *tcp = nullptr) {
+                                    const TcpTelemetry *tcp = nullptr,
+                                    const HostAudioMetrics *hostAudio = nullptr) {
     appendJsonNumber(out, "hostIntervalMs", s.hostIntervalMs, false);
     appendJsonNumber(out, "captureFps", s.captureFps);
     appendJsonNumber(out, "encodeFps", s.encodeFps);
@@ -410,27 +450,57 @@ inline void appendHostMetricsFields(std::string &out,
         appendJsonUint(out, "tcpRetransmitBytes", tcp->txRetransmitBytes);
         appendJsonUint(out, "tcpBufferedBytes", tcp->bufferedBytes);
     }
+    if (hostAudio && hostAudio->enabled) {
+        appendHostAudioMetricsFields(out, *hostAudio);
+    }
 }
 
 template <typename AppendExtras>
+    requires std::invocable<AppendExtras, std::string &>
 inline std::string formatHostMetricsJson(const HostMetricsSnapshot &s,
                                          const TcpTelemetry *tcp,
+                                         const HostAudioMetrics *hostAudio,
                                          AppendExtras &&appendExtras) {
     std::string out;
     out.reserve(hostJsonReserveBytes);
     out.push_back('{');
-    appendHostMetricsFields(out, s, tcp);
+    appendHostMetricsFields(out, s, tcp, hostAudio);
     appendExtras(out);
     out.push_back('}');
     return out;
 }
 
+template <typename AppendExtras>
+    requires std::invocable<AppendExtras, std::string &>
 inline std::string formatHostMetricsJson(const HostMetricsSnapshot &s,
-                                         const TcpTelemetry *tcp = nullptr) {
-    return formatHostMetricsJson(s, tcp, [](std::string &) noexcept {});
+                                         const TcpTelemetry *tcp,
+                                         AppendExtras &&appendExtras) {
+    return formatHostMetricsJson(s, tcp, nullptr, static_cast<AppendExtras &&>(appendExtras));
+}
+
+inline std::string formatHostMetricsJson(const HostMetricsSnapshot &s,
+                                         const TcpTelemetry *tcp = nullptr,
+                                         const HostAudioMetrics *hostAudio = nullptr) {
+    return formatHostMetricsJson(s, tcp, hostAudio, [](std::string &) noexcept {});
 }
 
 template <typename AppendExtras>
+    requires std::invocable<AppendExtras, std::string &>
+inline std::string formatHostMetricsJson(HostCounts &counts,
+                                         double seconds,
+                                         int targetKbps,
+                                         std::optional<double> cpuPct,
+                                         const TcpTelemetry *tcp,
+                                         bool powerEfficientEncoder,
+                                         const HostAudioMetrics *hostAudio,
+                                         AppendExtras &&appendExtras) {
+    const HostMetricsSnapshot s =
+        computeHostMetricsSnapshot(counts, seconds, targetKbps, cpuPct, powerEfficientEncoder);
+    return formatHostMetricsJson(s, tcp, hostAudio, static_cast<AppendExtras &&>(appendExtras));
+}
+
+template <typename AppendExtras>
+    requires std::invocable<AppendExtras, std::string &>
 inline std::string formatHostMetricsJson(HostCounts &counts,
                                          double seconds,
                                          int targetKbps,
@@ -440,7 +510,7 @@ inline std::string formatHostMetricsJson(HostCounts &counts,
                                          AppendExtras &&appendExtras) {
     const HostMetricsSnapshot s =
         computeHostMetricsSnapshot(counts, seconds, targetKbps, cpuPct, powerEfficientEncoder);
-    return formatHostMetricsJson(s, tcp, static_cast<AppendExtras &&>(appendExtras));
+    return formatHostMetricsJson(s, tcp, nullptr, static_cast<AppendExtras &&>(appendExtras));
 }
 
 inline std::string formatHostMetricsJson(HostCounts &counts,
@@ -448,10 +518,11 @@ inline std::string formatHostMetricsJson(HostCounts &counts,
                                          int targetKbps,
                                          std::optional<double> cpuPct = std::nullopt,
                                          const TcpTelemetry *tcp = nullptr,
-                                         bool powerEfficientEncoder = true) {
+                                         bool powerEfficientEncoder = true,
+                                         const HostAudioMetrics *hostAudio = nullptr) {
     const HostMetricsSnapshot s =
         computeHostMetricsSnapshot(counts, seconds, targetKbps, cpuPct, powerEfficientEncoder);
-    return formatHostMetricsJson(s, tcp);
+    return formatHostMetricsJson(s, tcp, hostAudio);
 }
 
 } // namespace ur

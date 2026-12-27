@@ -5,6 +5,7 @@
 #include "SourceSkip.hpp"
 #include "TimeWin.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -34,7 +35,13 @@ public:
     void posted(uint32_t marker);
     uint64_t afterInput(uint64_t sourceTime);
 
-    std::string reportHostJson(const TcpTelemetry *tcp = nullptr);
+    void enableAudio() noexcept;
+    void setAudioActive(bool active) noexcept;
+    void recordAudioSent() noexcept;
+    void recordAudioDropped() noexcept;
+
+    std::string reportHostJson(const TcpTelemetry *tcp = nullptr,
+                               const HostAudioMetrics *hostAudioOverride = nullptr);
 
 private:
     const Diagnostics mode_;
@@ -45,6 +52,10 @@ private:
     uint64_t lastReport_ = 0;
     InputMarkerRing marks_{};
     CpuUsageTracker cpu_{};
+    std::atomic<bool> audioEnabled_{false};
+    std::atomic<bool> audioActive_{false};
+    std::atomic<uint64_t> audioSent_{0};
+    std::atomic<uint64_t> audioDropped_{0};
 };
 
 } // namespace ur::win

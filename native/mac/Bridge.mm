@@ -4,6 +4,7 @@
 #ifdef UR_WINDOW_PREVIEW
 #include "preview/Lease.h"
 #endif
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
 #include <netinet/in.h>
@@ -243,6 +244,32 @@ UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *endpoint) {
     if (endpoint && !endpoint->authentication && !endpoint->host && NSThread.isMainThread && !endpoint->started)
         [(URViewer *)endpoint->session enableStillRecovery];
 }
+#ifdef UR_DESKTOP_AUDIO
+// Desktop-only audio opt-in, valid exclusively pre-start on unlocked non-trial sessions.
+UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *endpoint) {
+    if (!NSThread.isMainThread || !endpoint || endpoint->authentication || endpoint->started ||
+        !endpoint->link->stats.enabled() || endpoint->link->status()!=ur::waiting) return false;
+#ifdef UR_FLASH_LAB
+    if (endpoint->link->trial) return false;
+#endif
+    @autoreleasepool {
+        if (endpoint->host) return [(URHost *)endpoint->session enableAudio] ? true : false;
+        return [(URViewer *)endpoint->session enableAudio] ? true : false;
+    }
+}
+UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *endpoint,bool enabled,float volume) {
+    if (!NSThread.isMainThread || !endpoint || endpoint->host || endpoint->authentication ||
+        !endpoint->link->stats.enabled() || !endpoint->link->alive() || !std::isfinite(volume))
+        return false;
+#ifdef UR_FLASH_LAB
+    if (endpoint->link->trial) return false;
+#endif
+    const float clamped=std::clamp(volume,0.0f,1.0f);
+    @autoreleasepool {
+        return [(URViewer *)endpoint->session setAudioEnabled:(enabled ? YES : NO) volume:clamped] ? true : false;
+    }
+}
+#endif
 UR_BRIDGE_API void ur_start(UrEndpoint *endpoint) {
     endpoint->started=true;
     @autoreleasepool { [endpoint->session start]; }

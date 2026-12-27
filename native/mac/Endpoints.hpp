@@ -1,6 +1,13 @@
 #pragma once
 #import <AppKit/AppKit.h>
 #include "Channel.hpp"
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && \
+    !defined(UR_COMPARE) && !defined(UR_RENDER_COMPARE) && !defined(UR_LAN_RECEIVER) && \
+    !defined(UR_STILL_CPU)
+#ifndef UR_DESKTOP_AUDIO
+#define UR_DESKTOP_AUDIO
+#endif
+#endif
 #ifdef UR_WINDOW_PREVIEW
 #if defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
 #error "An isolated login window must not be linked into a fixture"
@@ -22,6 +29,9 @@ namespace preview { struct Source; }
 - (pid_t)loginOwnerPID;
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
 - (BOOL)useLocalCursor;
+#endif
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio;
 #endif
 @property(nonatomic) double sourceHz;
 @end
@@ -45,6 +55,10 @@ namespace preview { struct Source; }
 - (NSNumber *)sampleDisplaySync;
 #endif
 - (void)layout:(NSRect)rect exclude:(NSRect)hole;
+#ifdef UR_DESKTOP_AUDIO
+- (BOOL)enableAudio;
+- (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume;
+#endif
 @end
 
 @interface URViewer (LoginVisibility)

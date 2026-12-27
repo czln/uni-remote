@@ -53,7 +53,28 @@ uint64_t MetricsWin::afterInput(uint64_t sourceTime) {
     return marks_.afterInput(sourceTime);
 }
 
-std::string MetricsWin::reportHostJson(const TcpTelemetry *tcp) {
+void MetricsWin::enableAudio() noexcept {
+    if (!enabled()) return;
+    audioEnabled_.store(true, std::memory_order_release);
+}
+
+void MetricsWin::setAudioActive(bool active) noexcept {
+    if (!enabled()) return;
+    audioActive_.store(active, std::memory_order_release);
+}
+
+void MetricsWin::recordAudioSent() noexcept {
+    if (!enabled()) return;
+    audioSent_.fetch_add(1ULL, std::memory_order_relaxed);
+}
+
+void MetricsWin::recordAudioDropped() noexcept {
+    if (!enabled()) return;
+    audioDropped_.fetch_add(1ULL, std::memory_order_relaxed);
+}
+
+std::string MetricsWin::reportHostJson(const TcpTelemetry *tcp,
+                                       const HostAudioMetrics *hostAudioOverride) {
     if (!enabled()) return {};
 
     std::unique_lock<std::mutex> lock(mutex_);
@@ -76,7 +97,24 @@ std::string MetricsWin::reportHostJson(const TcpTelemetry *tcp) {
         commonTcp.bufferedBytes = tcp->bufferedBytes;
         commonTcp.valid = true;
     }
-    return formatHostMetricsJson(c, seconds, target, cpuPct, commonTcp.valid ? &commonTcp : nullptr);
+
+    ur::HostAudioMetrics hostAudio{};
+    const ur::HostAudioMetrics *audioPtr = nullptr;
+    if (hostAudioOverride) {
+        audioPtr = hostAudioOverride->enabled ? hostAudioOverride : nullptr;
+    } else if (audioEnabled_.load(std::memory_order_acquire)) {
+        hostAudio.enabled = true;
+        hostAudio.active = audioActive_.load(std::memory_order_acquire);
+        const uint64_t sentDelta = audioSent_.exchange(0ULL, std::memory_order_acq_rel);
+        const uint64_t dropDelta = audioDropped_.exchange(0ULL, std::memory_order_acq_rel);
+        hostAudio.sendPps = static_cast<double>(sentDelta) / seconds;
+        hostAudio.sendDropped = dropDelta;
+        audioPtr = &hostAudio;
+    }
+
+    return formatHostMetricsJson(c, seconds, target, cpuPct,
+                                 commonTcp.valid ? &commonTcp : nullptr,
+                                 true, audioPtr);
 }
 
 } // namespace ur::win

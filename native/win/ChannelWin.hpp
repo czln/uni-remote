@@ -49,6 +49,8 @@ public:
     bool header(Packet &packet);
     bool send(Packet packet, const uint8_t *bytes = nullptr);
     bool sendOwned(std::vector<uint8_t> &&framed, bool priority = false);
+    AudioSendResult sendAudio(const Packet &packet, const void *bytes);
+    AudioSendResult sendAudioOwned(std::vector<uint8_t> &&framed);
     bool waitHandshake(uint32_t timeoutMs) const;
     bool queryTcpTelemetry(TcpTelemetry &out) const;
 
@@ -56,6 +58,7 @@ private:
     std::shared_ptr<DirectTls> direct_;
     std::mutex writeLock_;
     std::mutex controlWriteLock_;
+    std::mutex audioWriteLock_;
     ChannelState state_;
 };
 

@@ -69,6 +69,7 @@ UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *endpoint);
 UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *endpoint);
 
 UR_BRIDGE_API bool ur_tcp(int socket, uint64_t *out);
 UR_BRIDGE_API void ur_layout(
@@ -91,6 +92,8 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
     const uint8_t *certDer, uint32_t certLen,
     const uint8_t *rawKey, uint32_t rawKeyLen,
     const uint8_t *peerPin, const uint8_t *proof);
+
+UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *endpoint, bool enabled, float volume);
 
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display, int w, int h, int *fd);

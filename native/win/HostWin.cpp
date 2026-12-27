@@ -17,11 +17,17 @@ constexpr DWORD kCreateWaitableTimerHighResolution = 0x00000002u;
 constexpr DWORD kCreateWaitableTimerHighResolution = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
 #endif
 
-// Local power-throttling definitions for seamless Win10 / Win11 SDK compatibility.
+// Local process-information definitions for seamless Win10 / Win11 SDK compatibility.
+constexpr int kProcessInformationMemoryPriority = 0;
+constexpr ULONG kMemoryPriorityNormal = 5u;
 constexpr ULONG kPowerThrottlingCurrentVersion = 1u;
 constexpr ULONG kPowerThrottlingExecutionSpeed = 0x1u;
 constexpr ULONG kPowerThrottlingIgnoreTimerResolution = 0x4u;
 constexpr int kProcessInformationPowerThrottling = 4;
+
+struct MemoryPriorityInfoCompat {
+    ULONG memoryPriority;
+};
 
 struct PowerThrottlingStateCompat {
     ULONG version;
@@ -29,6 +35,7 @@ struct PowerThrottlingStateCompat {
     ULONG stateMask;
 };
 
+using PFN_GetProcessInformation = BOOL(WINAPI *)(HANDLE, int, LPVOID, DWORD);
 using PFN_SetProcessInformation = BOOL(WINAPI *)(HANDLE, int, LPVOID, DWORD);
 
 using PFN_AvSetMmThreadCharacteristicsW = HANDLE(WINAPI *)(LPCWSTR, LPDWORD);
@@ -192,51 +199,127 @@ bool HostWin::useSingleSlotEncoder() noexcept {
     return true;
 }
 
-void HostWin::applyPowerThrottling(bool enable) noexcept {
-    static SRWLOCK powerThrottlingLock = SRWLOCK_INIT;
-    static std::atomic<int> powerThrottlingRefs{0};
+bool HostWin::enableAudio() noexcept {
+    if (started_.load(std::memory_order_acquire) || audioEnabled_ || !link_ ||
+        !link_->stats.enabled() || link_->status() != waiting) {
+        return false;
+    }
+    audioEnabled_ = true;
+    link_->stats.enableAudio();
+    return true;
+}
 
-    ScopedSrwLock guard(powerThrottlingLock);
+void HostWin::applyPowerThrottling(bool enable) noexcept {
+    static SRWLOCK sessionBoostLock = SRWLOCK_INIT;
+    static int sessionBoostRefs = 0;
+    static bool powerThrottlingApplied = false;
+    static bool priorityClassApplied = false;
+    static DWORD savedPriorityClass = 0;
+    static bool memoryPriorityApplied = false;
+    static ULONG savedMemoryPriority = kMemoryPriorityNormal;
+
+    ScopedSrwLock guard(sessionBoostLock);
     if (enable) {
         if (powerThrottlingActive_) return;
-        if (powerThrottlingRefs.load(std::memory_order_acquire) == 0) {
+        if (sessionBoostRefs == 0) {
+            const HANDLE proc = GetCurrentProcess();
             HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+            auto *getProcInfo = kernel32
+                ? loadProc<PFN_GetProcessInformation>(kernel32, "GetProcessInformation")
+                : nullptr;
             auto *setProcInfo = kernel32
                 ? loadProc<PFN_SetProcessInformation>(kernel32, "SetProcessInformation")
                 : nullptr;
-            if (!setProcInfo) return;
 
-            PowerThrottlingStateCompat state{};
-            state.version = kPowerThrottlingCurrentVersion;
-            state.controlMask = kPowerThrottlingIgnoreTimerResolution | kPowerThrottlingExecutionSpeed;
-            state.stateMask = 0; // Opt out of Win11 EcoQoS and background 15.6 ms timer degradation.
-            bool ok = setProcInfo(GetCurrentProcess(), kProcessInformationPowerThrottling,
-                                  &state, static_cast<DWORD>(sizeof(state))) != FALSE;
-            if (!ok) {
-                // Windows 10 (<22000) does not recognize IGNORE_TIMER_RESOLUTION; opt out of ExecutionSpeed.
-                state.controlMask = kPowerThrottlingExecutionSpeed;
-                state.stateMask = 0;
-                ok = setProcInfo(GetCurrentProcess(), kProcessInformationPowerThrottling,
-                                 &state, static_cast<DWORD>(sizeof(state))) != FALSE;
-            }
-            if (!ok) return;
-        }
-        powerThrottlingRefs.fetch_add(1, std::memory_order_acq_rel);
-        powerThrottlingActive_ = true;
-    } else if (powerThrottlingActive_) {
-        powerThrottlingActive_ = false;
-        if (powerThrottlingRefs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-            auto *setProcInfo = kernel32
-                ? loadProc<PFN_SetProcessInformation>(kernel32, "SetProcessInformation")
-                : nullptr;
+            // 1. Opt out of Win11 EcoQoS and background 15.6 ms timer degradation.
             if (setProcInfo) {
                 PowerThrottlingStateCompat state{};
                 state.version = kPowerThrottlingCurrentVersion;
-                state.controlMask = 0; // Return control of all power-throttling mechanisms to OS default.
+                state.controlMask = kPowerThrottlingIgnoreTimerResolution | kPowerThrottlingExecutionSpeed;
                 state.stateMask = 0;
-                (void)setProcInfo(GetCurrentProcess(), kProcessInformationPowerThrottling,
-                                  &state, static_cast<DWORD>(sizeof(state)));
+                bool ok = setProcInfo(proc, kProcessInformationPowerThrottling,
+                                      &state, static_cast<DWORD>(sizeof(state))) != FALSE;
+                if (!ok) {
+                    // Windows 10 (<22000) does not recognize IGNORE_TIMER_RESOLUTION; opt out of ExecutionSpeed.
+                    state.controlMask = kPowerThrottlingExecutionSpeed;
+                    state.stateMask = 0;
+                    ok = setProcInfo(proc, kProcessInformationPowerThrottling,
+                                     &state, static_cast<DWORD>(sizeof(state))) != FALSE;
+                }
+                powerThrottlingApplied = ok;
+            }
+
+            // 2. Elevate process priority class to ABOVE_NORMAL_PRIORITY_CLASS (Base=10),
+            //    staying safely below dwm.exe (HIGH_PRIORITY_CLASS, Base=13). Only elevate
+            //    from IDLE / BELOW_NORMAL / NORMAL so an already-elevated class is preserved.
+            const DWORD prevClass = GetPriorityClass(proc);
+            if (prevClass == IDLE_PRIORITY_CLASS ||
+                prevClass == BELOW_NORMAL_PRIORITY_CLASS ||
+                prevClass == NORMAL_PRIORITY_CLASS) {
+                if (SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS) != FALSE) {
+                    savedPriorityClass = prevClass;
+                    priorityClassApplied = true;
+                }
+            }
+
+            // 3. Ensure ProcessMemoryPriority is at least MEMORY_PRIORITY_NORMAL (5),
+            //    countering Task Scheduler default low page priority if inherited.
+            if (setProcInfo && getProcInfo) {
+                MemoryPriorityInfoCompat prevMem{};
+                if (getProcInfo(proc, kProcessInformationMemoryPriority,
+                                &prevMem, static_cast<DWORD>(sizeof(prevMem))) != FALSE &&
+                    prevMem.memoryPriority > 0u &&
+                    prevMem.memoryPriority < kMemoryPriorityNormal) {
+                    MemoryPriorityInfoCompat targetMem{};
+                    targetMem.memoryPriority = kMemoryPriorityNormal;
+                    if (setProcInfo(proc, kProcessInformationMemoryPriority,
+                                    &targetMem, static_cast<DWORD>(sizeof(targetMem))) != FALSE) {
+                        savedMemoryPriority = prevMem.memoryPriority;
+                        memoryPriorityApplied = true;
+                    }
+                }
+            }
+        }
+        ++sessionBoostRefs;
+        powerThrottlingActive_ = true;
+    } else if (powerThrottlingActive_) {
+        powerThrottlingActive_ = false;
+        if (sessionBoostRefs > 0 && --sessionBoostRefs == 0) {
+            const HANDLE proc = GetCurrentProcess();
+            HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+            auto *setProcInfo = kernel32
+                ? loadProc<PFN_SetProcessInformation>(kernel32, "SetProcessInformation")
+                : nullptr;
+
+            if (memoryPriorityApplied) {
+                if (setProcInfo) {
+                    MemoryPriorityInfoCompat restoreMem{};
+                    restoreMem.memoryPriority = savedMemoryPriority;
+                    (void)setProcInfo(proc, kProcessInformationMemoryPriority,
+                                      &restoreMem, static_cast<DWORD>(sizeof(restoreMem)));
+                }
+                savedMemoryPriority = kMemoryPriorityNormal;
+                memoryPriorityApplied = false;
+            }
+
+            if (priorityClassApplied) {
+                if (savedPriorityClass != 0) {
+                    (void)SetPriorityClass(proc, savedPriorityClass);
+                }
+                savedPriorityClass = 0;
+                priorityClassApplied = false;
+            }
+
+            if (powerThrottlingApplied) {
+                if (setProcInfo) {
+                    PowerThrottlingStateCompat state{};
+                    state.version = kPowerThrottlingCurrentVersion;
+                    state.controlMask = 0; // Return control of all power-throttling mechanisms to OS default.
+                    state.stateMask = 0;
+                    (void)setProcInfo(proc, kProcessInformationPowerThrottling,
+                                      &state, static_cast<DWORD>(sizeof(state)));
+                }
+                powerThrottlingApplied = false;
             }
         }
     }
@@ -267,6 +350,10 @@ void HostWin::start() {
     writerThread_ = std::thread([this]() { runWriterLoop(); });
     feedbackThread_ = std::thread([this]() { runFeedbackLoop(); });
     captureThread_ = std::thread([this]() { runCaptureLoop(); });
+    if (audioEnabled_) {
+        audio_ = std::make_unique<AudioWin>(link_);
+        audio_->start();
+    }
 }
 
 void HostWin::teardownPipeline() {
@@ -290,6 +377,9 @@ void HostWin::teardownPipeline() {
 
 void HostWin::stop() {
     stopRequested_.store(true, std::memory_order_release);
+    if (audio_) {
+        audio_->requestStop();
+    }
     if (link_) link_->stop(stopped);
 
     signalWake();
@@ -313,6 +403,10 @@ void HostWin::stop() {
     if (encodeOutThread_.joinable()) encodeOutThread_.join();
     if (feedbackThread_.joinable()) feedbackThread_.join();
     if (writerThread_.joinable()) writerThread_.join();
+    if (audio_) {
+        audio_->stop();
+        audio_.reset();
+    }
 
     teardownPipeline();
     if (wakeEvent_) {
@@ -331,10 +425,10 @@ void HostWin::enqueueWrite(QueuedWrite &&item) {
     {
         std::lock_guard<std::mutex> lock(writeMu_);
         if (stopRequested_.load(std::memory_order_acquire)) return;
-        // Coalesce queued non-video pong replies so control traffic never bloats writeQueue_.
-        if (!item.isVideo && item.packet.kind == pong) {
+        // Coalesce queued pong replies so control traffic never bloats writeQueue_.
+        if (item.packet.kind == pong) {
             for (auto &queued : writeQueue_) {
-                if (!queued.isVideo && queued.packet.kind == pong) {
+                if (queued.packet.kind == pong) {
                     queued = std::move(item);
                     writeCv_.notify_one();
                     return;
@@ -354,7 +448,7 @@ void HostWin::pushFeedbackEvent(FeedbackEvent &&ev) {
 }
 
 void HostWin::runWriterLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    ScopedMmcssThread mmcss(L"Pro Audio", THREAD_PRIORITY_HIGHEST);
     while (!stopRequested_.load(std::memory_order_acquire) && link_->alive()) {
         QueuedWrite item;
         {
@@ -372,15 +466,11 @@ void HostWin::runWriterLoop() {
         if (!link_->send(item.packet, bytes)) {
             break;
         }
-        if (item.isVideo) {
-            link_->stats.sent(item.packet, nowUS());
-            link_->ready();
-        }
     }
 }
 
 void HostWin::runFeedbackLoop() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    ScopedMmcssThread mmcss(L"Pro Audio", THREAD_PRIORITY_HIGHEST);
     Packet p{};
     uint64_t epoch = 0;
     uint64_t blocked = 0;
@@ -430,7 +520,6 @@ void HostWin::runFeedbackLoop() {
             reply.packet.kind = pong;
             reply.packet.seq = p.seq;
             reply.packet.display = now;
-            reply.isVideo = false;
             enqueueWrite(std::move(reply));
 
             FeedbackEvent ev{};

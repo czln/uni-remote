@@ -15,11 +15,14 @@ const VIEWER_FLOW_LIMITS = Object.freeze({
 // Native desktop latency tails and process CPU sampling (Metal / D3D11 native sessions).
 const NATIVE_TRANSPORTS = new Set(['metal', 'd3d11']);
 const HOST_NATIVE_BOUNDS = Object.freeze({
-  hostCpuPct:[0,6400]
+  hostCpuPct:[0,6400],
+  audioSendPps:[0,2000],
+  audioSendDropped:[0,65535]
 });
 const VIEWER_NATIVE_LIMITS = Object.freeze({
   viewerCpuPct:6400, intervalP99Ms:60000, visibleAgeP50Ms:60000,
-  visibleAgeP99Ms:60000, inputFrameP99Ms:60000, freezeMaxMs:60000
+  visibleAgeP99Ms:60000, inputFrameP99Ms:60000, freezeMaxMs:60000,
+  audioRcvPps:2000, audioBufMs:60000, audioUnderruns:65535, audioOverruns:65535
 });
 
 const METRIC_KEYS = Object.freeze([
@@ -71,8 +74,10 @@ const METRIC_KEYS = Object.freeze([
   'displaySync',
   ...Object.keys(HOST_FLOW_BOUNDS),
   ...Object.keys(VIEWER_FLOW_LIMITS),
-  ...Object.keys(HOST_NATIVE_BOUNDS),
-  ...Object.keys(VIEWER_NATIVE_LIMITS),
+  'hostCpuPct',
+  'viewerCpuPct','intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs',
+  'audioHostActive','audioSendPps','audioSendDropped',
+  'audioActive','audioRcvPps','audioBufMs','audioUnderruns','audioOverruns',
 ]);
 
 const HOST_STATS_KEYS = Object.freeze([
@@ -90,7 +95,10 @@ const HOST_STATS_KEYS = Object.freeze([
   // Age and late arrival are measured by the viewer and never accepted from a peer.
   'hostIntervalMs','hostSampleId',
   ...Object.keys(HOST_FLOW_BOUNDS),
-  ...Object.keys(HOST_NATIVE_BOUNDS),
+  'hostCpuPct',
+  'audioHostActive',
+  'audioSendPps',
+  'audioSendDropped',
 ]);
 
 const CODECS = Object.freeze(['H264', 'H265', 'VP8', 'VP9', 'AV1']);
@@ -153,7 +161,8 @@ function hostNumber(key,value) {
   const [min,max] = HOST_STATS_BOUNDS[key];
   const n = finiteInRange(value,min,max);
   const integral = key.startsWith('tcp') || key.startsWith('skip') ||
-    key==='captureCoalesced' || key==='targetKbps' || key==='hostSampleId';
+    key==='captureCoalesced' || key==='targetKbps' || key==='hostSampleId' ||
+    key==='audioSendDropped';
   return integral && !Number.isSafeInteger(n) ? null : n;
 }
 
@@ -170,7 +179,7 @@ function sanitizeHostStats(input) {
     }
     // Empty or metadata-only reports must not consume the next rate-limit slot.
     if (key!=='hostIntervalMs' && key!=='hostSampleId') measured=true;
-    if (key === 'powerEfficientEncoder') {
+    if (key === 'powerEfficientEncoder' || key === 'audioHostActive') {
       if (typeof value !== 'boolean') return null;
       out[key] = value;
       continue;
@@ -214,6 +223,9 @@ function sanitizeMetrics(input) {
     } else if (key === 'powerEfficientEncoder' || key === 'powerEfficientDecoder' || key === 'displaySync') {
       if (typeof value !== 'boolean') return null;
       out[key] = value;
+    } else if (key === 'audioActive' || key === 'audioHostActive') {
+      if (!NATIVE_TRANSPORTS.has(out.transport) || typeof value !== 'boolean') return null;
+      out[key] = value;
     } else if (key === 'limitation') {
       if (typeof value !== 'string' || !LIMITATIONS.includes(value)) return null;
       out[key] = value;
@@ -227,7 +239,8 @@ function sanitizeMetrics(input) {
       out[key]=n;
     } else if (hasOwn.call(VIEWER_NATIVE_LIMITS,key)) {
       const n=finiteInRange(value,0,VIEWER_NATIVE_LIMITS[key]);
-      if (!NATIVE_TRANSPORTS.has(out.transport) || n===null) return null;
+      const integral=key==='audioUnderruns' || key==='audioOverruns';
+      if (!NATIVE_TRANSPORTS.has(out.transport) || n===null || (integral && !Number.isInteger(n))) return null;
       out[key]=n;
     } else if (hasOwn.call(HOST_NATIVE_BOUNDS,key) || hasOwn.call(HOST_FLOW_BOUNDS,key) ||
                key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
