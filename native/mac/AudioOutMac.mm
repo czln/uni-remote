@@ -207,6 +207,10 @@ bool AudioOutMac::renderFrames(float *outL, float *outR, uint32_t numFrames) noe
     bufFrames_.store(static_cast<uint32_t>(std::min<uint64_t>(avail, kRingCapacity)),
                      std::memory_order_relaxed);
 
+    // A CoreAudio slice can itself exceed the 60 ms queue limit. Only trim
+    // excess audio beyond this slice, leaving the adaptive reserve for jitter.
+    const uint64_t backlog = avail > numFrames ? avail - numFrames : 0;
+    const uint64_t drop = backlog >= kMaxBufferFrames ? backlog - targetFrames_ : 0;
     if (state_ == State::priming) {
         if (avail < targetFrames_) {
             std::memset(outL, 0, static_cast<size_t>(numFrames) * sizeof(float));
@@ -217,10 +221,8 @@ bool AudioOutMac::renderFrames(float *outL, float *outR, uint32_t numFrames) noe
             lastOutR_ = 0.0f;
             return true;
         }
-        // If a burst already exceeded the 60 ms cap before priming completed,
-        // skip straight to targetFrames_ while output is still silent.
-        if (avail > kMaxBufferFrames) {
-            const uint64_t drop = avail - targetFrames_;
+        // While silent we can discard the excess before fading in.
+        if (drop) {
             r += drop;
             avail -= drop;
             consumerOverruns_.fetch_add(1, std::memory_order_relaxed);
@@ -235,16 +237,13 @@ bool AudioOutMac::renderFrames(float *outL, float *outR, uint32_t numFrames) noe
         driftLowFrames_ = 0;
         driftDir_ = 0;
         fracPos_ = 0.0;
-    }
-
-    // Playing state: clamp runaway buffer > 60 ms with a smooth 5 ms crossfade.
-    if (avail > kMaxBufferFrames && xfadeRemaining_ == 0 && avail > targetFrames_ + kRampFrames) {
+    } else if (drop && xfadeRemaining_ == 0) {
+        // During playback preserve the next 5 ms for a smooth crossfade.
         for (uint32_t i = 0; i < kRampFrames; ++i) {
             const size_t slot = static_cast<size_t>((r + i) & kRingMask) * kChannels;
             xfadeOldBuf_[static_cast<size_t>(i) * kChannels] = ring_[slot];
             xfadeOldBuf_[static_cast<size_t>(i) * kChannels + 1u] = ring_[slot + 1u];
         }
-        const uint64_t drop = avail - targetFrames_;
         r += drop;
         avail -= drop;
         xfadePos_ = 0;

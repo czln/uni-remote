@@ -345,6 +345,24 @@ test('native video needs support on both ends, and an explicit host reservation'
 
 const macFeatures = {platform:'darwin', nativeVideo:true, independentDisplay:true, lockScreen:true};
 
+test('an older Mac can view login on a supported Mac without offering its own lock screen', {timeout:5000}, async t=>{
+  const {a,node,connect,listen}=await setup(t,macFeatures);
+  const older=await node('older','Mac 14','darwin',{hostLockScreen:false});
+  const first=await connect(a,older);
+  for(const side of [first.client,first.server]) assert.equal(side.lockScreen,false);
+  await approve(first,true,true);
+  first.client.close();
+  const port=await listen(older,()=>assert.fail('unsupported host accepted a locked session'),undefined,()=>true);
+  const rejected=a.dial({host,port});
+  await once(rejected,'close');
+  assert.equal(rejected.ready,false);
+  const fromOlder=await connect(older,a,'ready',()=>true);
+  for(const side of [fromOlder.client,fromOlder.server]) {
+    assert.equal(side.lockScreen,true);
+    assert.equal(side.loginRequired,true);
+  }
+});
+
 test('only a silent post-TLS disconnect before hello suggests checking the controller profile',async t=>{
   const {EventEmitter}=require('node:events');
   const {a,node}=await setup(t,macFeatures);

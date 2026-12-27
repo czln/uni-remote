@@ -110,7 +110,7 @@ private:
     std::atomic<uint64_t> encoded_{0};
     std::atomic<uint64_t> acked_{0};
     std::atomic<unsigned> codecDrops_{0};
-    std::atomic<unsigned> consecutiveCodecFailures_{0};
+    AsyncEncodeRecovery recovery_;
     std::atomic<bool> forceNextIdr_{true};
     std::atomic<int32_t> desktopState_{0};
 

@@ -17,6 +17,7 @@ uint32_t readPresentedScene(CVPixelBufferRef image,double& contrast);
 #endif
 #include "LoginVisibility.hpp"
 #include "PresentGate.hpp"
+#include "HudRedraw.hpp"
 #include "Shader.h"
 #ifdef UR_RENDER_COMPARE
 extern "C" void displayed(uint64_t index,double time);
@@ -223,6 +224,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 #ifndef UR_RENDER_COMPARE
     ur::Image _lastImage;
     uint64_t _lastVideoUs;
+    ur::HudRedraw _hudDelay;
 #endif
 #endif
 #ifndef UR_RENDER_COMPARE
@@ -376,6 +378,27 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     [self layout:rect exclude:hole chrome:NSZeroRect];
 }
 
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+// Caller holds _mutex. A video draw takes its HUD snapshot under the same
+// lock, so an update following that snapshot always gets another chance.
+- (void)scheduleHudLocked:(bool)timerFired {
+    const uint64_t now=ur::nowUS();
+    const auto plan=timerFired ? _hudDelay.wake(now,_lastVideoUs) : _hudDelay.request(now,_lastVideoUs);
+    if (plan.redraw) {
+        _hudRedraw=true;
+        [self scheduleLocked:false];
+    } else if (plan.delayUs) {
+        __weak URViewer *weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,int64_t(plan.delayUs*NSEC_PER_USEC)),_direct,^{
+            URViewer *viewer=weakSelf;
+            if (!viewer) return;
+            std::lock_guard lock(viewer->_mutex);
+            if (viewer->_link->alive()) [viewer scheduleHudLocked:true];
+        });
+    }
+}
+#endif
+
 - (void)layout:(NSRect)rect exclude:(NSRect)hole chrome:(NSRect)chrome {
     NSView *parent=_parent;
     auto validRect=[](NSRect r) -> bool {
@@ -453,18 +476,11 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
             const bool hudChanged=!NSEqualRects(_hudHole,nextHole) || !CGSizeEqualToSize(_boundsSize,bounds.size);
             _hudHole=nextHole;
             _boundsSize=bounds.size;
-            if (!directFullscreen) {
-                _presentGate.clearDeferredHud();
-                _hudRedraw=false;
-            }
 #ifndef UR_RENDER_COMPARE
-            const auto now=ur::nowUS();
-            const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
+            // A masked layout may need to remove a previously composited HUD.
+            // Repeated layout notifications must not discard that pending erase.
             if ((directFullscreen ? (changed || hudChanged) : hadHudHole) &&
-                !isTrial && _lastImage && !_latest && streamStatic) {
-                _hudRedraw=true;
-                [self scheduleLocked:false];
-            }
+                !isTrial && _lastImage && !_latest) [self scheduleHudLocked:false];
 #else
             (void)hadHudHole;
             (void)hudChanged;
@@ -607,10 +623,16 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
         std::lock_guard lock(_mutex);
         _fullscreenFill=false;
         _directFullscreen=false;
-        _presentGate.clearDeferredHud();
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
+#ifndef UR_RENDER_COMPARE
+        // A windowed layer can still contain the last full-screen composited
+        // frame. Allow the pending removal to finish even after leaving full screen.
+        const bool hadHudHole=!NSIsEmptyRect(_hudHole);
+#endif
         _hudHole=NSZeroRect;
-        _hudRedraw=false;
+#ifndef UR_RENDER_COMPARE
+        if (hadHudHole && !_login && !isTrial && _lastImage && !_latest) [self scheduleHudLocked:false];
+#endif
 #endif
     }
     const CGFloat k=std::min(rect.size.width/f.width,rect.size.height/f.height);
@@ -732,6 +754,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 #ifndef UR_RENDER_COMPARE
         _lastImage.reset();
         _lastVideoUs=0;
+        _hudDelay.clear();
 #endif
 #endif
         _login.emplace();
@@ -834,16 +857,8 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
         _hudSlot=tex ? nextSlot : -1;
         _hudRect=nextRect;
 #ifndef UR_RENDER_COMPARE
-        // During active 60/120 FPS streaming the next decoded frame (<8-16 ms
-        // away) automatically composites the updated HUD texture; only trigger
-        // a dedicated HUD-only redraw when the desktop has been static >=50 ms
-        // so we never steal a CAMetalDrawable slot from live video frames.
-        const auto now=ur::nowUS();
-        const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
-        if (_directFullscreen && (hasTex || hadTex) && _lastImage && !_latest && streamStatic) {
-            _hudRedraw=true;
-            [self scheduleLocked:false];
-        }
+        if (_directFullscreen && (hasTex || hadTex) && _lastImage && !_latest)
+            [self scheduleHudLocked:false];
 #endif
     }
     if (!tex) {
@@ -1062,7 +1077,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 #ifdef UR_FLASH_LAB
     isTrial=bool(_link->trial);
 #endif
-    if (_presentGate.takeDeferredHud() && _fullscreenFill && bool(_lastImage) && !_login && !isTrial)
+    if (_presentGate.takeDeferredHud() && bool(_lastImage) && !_login && !isTrial)
         _hudRedraw=true;
 #else
     (void)_presentGate.takeDeferredHud();
@@ -1088,7 +1103,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 #ifdef UR_FLASH_LAB
     isTrial=bool(_link->trial);
 #endif
-    const bool haveHud=!haveVideo && _hudRedraw && _fullscreenFill &&
+    const bool haveHud=!haveVideo && _hudRedraw &&
         bool(_lastImage) && !_login && !isTrial;
 #else
     const bool haveHud=false;
@@ -1204,7 +1219,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
         _enqueued=false;
         const bool haveLatest=bool(_latest);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
-        const bool haveHudRedraw=!haveLatest && _hudRedraw && _fullscreenFill &&
+        const bool haveHudRedraw=!haveLatest && _hudRedraw &&
             bool(_lastImage) && !_login && !isTrial;
 #else
         const bool haveHudRedraw=false;
@@ -1220,6 +1235,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
             [self scheduleLocked:true];
             return;
         }
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
+        _hudDelay.clear();
+#endif
         if (haveLatest) {
             image=std::move(_latest);
             stamp=_timing;
@@ -1480,7 +1498,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
             _presentGate.reset();
             _presentGate.setEnabled(!_displaySyncEnabled && !_login);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
-            if (hadDeferredHud && _fullscreenFill && bool(_lastImage) && !_login && !isTrial)
+            if (hadDeferredHud && bool(_lastImage) && !_login && !isTrial)
                 _hudRedraw=true;
 #else
             (void)hadDeferredHud;
@@ -1535,6 +1553,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
         _hudRedraw=false;
 #ifndef UR_RENDER_COMPARE
         _lastImage.reset();
+        _hudDelay.clear();
 #endif
 #endif
     }

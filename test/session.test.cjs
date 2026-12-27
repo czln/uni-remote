@@ -157,6 +157,24 @@ async function ended(viewer, host) {
   assert.equal(host.state.session, null);
 }
 
+test('disabling incoming access tears down live TLS control and video before waiting for listener drain', {timeout:5000},async t=>{
+  const {stopIncoming}=require('../src/main/host-lifecycle.cjs');
+  const {viewer,host}=await setup(t);
+  await pair(viewer,host);
+  approve(viewer,host);
+  await negotiate(viewer,host);
+  const native=host.video;
+  const drained=once(host.listener,'close');
+  stopIncoming(host.state,host.listener,host.controller);
+  assert.equal(host.listener.listening,false);
+  assert.equal(host.state.enabled,false);
+  assert.equal(host.state.session,null);
+  assert.equal(native.stops,1);
+  assert.equal(host.releases,1);
+  await drained;
+  await ended(viewer,host);
+});
+
 test('both users must approve before preparation, signaling or input; cancellation invalidates queued commands', async t => {
   const { viewer, host } = await setup(t);
   await pair(viewer, host);

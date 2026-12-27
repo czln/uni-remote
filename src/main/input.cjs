@@ -57,7 +57,7 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, outputReady, ownWindow, serviceHost = false, nativeVideo } = {}) {
+function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, outputReady, ownWindow, serviceHost = false, nativeVideo, now = () => performance.now() } = {}) {
   if (platform==='darwin' && typeof outputReady!=='function') throw Error(t('main.input.cannotVerifyDisplay'));
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
       displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error(t('main.input.loginWindowUnavailable'));
@@ -78,25 +78,74 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
       ? createWindows(ffi, { ownWindow, serviceHost, nativeVideo })
       : null;
   if (!native) throw new Error(t('main.input.unsupportedPlatform'));
-  const held = new Set();
-  const buttons = new Set();
+  // Remember where a press succeeded. SYSTEM may follow a UAC transition
+  // without ending the session. An up rejected on one desktop must never
+  // be replayed on the other, even if the same button is used there.
+  const held = new Map();
+  const buttons = new Map();
+  const pending = new Map();
+  const desktop = () => native.desktop ? native.desktop() : 0;
+  // If the desktop switched while the worker accepted a press, the pre-send
+  // sample cannot identify its owner. InputWin checks the actual desktop
+  // against the successful press before any release is delivered.
+  const workerOwned = Symbol('worker-owned press');
+  const pressOwner = before => native.serviceInput && desktop() !== before ? workerOwned : before;
+  const onDesktop = (owner, active) => active !== null && (owner === active || owner === workerOwned);
+  const waitingForUp = (control, active) =>
+    pending.get(active)?.has(control) || pending.get(workerOwned)?.has(control);
   let point;
   let dx = 0, dy = 0;
 
   function modifiers(except) {
     let bits = 0;
-    for (const key of held) if (key !== except) bits |= key.mask;
+    for (const key of held.keys()) if (key !== except) bits |= key.mask;
     return bits;
+  }
+
+  function deferUp(control, owner) {
+    if (!pending.has(owner)) pending.set(owner, new Map());
+    pending.get(owner).set(control, 0);
+  }
+
+  // At most one pass per authorized turn. No timer or callback can outlive
+  // the session. A delayed mouse-up must not move the cursor back in time.
+  function retryUps(force = false) {
+    if (!pending.size) return true;
+    const active = desktop();
+    if (active === null) return false;
+    const time = now();
+    let failure;
+    for (const [owner, controls] of pending) {
+      if (!onDesktop(owner, active)) continue;
+      for (const [control, retryAt] of controls) {
+        if (!force && time < retryAt) continue;
+        try {
+          const accepted = typeof control === 'number'
+            ? native.button(control, false, undefined, 0)
+            : native.key(control, false, 0, false);
+          if (accepted !== false) controls.delete(control);
+          else controls.set(control, time + 100);
+        } catch (error) { failure ??= error; }
+      }
+      if (!controls.size) pending.delete(owner);
+    }
+    if (failure) throw failure;
+    // A refused up only prevents the same control being pressed again.
+    return true;
   }
 
   function setKey(key, down) {
     const repeat = held.has(key);
     if (!repeat && !down) return true;
+    const active = desktop();
+    if (down && (active === null || waitingForUp(key, active) || (repeat && held.get(key) !== active))) return false;
     if (repeat && down && key.mask) return true;
-    const accepted = native.key(key, down, down ? modifiers() | key.mask : modifiers(key), down && repeat) !== false;
+    const accepted = (down || onDesktop(held.get(key), active)) &&
+      native.key(key, down, down ? modifiers() | key.mask : modifiers(key), down && repeat) !== false;
     if (down) {
-      if (accepted) held.add(key);
+      if (accepted) held.set(key, pressOwner(active));
     } else {
+      if (!accepted) deferUp(key, held.get(key));
       held.delete(key);
     }
     return accepted;
@@ -104,34 +153,39 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
 
   function setButton(button, down) {
     if (buttons.has(button) === down) return true;
-    const accepted = native.button(button, down, point, modifiers()) !== false;
+    const active = desktop();
+    if (down && (active === null || waitingForUp(button, active))) return false;
+    const accepted = (down || onDesktop(buttons.get(button), active)) &&
+      native.button(button, down, point, modifiers()) !== false;
     if (down) {
-      if (accepted) buttons.add(button);
+      if (accepted) buttons.set(button, pressOwner(active));
     } else {
+      if (!accepted) deferUp(button, buttons.get(button));
       buttons.delete(button);
     }
     return accepted;
   }
 
-  function releaseAll() {
+  function releaseAll(softReset = false) {
     const canceled = native.cancelOwnWindow?.();
     if (canceled) {
       for (const button of canceled.buttons) buttons.delete(button);
-      for (const key of [...held]) if (canceled.keys.has(key.win)) held.delete(key);
+      for (const key of held.keys()) if (canceled.keys.has(key.win)) held.delete(key);
     }
     // Button up and modifier changes can wake a sleeping output, too.
     if (!canPost()) {
-      buttons.clear();held.clear();point=undefined;dx=dy=0;
+      buttons.clear();held.clear();pending.clear();point=undefined;dx=dy=0;
       native.reset();
       return true;
     }
     // Use the last known target even if a monitor was just removed. Try all
     // releases on disconnect regardless of any single native failure.
     let ok = true;
-    for (const button of [...buttons]) {
+    try { retryUps(true); } catch { ok = false; }
+    for (const button of buttons.keys()) {
       try { setButton(button, false); } catch { ok = false; }
     }
-    for (const key of [...held].reverse()) {
+    for (const key of [...held.keys()].reverse()) {
       try { setKey(key, false); } catch { ok = false; }
     }
     // Successful releases already removed themselves. Keep only failed ones,
@@ -139,12 +193,14 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
     if (!buttons.size) point = undefined;
     dx = dy = 0;
     native.reset();
-    return ok;
+    // A live reset must tolerate UIPI. At disconnect, report unresolved
+    // releases to the controller so it can run its bounded final retry.
+    return ok && (softReset || !pending.size);
   }
 
   function handle(event) {
     if (!valid(event)) return false;
-    if (event.type === 'reset') return releaseAll();
+    if (event.type === 'reset') return releaseAll(true);
     if (frozen) throw Error(t('main.inputNative.outputPaused'));
     const currentTurn = {};
     turn = currentTurn;
@@ -168,6 +224,10 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
         throw new Error(t('main.input.primaryChanged'));
       }
       currentTurn.display = display;
+      if (pending.size) {
+        if (!canPost()) throw Error(t('main.inputNative.outputPaused'));
+        if (!retryUps() && event.down !== false) return false;
+      }
       if (event.type === 'key') {
         return setKey(keys.get(event.code), event.down);
       }
@@ -175,7 +235,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
       if (event.type === 'button') {
         return setButton(event.button, event.down);
       }
-      const moved = native.move(point, buttons.values().next().value, modifiers()) !== false;
+      const moved = native.move(point, buttons.keys().next().value, modifiers()) !== false;
       if (event.type === 'wheel') {
         dx += event.dx;
         dy += event.dy;
@@ -195,7 +255,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
     handle,
     releaseAll,
     freeze() { frozen = true; releaseAll(); },
-    shutdown() { native.shutdown?.(); },
+    shutdown() { pending.clear(); native.shutdown?.(); },
   };
 }
 

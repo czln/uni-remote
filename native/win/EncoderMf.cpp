@@ -18,16 +18,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace ur::win {
 
-struct EncoderMf::EventState {
-    std::mutex mu;
-    std::condition_variable cv;
-    uint32_t needInputCount = 0;
-    uint32_t haveOutputCount = 0;
-    uint32_t activeInvokes = 0;
-    bool error = false;
-    bool stopped = false;
-};
-
 class EncoderMf::EventCallback final : public IMFAsyncCallback {
 public:
     EventCallback(std::shared_ptr<EventState> state, ComPtr<IMFMediaEventGenerator> gen) noexcept
@@ -982,50 +972,25 @@ bool EncoderMf::submitAsync(ID3D11Texture2D *nv12Tex,
     return true;
 }
 
-bool EncoderMf::popEncoded(EncodedFrame &out,
-                           int &releasedPoolSlot,
-                           FrameMeta &meta,
-                           uint32_t timeoutMs) {
+EncodeOutput EncoderMf::popEncoded(EncodedFrame &out,
+                                   int &releasedPoolSlot,
+                                   FrameMeta &meta,
+                                   uint32_t timeoutMs) {
     out.annexB.clear();
     out.encodedUs = 0u;
     out.isKey = false;
     releasedPoolSlot = -1;
     meta = {};
-    if (!isAsyncPipeline_) return false;
+    if (!isAsyncPipeline_) return EncodeOutput::Fatal;
 
     const auto state = eventState_;
-    if (!state) return false;
+    if (!state) return EncodeOutput::Fatal;
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lock(state->mu);
-            const bool ready = state->cv.wait_until(lock, deadline, [&]() {
-                return state->stopped || state->error ||
-                       (!inflight_.empty() && state->haveOutputCount > 0u);
-            });
-            if (state->stopped) {
-                return false;
-            }
-            if (state->error) {
-                if (!inflight_.empty()) {
-                    InflightSlot dropped = std::move(inflight_.front());
-                    inflight_.pop_front();
-                    lock.unlock();
-                    // Release input IMFSample before releasing the NV12 pool slot.
-                    dropped.sample.Reset();
-                    releasedPoolSlot = dropped.poolSlot;
-                    meta = dropped.meta;
-                }
-                return false;
-            }
-            if (!ready || inflight_.empty() || state->haveOutputCount == 0u) {
-                return false;
-            }
-            --state->haveOutputCount;
-        }
+        if (auto result = state->waitForOutput(inflight_, deadline)) return *result;
 
         out.annexB.clear();
         out.isKey = false;
@@ -1037,7 +1002,7 @@ bool EncoderMf::popEncoded(EncodedFrame &out,
 
         if (drainRes == DrainResult::NeedMoreInput) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                return false;
+                return EncodeOutput::Timeout;
             }
             continue;
         }
@@ -1062,7 +1027,7 @@ bool EncoderMf::popEncoded(EncodedFrame &out,
                 releasedPoolSlot = completed.poolSlot;
                 meta = completed.meta;
             }
-            return false;
+            return hadSlot ? EncodeOutput::Dropped : EncodeOutput::Fatal;
         }
 
         ensureKeyframeParamSets(out.annexB, out.isKey);
@@ -1071,7 +1036,7 @@ bool EncoderMf::popEncoded(EncodedFrame &out,
             releasedPoolSlot = completed.poolSlot;
             meta = completed.meta;
         }
-        return true;
+        return hadSlot ? EncodeOutput::Frame : EncodeOutput::Fatal;
     }
 }
 

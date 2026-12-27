@@ -56,8 +56,8 @@ function macConsole(packaged) {
     const bareConsole=lib.func('bool ur_bare_console()');
     const physicallyDetached=lib.func('bool ur_physically_detached()');
     let probe;
-    try {probe=lib.func('int ur_console_inventory(bool)');} catch {return {session,outputState,layoutPermitted};}
-    const base={session,outputState,layoutPermitted,bareConsole,physicallyDetached,async inventory(){
+    try {probe=lib.func('int ur_console_inventory(bool)');} catch {return {session,outputState,layoutPermitted,canHostLogin:false};}
+    const base={session,outputState,layoutPermitted,bareConsole,physicallyDetached,canHostLogin:false,async inventory(){
       let result=probe(true);
       for (let i=0;result===-1 && i<90;i++) {
         await wait(50);
@@ -66,6 +66,18 @@ function macConsole(packaged) {
       if (result<0) return {available:false,reason:['pending','unavailable','denied','not-locked'][-result-1]||'unknown'};
       return {available:true,primary:!!(result&1),loginWindow:!!(result&2),signedByApple:!!(result&4),covering:!!(result&8),verifiedOwner:!!(result&16)};
     }};
+    // The inventory is also used by the viewer. Only a host needs the
+    // restricted window selector, bound from this exact production/dev library.
+    try {
+      const supported=lib.func('bool ur_login_window_supported()');
+      if (supported()===true) {
+        const prepare=lib.func('int ur_prepare_window(int, void *)');
+        if (typeof prepare==='function') {
+          base.prepareLoginWindow=prepare;
+          base.canHostLogin=true;
+        }
+      }
+    } catch { /* Older components may still view a login or share an unlocked desktop. */ }
     try {
       const route=lib.func('int ur_local_path(const char *, int)');
       base.localPath=(host,port)=>new Promise(resolve=>{

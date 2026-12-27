@@ -34,6 +34,7 @@ public:
     bool initialized() const noexcept;
 
 private:
+    struct PressedControls;
     struct Request {
         int32_t kind = 0;
         int32_t p1 = 0;
@@ -55,7 +56,8 @@ private:
     int32_t executeOnWorker(const Request &req,
                             HDESK initialDesktop,
                             HDESK &attachedDesktop,
-                            bool asSystem) noexcept;
+                            bool asSystem,
+                            PressedControls &pressed) noexcept;
 
     mutable SRWLOCK callLock_ = SRWLOCK_INIT;
     SRWLOCK queueLock_ = SRWLOCK_INIT;

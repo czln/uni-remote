@@ -458,16 +458,16 @@ bool EncoderNvenc::submitAsync(ID3D11Texture2D *nv12Tex,
     return true;
 }
 
-bool EncoderNvenc::popEncoded(EncodedFrame &out,
-                              int &releasedPoolSlot,
-                              FrameMeta &meta,
-                              uint32_t timeoutMs) {
+EncodeOutput EncoderNvenc::popEncoded(EncodedFrame &out,
+                                      int &releasedPoolSlot,
+                                      FrameMeta &meta,
+                                      uint32_t timeoutMs) {
     out.annexB.clear();
     out.encodedUs = 0;
     out.isKey = false;
     releasedPoolSlot = -1;
     meta = {};
-    if (!isAsync_) return false;
+    if (!isAsync_) return EncodeOutput::Fatal;
 
     size_t slotIdx = 0;
     HANDLE compEvent = nullptr;
@@ -480,15 +480,15 @@ bool EncoderNvenc::popEncoded(EncodedFrame &out,
     {
         std::unique_lock<std::mutex> lock(queueMu_);
         if (inflight_ == 0) {
-            if (aborted_) return false;
+            if (aborted_) return EncodeOutput::Stopped;
             const bool ready = queueCv_.wait_for(
                 lock, std::chrono::milliseconds(timeoutMs),
                 [&]() { return aborted_ || inflight_ > 0; });
             if (!ready || inflight_ == 0) {
-                return false;
+                return aborted_ ? EncodeOutput::Stopped : EncodeOutput::Timeout;
             }
         }
-        if (aborted_) return false;
+        if (aborted_) return EncodeOutput::Stopped;
 
         slotIdx = head_;
         const AsyncSlot &slot = slots_[slotIdx];
@@ -500,16 +500,17 @@ bool EncoderNvenc::popEncoded(EncodedFrame &out,
         slotMeta = slot.meta;
     }
 
-    if (!compEvent || !abortEvt || !outBs) return false;
+    if (!compEvent || !abortEvt || !outBs) return EncodeOutput::Fatal;
 
     // Wait on NVENC hardware completion WITHOUT holding nvencApiMu_ or queueMu_
     // so captureThread_ can overlap next-frame submit and setBitrate freely.
     HANDLE waitHandles[2] = {abortEvt, compEvent};
     const DWORD waitRes = WaitForMultipleObjects(2u, waitHandles, FALSE, timeoutMs);
     if (waitRes != WAIT_OBJECT_0 + 1u) {
-        // WAIT_OBJECT_0 (aborted) or WAIT_TIMEOUT: keep slot at head_ so either
-        // the next popEncoded retries or close() drains & unmaps cleanly.
-        return false;
+        // Keep the slot pinned until completion or close().
+        if (waitRes == WAIT_TIMEOUT) return EncodeOutput::Timeout;
+        if (waitRes == WAIT_OBJECT_0) return EncodeOutput::Stopped;
+        return EncodeOutput::Fatal;
     }
 
     bool ok = false;
@@ -551,7 +552,7 @@ bool EncoderNvenc::popEncoded(EncodedFrame &out,
 
     releasedPoolSlot = slotPoolIdx;
     meta = slotMeta;
-    return ok;
+    return ok ? EncodeOutput::Frame : EncodeOutput::Dropped;
 }
 
 void EncoderNvenc::abortAsync() {

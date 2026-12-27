@@ -5,6 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "AsyncEncode.hpp"
 #include <windows.h>
 #include <d3d11.h>
 
@@ -111,8 +112,7 @@ public:
     virtual void close() = 0;
     virtual const char *backendName() const noexcept = 0;
 
-    // Async pipelining interface (implemented by NVENC when async encode is supported;
-    // falls back cleanly to synchronous encode() on Media Foundation or legacy GPUs).
+    // Async pipelining for NVENC, AMF and Media Foundation when supported.
     virtual bool isAsync() const { return false; }
     virtual int maxInflight() const { return 1; }
     virtual bool hasFreeSlot() const { return true; }
@@ -123,12 +123,12 @@ public:
                              const FrameMeta & /*meta*/) {
         return false;
     }
-    virtual bool popEncoded(EncodedFrame & /*out*/,
-                            int &releasedPoolSlot,
-                            FrameMeta & /*meta*/,
-                            uint32_t /*timeoutMs*/) {
+    virtual EncodeOutput popEncoded(EncodedFrame & /*out*/,
+                                    int &releasedPoolSlot,
+                                    FrameMeta & /*meta*/,
+                                    uint32_t /*timeoutMs*/) {
         releasedPoolSlot = -1;
-        return false;
+        return EncodeOutput::Fatal;
     }
     virtual void abortAsync() {}
 

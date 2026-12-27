@@ -70,8 +70,15 @@ int begin(Strategy strategy) {
 }
 
 #define UR_HEADLESS extern "C" __attribute__((visibility("default")))
+// Availability only. Negotiation must never enumerate windows, request a
+// permission or touch the process-wide selection slot.
+UR_HEADLESS bool ur_login_window_supported() {
+    if (@available(macOS 15.2,*)) return true;
+    return false;
+}
 UR_HEADLESS bool ur_login_output_eligible() {
-    return NSThread.isMainThread && !headless.live() && preview::LoginOutput::eligible();
+    return ur_login_window_supported() && NSThread.isMainThread && !headless.live() &&
+           preview::LoginOutput::eligible();
 }
 UR_HEADLESS uint32_t ur_login_output_open(int width,int height,int hz) {
     if (!ur_login_output_eligible() || !headless.start(width,height,hz)) return 0;
@@ -91,7 +98,7 @@ extern "C" __attribute__((visibility("default"))) int ur_prepare_window(int acti
         if (action==3) return slot.clear(-16);
         if (!rect) return -17;
         std::fill_n(rect,4,0);
-        if (@available(macOS 15.2,*)) {
+        if (ur_login_window_supported()) {
             if (action==1 || action==2)
                 return begin(action==1 ? Strategy::singleWindow : Strategy::existingOutput);
             if (action==4) return begin(Strategy::currentMain);

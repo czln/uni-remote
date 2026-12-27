@@ -15,6 +15,7 @@ const work = join(root, 'work');
 const dist = join(root, 'dist');
 const version = pkg.devDependencies.electron;
 const checksums = require('../node_modules/electron/checksums.json');
+const WINDOWS_NATIVE = Object.freeze(['UniVideo.dll', 'UniRemoteService.exe']);
 
 function run(tool, args, cwd = root) {
   return execFileSync('/usr/bin/' + tool, args, { cwd, encoding: 'utf8' });
@@ -141,7 +142,36 @@ function buildMac(temp, app, output, inputs) {
   return { zip, png };
 }
 
-function buildWindows(temp, app, output, png) {
+// Snapshot the complete Windows runtime before fetching dependencies or signing
+// the Mac app. Both native binaries must be present in the same build.
+function stageWindowsRuntime(nativeDir, temp, describe = file => run('file', ['-b', file])) {
+  const staged = join(temp, 'win-native');
+  fs.mkdirSync(staged);
+  for (const name of WINDOWS_NATIVE) {
+    const src = join(nativeDir, name);
+    const info = fs.lstatSync(src, {throwIfNoEntry:false});
+    assert.ok(info?.isFile() && info.size > 0,
+      'Windows 原生文件缺失或无效 ' + src + '，请先构建并复制完整的 x64 组件。仅打包 Mac 请指定 --mac。');
+    const dst = join(staged, name);
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    const description = describe(dst);
+    assert.match(description, /PE32\+.*x86-64/, name + ' 必须为 Windows x64 文件');
+    assert.equal(/\bDLL\b/i.test(description), name.endsWith('.dll'), name + ' 文件类型不符');
+  }
+  return staged;
+}
+
+function verifyWindowsEntries(entries, binding) {
+  const prefix = pkg.productName + '/';
+  assert.deepEqual([...entries].filter(file => file.endsWith('.node')), [prefix + binding]);
+  for (const file of [pkg.productName + '.exe', 'resources.pak', 'icudtl.dat', 'ffmpeg.dll', 'LICENSE',
+    'LICENSES.chromium.html', 'resources/app/' + pkg.main, 'resources/app/src/renderer/app.mjs', binding,
+    ...WINDOWS_NATIVE.map(name => 'resources/' + name)]) {
+    assert.ok(entries.has(prefix + file), 'Windows ZIP 文件缺失 ' + file);
+  }
+}
+
+function buildWindows(temp, app, output, png, staged) {
   const dir = join(temp, pkg.productName);
   runtime(temp, 'win32-x64', dir);
   const executable = pkg.productName + '.exe';
@@ -149,16 +179,7 @@ function buildWindows(temp, app, output, png) {
   const resources = join(dir, 'resources');
   fs.copyFileSync(png, join(resources, 'uni-remote.png'));
   const binding = install(temp, resources, 'win32-x64', app);
-  const bundledWinNative = [];
-  for (const name of ['UniVideo.dll', 'UniRemoteService.exe']) {
-    const src = join(work, 'native', name);
-    if (!fs.existsSync(src)) continue;
-    assert.ok(!fs.lstatSync(src).isSymbolicLink(), '拒绝打包链接 ' + src);
-    const dst = join(resources, name);
-    fs.copyFileSync(src, dst);
-    assert.match(run('file', ['-b', dst]), /PE32\+.*x86-64/);
-    bundledWinNative.push('resources/' + name);
-  }
+  for (const name of WINDOWS_NATIVE) fs.renameSync(join(staged, name), join(resources, name));
   for (const file of [binding, join(dir, executable)]) {
     assert.match(run('file', ['-b', file]), /PE32\+.*x86-64/);
   }
@@ -166,11 +187,7 @@ function buildWindows(temp, app, output, png) {
   run('zip', ['-q', '-X', '-3', '-r', zip, pkg.productName], temp);
   run('unzip', ['-tqq', zip]);
   const entries = new Set(run('unzip', ['-Z1', zip]).split('\n'));
-  assert.deepEqual([...entries].filter(file => file.endsWith('.node')), [path.relative(temp, binding)]);
-  for (const file of [executable, 'resources.pak', 'icudtl.dat', 'ffmpeg.dll', 'LICENSE', 'LICENSES.chromium.html',
-    'resources/app/' + pkg.main, 'resources/app/src/renderer/app.mjs', path.relative(dir, binding), ...bundledWinNative]) {
-    assert.ok(entries.has(pkg.productName + '/' + file), 'Windows ZIP 文件缺失 ' + file);
-  }
+  verifyWindowsEntries(entries, path.relative(dir, binding));
   console.log('已验证 Windows ZIP、运行时和原生模块的 x64 文件结构，仍须在 Windows 上实测');
   return zip;
 }
@@ -207,14 +224,15 @@ function main() {
   fs.mkdirSync(work, { recursive: true });
   const temp = fs.mkdtempSync(join(work, 'package-'));
   try {
+    const macOnly = process.argv.includes('--mac');
+    const staged = macOnly ? null : stageWindowsRuntime(join(work, 'native'), temp);
     const output = join(temp, 'output');
     fs.mkdirSync(output);
     const inputs=buildIdentity(root);
     const app = appSnapshot(temp);
     const { zip, png } = buildMac(temp, app, output, inputs);
-    const macOnly=process.argv.includes('--mac');
     const archives=[zip];
-    if(!macOnly) archives.push(buildWindows(temp, app, output, png));
+    if(!macOnly) archives.push(buildWindows(temp, app, output, png, staged));
     const hashes = archives.map(file => hash(file) + '  ' + path.basename(file) + '\n').join('');
     fs.writeFileSync(join(output, macOnly?'SHA256-macOS.txt':'SHA256SUMS.txt'), hashes);
     assert.equal(buildIdentity(root),inputs,'构建期间源码发生变化，请重新打包。');
@@ -222,4 +240,5 @@ function main() {
     console.log('生成完成 ' + dist + '\n' + hashes);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
-main();
+if (require.main === module) main();
+module.exports = {stageWindowsRuntime, verifyWindowsEntries};

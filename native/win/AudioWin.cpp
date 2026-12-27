@@ -71,14 +71,11 @@ constexpr HRESULT kAudclntSBufferEmpty = static_cast<HRESULT>(0x08890001L);
 constexpr HRESULT kHrNotFound = static_cast<HRESULT>(0x80070490L); // E_NOTFOUND
 
 constexpr REFERENCE_TIME kWasapiBufferDuration100ns = 200000; // 20 ms
-constexpr DWORD kIdleActiveTimeoutMs = 25u;
-constexpr DWORD kIdleSilentTimeoutMs = 500u;
 constexpr DWORD kDormantRetryMs = 2000u;
 constexpr DWORD kReinitDebounceMs = 50u;
 constexpr DWORD kMaxBackoffMs = 2000u;
 constexpr DWORD kPollActiveMs = 5u;
 constexpr DWORD kPollSilentMs = 15u;
-constexpr uint64_t kIdleSuspensionUs = 25000ULL;
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 constexpr DWORD kCreateWaitableTimerHighResolution = 0x00000002u;
@@ -779,8 +776,7 @@ void AudioWin::runAudioLoop() {
             }
 
             if (stream.useEventCallback) {
-                const DWORD waitMs =
-                    packetizer.inSilence() ? kIdleSilentTimeoutMs : kIdleActiveTimeoutMs;
+                const DWORD waitMs = packetizer.idleTimeoutMs();
                 DWORD waitRes = WAIT_TIMEOUT;
                 if (deviceSignal->event) {
                     HANDLE waitHandles[3] = {stopEvent_, deviceSignal->event, sampleEvent.get()};
@@ -797,15 +793,12 @@ void AudioWin::runAudioLoop() {
                 }
 
                 const uint64_t waitDoneUs = nowUS();
-                if (waitRes == WAIT_TIMEOUT ||
-                    (!packetizer.inSilence() && waitDoneUs > lastPacketUs &&
-                     (waitDoneUs - lastPacketUs) >= kIdleSuspensionUs)) {
+                if (waitRes == WAIT_TIMEOUT || packetizer.idleFlushDue(lastPacketUs, waitDoneUs)) {
                     packetizer.onIdleTimeout(waitDoneUs, emitAudioPacket);
                 }
             } else {
                 const uint64_t now = nowUS();
-                if (!packetizer.inSilence() && now > lastPacketUs &&
-                    (now - lastPacketUs) >= kIdleSuspensionUs) {
+                if (packetizer.idleFlushDue(lastPacketUs, now)) {
                     packetizer.onIdleTimeout(now, emitAudioPacket);
                 }
                 const DWORD pollMs = packetizer.inSilence() ? kPollSilentMs : kPollActiveMs;

@@ -139,4 +139,20 @@ add_executable(WinHostSmoke
 ur_configure_msvc_target(WinHostSmoke)
 target_link_libraries(WinHostSmoke PRIVATE ${UR_WIN_SDK_LIBS})
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/service/ServiceTargets.cmake" OPTIONAL)
+include("${CMAKE_CURRENT_SOURCE_DIR}/service/ServiceTargets.cmake")
+
+# Always restage after an incremental build, even if work/native was removed
+# after configuration. Keep the generator's configuration-specific outputs.
+set(UR_RUNTIME_STAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../work/native" CACHE PATH
+    "Directory holding the Windows runtime for development and packaging")
+option(UR_STAGE_SERVICE_EXE "Stage UniRemoteService.exe alongside UniVideo.dll" ON)
+set(UR_RUNTIME_FILES "$<TARGET_FILE:UniVideo>")
+if(UR_STAGE_SERVICE_EXE)
+    list(APPEND UR_RUNTIME_FILES "$<TARGET_FILE:UniRemoteService>")
+endif()
+add_custom_target(stage_windows_runtime ALL
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${UR_RUNTIME_STAGE_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${UR_RUNTIME_FILES} "${UR_RUNTIME_STAGE_DIR}"
+    COMMENT "Staging Windows runtime in ${UR_RUNTIME_STAGE_DIR}"
+    VERBATIM
+)

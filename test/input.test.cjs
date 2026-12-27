@@ -170,6 +170,153 @@ test('Windows uses extended scan codes and attempts every release despite one na
   assert.throws(() => h.handle(key('ArrowRight')), /Windows/);
 });
 
+function serviceInput() {
+  const io = { calls: [], desktop: 0, result: 1, ready: true, time: 0 };
+  const nativeVideo = {
+    winInputInit: () => true,
+    winDesktopState: () => io.desktop,
+    winInputSend(kind, x, y, data, flags) {
+      io.calls.push([io.desktop, kind, x, y, flags]);
+      return typeof io.result === 'function' ? io.result(kind, y, flags) : io.result;
+    },
+  };
+  io.input = host('win32', 2, { serviceHost: true, nativeVideo, outputReady: () => io.ready, now: () => io.time });
+  return io;
+}
+
+test('Windows retries rejected explicit key and button ups before the next authorized input', () => {
+  const io = serviceInput();
+  const { input } = io;
+  assert.equal(input.handle(key('ControlRight')), true);
+  assert.equal(input.handle(button(1, true)), true);
+  io.result = 0;
+  assert.equal(input.handle(key('ControlRight', false)), false);
+  assert.equal(input.handle(button(1, false)), false);
+  io.calls.length = 0;
+  io.result = 1;
+  io.time += 100;
+  assert.equal(input.handle({type:'nonsense'}), false);
+  assert.deepEqual(io.calls, []);
+  assert.equal(input.handle(key('KeyC')), true);
+  assert.deepEqual(io.calls, [
+    [0, 2, 0, 29, 11], [0, 1, 0, 0, 64], [0, 2, 0, 46, 8],
+  ]);
+  assert.equal(input.releaseAll(), true);
+  assert.deepEqual(io.calls.at(-1), [0, 2, 0, 46, 10]);
+  assert.equal(io.calls.length, 4);
+});
+
+test('Windows persistent up failures throttle retries and block only the affected controls', () => {
+  const io = serviceInput();
+  const { input } = io;
+  input.handle(key('ControlRight'));
+  input.handle(button(1, true));
+  io.result = (kind, scan, flags) =>
+    (kind === 2 && scan === 29 && flags === 11) || (kind === 1 && (flags & 64)) ? 0 : 1;
+  assert.equal(input.handle({type:'reset'}), true);
+  io.calls.length = 0;
+  for (let n = 0; n < 150; n++) assert.equal(input.handle(move()), true);
+  assert.equal(input.handle(wheel(1, 1)), true);
+  assert.equal(input.handle(key('KeyB')), true);
+  assert.equal(input.handle(key('KeyB', false)), true);
+  assert.equal(input.handle(button(0, true)), true);
+  assert.equal(input.handle(button(0, false)), true);
+  assert.equal(input.handle(key('ControlRight')), false);
+  assert.equal(input.handle(button(1, true)), false);
+  assert.equal(io.calls.filter(([,kind,,scan]) => kind === 2 && scan === 29).length, 1);
+  assert.equal(io.calls.filter(([,kind,,,flags]) => kind === 1 && flags === 64).length, 1);
+  io.time += 100;
+  io.result = 1;
+  assert.equal(input.handle(key('ControlRight')), true);
+  assert.equal(input.handle(button(1, true)), true);
+  assert.equal(input.releaseAll(), true);
+});
+
+test('Windows a desktop change during a press defers to the worker that owns its actual desktop', () => {
+  const io = serviceInput();
+  const { input } = io;
+  io.result = () => {
+    io.desktop = 3; // worker followed a UAC transition after the preflight probe
+    return 1;
+  };
+  assert.equal(input.handle(key('KeyC')), true);
+  io.result = 1;
+  assert.equal(input.handle(key('KeyC', false)), true);
+  assert.deepEqual(io.calls, [[0, 2, 0, 46, 8], [3, 2, 0, 46, 10]]);
+  assert.equal(input.releaseAll(), true);
+});
+
+test('Windows failed resets stay nonfatal, but disconnect exposes blocked releases for bounded retry', () => {
+  const io = serviceInput();
+  const { input } = io;
+  input.handle(key('ShiftLeft'));
+  input.handle(button(0, true));
+  io.result = 0;
+  assert.equal(input.handle({type:'reset'}), true);
+  assert.equal(input.releaseAll(), false);
+  assert.equal(io.calls.length, 6);
+  io.result = 1;
+  assert.equal(input.releaseAll(), true);
+  assert.equal(input.releaseAll(), true);
+  assert.deepEqual(io.calls.slice(6), [[0, 1, 0, 0, 4], [0, 2, 0, 42, 10]]);
+});
+
+test('Windows rejected releases stay on the original desktop across UAC', () => {
+  const io = serviceInput();
+  const { input } = io;
+  input.handle(key('AltLeft'));
+  input.handle(button(0, true));
+  io.desktop = 3;
+  io.calls.length = 0;
+  assert.equal(input.handle(key('AltLeft', false)), false);
+  assert.equal(input.handle({type:'reset'}), true);
+  assert.deepEqual(io.calls, []);
+  assert.equal(input.handle(button(0, true)), true);
+  assert.equal(input.handle(button(0, false)), true);
+  assert.equal(io.calls.length, 2);
+  io.desktop = 0;
+  assert.equal(input.handle(move()), true);
+  assert.deepEqual(io.calls.slice(2), [
+    [0, 2, 0, 56, 10], [0, 1, 0, 0, 4], [0, 1, 32768, 32768, 0x8001],
+  ]);
+  assert.equal(input.releaseAll(), true);
+  assert.equal(io.calls.length, 5);
+});
+
+test('Windows denied desktop checks postpone releases and preserve the live session', () => {
+  const io = serviceInput();
+  const { input } = io;
+  input.handle(key('KeyA'));
+  io.desktop = 1;
+  assert.equal(input.handle(key('KeyB')), false);
+  assert.equal(input.handle({type:'reset'}), true);
+  assert.equal(input.handle(move()), false);
+  assert.equal(io.calls.length, 1);
+  io.desktop = 0;
+  assert.equal(input.releaseAll(), true);
+  assert.deepEqual(io.calls.slice(1), [[0, 2, 0, 30, 10]]);
+});
+
+test('Windows freeze and failed output checks permanently discard pending releases', () => {
+  for (const freeze of [false, true]) {
+    const io = serviceInput();
+    const { input } = io;
+    input.handle(key('ControlLeft'));
+    io.result = 0;
+    input.handle(key('ControlLeft', false));
+    io.result = 1;
+    if (freeze) input.freeze();
+    else {
+      io.ready = false;
+      assert.throws(() => input.handle(move()), /显示输出/);
+      io.ready = true;
+    }
+    assert.equal(input.releaseAll(), true);
+    assert.throws(() => input.handle(move()), /显示输出/);
+    assert.equal(io.calls.length, 2);
+  }
+});
+
 test('both platforms reject stale primary displays for all input while allowing a final reset', () => {
   for (const platform of ['darwin', 'win32']) {
     const h = host(platform, 2);

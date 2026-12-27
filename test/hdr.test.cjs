@@ -46,6 +46,7 @@ function loadNativeVideoFixture({
   boundPort = 51234,
   flashLab = true,
   platform = 'darwin',
+  win = { getNativeWindowHandle: () => Buffer.alloc(8, 1) },
 } = {}) {
   const calls = [];
   const fakeLib = {
@@ -136,9 +137,36 @@ function loadNativeVideoFixture({
   new Function('exports', 'require', 'module', '__filename', '__dirname', code)(
     mod.exports, req, mod, file, path.dirname(file),
   );
-  const win = { getNativeWindowHandle: () => Buffer.alloc(8, 1) };
   return { launch: mod.exports.loadVideo('fixture', win, 1, { flashLab, platform }), calls };
 }
+
+test('HDR negotiation follows the current viewer screen and never falls back to any connected display', () => {
+  const handle = Buffer.alloc(8);
+  handle.writeBigUInt64LE(0x123456789abcn);
+  let screenHasHdr = false;
+  const win = { getNativeWindowHandle: () => handle };
+  const { launch, calls } = loadNativeVideoFixture({
+    win,
+    viewerHdrResult: view => view === 0n || (view === 0x123456789abcn && screenHasHdr),
+  });
+  assert.equal(launch.hdrViewer, false);
+  screenHasHdr = true;
+  assert.equal(launch.hdrViewer, true);
+  screenHasHdr = false;
+  assert.equal(launch.hdrViewer, false);
+  for (const invalid of [null, Buffer.alloc(8), Buffer.alloc(4, 1)]) {
+    win.getNativeWindowHandle = () => invalid;
+    assert.equal(launch.hdrViewer, false);
+  }
+  win.getNativeWindowHandle = () => { throw Error('window unavailable'); };
+  assert.equal(launch.hdrViewer, false);
+  win.getNativeWindowHandle = () => handle;
+  win.isDestroyed = () => true;
+  assert.equal(launch.hdrViewer, false);
+  assert.equal(loadNativeVideoFixture({ win: null }).launch.hdrViewer, false);
+  assert.deepEqual(calls.filter(([name]) => name === 'ur_viewer_hdr').map(([, args]) => args[0]),
+    [0x123456789abcn, 0x123456789abcn, 0x123456789abcn]);
+});
 
 test('shared native headers keep 72B URV1 wire packet untouched and expose exact HDR C ABI', () => {
   const pkt = fs.readFileSync(packetPath, 'utf8');

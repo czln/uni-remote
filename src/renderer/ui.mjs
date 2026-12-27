@@ -1,6 +1,5 @@
 import {mapPoint} from './pointer.mjs';
 import {
-  getCatalogs,
   getLocale,
   normalizePreference,
   resolveLocale,
@@ -8,6 +7,9 @@ import {
   t,
   translateKnownMessage
 } from '../shared/i18n.mjs';
+// Connection errors arrive from the local main process or a peer. Keep both
+// catalogs available when the user switches languages after the dial ends.
+import '../shared/i18n-main.mjs';
 import '../shared/i18n-ui.mjs';
 
 const $ = id => document.getElementById(id);
@@ -118,17 +120,7 @@ function joinSentences(parts) {
 
 function isConnectInterruptedError(error, code) {
   if (code === 'CONNECT_INTERRUPTED' || code === 'PAIRING_DISCONNECTED') return true;
-  if (typeof error !== 'string' || !error) return false;
-  const zhText = t('ui.error.connectInterrupted', undefined, 'zh-CN');
-  if (error === zhText) return true;
-  if (error === t('ui.error.connectInterrupted', undefined, 'en')) return true;
-  const translated = translateKnownMessage(zhText, 'en');
-  if (error === translated) return true;
-  const catalogs = getCatalogs();
-  for (const [key, zhVal] of Object.entries(catalogs['zh-CN'])) {
-    if (zhVal === zhText && catalogs.en[key] === error) return true;
-  }
-  return false;
+  return translateKnownMessage(error) === t('ui.error.connectInterrupted');
 }
 
 export function createUI(actions) {
@@ -188,6 +180,7 @@ export function createUI(actions) {
   let permsInlineMode = false;
   let advancedPopoverOpen = false;
   let state, toastTimer, hdrNoticeTimer, refreshTimer, loginTimer, pendingDial;
+  let inlineIssue = null;
   let hdrNoticeKey = '', hdrNoticeDismissedKey = '', uacNoticeOpen = false;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
@@ -423,6 +416,7 @@ export function createUI(actions) {
       appliedDomLocale = resolved;
       addressesKey = devicesKey = trustKey = firstOptionsKey = displayKey = undefined;
       applyTranslations(document, resolved);
+      if (inlineIssue) renderConnectionError();
       if (rerender) {
         updateFrameLimit();
         if (state) {
@@ -494,24 +488,38 @@ export function createUI(actions) {
     summary.textContent = parts.join(' · ');
   }
 
-  // Keep connection failures by the field until the user edits or retries.
-  // A network failure doesn't imply that the address is malformed.
-  function connectionError(text='', invalid=false) {
-    pendingDial=undefined;
-    if (text) notify('');
-    $('connect-error').textContent=messageText(text);
-    $('host').setAttribute('aria-invalid',String(invalid));
-    if (invalid) $('host').focus();
+  function issueText(issue) {
+    if (!issue) return '';
+    if (issue.key) return t(issue.key);
+    const text = translateKnownMessage(issue.raw);
+    if (!issue.awakeHint) return text;
+    const sep = getLocale() === 'zh-CN' ? '' : /[.!?]$/.test(text) ? ' ' : '. ';
+    return text + sep + t('ui.error.connectAwakeHint');
   }
 
-  const missingNativeError = () => t('ui.error.missingNative');
+  // Refresh the message alone on a locale change. Repeating validation here
+  // would move focus away from the selector and cancel an in-flight dial.
+  function renderConnectionError() {
+    const text = messageText(issueText(inlineIssue));
+    const field = $('connect-error');
+    if (field.textContent !== text) field.textContent = text;
+  }
+
+  function connectionError(issue = null) {
+    pendingDial=undefined;
+    inlineIssue = issue;
+    if (issue) notify('');
+    renderConnectionError();
+    $('host').setAttribute('aria-invalid',String(issue?.invalid === true));
+    if (issue?.invalid) $('host').focus();
+  }
 
   async function call(action, ...args) {
     if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface','setAudio'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
     if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
     if (action==='connect' && state?.nativeVideo!==true) {
-      connectionError(missingNativeError());
+      connectionError({key:'ui.error.missingNative'});
       return;
     }
     let attempt;
@@ -523,7 +531,7 @@ export function createUI(actions) {
       await actions[action](...args);
     } catch (err) {
       if (attempt) {
-        if (pendingDial===attempt) connectionError(t('ui.error.connectFailed'));
+        if (pendingDial===attempt) connectionError({key:'ui.error.connectFailed'});
         return;
       }
       notify(err?.message ? translateKnownMessage(err.message) : t('ui.error.actionFailed'));
@@ -569,19 +577,19 @@ export function createUI(actions) {
   function manual(event) {
     event.preventDefault();
     if (state?.session) return;
-    if (state?.nativeVideo !== true) return connectionError(missingNativeError());
+    if (state?.nativeVideo !== true) return connectionError({key:'ui.error.missingNative'});
     const match = $('host').value.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
     const port = Number(match?.[2] || state?.port);
     if (!match || match[1].split('.').some(x => Number(x) > 255 || String(Number(x)) !== x) ||
         !Number.isInteger(port) || port < 1024 || port > 65535) {
-      return connectionError(t('ui.error.invalidIpv4'),true);
+      return connectionError({key:'ui.error.invalidIpv4',invalid:true});
     }
     if (state?.addresses?.includes(match[1])) {
-      return connectionError(t('ui.error.selfAddress'),true);
+      return connectionError({key:'ui.error.selfAddress',invalid:true});
     }
     const blocked=connectionBlock(match[1],port);
     if (blocked) {
-      return connectionError(blocked==='conflict' ? t('ui.error.addressConflict') : t('ui.error.notInTrustList'),true);
+      return connectionError({key:blocked==='conflict' ? 'ui.error.addressConflict' : 'ui.error.notInTrustList',invalid:true});
     }
     call('connect', match[1], port, quality());
   }
@@ -631,7 +639,7 @@ export function createUI(actions) {
       btn.disabled = state?.nativeVideo !== true;
       btn.append(icon('right'));
       btn.onclick = () => {
-        if (state?.nativeVideo !== true) return connectionError(missingNativeError());
+        if (state?.nativeVideo !== true) return connectionError({key:'ui.error.missingNative'});
         if (!connectionBlock(device.host,device.port,device)) call('connect', device.host, device.port, quality());
       };
     }
@@ -707,7 +715,7 @@ export function createUI(actions) {
     const running = ws?.running === true;
     const supported = ws ? ws.supported !== false : false;
     const busy = ws?.busy === true;
-    const errText = messageText(translateKnownMessage(ws?.error || ''));
+    const errText = messageText(translateKnownMessage(ws?.error || ws?.hostError || ''));
 
     if (notice) {
       notice.hidden = !visible;
@@ -994,7 +1002,12 @@ export function createUI(actions) {
     video.inert = !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
     const viewerHdrBadge = $('viewer-hdr');
-    if (viewerHdrBadge) viewerHdrBadge.hidden = !(watching && !authentication && !trial && s?.video?.hdr === true);
+    if (viewerHdrBadge) {
+      viewerHdrBadge.hidden = !(watching && !authentication && !trial && s?.video?.hdr === true);
+      const sdrOutput = !viewerHdrBadge.hidden && state.nativeHdr === false;
+      viewerHdrBadge.textContent = sdrOutput ? 'HDR10 → SDR' : 'HDR10';
+      viewerHdrBadge.title = t(sdrOutput ? 'ui.stage.viewerSdrTitle' : 'ui.stage.viewerHdrTitle');
+    }
     const hdrNotice = watching && !authentication && !trial ? resolveHdrNotice(s) : { code: '', raw: '', text: '' };
     if (!hdrNotice.text) {
       if (!s) hdrNoticeDismissedKey = '';
@@ -1114,19 +1127,15 @@ export function createUI(actions) {
     renderHome(next);
     renderSession(next.session);
     if (switched && !next.session) $('host').focus({preventScroll:true});
-    if (next.error && (next.error !== previousError || pendingDial)) {
-      const displayError = translateKnownMessage(next.error);
-      let fullError = displayError;
-      if (next.localNetworkDenied !== true && isConnectInterruptedError(next.error, next.errorCode)) {
-        if (getLocale() === 'zh-CN') {
-          fullError = displayError + t('ui.error.connectAwakeHint');
-        } else {
-          const sep = /[.!?]$/.test(displayError) ? ' ' : '. ';
-          fullError = displayError + sep + t('ui.error.connectAwakeHint');
-        }
-      }
-      if (!next.session && !switched && (pendingDial || wasViewer)) connectionError(fullError);
-      else notify(fullError);
+    // A translated echo of the same error should not also appear as a toast.
+    if (next.error && (pendingDial || (next.error !== previousError &&
+        translateKnownMessage(next.error) !== translateKnownMessage(previousError)))) {
+      const issue = {
+        raw: next.error,
+        awakeHint: next.localNetworkDenied !== true && isConnectInterruptedError(next.error, next.errorCode)
+      };
+      if (!next.session && !switched && (pendingDial || wasViewer)) connectionError(issue);
+      else notify(issueText(issue));
     }
     if (previousError && !next.error) notify('');
   }

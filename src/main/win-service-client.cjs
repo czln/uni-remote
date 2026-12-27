@@ -548,6 +548,7 @@ function createWinServiceClient({
   async function disableService({
     userData,
     uninstall = false,
+    wasRunning,
     startLocalHost,
     reloadUserData,
     hasActiveSession,
@@ -562,9 +563,15 @@ function createWinServiceClient({
 
     busy = true;
     try {
+      // Only a live service owns the latest trust and sharing preferences.
+      // An uninstall after returning to user mode must leave that profile alone.
+      const handoff = wasRunning === undefined ? (await queryStatus()).running : wasRunning === true;
+      if (hasActiveSession?.()) {
+        return { ok: false, error: t('main.winServiceClient.activeSessionDisable') };
+      }
       disconnectPipe();
       const args = [uninstall ? 'uninstall' : 'stop'];
-      if (typeof userData === 'string' && userData) args.push('--export-to', userData);
+      if (handoff && typeof userData === 'string' && userData) args.push('--export-to', userData);
 
       const exitCode = await runElevatedHelper(args, DEFAULT_ELEVATED_TIMEOUT_MS);
       if (exitCode !== 0) {
@@ -587,8 +594,10 @@ function createWinServiceClient({
       }
 
       lastHostStatus = null;
-      await reloadUserData?.();
-      await startLocalHost?.();
+      if (handoff) {
+        await reloadUserData?.();
+        await startLocalHost?.();
+      }
       const status = await queryStatus();
       return { ok: true, status };
     } catch (error) {

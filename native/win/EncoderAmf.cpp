@@ -507,16 +507,16 @@ bool EncoderAmf::submitAsync(ID3D11Texture2D *nv12Tex,
     return true;
 }
 
-bool EncoderAmf::popEncoded(EncodedFrame &out,
-                            int &releasedPoolSlot,
-                            FrameMeta &meta,
-                            uint32_t timeoutMs) {
+EncodeOutput EncoderAmf::popEncoded(EncodedFrame &out,
+                                    int &releasedPoolSlot,
+                                    FrameMeta &meta,
+                                    uint32_t timeoutMs) {
     out.annexB.clear();
     out.encodedUs = 0;
     out.isKey = false;
     releasedPoolSlot = -1;
     meta = {};
-    if (!isAsync()) return false;
+    if (!isAsync()) return EncodeOutput::Fatal;
 
     const uint64_t deadlineUs = nowUS() + static_cast<uint64_t>(timeoutMs) * 1000ULL;
 
@@ -524,29 +524,30 @@ bool EncoderAmf::popEncoded(EncodedFrame &out,
     {
         std::unique_lock<std::mutex> lock(queueMu_);
         if (inflight_.empty()) {
-            if (aborted_.load(std::memory_order_acquire)) return false;
+            if (aborted_.load(std::memory_order_acquire)) return EncodeOutput::Stopped;
             const bool ready = queueCv_.wait_for(
                 lock, std::chrono::milliseconds(timeoutMs),
                 [&]() {
                     return aborted_.load(std::memory_order_acquire) || !inflight_.empty();
                 });
-            if (!ready || aborted_.load(std::memory_order_acquire) || inflight_.empty()) {
-                return false;
+            if (aborted_.load(std::memory_order_acquire)) return EncodeOutput::Stopped;
+            if (!ready || inflight_.empty()) {
+                return EncodeOutput::Timeout;
             }
         } else if (aborted_.load(std::memory_order_acquire)) {
-            return false;
+            return EncodeOutput::Stopped;
         }
     }
 
     amf::AMFComponent *enc = encoder_.get();
-    if (!enc || !enc->pVtbl || !enc->pVtbl->QueryOutput) return false;
+    if (!enc || !enc->pVtbl || !enc->pVtbl->QueryOutput) return EncodeOutput::Fatal;
 
     // Wait on VCN hardware completion WITHOUT holding apiMu_ or queueMu_ so
     // captureThread_ can overlap next-frame submitAsync() and setBitrate().
     amf::AmfPtr<amf::AMFData> outData;
     for (;;) {
         if (aborted_.load(std::memory_order_acquire)) {
-            return false;
+            return EncodeOutput::Stopped;
         }
 
         const uint64_t callStartUs = nowUS();
@@ -562,16 +563,15 @@ bool EncoderAmf::popEncoded(EncodedFrame &out,
 
         if (res == amf::AMF_REPEAT) {
             const uint64_t now = nowUS();
-            if (aborted_.load(std::memory_order_acquire) || now >= deadlineUs) {
-                return false;
-            }
+            if (aborted_.load(std::memory_order_acquire)) return EncodeOutput::Stopped;
+            if (now >= deadlineUs) return EncodeOutput::Timeout;
             if (now - callStartUs < 200ULL) {
                 Sleep(1);
             }
             continue;
         }
         if (res == amf::AMF_EOF) {
-            return false;
+            return EncodeOutput::Fatal;
         }
 
         // Genuine encoder error for the head in-flight frame: release its AMFSurface
@@ -591,12 +591,12 @@ bool EncoderAmf::popEncoded(EncodedFrame &out,
             releasedPoolSlot = dropped.poolSlot;
             meta = dropped.meta;
         }
-        return false;
+        return hadSlot ? EncodeOutput::Dropped : EncodeOutput::Fatal;
     }
 
     if (aborted_.load(std::memory_order_acquire)) {
         outData.reset();
-        return false;
+        return EncodeOutput::Stopped;
     }
 
     const bool extracted = extractOutputBuffer(outData.get(), out.annexB, out.isKey);
@@ -625,13 +625,13 @@ bool EncoderAmf::popEncoded(EncodedFrame &out,
         out.annexB.clear();
         out.encodedUs = 0;
         out.isKey = false;
-        return false;
+        return hadSlot ? EncodeOutput::Dropped : EncodeOutput::Fatal;
     }
 
     const uint64_t doneUs = nowUS();
     const uint64_t baseUs = slot.meta.submitUs ? slot.meta.submitUs : slot.submitUs;
     out.encodedUs = std::max(doneUs, baseUs);
-    return true;
+    return hadSlot ? EncodeOutput::Frame : EncodeOutput::Fatal;
 }
 
 void EncoderAmf::abortAsync() {

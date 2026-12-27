@@ -583,25 +583,28 @@ void HostWin::runEncodeOutLoop() {
         codecDrops_.fetch_add(1u, std::memory_order_release);
         forceNextIdr_.store(true, std::memory_order_release);
         link_->stats.skip(SkipCause::codec);
-        const unsigned failures = consecutiveCodecFailures_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-        signalWake();
-        if (failures >= 5u) {
+        if (!recovery_.dropped(meta.sourceIndex)) {
             link_->stop(noEncoder);
         }
+        signalWake();
     };
 
     while (!stopRequested_.load(std::memory_order_acquire) && link_->alive()) {
         int releasedSlot = -1;
         FrameMeta meta{};
-        const bool gotFrame = encoder_->popEncoded(encoded, releasedSlot, meta, 50u);
+        const auto result = encoder_->popEncoded(encoded, releasedSlot, meta, 50u);
         if (releasedSlot >= 0) {
             converter_->releaseSlot(releasedSlot);
         }
 
-        if (!gotFrame) {
-            if (releasedSlot >= 0) {
-                recordAsyncDrop(meta, nowUS());
-            }
+        if (result == EncodeOutput::Stopped) break;
+        if (result == EncodeOutput::Fatal) {
+            if (!stopRequested_.load(std::memory_order_acquire)) link_->stop(noEncoder);
+            break;
+        }
+        if (result == EncodeOutput::Timeout) continue;
+        if (result == EncodeOutput::Dropped) {
+            recordAsyncDrop(meta, nowUS());
             continue;
         }
 
@@ -630,8 +633,8 @@ void HostWin::runEncodeOutLoop() {
 
         const size_t hvccSize = framedBuf.size() - sizeof(Packet);
         const uint64_t nextSeq = encoded_.load(std::memory_order_acquire) + 1ULL;
-        if (nextSeq == 1ULL && (!isSync || !sets[0] || !sets[1] || !sets[2])) {
-            // First frame MUST be a valid sync IDR carrying VPS/SPS/PPS.
+        if (!recovery_.canDeliver(isSync && sets[0] && sets[1] && sets[2])) {
+            // Require a valid sync frame at startup and after a lost reference.
             recordAsyncDrop(meta, encoded.encodedUs ? encoded.encodedUs : nowUS());
             continue;
         }
@@ -660,7 +663,7 @@ void HostWin::runEncodeOutLoop() {
 
         std::memcpy(framedBuf.data(), &p, sizeof(p));
 
-        consecutiveCodecFailures_.store(0u, std::memory_order_release);
+        recovery_.delivered();
 
         Frame statsFrame{};
         statsFrame.index = meta.sourceIndex;
@@ -776,7 +779,6 @@ void HostWin::runCaptureLoop() {
     }
 
     codecDrops_.store(0u, std::memory_order_release);
-    consecutiveCodecFailures_.store(0u, std::memory_order_release);
     forceNextIdr_.store(true, std::memory_order_release);
     admissionPressure_.reset();
 
@@ -836,6 +838,7 @@ void HostWin::runCaptureLoop() {
     uint64_t submittedFrames = 0;
     uint64_t lastSubmittedSource = 0;
     uint64_t lastArrivalUs = 0;
+    int32_t lastCaptureDesktop = 0;
     bool hasPending = false;
     bool pendingStillRefresh = false;
     Packet deferredStillPulse{};
@@ -1058,6 +1061,9 @@ void HostWin::runCaptureLoop() {
             hasPending = false;
             pendingFrame = {};
             pendingStillRefresh = false;
+            lastSubmittedSource = lastArrivalUs = 0;
+            deferredStillPulse = {};
+            deferredStillAt = 0;
             continue;
         }
         if (res == AcquireResult::Frame) {
@@ -1069,6 +1075,7 @@ void HostWin::runCaptureLoop() {
             pendingFrame = std::move(acquired);
             pendingSourceId = sourceId;
             lastArrivalUs = pendingFrame.captureUs;
+            lastCaptureDesktop = capture_->desktopState();
             hasPending = true;
             pendingStillRefresh = false;
         }
@@ -1082,6 +1089,12 @@ void HostWin::runCaptureLoop() {
 
         uint64_t blockedWaitUs = 0;
         const uint64_t tick = nowUS();
+
+        // A failed encode has no wire sequence, so the viewer cannot request
+        // its repair. Only retry the last image if DXGI has no newer capture.
+        if (isAsync && recovery_.takeRetry(lastSubmittedSource, hasPending)) {
+            pendingStillRefresh = true;
+        }
 
         if (hasPending) {
             const uint64_t delay = pacer_.delayUS(tick);
@@ -1167,7 +1180,7 @@ void HostWin::runCaptureLoop() {
                             hasPending = false;
                             pendingFrame = {};
                             if (!isAsync) {
-                                consecutiveCodecFailures_.store(0u, std::memory_order_release);
+                                recovery_.delivered();
                             }
                         } else if (sendFailed) {
                             // Frame encoded cleanly; transport send failed (do not count as codec drop).
@@ -1177,9 +1190,7 @@ void HostWin::runCaptureLoop() {
                         } else {
                             forceNextIdr_.store(true, std::memory_order_release);
                             link_->stats.skip(SkipCause::codec);
-                            const unsigned failures =
-                                consecutiveCodecFailures_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-                            if (failures >= 5u) {
+                            if (!recovery_.retryAfterFailure()) {
                                 link_->stop(noEncoder);
                                 break;
                             }
@@ -1189,12 +1200,21 @@ void HostWin::runCaptureLoop() {
                 }
             }
         } else if (pendingStillRefresh) {
-            if (isAsync && (!encoder_->hasFreeSlot() || !converter_->hasFreeSlot())) {
+            if (!StillSource::remaining(lastArrivalUs, tick)) {
+                pendingStillRefresh = false;
+            } else if ((isAsync && (!encoder_->hasFreeSlot() || !converter_->hasFreeSlot())) ||
+                       (byteCredit_ && !byteCredit_->admit(tick))) {
                 blockedWaitUs = 1000ULL;
             } else {
                 pendingStillRefresh = false;
                 CapturedFrame refreshFrame{};
-                if (StillSource::remaining(lastArrivalUs, tick) > 0 && capture_->latestFrame(refreshFrame)) {
+                // A blocked or transitioning desktop can retain the previous
+                // GPU surface. Revalidate only on the rare cached-image path.
+                WinDesktopState desktop{};
+                if (isCurrentThreadOnActiveInputDesktop(&desktop) &&
+                    static_cast<int32_t>(desktop) == lastCaptureDesktop &&
+                    capture_->desktopState() == lastCaptureDesktop &&
+                    capture_->latestFrame(refreshFrame)) {
                     refreshFrame.captureUs = tick;
                     refreshFrame.displayUs = 0;
                     if (useAdmission) {
@@ -1203,6 +1223,7 @@ void HostWin::runCaptureLoop() {
                     const uint64_t refreshIdx = ++sourceId;
                     bool ok = false;
                     bool sendFailed = false;
+                    forceNextIdr_.store(false, std::memory_order_release);
                     if (isAsync) {
                         ok = submitFrameAsync(refreshFrame, refreshIdx, true, false);
                     } else {
@@ -1217,12 +1238,19 @@ void HostWin::runCaptureLoop() {
                         lastSubmittedSource = refreshIdx;
                         lastArrivalUs = tick;
                         if (!isAsync) {
-                            consecutiveCodecFailures_.store(0u, std::memory_order_release);
+                            recovery_.delivered();
                         }
                     } else if (sendFailed) {
                         break;
                     } else {
+                        forceNextIdr_.store(true, std::memory_order_release);
                         link_->stats.skip(SkipCause::codec);
+                        if (!recovery_.retryAfterFailure()) {
+                            link_->stop(noEncoder);
+                            break;
+                        }
+                        pendingStillRefresh = true;
+                        blockedWaitUs = 1000ULL;
                     }
                 }
             }

@@ -936,6 +936,50 @@ bool testAudioPacketizerAndSilenceGate() {
         return false;
     }
 
+    // A first sound, or a sound after silence, can end before a full packet
+    // arrives. Event capture and polling must both flush it at 25 ms.
+    AudioPacketizer shortSounds;
+    uint64_t now = t1 + 2000000ULL;
+    for (const size_t frames : {200u, 479u, 1u}) {
+        emitted.clear();
+        const uint64_t nextSeq = shortSounds.lastSeq() + 1u;
+        auto click = makeTone(frames, 0);
+        click.back() = -2; // Signal only in the very last right-channel sample.
+        shortSounds.pushSamples(click.data(), frames, 0, false, false, now, emit);
+        if (!emitted.empty() || shortSounds.inSilence() ||
+            shortSounds.idleTimeoutMs() != 25u ||
+            shortSounds.idleFlushDue(now, now + 24999ULL) ||
+            !shortSounds.idleFlushDue(now, now + 25000ULL)) {
+            std::fprintf(stderr, "FAIL: short sound did not arm active timeout (%zu frames)\n", frames);
+            return false;
+        }
+        shortSounds.onIdleTimeout(now + 25000ULL, emit);
+        click.resize(kAudioPacketSamples, 0);
+        if (emitted.size() != 1u + kIdleFlushZeroPackets || emitted[0].pcm != click ||
+            !emitted[0].hdr.validAudio() || emitted[0].hdr.seq != nextSeq ||
+            (emitted[0].hdr.sets[2] & ur::audioFlagDiscontinuity) == 0u ||
+            !shortSounds.inSilence() || shortSounds.bufferedFrames() != 0 ||
+            shortSounds.idleFlushDue(now, now + 500000ULL)) {
+            std::fprintf(stderr, "FAIL: short sound lost or repeated (%zu frames)\n", frames);
+            return false;
+        }
+        now += 1000000ULL;
+    }
+
+    emitted.clear();
+    shortSounds.pushSamples(ditherQuiet.data(), 479u, 0, false, false, now, emit);
+    if (!shortSounds.inSilence() || shortSounds.idleTimeoutMs() != 500u ||
+        shortSounds.idleFlushDue(now, now + 25000ULL) ||
+        !shortSounds.idleFlushDue(now, now + 500000ULL)) {
+        std::fprintf(stderr, "FAIL: partial dither changed the silence gate\n");
+        return false;
+    }
+    shortSounds.onIdleTimeout(now + 500000ULL, emit);
+    if (!emitted.empty() || shortSounds.bufferedFrames() != 0) {
+        std::fprintf(stderr, "FAIL: partial dither was emitted or retained across idle\n");
+        return false;
+    }
+
     // 5. HostAudioMetrics JSON formatting check.
     ur::HostCounts hc{};
     ur::HostAudioMetrics am{};

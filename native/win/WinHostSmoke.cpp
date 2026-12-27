@@ -191,11 +191,13 @@ int main(int argc, char **argv) {
             ur::win::FrameMeta outMeta{};
             bool popped = false;
             for (int waitIter = 0; waitIter < 20 && !popped; ++waitIter) {
-                popped = encoder->popEncoded(encoded, releasedSlot, outMeta, 50u);
+                const auto result = encoder->popEncoded(encoded, releasedSlot, outMeta, 50u);
                 if (releasedSlot >= 0) {
                     converter.releaseSlot(releasedSlot);
                     releasedSlot = -1;
                 }
+                popped = result == ur::win::EncodeOutput::Frame;
+                if (result != ur::win::EncodeOutput::Timeout) break;
             }
             if (!popped) {
                 std::fprintf(stderr, "FAIL: encoder->popEncoded failed on frame %u\n", i);

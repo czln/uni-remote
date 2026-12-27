@@ -5,11 +5,13 @@ const {t}=require('../shared/i18n-main.mjs');
 // Closing that session stops input and video immediately and returns to the
 // visible dashboard. The user can still quit, or disable incoming requests.
 function installHostWindow({app,win,dialog,powerMonitor,platform=process.platform,
-                            state,available,busy=()=>false,stopHosting}) {
+                            state,available,busy=()=>false,stopHosting,stopService,onStopError}) {
   const mac=platform==='darwin';
-  const protect=(mac || platform==='win32') && app.isPackaged===true;
+  const service=()=>platform==='win32' && state.winService?.mode==='service';
+  const protect=(mac && app.isPackaged===true) || platform==='win32';
   const wc=win.webContents;
   let stopping=false,asking=false,unavailable=false;
+  let pendingStop=null;
   const stop=()=>{stopping=true;};
   const suspend=()=>{unavailable=true;};
   const resume=()=>{unavailable=false;};
@@ -21,9 +23,22 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
     if (!win.isFocused()) win.focus();
   }
   function close(event) {
+    if (!app.isPackaged && !service()) return;
     if (event.defaultPrevented || !alive() || state.enabled!==true || !available()) return;
     const session=state.session;
+    const fromService=service();
+    if (pendingStop) return event.preventDefault();
     if (session) {
+      if (fromService && session.role==='host') {
+        // The service outlives this window. Keep the dashboard open until
+        // its acknowledgement arrives, including when the request fails.
+        event.preventDefault();
+        pendingStop=session.id;
+        Promise.resolve().then(()=>stopService(session)).catch(error=>{
+          if (alive() && state.session?.id===session.id) onStopError?.(error);
+        }).finally(()=>{pendingStop=null;});
+        return;
+      }
       if (session.role==='host' && session.phase==='streaming' && !session.authentication &&
           !asking && !busy() && typeof stopHosting==='function') {
         // Never block a close on a failed or asynchronous teardown.
@@ -37,11 +52,12 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
     asking=true;
     try {
       choice=dialog.showMessageBoxSync(win,{
-        type:'question',buttons:[t('main.hostWindow.cancel'),t('main.hostWindow.minimizeKeepHosting'),t('main.hostWindow.quitApp')],
+        type:'question',buttons:[t('main.hostWindow.cancel'),t('main.hostWindow.minimizeKeepHosting'),
+          t(fromService?'main.hostWindow.quitManager':'main.hostWindow.quitApp')],
         defaultId:0,cancelId:0,noLink:true,
-        message:t('main.hostWindow.closeMessage'),
-        detail:mac
-          ? t('main.hostWindow.closeDetailMac')
+        message:t(fromService?'main.hostWindow.serviceMessage':'main.hostWindow.closeMessage'),
+        detail:fromService ? t('main.hostWindow.serviceDetail') : mac
+          ? t(state.canHostLogin===false?'main.hostWindow.closeDetailMacDesktop':'main.hostWindow.closeDetailMac')
           : t('main.hostWindow.closeDetailWin')
       });
     } catch {
@@ -50,7 +66,7 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
     // A native sheet can run a nested event loop. A quit, renderer failure,
     // new session or permission prompt takes precedence over a stale decision.
     if (!alive()) return;
-    const idle=!state.session && state.enabled===true && !busy() && available();
+    const idle=fromService===service() && !state.session && state.enabled===true && !busy() && available();
     if (choice===2 && idle) return;
     event.preventDefault();
     if (choice===1 && idle) win.minimize();

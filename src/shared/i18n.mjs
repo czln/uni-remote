@@ -19,7 +19,7 @@ const catalogs = {
   'zh-CN': Object.create(null),
   en: Object.create(null)
 };
-const zhToKey = new Map();
+const messageKeys = { 'zh-CN': new Map(), en: new Map() };
 const knownPatterns = [];
 
 export function normalizePreference(value) {
@@ -74,13 +74,13 @@ export function registerCatalog(catalog) {
       }
     }
   }
-  const zhEntries = catalog['zh-CN'];
-  if (zhEntries && typeof zhEntries === 'object') {
-    for (const [key, zhStr] of Object.entries(zhEntries)) {
-      if (typeof zhStr === 'string' && zhStr.length > 0 && !zhStr.includes('{')) {
-        if (!zhToKey.has(zhStr) || (typeof catalogs.en[key] === 'string' && typeof catalogs.en[zhToKey.get(zhStr)] !== 'string')) {
-          zhToKey.set(zhStr, key);
-        }
+  for (const loc of SUPPORTED) {
+    const other = loc === 'en' ? 'zh-CN' : 'en';
+    for (const [key, value] of Object.entries(catalog[loc] || {})) {
+      if (typeof value !== 'string' || !value || value.includes('{')) continue;
+      const existing = messageKeys[loc].get(value);
+      if (!existing || (!catalogs[other][existing] && catalogs[other][key])) {
+        messageKeys[loc].set(value, key);
       }
     }
   }
@@ -96,7 +96,13 @@ export function registerKnownPatterns(entries) {
       existing.pattern.flags === entry.pattern.flags &&
       existing.key === entry.key
     );
-    if (!duplicate) knownPatterns.push(entry);
+    if (duplicate) continue;
+    // Codes and port numbers use the same single parameter on both sides.
+    // Validate reconstructed messages against the original narrow pattern.
+    const parts = catalogs.en[entry.key]?.split(/\{(code|port)\}/);
+    const reverse = parts?.length === 3
+      ? { prefix: parts[0], name: parts[1], suffix: parts[2] } : null;
+    knownPatterns.push({ ...entry, reverse });
   }
 }
 
@@ -121,38 +127,37 @@ export function t(key, vars, localeOverride) {
 }
 
 export function translateKnownMessage(text, localeOverride) {
-  if (typeof text !== 'string' || !text) return text;
+  if (typeof text !== 'string' || !text || text.length > MAX_PATTERN_INPUT) return text;
   const loc = SUPPORTED_SET.has(localeOverride) ? localeOverride : activeLocale;
-  if (loc !== 'en') return text;
-
-  if (text.startsWith(PEER_PREFIX_ZH)) {
-    const inner = text.slice(PEER_PREFIX_ZH.length);
-    const prefix = typeof catalogs.en['session.peerErrorPrefix'] === 'string'
-      ? catalogs.en['session.peerErrorPrefix']
-      : PEER_PREFIX_EN;
-    return prefix + translateKnownMessage(inner, loc);
-  }
-  if (text.startsWith(PEER_PREFIX_EN)) {
-    const inner = text.slice(PEER_PREFIX_EN.length);
-    return PEER_PREFIX_EN + translateKnownMessage(inner, loc);
+  const source = loc === 'en' ? 'zh-CN' : 'en';
+  for (const prefix of [PEER_PREFIX_ZH, PEER_PREFIX_EN]) {
+    if (!text.startsWith(prefix)) continue;
+    const localizedPrefix = catalogs[loc]['session.peerErrorPrefix'] ||
+      (loc === 'en' ? PEER_PREFIX_EN : PEER_PREFIX_ZH);
+    return localizedPrefix + translateKnownMessage(text.slice(prefix.length), loc);
   }
 
-  const exactKey = zhToKey.get(text);
-  if (exactKey && typeof catalogs.en[exactKey] === 'string') {
-    return catalogs.en[exactKey];
-  }
+  const exactKey = messageKeys[source].get(text);
+  if (exactKey && catalogs[loc][exactKey]) return catalogs[loc][exactKey];
 
-  if (text.length <= MAX_PATTERN_INPUT) {
-    for (const entry of knownPatterns) {
-      const match = entry.pattern.exec(text);
-      if (!match) continue;
-      if (typeof entry.translate === 'function') {
-        const out = entry.translate(match, loc);
-        if (typeof out === 'string') return out;
-      } else if (typeof entry.key === 'string') {
-        const vars = typeof entry.map === 'function' ? entry.map(match) : (match.groups || {});
-        return t(entry.key, vars, loc);
+  for (const entry of knownPatterns) {
+    if (source === 'en' && entry.reverse) {
+      const { prefix, name, suffix } = entry.reverse;
+      if (text.startsWith(prefix) && text.endsWith(suffix)) {
+        const value = text.slice(prefix.length, text.length - suffix.length);
+        const candidate = t(entry.key, { [name]: value }, loc);
+        if (entry.pattern.test(candidate)) return candidate;
       }
+      continue;
+    }
+    const match = (source === 'en' ? entry.patternEn : entry.pattern)?.exec(text);
+    if (!match) continue;
+    if (typeof entry.translate === 'function') {
+      const out = entry.translate(match, loc);
+      if (typeof out === 'string') return out;
+    } else if (typeof entry.key === 'string') {
+      const vars = typeof entry.map === 'function' ? entry.map(match) : (match.groups || {});
+      return t(entry.key, vars, loc);
     }
   }
 

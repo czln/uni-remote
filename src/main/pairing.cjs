@@ -244,8 +244,11 @@ async function makePairing(config) {
   const offersAudio = platformSupported(platform) && !!media && nativeAudio === true;
   const offersHdr = platformSupported(platform) && !!media && nativeHdr === true;
   const offersLogin = platform === 'darwin' && !!media && lockScreen === true;
+  // A Mac can view a login screen even if its own OS cannot capture one.
+  const hostsLogin = offersLogin && config.hostLockScreen !== false;
 
   function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port}) {
+    const loginCapable = incoming ? hostsLogin : offersLogin;
     const session = new EventEmitter();
     let state = 'tls';
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
@@ -313,7 +316,7 @@ async function makePairing(config) {
         // The hello itself never reports a display, resolution or refresh rate.
         ...(incoming && canSuggest && {displayHints:true}),
         ...(offersDisplay && {independentDisplay:true}),
-        ...(offersLogin && {lockScreen:true}),
+        ...(loginCapable && {lockScreen:true}),
         ...(incoming && lockedAtStart && {loginRequired:true}) });
     }
 
@@ -364,7 +367,7 @@ async function makePairing(config) {
         negotiated=!!media && platformSupported(msg.platform) && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
         display=negotiated && offersDisplay && platformSupported(msg.platform) && msg.independentDisplay===true;
-        login=negotiated && offersLogin && msg.platform==='darwin' && msg.lockScreen===true;
+        login=negotiated && loginCapable && msg.platform==='darwin' && msg.lockScreen===true;
         // Only the host can require login. A locked host waits for a matching
         // pinned hello before publishing its name, state or a session object.
         if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {
@@ -451,7 +454,7 @@ async function makePairing(config) {
       // identity before exposing any application hello or pairing prompt.
       if (viewer && !pinnedAtStart) return stop(profileOnly(),false);
       if (!sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
-      if (incoming && lockedAtStart && !(offersLogin && pinnedAtStart)) return stop(t('main.pairing.cannotAccept'),false);
+      if (incoming && lockedAtStart && !(hostsLogin && pinnedAtStart)) return stop(t('main.pairing.cannotAccept'),false);
       state = 'hello';
       socket.on('data', onData);
       if (incoming && lockedAtStart) return;
@@ -605,7 +608,7 @@ async function makePairing(config) {
           try { locked=isLocked(); } catch { return socket.destroy(); }
           if (typeof locked!=='boolean') return socket.destroy();
           if (locked) {
-            if (!offersLogin || socket.isSessionReused()) return socket.destroy();
+            if (!hostsLogin || socket.isSessionReused()) return socket.destroy();
             let peerId;
             try { peerId=fingerprint(socket.getPeerX509Certificate()); } catch { return socket.destroy(); }
             if (!pins.has(peerId)) return socket.destroy();

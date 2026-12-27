@@ -1,6 +1,9 @@
 #include "InputWin.hpp"
 #include "DesktopStateWin.hpp"
 
+#include <bitset>
+#include <map>
+
 namespace ur::win {
 
 namespace {
@@ -38,6 +41,16 @@ private:
 };
 
 } // namespace
+
+// This state lives only as long as the session's worker. Check the exact
+// desktop name after the thread switch: the console can change between a
+// JavaScript desktop probe and delivery, and more than one non-default
+// desktop can have the same public state code.
+struct InputWin::PressedControls {
+    static constexpr size_t kLeft = 512, kRight = 513, kMiddle = 514;
+    static constexpr size_t kCount = 515;
+    std::map<std::wstring, std::bitset<kCount>> byDesktop;
+};
 
 InputWin &InputWin::instance() noexcept {
     // Intentional immortal singleton so DLL_PROCESS_DETACH never blocks on thread teardown under LoaderLock.
@@ -151,6 +164,7 @@ void InputWin::runLoop() noexcept {
     HDESK initialDesktop = GetThreadDesktop(GetCurrentThreadId());
     HDESK attachedDesktop = nullptr;
     const bool asSystem = isRunningAsSystem();
+    PressedControls pressed;
 
     for (;;) {
         Request *req = nullptr;
@@ -173,7 +187,7 @@ void InputWin::runLoop() noexcept {
             localCopy = *req;
         }
 
-        const int32_t res = executeOnWorker(localCopy, initialDesktop, attachedDesktop, asSystem);
+        const int32_t res = executeOnWorker(localCopy, initialDesktop, attachedDesktop, asSystem, pressed);
 
         {
             ScopedSrwExclusive qGuard(queueLock_);
@@ -194,7 +208,8 @@ void InputWin::runLoop() noexcept {
 int32_t InputWin::executeOnWorker(const Request &req,
                                   HDESK initialDesktop,
                                   HDESK &attachedDesktop,
-                                  bool asSystem) noexcept {
+                                  bool asSystem,
+                                  PressedControls &pressed) noexcept {
     // Security boundary: never inject input or remain attached to Winlogon when session is locked.
     if (!isConsoleSessionUnlocked()) {
         if (attachedDesktop != nullptr) {
@@ -210,7 +225,13 @@ int32_t InputWin::executeOnWorker(const Request &req,
     }
 
     INPUT input{};
+    size_t control = PressedControls::kCount;
+    bool up = false;
     if (req.kind == kKindMouse) {
+        if (req.flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP)) control = PressedControls::kLeft;
+        else if (req.flags & (MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP)) control = PressedControls::kRight;
+        else if (req.flags & (MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP)) control = PressedControls::kMiddle;
+        up = (req.flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)) != 0;
         input.type = INPUT_MOUSE;
         input.mi.dx = static_cast<LONG>(req.p1);
         input.mi.dy = static_cast<LONG>(req.p2);
@@ -219,6 +240,9 @@ int32_t InputWin::executeOnWorker(const Request &req,
         input.mi.time = 0;
         input.mi.dwExtraInfo = 0;
     } else if (req.kind == kKindKey) {
+        control = (static_cast<uint32_t>(req.p2) & 0xffu) +
+                  ((req.flags & KEYEVENTF_EXTENDEDKEY) ? 256u : 0u);
+        up = (req.flags & KEYEVENTF_KEYUP) != 0;
         input.type = INPUT_KEYBOARD;
         input.ki.wVk = static_cast<WORD>(static_cast<uint32_t>(req.p1) & 0xFFFFu);
         input.ki.wScan = static_cast<WORD>(static_cast<uint32_t>(req.p2) & 0xFFFFu);
@@ -229,8 +253,23 @@ int32_t InputWin::executeOnWorker(const Request &req,
         return 0;
     }
 
+    auto owner = pressed.byDesktop.end();
+    if (control < PressedControls::kCount) {
+        std::wstring name;
+        if (!queryDesktopName(GetThreadDesktop(GetCurrentThreadId()), name)) return 0;
+        if (up) {
+            owner = pressed.byDesktop.find(name);
+            if (owner == pressed.byDesktop.end() || !owner->second.test(control)) return 0;
+        } else {
+            owner = pressed.byDesktop.try_emplace(name).first;
+        }
+    }
     SetLastError(0);
     const UINT sent = SendInput(1u, &input, static_cast<int>(sizeof(input)));
+    if (owner != pressed.byDesktop.end()) {
+        if (sent == 1u) owner->second.set(control, !up);
+        if (owner->second.none()) pressed.byDesktop.erase(owner);
+    }
     if (sent == 1u) {
         return 1;
     }

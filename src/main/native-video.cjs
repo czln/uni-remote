@@ -522,11 +522,16 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'audioViewer',{value:typeof enableAudio==='function' && typeof viewerSetAudio==='function'});
   Object.defineProperty(launch,'hdrHost',{value:typeof enableHdr==='function'});
   Object.defineProperty(launch,'hdrViewer',{get(){
-    if (typeof enableHdr!=='function') return false;
-    if (typeof viewerHdr==='function') {
-      try { return viewerHdr(0n)===true; } catch { return false; }
-    }
-    return false;
+    if (platform!=='darwin' || !win || typeof enableHdr!=='function' || typeof viewerHdr!=='function') return false;
+    try {
+      if (win.isDestroyed?.()) return false;
+      // A null view asks the native diagnostic about *any* connected display.
+      // Negotiate only for the screen currently hosting this Electron window.
+      const handle=win.getNativeWindowHandle();
+      if (!Buffer.isBuffer(handle) || handle.length!==8) return false;
+      const view=handle.readBigUInt64LE(0);
+      return view!==0n && viewerHdr(view)===true;
+    } catch { return false; }
   }});
   Object.defineProperty(launch,'displayHdr',{value:id=>{
     if (typeof displayHdr!=='function') return false;

@@ -98,10 +98,10 @@ async function run({app,mode,peer,report}) {
     const lib=require('koffi').load(files(true).video);
     const flags=lib.func('int ur_console_flags()');
     const hostVideo=viewer ? null : nativeVideo(null,true);
-    const machine=headless && !viewer ? macConsole(true) : null;
+    const machine=viewer ? null : macConsole(true);
     if (!viewer) {
-      if (!hostVideo) return fail(stage);
-      if (!headless) prepareWindow=lib.func('int ur_prepare_window(int, void *)');
+      if (!hostVideo || !machine?.canHostLogin) return fail(stage);
+      if (!headless) prepareWindow=machine.prepareLoginWindow;
       else if (!machine?.loginOutput || typeof machine.physicallyDetached!=='function') return fail(-117);
     }
     const valid=()=>{
@@ -205,7 +205,8 @@ async function run({app,mode,peer,report}) {
           fail(-118);throw Error(t('main.pairedWindowCheck.headlessUnverified'));
         }
         report({phase:'provision',status:preparedMode?1:0});
-        lease=createWindowLease({authorized,loginOutput:machine.loginOutput,mode:preparedMode,
+        lease=createWindowLease({authorized,prepareLoginWindow:machine.prepareLoginWindow,
+          loginOutput:machine.loginOutput,mode:preparedMode,
           outputBound:()=>machine.detachedDrawable(),trace});
         try {
           const display=await lease.prepare();

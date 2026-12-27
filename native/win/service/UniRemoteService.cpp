@@ -13,8 +13,8 @@
 //       UniRemoteService.exe status
 //       UniRemoteService.exe install [--electron <exe>] [--app <dir>]
 //                                    [--import-from <userDataDir>] [--start]
-//       UniRemoteService.exe start
-//       UniRemoteService.exe stop [--export-to <userDataDir>]
+//       UniRemoteService.exe start   (enable automatic startup)
+//       UniRemoteService.exe stop [--export-to <userDataDir>]   (return to manual startup)
 //       UniRemoteService.exe uninstall [--export-to <userDataDir>] [--purge]
 
 #ifndef _WIN32_WINNT
@@ -573,6 +573,16 @@ std::string mapStartType(DWORD startType) {
     }
 }
 
+DWORD readStartType(SC_HANDLE svc) {
+    DWORD needed = 0;
+    QueryServiceConfigW(svc, nullptr, 0, &needed);
+    if (needed < sizeof(QUERY_SERVICE_CONFIGW)) return SERVICE_NO_CHANGE;
+    std::vector<BYTE> buffer(needed);
+    auto *config = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(buffer.data());
+    if (!QueryServiceConfigW(svc, config, needed, &needed)) return SERVICE_NO_CHANGE;
+    return config->dwStartType;
+}
+
 ServiceStatusInfo queryServiceStatus() {
     ServiceStatusInfo info{};
     const ServiceConfig cfg = readServiceConfig();
@@ -601,15 +611,7 @@ ServiceStatusInfo queryServiceStatus() {
                 info.running = (ssp.dwCurrentState == SERVICE_RUNNING);
             }
 
-            DWORD cfgBytesNeeded = 0;
-            QueryServiceConfigW(svc.get(), nullptr, 0, &cfgBytesNeeded);
-            if (cfgBytesNeeded >= sizeof(QUERY_SERVICE_CONFIGW)) {
-                std::vector<BYTE> cfgBuf(cfgBytesNeeded, 0);
-                auto *qsc = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(cfgBuf.data());
-                if (QueryServiceConfigW(svc.get(), qsc, cfgBytesNeeded, &cfgBytesNeeded)) {
-                    info.startType = mapStartType(qsc->dwStartType);
-                }
-            }
+            info.startType = mapStartType(readStartType(svc.get()));
         }
     }
 
@@ -1270,7 +1272,34 @@ int runAsScmService(bool printUsageOnNoScm) {
 // SCM Wait / Control Helpers for CLI Subcommands
 // ---------------------------------------------------------------------------
 
-bool stopServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut) {
+bool ensureStartType(SC_HANDLE svc, DWORD desired, std::wstring *errOut) {
+    const DWORD current = readStartType(svc);
+    if (current == SERVICE_NO_CHANGE) {
+        if (errOut) *errOut = L"Could not read service startup type";
+        return false;
+    }
+    // Stopping a service that an administrator disabled must leave it disabled.
+    if (current == desired || (current == SERVICE_DISABLED && desired == SERVICE_DEMAND_START)) {
+        return true;
+    }
+    if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, desired, SERVICE_NO_CHANGE,
+                              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+        if (errOut) {
+            *errOut = L"Could not change service startup type (err=" +
+                      std::to_wstring(GetLastError()) + L")";
+        }
+        return false;
+    }
+    if (readStartType(svc) != desired) {
+        if (errOut) *errOut = L"Could not confirm service startup type";
+        return false;
+    }
+    return true;
+}
+
+bool stopServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut,
+                        bool *stoppedRunning = nullptr) {
+    if (stoppedRunning) *stoppedRunning = false;
     SERVICE_STATUS_PROCESS ssp{};
     DWORD bytesNeeded = 0;
     if (!QueryServiceStatusEx(
@@ -1296,6 +1325,9 @@ bool stopServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut) {
             }
             return true;
         }
+        // Only the caller that stopped the live host owns the profile handoff.
+        // A repeated stop or later uninstall must preserve newer local edits.
+        if (stoppedRunning) *stoppedRunning = (ssp.dwCurrentState == SERVICE_RUNNING);
     }
 
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
@@ -1318,8 +1350,9 @@ bool stopServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut) {
     return false;
 }
 
-bool startServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut) {
-    if (!StartServiceW(svc, 0, nullptr)) {
+bool startServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, bool &started, std::wstring *errOut) {
+    started = StartServiceW(svc, 0, nullptr) != FALSE;
+    if (!started) {
         const DWORD err = GetLastError();
         if (err != ERROR_SERVICE_ALREADY_RUNNING) {
             if (errOut) {
@@ -1364,6 +1397,20 @@ bool startServiceAndWait(SC_HANDLE svc, DWORD timeoutMs, std::wstring *errOut) {
         return true;
     }
     if (errOut) *errOut = L"Timed out waiting for UniRemoteService to reach SERVICE_RUNNING";
+    return false;
+}
+
+bool enableService(SC_HANDLE svc, std::wstring *errOut) {
+    bool started = false;
+    if (startServiceAndWait(svc, kScmTransitionTimeoutMs, started, errOut) &&
+        ensureStartType(svc, SERVICE_AUTO_START, errOut)) {
+        return true;
+    }
+    if (started) {
+        // Never stop an already-running host after an idempotent start.
+        (void)ensureStartType(svc, SERVICE_DEMAND_START, nullptr);
+        (void)stopServiceAndWait(svc, kScmTransitionTimeoutMs, nullptr);
+    }
     return false;
 }
 
@@ -1502,7 +1549,8 @@ int cmdInstall(int argc, wchar_t *argv[]) {
 
     ScopedScHandle existingSvc(OpenServiceW(scm.get(), kServiceName, SERVICE_ALL_ACCESS));
     if (existingSvc) {
-        if (!stopServiceAndWait(existingSvc.get(), kScmTransitionTimeoutMs, &err)) {
+        if (!ensureStartType(existingSvc.get(), SERVICE_DEMAND_START, &err) ||
+            !stopServiceAndWait(existingSvc.get(), kScmTransitionTimeoutMs, &err)) {
             printErrorJson(err);
             return 1;
         }
@@ -1554,13 +1602,15 @@ int cmdInstall(int argc, wchar_t *argv[]) {
         return 1;
     }
 
+    // Stage in manual mode. A failed install or start must not reactivate
+    // the imported profile on the next reboot after the GUI has rolled back.
     const std::wstring binPath = quoteWinArg(selfPath) + L" --service";
     ScopedScHandle createdSvc;
     if (existingSvc) {
         if (!ChangeServiceConfigW(
                 existingSvc.get(),
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                SERVICE_DEMAND_START,
                 SERVICE_ERROR_NORMAL,
                 binPath.c_str(),
                 nullptr,
@@ -1582,7 +1632,7 @@ int cmdInstall(int argc, wchar_t *argv[]) {
                 kServiceDisplayName,
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                SERVICE_DEMAND_START,
                 SERVICE_ERROR_NORMAL,
                 binPath.c_str(),
                 nullptr,
@@ -1629,11 +1679,9 @@ int cmdInstall(int argc, wchar_t *argv[]) {
     failureFlag.fFailureActionsOnNonCrashFailures = TRUE;
     (void)ChangeServiceConfig2W(activeSvc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag);
 
-    if (startAfter) {
-        if (!startServiceAndWait(activeSvc, kScmTransitionTimeoutMs, &err)) {
-            printErrorJson(err);
-            return 1;
-        }
+    if (startAfter && !enableService(activeSvc, &err)) {
+        printErrorJson(err);
+        return 1;
     }
 
     printActionOkJson(queryServiceStatus());
@@ -1651,14 +1699,15 @@ int cmdStart() {
         printErrorJson(L"OpenSCManagerW failed (err=" + std::to_wstring(GetLastError()) + L")");
         return 1;
     }
-    ScopedScHandle svc(OpenServiceW(scm.get(), kServiceName, SERVICE_START | SERVICE_QUERY_STATUS));
+    ScopedScHandle svc(OpenServiceW(scm.get(), kServiceName,
+        SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG));
     if (!svc) {
         printErrorJson(L"OpenServiceW failed (err=" + std::to_wstring(GetLastError()) + L")");
         return 1;
     }
 
     std::wstring err;
-    if (!startServiceAndWait(svc.get(), kScmTransitionTimeoutMs, &err)) {
+    if (!enableService(svc.get(), &err)) {
         printErrorJson(err);
         return 1;
     }
@@ -1695,10 +1744,14 @@ int cmdStop(int argc, wchar_t *argv[]) {
         return 1;
     }
 
-    ScopedScHandle svc(OpenServiceW(scm.get(), kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS));
+    ScopedScHandle svc(OpenServiceW(scm.get(), kServiceName,
+        SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG));
     std::wstring err;
+    bool stoppedRunning = false;
     if (svc) {
-        if (!stopServiceAndWait(svc.get(), kScmTransitionTimeoutMs, &err)) {
+        // Disable automatic startup before releasing the service profile to the GUI.
+        if (!ensureStartType(svc.get(), SERVICE_DEMAND_START, &err) ||
+            !stopServiceAndWait(svc.get(), kScmTransitionTimeoutMs, &err, &stoppedRunning)) {
             printErrorJson(err);
             return 1;
         }
@@ -1709,7 +1762,7 @@ int cmdStop(int argc, wchar_t *argv[]) {
 
     writeLiveHostPid(0u);
 
-    if (!exportToArg.empty()) {
+    if (stoppedRunning && !exportToArg.empty()) {
         if (!exportPublicConfigFiles(cfg.serviceDataDir, exportToArg, &err)) {
             printErrorJson(err);
             return 1;
@@ -1755,8 +1808,9 @@ int cmdUninstall(int argc, wchar_t *argv[]) {
     }
 
     ScopedScHandle svc(OpenServiceW(scm.get(), kServiceName, SERVICE_ALL_ACCESS));
+    bool stoppedRunning = false;
     if (svc) {
-        if (!stopServiceAndWait(svc.get(), kScmTransitionTimeoutMs, &err)) {
+        if (!stopServiceAndWait(svc.get(), kScmTransitionTimeoutMs, &err, &stoppedRunning)) {
             printErrorJson(err);
             return 1;
         }
@@ -1773,7 +1827,7 @@ int cmdUninstall(int argc, wchar_t *argv[]) {
         return 1;
     }
 
-    if (!exportToArg.empty()) {
+    if (stoppedRunning && !exportToArg.empty()) {
         if (!exportPublicConfigFiles(cfg.serviceDataDir, exportToArg, &err)) {
             printErrorJson(err);
             return 1;

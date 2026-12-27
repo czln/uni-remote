@@ -162,6 +162,12 @@ function createWindowsService(nativeVideo) {
   }
   return {
     serviceInput: true,
+    desktop() {
+      const state = nativeVideo.winDesktopState?.(null) ?? 0;
+      if (state === 1) return null; // Transient denial during a UAC transition.
+      if (state !== 0 && state !== 3) throw new Error(t('main.inputNative.winRejected'));
+      return state;
+    },
     position({ x, y }) {
       return {
         x: Math.round(x * 65535),

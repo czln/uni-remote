@@ -1,6 +1,7 @@
 // Pure-C++ offline unit tests for ur::PresentGate.
 // Zero Apple framework dependencies; assertions must remain enabled.
 #include "PresentGate.hpp"
+#include "HudRedraw.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -292,6 +293,39 @@ void testGuardTimeoutMs() {
     assert(gate.guardTimeoutMs(-1) == 28);
 }
 
+void testStaticHudRemoval() {
+    ur::HudRedraw hud;
+    // The last frame already contains the HUD. Close it after 10 ms and
+    // repeat the clear during a layout update, without receiving more frames.
+    auto first = hud.request(110000, 100000);
+    assert(first.delayUs == 40000 && !first.redraw);
+    auto repeat = hud.request(115000, 100000);
+    assert(repeat.delayUs == 0 && !repeat.redraw);
+    assert(hud.wake(150000, 100000).redraw);
+    assert(!hud.wake(160000, 100000).redraw);
+
+    // A new frame snapshots the latest overlay before the timer fires.
+    assert(hud.request(200000, 200000).delayUs == 50000);
+    hud.clear();
+    auto consumed = hud.wake(250000, 208333);
+    assert(!consumed.redraw && consumed.delayUs == 0);
+
+    // A second change races a stale timer. Wait for quiet relative to the
+    // newer frame and use only one timer even during rapid HUD updates.
+    assert(hud.request(310000, 300000).delayUs == 40000);
+    hud.clear();
+    assert(hud.request(345000, 340000).delayUs == 0);
+    auto rearmed = hud.wake(350000, 340000);
+    assert(!rearmed.redraw && rearmed.delayUs == 40000);
+    assert(hud.wake(390000, 340000).redraw);
+
+    // Teardown cancels pending work. A long-static stream redraws at once.
+    assert(hud.request(410000, 400000).delayUs == 40000);
+    hud.clear();
+    assert(!hud.wake(450000, 400000).redraw);
+    assert(hud.request(500000, 400000).redraw);
+}
+
 } // namespace
 
 int main() {
@@ -302,6 +336,7 @@ int main() {
     testHudDeferralAndDrain();
     testDisplaySyncBypassAndToggle();
     testGuardTimeoutMs();
+    testStaticHudRemoval();
     std::puts("PASS PresentGate pure-C++ unit tests");
     return 0;
 }

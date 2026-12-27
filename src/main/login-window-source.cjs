@@ -1,18 +1,17 @@
 'use strict';
 
 const {setTimeout:wait}=require('node:timers/promises');
-const {files}=require('./mac-console.cjs');
 const {t}=require('../shared/i18n-main.mjs');
 
 // The native selector has a single process-wide slot. Keep its owner until
 // cleanup finishes, including when a synchronous native call re-enters JS.
 let owner;
 
-function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}}) {
+function createWindowLease({authorized,prepareLoginWindow:windowSource,loginOutput,mode,outputBound,trace=()=>{}}) {
   const token=Symbol();
   const rect=Buffer.alloc(16);
   const abort=new AbortController();
-  let started=false,closed=false,inCall=false,selected=false,windowSource,deadline,displayToken=0;
+  let started=false,closed=false,inCall=false,selected=false,deadline,displayToken=0;
   let failure=t('main.loginWindowSource.unavailable');
 
   function cleanup() {
@@ -61,6 +60,10 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
     }
     check();
     trace('selection',status);
+    if (status===-18) {
+      failure=t('main.loginWindowSource.unsupportedVersion');
+      throw Error(failure);
+    }
     return status;
   }
   async function prepare() {
@@ -70,8 +73,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
     deadline=performance.now()+12500;
     try {
       check();
-      const lib=require('koffi').load(files(true).video);
-      windowSource=lib.func('int ur_prepare_window(int, void *)');
+      if (typeof windowSource!=='function') throw Error(failure);
       if (mode) {
         failure=t('main.loginWindowSource.tempDisplayFailed');
         if (!loginOutput || !call(()=>loginOutput.eligible())) throw Error(failure);

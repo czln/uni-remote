@@ -48,10 +48,10 @@ public:
                      uint64_t timestampUs,
                      bool forceIdr,
                      const FrameMeta &meta) override;
-    bool popEncoded(EncodedFrame &out,
-                    int &releasedPoolSlot,
-                    FrameMeta &meta,
-                    uint32_t timeoutMs) override;
+    EncodeOutput popEncoded(EncodedFrame &out,
+                            int &releasedPoolSlot,
+                            FrameMeta &meta,
+                            uint32_t timeoutMs) override;
     void abortAsync() override;
 
     const std::vector<uint8_t> &sequenceHeaderAnnexB() const noexcept override {
@@ -59,7 +59,7 @@ public:
     }
 
 private:
-    struct EventState;
+    using EventState = MfEncoderEvents;
     class EventCallback;
 
     struct InflightSlot {

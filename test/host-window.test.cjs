@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const test=require('node:test');
 const {installHostWindow}=require('../src/main/host-window.cjs');
 
-function fixture({platform='darwin',packaged=true,before,stopHosting}={}) {
+function fixture({platform='darwin',packaged=true,before,stopHosting,stopService,onStopError}={}) {
   const calls=[],dialogs=[];
   const state={enabled:true,session:null};
   const env={available:true,busy:false,crashed:false,destroyed:false,minimized:false,visible:true,focused:true};
@@ -33,10 +33,64 @@ function fixture({platform='darwin',packaged=true,before,stopHosting}={}) {
     return event.defaultPrevented;
   }
   before?.({win,wc,close});
-  const dispose=installHostWindow({app,win,dialog,powerMonitor,platform,state,stopHosting,
+  const dispose=installHostWindow({app,win,dialog,powerMonitor,platform,state,stopHosting,stopService,onStopError,
     available:()=>env.available,busy:()=>env.busy});
   return {app,win,wc,powerMonitor,state,env,close,calls,dialogs,dispose};
 }
+
+test('Windows service close requests one stop for the exact session and keeps controls on failure',async()=>{
+  const {stopServiceSession}=require('../src/main/host-lifecycle.cjs');
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  for (const packaged of [true,false]) {
+    let answer;
+    const calls=[],errors=[];
+    const client={sendCommand:(cmd,args)=>{
+      calls.push([cmd,args]);
+      return new Promise(resolve=>{answer=resolve;});
+    }};
+    const f=fixture({platform:'win32',packaged,
+      stopService:s=>stopServiceSession(client,s.id,snapshot=>{f.state.session=snapshot.session;}),
+      onStopError:e=>errors.push(e)});
+    f.state.winService={mode:'service'};
+    f.state.session={role:'host',id:'live',phase:'streaming'};
+    assert(f.close());
+    assert(f.close());
+    await tick();
+    assert.deepEqual(calls,[['stopSession',{id:'live'}]]);
+    answer({mode:'service',session:f.state.session});
+    await tick();
+    assert.equal(errors.length,1);
+    assert(f.close());
+    await tick();
+    answer({mode:'service',session:null});
+    await tick();
+    assert.equal(f.state.session,null);
+    assert.equal(f.state.enabled,true);
+    assert(!f.close(2));
+    assert.match(f.dialogs[0].options.detail,/系统服务会继续/);
+    assert.match(f.dialogs[0].options.buttons[2],/管理界面/);
+    assert.equal(calls.length,2);
+  }
+});
+
+test('service snapshots surface storage failures without overwriting mode-switch errors or active local sessions',()=>{
+  const {mergeServiceState,stopIncoming}=require('../src/main/host-lifecycle.cjs');
+  const state={winService:{mode:'service',error:'mode error'},session:{role:'viewer'},error:''};
+  const snap={enabled:false,error:'disk full',session:null,trusted:[]};
+  mergeServiceState(state,snap,true);
+  assert.equal(state.winService.hostError,snap.error);
+  assert.equal(state.session.role,'viewer');
+  assert.equal(state.error,'');
+  stopIncoming(state,null,{stop:()=>assert.fail('should not stop viewer')});
+  mergeServiceState(state,{...snap,error:'listener failed'},false);
+  assert.equal(state.error,'listener failed');
+  assert.equal(state.winService.error,'mode error');
+  state.error='local';
+  mergeServiceState(state,{...snap,error:''},false);
+  assert.equal(state.winService.hostError,'');
+  assert.equal(state.error,'local');
+  assert.equal(state.winService.error,'mode error');
+});
 
 test('idle packaged Mac asks once, cancellation is the safe default and exit allows the original close',()=>{
   const {state,win,close,dialogs,calls}=fixture();

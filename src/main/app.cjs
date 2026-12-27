@@ -17,6 +17,7 @@ const {createWindowLease}=require('./login-window-source.cjs');
 const {prepareDetachedLogin}=require('./detached-login.cjs');
 const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
+const {stopIncoming,mergeServiceState,stopServiceSession}=require('./host-lifecycle.cjs');
 const {installUIRecovery}=require('./ui-recovery.cjs');
 const {installFullscreen,fullscreenMenu,measureMacFullscreenTopInset,createMacFullscreenTopMonitor}=require('./window-fullscreen.cjs');
 const {createAgentAccess}=require('./login-agent-access.cjs');
@@ -204,11 +205,12 @@ async function boot() {
   const displayApi=isMac ? machine?.display : winDisplay;
   const primary=native && displayApi ? createVirtualDisplay({api:displayApi,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
-  const canAuthenticate=!!(native && machine?.inventory);
+  const canViewLogin=!!(native && machine?.inventory);
+  const canAuthenticate=canViewLogin && machine.canHostLogin===true;
   const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
-    lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
+    lockScreen:canViewLogin,hostLockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
   const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
   let canChoose=()=>false;
   let local=()=>consoleMode({session:machine?.session(),requiresSession:true,
@@ -222,12 +224,14 @@ async function boot() {
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,nativeVideo:!!native,
+    canHostLogin:canAuthenticate,
     nativeAudio:native?.audioViewer===true,
     nativeHdr:native?.hdrViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
   let serviceHostState=null;
   let winService=null;
+  let needsLocalReload=false;
   if (isWin && !viewerProfile) {
     state.winService={
       supported:false,
@@ -236,7 +240,7 @@ async function boot() {
       mode:'user',
       elevated:isProcessElevated({platform}),
       busy:false,
-      error:''
+      error:'',hostError:''
     };
   }
   const serviceActive=()=>state.winService?.mode==='service';
@@ -337,9 +341,7 @@ async function boot() {
       endActivity();
     }
     if (serviceActive() && serviceHostState) {
-      state.enabled=serviceHostState.enabled===true;
-      state.trusted=Array.isArray(serviceHostState.trusted) ? serviceHostState.trusted : [];
-      if (!controller.active) state.session=serviceHostState.session || null;
+      mergeServiceState(state,serviceHostState,controller.active);
     } else {
       state.trusted=pairing.trusted();
     }
@@ -490,7 +492,7 @@ async function boot() {
         if (!authorized() || loginWindow) throw Error(t('core.app.detachedSessionExpired'));
       }
       // Desktop quality is negotiated on the new TLS connection after login.
-      loginWindow=createWindowLease({authorized,loginOutput:machine?.loginOutput,
+      loginWindow=createWindowLease({authorized,loginOutput:machine?.loginOutput,prepareLoginWindow:machine?.prepareLoginWindow,
         outputBound:detachedLogin?()=>machine.detachedDrawable():undefined,
         mode:provision?loginMode:null,trace});
       display=await loginWindow.prepare();
@@ -599,23 +601,17 @@ async function boot() {
     if (viewerProfile || selection?.busy) return;
     if (serviceActive() && value) return;
     ++hostingChanges;
-    try {await setHosting(value,restore);} finally {--hostingChanges;}
+    try {
+      if (value && needsLocalReload) await reloadLocalPairing();
+      if (!disposed && !(value && serviceActive())) await setHosting(value,restore);
+    } finally {--hostingChanges;}
   }
   async function setHosting(value,restore) {
     if (value && state.enabled && server) return;
     const epoch=++listenEpoch;
     if(!value) {
-      state.enabled=false;
       const oldServer=server; server=undefined;
-      if (oldServer) {
-        await new Promise(resolve=>{
-          let done=false;
-          const finish=()=>{if(!done){done=true;resolve();}};
-          oldServer.once('close',finish);
-          try { oldServer.close(finish); } catch { finish(); }
-        });
-      }
-      if(state.session?.role==='host') controller.stop();
+      stopIncoming(state,oldServer,controller);
       try {firstLogin?.revoke();} catch {warn(t('core.app.firstLoginRevokeFailed'));}
     } else if (!server) {
       if (isMac && !machine) {
@@ -632,8 +628,8 @@ async function boot() {
           if (disposed || epoch!==listenEpoch) return;
           try {
             listener=await pairing.listen({host:'0.0.0.0',port:PORT,
-              allowAddress:ip=>allowed(ip) && canHost(),isLocked:()=>mode()!=='desktop',
-              onSession:(link,ip)=>canHost()?controller.incoming(link,ip):link.close()});
+              allowAddress:ip=>epoch===listenEpoch && allowed(ip) && canHost(),isLocked:()=>mode()!=='desktop',
+              onSession:(link,ip)=>epoch===listenEpoch && canHost()?controller.incoming(link,ip):link.close()});
             break;
           } catch (error) {
             if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;
@@ -780,22 +776,24 @@ async function boot() {
   function applyWinServiceStatus(wsStatus,errorText) {
     if (!state.winService) return;
     const running=wsStatus?.running===true;
+    if (running) needsLocalReload=true;
     state.winService.supported=wsStatus?.supported===true;
     state.winService.installed=wsStatus?.installed===true;
     state.winService.running=running;
     state.winService.mode=running ? 'service' : 'user';
     if (errorText!==undefined) state.winService.error=errorText;
     if (!running) {
+      mergeServiceState(state,null,controller.active);
       const hadServiceSession=Boolean(serviceHostState?.session && !controller.active);
       serviceHostState=null;
       if (hadServiceSession) state.session=null;
+      if (!server) state.enabled=false;
     }
   }
   function applyServiceHostSnapshot(snapshot) {
     if (disposed || !snapshot || !serviceActive()) return;
     const prevPairingId=serviceHostState?.session?.phase==='pairing' ? serviceHostState.session.id : null;
     serviceHostState=snapshot;
-    if (state.winService) state.winService.error='';
     if (snapshot.session?.phase==='pairing' && snapshot.session.id!==prevPairingId &&
         available() && !win.isDestroyed() && !win.isVisible()) {
       win.showInactive();
@@ -817,15 +815,17 @@ async function boot() {
     }).catch(()=>{});
   }
   async function reloadLocalPairing() {
-    if (controller.active || server) return;
+    if (disposed || controller.active || server) throw Error(t('core.app.reloadTrustedFailed'));
     try {
       const fresh=await makePairing(options);
-      if (disposed || controller.active || server) return;
+      if (disposed || controller.active || server) throw Error();
       pairing=fresh;
       controller.pairing=fresh;
       state.trusted=pairing.trusted();
+      needsLocalReload=false;
     } catch {
-      warn(t('core.app.reloadTrustedFailed'));
+      needsLocalReload=true;
+      throw Error(t('core.app.reloadTrustedFailed'));
     }
   }
   async function handleWinServiceAction(action) {
@@ -843,9 +843,10 @@ async function boot() {
           const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
           if (snap) serviceHostState=snap;
         } catch {}
-      } else if (wasService) {
+      } else if (wasService || needsLocalReload) {
         winService.disconnectPipe();
-        await reloadLocalPairing();
+        try {await reloadLocalPairing();}
+        catch (error) {warn(error.message);return {ok:false,error:error.message};}
       }
       lan?.refresh();
       update();
@@ -899,6 +900,7 @@ async function boot() {
       update();
       const result=await winService.disableService({
         userData:dir,
+        wasRunning,
         uninstall:action==='uninstall',
         hasActiveSession,
         reloadUserData:wasRunning ? reloadLocalPairing : undefined,
@@ -918,7 +920,7 @@ async function boot() {
       state.winService.busy=false;
       if (result.status) applyWinServiceStatus(result.status,result.ok ? '' : (result.error || ''));
       else state.winService.error=result.ok ? '' : (result.error || '');
-      if (result.ok && wasRunning) {
+      if (wasRunning && !serviceActive()) {
         serviceHostState=null;
         if (!controller.active) state.session=null;
         if (!server) state.enabled=false;
@@ -958,6 +960,7 @@ async function boot() {
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame || selection?.busy) return;
     if (recovery && !recovery.ready() && action!=='stop') return;
+    if (state.winService?.busy && ['allow','connect','forget'].includes(action)) return;
     if (viewerProfile && ['loginItem','firstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
     try {
       switch(action) {
@@ -1126,12 +1129,23 @@ async function boot() {
   for(const [event,handlePower] of handlers) powerMonitor.on(event,handlePower);
   const displayEvents=['display-removed','display-added','display-metrics-changed'];
   for(const event of displayEvents) screen.on(event,checkEnvironment);
+  const refreshWindowHdr=()=>{
+    if (disposed || win.isDestroyed()) return;
+    const supported=native?.hdrViewer===true;
+    if (state.nativeHdr!==supported) { state.nativeHdr=supported; update(); }
+  };
+  if (isMac) win.on('move',refreshWindowHdr);
   win.on('focus',()=>{
     if (disposed) return;
     checkEnvironment();
     if (!state.session && isMac) {readStartup();refreshWifi();update();}
   });
+  const stopService=session=>stopServiceSession(winService,session.id,snapshot=>{
+    if (serviceHostState?.session?.id===session.id) applyServiceHostSnapshot(snapshot);
+  });
+  const onStopError=error=>warn(error?.message || t('core.app.winServiceStopSessionFailed'));
   installHostWindow({app,win,dialog,powerMonitor,platform,state,available:()=>available() && (review || !machine || output.ready()),busy:()=>firstLogin?.busy===true,
+    stopService,onStopError,
     stopHosting:session=>{
       if (controller.active?.view!==session) return;
       controller.stop(t('core.app.sharingStoppedKeepEnabled'));
@@ -1143,6 +1157,8 @@ async function boot() {
   }
   recovery=installUIRecovery({app,win,powerMonitor,trace:status,
     stop:()=>{
+      if (serviceActive() && serviceHostState?.session)
+        void stopService(serviceHostState.session).catch(onStopError);
       controller.stop(t('core.app.uiUnresponsiveStopped'));
       exportStats.cancel();
     },
@@ -1180,6 +1196,7 @@ async function boot() {
     clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
     for(const event of displayEvents) screen.off(event,checkEnvironment);
+    if (isMac) win.off('move',refreshWindowHdr);
     controller.stop(); try { primary?.release(); } catch {} server?.close(); lan?.close();
   });
   await win.loadFile(page);
@@ -1397,17 +1414,8 @@ async function bootWinServiceHost() {
     if (value && state.enabled && server) return;
     const epoch=++listenEpoch;
     if (!value) {
-      state.enabled=false;
       const oldServer=server; server=undefined;
-      if (oldServer) {
-        await new Promise(resolve=>{
-          let done=false;
-          const finish=()=>{if(!done){done=true;resolve();}};
-          oldServer.once('close',finish);
-          try { oldServer.close(finish); } catch { finish(); }
-        });
-      }
-      if (state.session?.role==='host') controller.stop();
+      stopIncoming(state,oldServer,controller);
     } else if (!server) {
       try {
         // Retry transient EADDRINUSE up to 16x250ms for clean GUI -> Service port 49762 handoff.
@@ -1417,9 +1425,9 @@ async function bootWinServiceHost() {
           if (disposed || epoch!==listenEpoch) return;
           try {
             listener=await pairing.listen({host:'0.0.0.0',port:PORT,
-              allowAddress:ip=>allowed(ip) && canHost(),
+              allowAddress:ip=>epoch===listenEpoch && allowed(ip) && canHost(),
               isLocked:()=>mode()!=='desktop',
-              onSession:(link,ip)=>canHost()?controller.incoming(link,ip):link.close()});
+              onSession:(link,ip)=>epoch===listenEpoch && canHost()?controller.incoming(link,ip):link.close()});
             break;
           } catch (error) {
             if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;

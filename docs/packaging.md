@@ -2,7 +2,21 @@
 
 在 Apple 芯片 Mac 上使用原生 arm64 版 Node.js 22.16 或更新版本，并安装 Xcode 命令行工具。预留约 2 GB 可用空间。项目采用 Electron 的[手工打包方式](https://www.electronjs.org/docs/latest/tutorial/application-distribution)，每个平台都包含 Electron、应用代码和运行所需的依赖，接收端无需另装 Node.js。
 
-在仓库根目录执行以下命令。已有完整且与锁文件匹配的依赖时，直接运行最后一行即可。
+只分发 Mac 版本时，在仓库根目录运行 `npm ci`、`npm test` 和 `npm run package -- --mac`。完成后在 `dist` 中运行 `shasum -a 256 -c SHA256-macOS.txt`。
+
+## 双平台构建
+
+先在 Windows x64 的同一份源码上构建两个原生组件。下例使用 Visual Studio 2022 和静态 /MT BoringSSL，按本机安装路径调整 `BORINGSSL_ROOT`。
+
+```powershell
+cmake -S native/win -B work/build-win -A x64 -DBORINGSSL_ROOT="D:/Programes/boringssl-install"
+cmake --build work/build-win --config Release --target stage_windows_runtime
+Get-FileHash -Algorithm SHA256 -Path .\work\native\UniVideo.dll, .\work\native\UniRemoteService.exe
+```
+
+默认构建也会执行 `stage_windows_runtime`。它会创建 `work/native` 并复制两个组件。把本次构建生成的 `UniVideo.dll` 和 `UniRemoteService.exe` 一起复制到打包 Mac 的 `work/native/`，运行 `shasum -a 256 work/native/UniVideo.dll work/native/UniRemoteService.exe` 与 Windows 输出逐项核对。
+
+在打包 Mac 的仓库根目录执行以下命令。已有完整且与锁文件匹配的依赖时可跳过 `npm ci`。
 
 ```sh
 npm ci
@@ -10,15 +24,15 @@ npm test
 npm run package
 ```
 
-当前验收只分发 Mac 版本。要单独构建该版本，使用 `npm run package -- --mac`，然后在 `dist` 中运行 `shasum -a 256 -c SHA256-macOS.txt`。双平台命令和清单只用于后续完整构建。若保留了其他批次的清单，请以当前批次的校验结果为准。
+双平台打包会先暂存并核对两份 Windows x64 文件。任一组件缺失、为空、为符号链接或文件类型错误都会中止打包。压缩后再按固定清单检查 ZIP 中的文件。若保留了其他批次的清单，请以当前批次的校验结果为准。
 
 ## 产物
 
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-0.4.31-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
-| `dist/Uni-Remote-0.4.31-Windows-x64.zip` | 后续双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
+| `dist/Uni-Remote-<版本>-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-<版本>-Windows-x64.zip` | 双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
 脚本会在 `work/` 创建独立的暂存目录，完成两端验证后更新同名产物。请勿在 `dist/Uni Remote.app` 内保存个人文件。升级版本后，压缩包文件名随 `package.json` 的版本号变更。
@@ -41,7 +55,7 @@ codesign --verify --deep --strict --verbose=1 "Uni Remote.app"
 在 Windows PowerShell 中执行以下命令，将结果与来自可信渠道的清单比对。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-0.4.31-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 -Path .\Uni-Remote-*-Windows-x64.zip
 ```
 
 ## 验证范围

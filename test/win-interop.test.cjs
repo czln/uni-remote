@@ -614,7 +614,8 @@ test('Windows SendInput treats UIPI (0) and secure desktop (5) as non-fatal drop
       { type: 'key', scan: 30, flags: 10 },                 // KeyA up
     ], mode.label);
 
-    // UIPI / secure desktop blocking releases during reset must NOT return false or leave keys stuck.
+    // A live reset stays non-fatal, but must preserve failed releases until
+    // SendInput is available again. Do not replay stale mouse coordinates.
     assert.equal(input.handle({ type: 'key', code: 'KeyA', down: true }), true, mode.label);
     assert.equal(input.handle({ type: 'button', x: 0.5, y: 0.5, button: 0, down: true }), true, mode.label);
     sendResult = 0;
@@ -623,6 +624,12 @@ test('Windows SendInput treats UIPI (0) and secure desktop (5) as non-fatal drop
     assert.equal(input.handle({ type: 'reset' }), true, mode.label);
     sendResult = 1;
     sendError = undefined;
+    sent.length = 0;
+    assert.equal(input.releaseAll(), true, mode.label);
+    assert.deepEqual(sent, [
+      { type: 'mouse', x: 0, y: 0, flags: 4 },
+      { type: 'key', scan: 30, flags: 10 },
+    ], mode.label);
     sent.length = 0;
     assert.equal(input.releaseAll(), true, mode.label);
     assert.deepEqual(sent, [], mode.label);
@@ -716,9 +723,10 @@ test('Windows SendInput treats UIPI (0) and secure desktop (5) as non-fatal drop
   sendError = undefined;
   lastError = 0;
   sent.length = 0;
+  const nextInput = createInput(screen, { platform: 'win32', ffi });
   for (const code of ['CapsLock', 'PrintScreen', 'Pause', 'ContextMenu']) {
-    assert.equal(input.handle({ type: 'key', code, down: true }), true, code);
-    assert.equal(input.handle({ type: 'key', code, down: false }), true, code);
+    assert.equal(nextInput.handle({ type: 'key', code, down: true }), true, code);
+    assert.equal(nextInput.handle({ type: 'key', code, down: false }), true, code);
   }
   assert.deepEqual(sent, [
     { type: 'key', scan: 58, flags: 8 }, { type: 'key', scan: 58, flags: 10 },       // CapsLock (0x3A)

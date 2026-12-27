@@ -40,15 +40,3 @@ target_link_libraries(UniRemoteService PRIVATE
     userenv.lib
     shlwapi.lib
 )
-
-# Optionally copy UniRemoteService.exe alongside UniVideo.dll in work/native/ after build.
-option(UR_STAGE_SERVICE_EXE "Stage UniRemoteService.exe to work/native/ after build" ON)
-set(_UR_SERVICE_STAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../work/native")
-if(UR_STAGE_SERVICE_EXE AND EXISTS "${_UR_SERVICE_STAGE_DIR}")
-    add_custom_command(TARGET UniRemoteService POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:UniRemoteService>"
-            "${_UR_SERVICE_STAGE_DIR}/UniRemoteService.exe"
-        COMMENT "Staging UniRemoteService.exe to ${_UR_SERVICE_STAGE_DIR}"
-    )
-endif()

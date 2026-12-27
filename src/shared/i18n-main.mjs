@@ -92,6 +92,10 @@ export const catalog = {
     'main.hostWindow.cancel': '取消',
     'main.hostWindow.minimizeKeepHosting': '最小化并继续允许被控',
     'main.hostWindow.quitApp': '退出应用',
+    'main.hostWindow.quitManager': '仅退出管理界面',
+    'main.hostWindow.serviceMessage': '关闭 Uni Remote 管理界面？',
+    'main.hostWindow.serviceDetail': '系统服务会继续允许远程连接。如需停止接入，请取消并关闭「被控」开关。',
+    'main.hostWindow.closeDetailMacDesktop': '最小化后仍可接收桌面连接。被控端锁屏重连需要 macOS 15.2 或更高版本。退出后将停止接入。',
     'main.hostWindow.closeMessage': '关闭窗口后，还要允许其他设备连接吗？',
     'main.hostWindow.closeDetailMac': '最小化后，Uni Remote 仍在程序坞中运行，锁屏时也可接收已配对设备的请求。退出后，此桌面将无法接入，直到重新打开应用。',
     'main.hostWindow.closeDetailWin': '最小化后，Uni Remote 仍在任务栏中运行并继续等待连接。退出后，此桌面将无法接入，直到重新打开应用。',
@@ -126,6 +130,7 @@ export const catalog = {
     'main.loginWindowSource.busyOrDone': '登录窗口准备已结束或正在进行。',
     'main.loginWindowSource.tempDisplayFailed': '无法安全建立临时登录屏，已停止连接。',
     'main.loginWindowSource.unverified': '未能确认可用的 macOS 登录窗口，已停止连接。',
+    'main.loginWindowSource.unsupportedVersion': '锁屏重连需要被控 Mac 运行 macOS 15.2 或更高版本。',
     'main.loginWindowSource.cancelled': '登录准备已取消。',
 
     'main.mediaTls.negotiationFailed': '视频协商失败',
@@ -453,6 +458,10 @@ export const catalog = {
     'main.hostWindow.cancel': 'Cancel',
     'main.hostWindow.minimizeKeepHosting': 'Minimize and Keep Allowing Control',
     'main.hostWindow.quitApp': 'Quit App',
+    'main.hostWindow.quitManager': 'Quit Management Window Only',
+    'main.hostWindow.serviceMessage': 'Close the Uni Remote management window?',
+    'main.hostWindow.serviceDetail': 'The system service will continue to allow remote connections. To stop incoming access, cancel and turn off Allow Remote Control.',
+    'main.hostWindow.closeDetailMacDesktop': 'Minimizing still allows desktop connections. Lock-screen reconnect requires macOS 15.2 or later on the host. Quitting stops incoming access.',
     'main.hostWindow.closeMessage': 'Keep allowing other devices to connect after closing this window?',
     'main.hostWindow.closeDetailMac': 'When minimized, Uni Remote stays running in the Dock and can accept requests from paired devices even when locked. If you quit, this desktop cannot be accessed until you reopen the app.',
     'main.hostWindow.closeDetailWin': 'When minimized, Uni Remote stays running in the taskbar and continues waiting for connections. If you quit, this desktop cannot be accessed until you reopen the app.',
@@ -487,6 +496,7 @@ export const catalog = {
     'main.loginWindowSource.busyOrDone': 'Login window setup has already finished or is in progress.',
     'main.loginWindowSource.tempDisplayFailed': 'Unable to safely create a temporary login display; connection stopped.',
     'main.loginWindowSource.unverified': 'Could not verify a usable macOS login window; connection stopped.',
+    'main.loginWindowSource.unsupportedVersion': 'Lock-screen reconnect requires macOS 15.2 or later on the host Mac.',
     'main.loginWindowSource.cancelled': 'Login setup was cancelled.',
 
     'main.mediaTls.negotiationFailed': 'Video negotiation failed',
@@ -756,15 +766,21 @@ export const patterns = [
   },
   {
     pattern: /^系统仍保留独立主屏。(显示器排列已变化，已保留当前设置。|系统未能还原原来的主屏，请检查显示器设置。)$/,
+    patternEn: /^The system is still keeping the virtual primary display\. (Display arrangement changed; current settings were kept\.|The system failed to restore the original primary display\. Check your display settings\.)$/,
     translate: (m, loc) => t('main.virtualDisplay.stillKeeping', {
       detail: translateKnownMessage(m[1], loc)
     }, loc)
   },
   {
     pattern: /^系统仍保留独立主屏，可尝试 (.+)。$/,
+    patternEn: /^The system is still keeping the virtual primary display; try (.+)\.$/,
     translate: (m, loc) => {
-      const items = m[1].split('、').map(part => {
-        const hit = /^(\d+) × (\d+)（最高 (\d+) FPS）$/.exec(part);
+      const source = loc === 'zh-CN' ? 'en' : 'zh-CN';
+      const mode = source === 'en'
+        ? /^(\d+) × (\d+) \(up to (\d+) FPS\)$/
+        : /^(\d+) × (\d+)（最高 (\d+) FPS）$/;
+      const items = m[1].split(t('main.virtualDisplay.hintSep', null, source)).map(part => {
+        const hit = mode.exec(part);
         return hit
           ? t('main.virtualDisplay.modeHintItem', { width: hit[1], height: hit[2], hz: hit[3] }, loc)
           : part;

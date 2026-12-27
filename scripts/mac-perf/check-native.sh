@@ -765,7 +765,7 @@ static void testOverrunCrossfade() {
     assert(!out.renderFrames(L.data(), R.data(), 480));
     assert(!out.isPrimingForTest());
 
-    // Push a burst exceeding kMaxBufferFrames (2880) with new signal -16384 (-0.5f).
+    // Leave exactly kMaxBufferFrames (2880) queued beyond this 480-frame slice.
     auto neg = makeTone(480, -16384, -16384);
     for (int i = 0; i < 6; ++i) out.push(neg.data(), 480); // total 480 + 2880 = 3360 > 2880
     assert(!out.renderFrames(L.data(), R.data(), 480));
@@ -780,6 +780,35 @@ static void testOverrunCrossfade() {
         assert(std::fabs(L[i] - L[i - 1]) < 0.01f);
     }
     std::puts("PASS AudioOutMac 60 ms overrun clamp & 5 ms crossfade");
+}
+
+static void testLargeRenderSlices() {
+    const auto tone = makeTone(480, 16384, -8192);
+    std::vector<float> L(4096), R(4096);
+    for (bool alreadyPlaying : {false, true}) {
+        for (uint32_t frames : {1024u, 2048u, 4096u}) {
+            for (uint32_t packets : {9u, 17u}) {
+                AudioOutMac out;
+                if (alreadyPlaying) {
+                    out.push(tone.data(), 480);
+                    out.push(tone.data(), 480);
+                    assert(!out.renderFrames(L.data(), R.data(), 960));
+                    assert(out.bufferedFrames() == 0 && !out.isPrimingForTest());
+                }
+                for (uint32_t i = 0; i < packets; ++i) out.push(tone.data(), 480);
+                const uint32_t remaining = packets * 480 - frames;
+                const bool trim = remaining >= AudioOutMac::kMaxBufferFrames;
+                assert(!out.renderFrames(L.data(), R.data(), frames));
+                assert(!out.isPrimingForTest() && out.totalUnderrunsForTest() == 0);
+                assert(out.totalOverrunsForTest() == (trim ? 1u : 0u));
+                assert(out.bufferedFrames() == (trim ? AudioOutMac::kBaseTargetFrames : remaining));
+                for (uint32_t i = AudioOutMac::kRampFrames; i < frames; ++i) {
+                    assert(L[i] == 0.5f && R[i] == -0.25f);
+                }
+            }
+        }
+    }
+    std::puts("PASS AudioOutMac large render slices during priming and playback");
 }
 
 static void testSilentGapNoUnderrunVsActiveUnderrun() {
@@ -909,6 +938,7 @@ static void testClockDriftNudging() {
 int main() {
     testPrimingFadeInAndWraparound();
     testOverrunCrossfade();
+    testLargeRenderSlices();
     testSilentGapNoUnderrunVsActiveUnderrun();
     testMuteVolumeRampAndLiveDrain();
     testClockDriftNudging();

@@ -205,7 +205,7 @@ When a viewer MacBook connects over 5 GHz Wi-Fi, periodic brief stutters or drop
 
 ## Additional Features
 
-- **Lock-Screen Reconnect & Launch at Login (macOS)**: Reconnect to mutually trusted locked Macs and confirm the live macOS login screen before enabling keyboard/mouse input to unlock (automatically capped at 1080p / 30 FPS with performance recording disabled during login). Enable **Launch at Login** under top-bar **Trust & Startup**.
+- **Lock-Screen Reconnect & Launch at Login (macOS)**: Lock-screen hosting requires macOS 15.2 or later. From a trusted Mac running macOS 14 or later, reconnect to the locked host and confirm the live macOS login screen before enabling keyboard/mouse input to unlock (automatically capped at 1080p / 30 FPS with performance recording disabled during login). Enable **Launch at Login** under top-bar **Trust & Startup**.
 - **Bilingual UI (Follow System / English / Simplified Chinese)**: Switch the interface, native menus, and live performance HUD on the fly from the top-right bar alongside the theme switcher.
 - **Tri-State Appearance Theme**: Switch between **Follow System / Dark / Light** in the top-right bar, synced with native window appearance.
 - **Live Performance HUD & Offline Reports**: Press `⌘ + ⇧ + S` to view frame rate, per-stage timings, Wi-Fi diagnostics, network RTT, and audio buffer metrics; export sanitized CSV logs (performance metrics only — no video frames, IPs, device identities, or input events) and inspect them in the offline report view.
@@ -253,6 +253,10 @@ cmake --build work/build-win --config Release      # Build UniVideo.dll and UniR
 .\scripts\install-win-vdd.ps1 install              # Install UniVdd driver (elevated PowerShell)
 .\scripts\install-win-service.ps1 install -Start   # (Optional) Install & start system service (elevated PowerShell)
 ```
+
+The Release build stages the host DLL and service executable under `work/native`. For a dual-platform release, copy both files from the same revision to the Mac’s `work/native` and run `npm run package -- --sign-development`. Missing or invalid Windows components stop the build.
+
+Closing the management window during a service session requests disconnection and keeps the controls available. Quitting the idle window leaves the service listening if remote control is enabled. To prevent new connections, turn off remote control. Switching back to user mode sets the service to manual startup.
 
 ### Technical Docs
 

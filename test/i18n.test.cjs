@@ -203,6 +203,36 @@ test('translateKnownMessage handles exact reverse lookup, peer error prefix, and
   assert.equal(translateKnownMessage(null), null);
 });
 
+test('connection messages, codes and display hints translate in both directions without rewriting unknown details', () => {
+  const message = (key, vars) => locale => t(key, vars, locale);
+  const formatters = [
+    message('main.pairing.dialRefused'),
+    message('main.pairing.dialUnreachableMac', { code: 'EHOSTUNREACH' }),
+    message('main.pairing.dialUnreachableOther', { code: 'ENETUNREACH' }),
+    message('core.app.listenerStartFailed', { port: 49762 }),
+    message('main.winServiceClient.stopFailedCode', { code: -1 }),
+    locale => t('main.virtualDisplay.stillKeeping', {
+      detail: t('main.virtualDisplay.layoutChanged', null, locale)
+    }, locale),
+    locale => t('main.virtualDisplay.retiringHints', {
+      hints: [60, 120].map(hz => t('main.virtualDisplay.modeHintItem',
+        { width: 1920, height: 1080, hz }, locale)).join(t('main.virtualDisplay.hintSep', null, locale))
+    }, locale)
+  ];
+  for (const [source, target] of [['zh-CN', 'en'], ['en', 'zh-CN']]) {
+    for (const format of formatters) {
+      const raw = t('session.peerErrorPrefix', null, source) + format(source);
+      const expected = t('session.peerErrorPrefix', null, target) + format(target);
+      assert.equal(translateKnownMessage(raw, target), expected);
+      assert.equal(translateKnownMessage(expected, target), expected);
+    }
+    const malformed = t('main.pairing.dialUnreachableMac', { code: 'other code' }, source);
+    assert.equal(translateKnownMessage(malformed, target), malformed);
+    const unknown = 'diagnostic text 123';
+    assert.equal(translateKnownMessage(unknown, target), unknown);
+  }
+});
+
 // ============================================================================
 // 3. locale-preference.cjs Persistence & Security
 // ============================================================================
@@ -409,12 +439,12 @@ class UiNode extends EventTarget {
   close() { this.open = false; }
 }
 
-test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice, and notifies onLocaleChange in zh-CN and en', async tCtx => {
+async function setupLocalizedUi(tCtx) {
   tCtx.mock.timers.enable({ apis: ['setTimeout'] });
   withLocaleReset(tCtx);
   setLocale('zh-CN');
 
-  const { createUI, detectRendererSystemLocale, applyTranslations } = await import('../src/renderer/ui.mjs');
+  const { createUI } = await import('../src/renderer/ui.mjs');
   const html = fs.readFileSync(path.join(ROOT, 'src/renderer/index.html'), 'utf8');
   const nodes = {};
   for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
@@ -443,6 +473,7 @@ test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice,
   const hostInput = addTagged('[data-i18n-placeholder]', 'data-i18n-placeholder', 'ui.manual.hostPlaceholder', nodes.host);
   const langSelect = addTagged('[data-i18n-aria]', 'data-i18n-aria', 'ui.lang.label', nodes['lang-mode']);
   const perfToggle = addTagged('[data-i18n-title]', 'data-i18n-title', 'ui.stage.perfToggleTitle', nodes['perf-toggle']);
+  addTagged('[data-i18n-title]', 'data-i18n-title', 'ui.stage.viewerHdrTitle', nodes['viewer-hdr']);
 
   const root = new UiNode();
   const body = new UiNode();
@@ -472,13 +503,6 @@ test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice,
   });
   global.Option = UiNode;
 
-  // Verify detectRendererSystemLocale ignores Node.js UA navigator and respects state.systemLocale / real browser navigator
-  assert.equal(detectRendererSystemLocale({}), 'zh-CN');
-  assert.equal(detectRendererSystemLocale({ systemLocale: 'en' }), 'en');
-  global.window.navigator = { language: 'en-US', userAgent: 'Mozilla/5.0 Electron/45' };
-  assert.equal(detectRendererSystemLocale({}), 'en-US');
-  global.window.navigator = { language: '', userAgent: '' };
-
   nodes['theme-mode'].value = 'system';
   nodes['lang-mode'].value = 'system';
   nodes.resolution.value = '3840x2160';
@@ -492,6 +516,7 @@ test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice,
   const calls = [];
   const localeHooks = [];
   const ui = createUI({
+    connect: (host, port) => calls.push(['connect', host, port]),
     setLocale: mode => calls.push(['setLocale', mode]),
     onLocaleChange: loc => localeHooks.push(loc)
   });
@@ -516,6 +541,21 @@ test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice,
     canPost: true,
     session: null
   };
+
+  return { nodes, ui, baseState, peer, langSelect, hostInput, calls, localeHooks, root, connectBtnText, perfToggle, storageData };
+}
+
+test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice, and notifies onLocaleChange in zh-CN and en', async tCtx => {
+  const { nodes, ui, baseState, peer, langSelect, hostInput, calls, localeHooks, root, connectBtnText, perfToggle, storageData } =
+    await setupLocalizedUi(tCtx);
+  const { detectRendererSystemLocale, applyTranslations } = await import('../src/renderer/ui.mjs');
+
+  // Verify detectRendererSystemLocale ignores Node.js UA navigator and respects state.systemLocale / real browser navigator
+  assert.equal(detectRendererSystemLocale({}), 'zh-CN');
+  assert.equal(detectRendererSystemLocale({ systemLocale: 'en' }), 'en');
+  global.window.navigator = { language: 'en-US', userAgent: 'Mozilla/5.0 Electron/45' };
+  assert.equal(detectRendererSystemLocale({}), 'en-US');
+  global.window.navigator = { language: '', userAgent: '' };
 
   // Start in zh-CN and enable Latest-Frame + HDR to verify #advanced-summary localization
   ui.render(baseState);
@@ -580,6 +620,120 @@ test('UI language switcher flips static data-i18n DOM, dynamic copy, HDR notice,
   applyTranslations(global.document, 'en');
   assert.equal(root.lang, 'en');
   assert.equal(connectBtnText.textContent, 'Connect');
+});
+
+test('changing language redraws the IP validation error without moving focus, clearing edits or retrying', async tCtx => {
+  const { nodes, ui, baseState, langSelect, hostInput, calls } = await setupLocalizedUi(tCtx);
+  const feedback = nodes['connect-error'];
+  ui.render(baseState);
+  hostInput.value = '192.168.444.2';
+  nodes.manual.onsubmit({ preventDefault() {} });
+  assert.equal(feedback.textContent, uiCatalog['zh-CN']['ui.error.invalidIpv4']);
+  langSelect.focus();
+  for (const locale of ['en', 'zh-CN']) {
+    langSelect.value = locale;
+    langSelect.onchange();
+    assert.equal(feedback.textContent, uiCatalog[locale]['ui.error.invalidIpv4']);
+    ui.render({ ...baseState, locale });
+    assert.equal(feedback.textContent, uiCatalog[locale]['ui.error.invalidIpv4']);
+    assert.equal(hostInput.getAttribute('aria-invalid'), 'true');
+    assert.equal(hostInput.value, '192.168.444.2');
+    assert.equal(document.activeElement, langSelect);
+  }
+  hostInput.dispatchEvent(new Event('input'));
+  ui.render({ ...baseState, locale: 'en' });
+  assert.equal(feedback.textContent, '');
+  assert.equal(hostInput.getAttribute('aria-invalid'), 'false');
+  assert.deepEqual(calls, [['setLocale', 'en'], ['setLocale', 'zh-CN']]);
+});
+
+test('connection errors and their hints stay inline when the main process echoes a locale change', async tCtx => {
+  const { nodes, ui, baseState, peer, langSelect, hostInput, calls } = await setupLocalizedUi(tCtx);
+  const feedback = nodes['connect-error'];
+  ui.render(baseState);
+  hostInput.value = peer.host;
+  nodes.manual.onsubmit({ preventDefault() {} });
+  ui.render({ ...baseState, error: uiCatalog['zh-CN']['ui.error.connectInterrupted'] });
+  assert.match(feedback.textContent, /保持清醒/);
+  langSelect.focus();
+  for (const locale of ['en', 'zh-CN']) {
+    langSelect.value = locale;
+    langSelect.onchange();
+    const error = uiCatalog[locale]['ui.error.connectInterrupted'];
+    const hint = uiCatalog[locale]['ui.error.connectAwakeHint'];
+    const expected = error + (locale === 'en' ? '. ' : '') + hint;
+    assert.equal(feedback.textContent, expected);
+    ui.render({ ...baseState, locale, error });
+    assert.equal(feedback.textContent, expected);
+    assert.equal(nodes.toast.hidden, true, `unexpected ${locale} toast: ${nodes.notice.textContent}`);
+    assert.equal(hostInput.getAttribute('aria-invalid'), 'false');
+    assert.equal(document.activeElement, langSelect);
+  }
+  assert.deepEqual(calls, [['connect', peer.host, peer.port], ['setLocale', 'en'], ['setLocale', 'zh-CN']]);
+});
+
+test('system locale changes preserve an in-flight dial and translate the resulting inline error', async tCtx => {
+  const { nodes, ui, baseState, peer, hostInput, calls } = await setupLocalizedUi(tCtx);
+  ui.render(baseState);
+  hostInput.value = peer.host;
+  nodes.manual.onsubmit({ preventDefault() {} });
+  ui.render({ ...baseState, systemLocale: 'en' });
+  const error = mainCatalog.en['main.pairing.dialRefused'];
+  ui.render({ ...baseState, systemLocale: 'en', error });
+  assert.equal(nodes['connect-error'].textContent, error);
+  ui.render({ ...baseState, systemLocale: 'zh-CN', error });
+  assert.equal(nodes['connect-error'].textContent, mainCatalog['zh-CN']['main.pairing.dialRefused']);
+  assert.equal(nodes.toast.hidden, true);
+  assert.deepEqual(calls, [['connect', peer.host, peer.port]]);
+});
+
+test('Windows service action errors take precedence over host errors and both localize live', async tCtx => {
+  const { nodes, ui, baseState, langSelect } = await setupLocalizedUi(tCtx);
+  const status = nodes['win-service-error'];
+  const actionKey = 'core.app.winServiceSetEnabledFailed';
+  const hostKey = 'core.app.serviceSharingSaveFailedDisabled';
+  const render = (error, hostError) => ui.render({
+    ...baseState, platform: 'win32',
+    winService: { installed: true, running: true, mode: 'service', error, hostError }
+  });
+  render(coreCatalog['zh-CN'][actionKey], coreCatalog.en[hostKey]);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, coreCatalog['zh-CN'][actionKey]);
+  langSelect.value = 'en';
+  langSelect.onchange();
+  assert.equal(status.textContent, coreCatalog.en[actionKey]);
+  render('', coreCatalog.en[hostKey]);
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, coreCatalog.en[hostKey]);
+  langSelect.value = 'zh-CN';
+  langSelect.onchange();
+  assert.equal(status.textContent, coreCatalog['zh-CN'][hostKey]);
+  render('', '');
+  assert.equal(status.hidden, true);
+  assert.equal(status.textContent, '');
+});
+
+test('HDR10 badge distinguishes an SDR viewer display from the stream and restores on a move back to HDR', async tCtx => {
+  const { nodes, ui, baseState, peer, langSelect } = await setupLocalizedUi(tCtx);
+  const badge = nodes['viewer-hdr'];
+  const session = { id: 'hdr', role: 'viewer', phase: 'streaming', host: peer.host, peer, video: { hdr: true } };
+  ui.render({ ...baseState, session });
+  assert.equal(badge.hidden, false);
+  assert.equal(badge.textContent, 'HDR10');
+  ui.render({ ...baseState, session, nativeHdr: false });
+  assert.equal(badge.textContent, 'HDR10 → SDR');
+  assert.match(badge.title, /SDR/);
+  assert.match(badge.title, CJK_RE);
+  langSelect.value = 'en';
+  langSelect.onchange();
+  assert.equal(badge.textContent, 'HDR10 → SDR');
+  assert.match(badge.title, /SDR/);
+  assert.doesNotMatch(badge.title, CJK_RE);
+  ui.render({ ...baseState, session, locale: 'en', nativeHdr: true });
+  assert.equal(badge.textContent, 'HDR10');
+  assert.equal(badge.title, uiCatalog.en['ui.stage.viewerHdrTitle']);
+  ui.render({ ...baseState, session: { ...session, video: {} }, nativeHdr: false });
+  assert.equal(badge.hidden, true);
 });
 
 // ============================================================================

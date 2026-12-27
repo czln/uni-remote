@@ -27,6 +27,8 @@ inline constexpr size_t kAudioPacketSamples =
 inline constexpr uint64_t kMaxAudioTimestampSkewUs = 500000ULL; // +/-500 ms QPC sanity bound
 inline constexpr uint32_t kActiveSilenceTrailPackets = 20u;     // 200 ms trailing silence
 inline constexpr uint32_t kIdleFlushZeroPackets = 4u;           // 40 ms idle-suspension tail
+inline constexpr uint32_t kIdleActiveTimeoutMs = 25u;
+inline constexpr uint32_t kIdleSilentTimeoutMs = 500u;
 inline constexpr int32_t kSilencePeakThreshold = 1;             // quiet iff maxAbs <= 1
 inline constexpr float kInvSqrt2 = 0.7071067811865475244f;      // -3 dB ITU-R BS.775 downmix
 inline constexpr uint32_t kMaxInputChannels = 16u;
@@ -461,6 +463,13 @@ public:
     }
 
     bool inSilence() const noexcept { return inSilence_; }
+    uint32_t idleTimeoutMs() const noexcept {
+        return inSilence_ ? kIdleSilentTimeoutMs : kIdleActiveTimeoutMs;
+    }
+    bool idleFlushDue(uint64_t lastPacketUs, uint64_t nowUs) const noexcept {
+        return (!inSilence_ || !fifo_.empty()) && nowUs > lastPacketUs &&
+               nowUs - lastPacketUs >= idleTimeoutMs() * 1000ULL;
+    }
     uint64_t lastSeq() const noexcept { return seq_; }
     size_t bufferedFrames() const noexcept { return fifo_.size() / 2u; }
 
@@ -505,11 +514,7 @@ public:
                     enterSilenceAfterEmit = true;
                 }
             } else {
-                if (inSilence_) {
-                    inSilence_ = false;
-                    discontinuity_ = true;
-                }
-                silentStreak_ = 0;
+                markAudible();
             }
 
             const int64_t offsetFrames =
@@ -548,6 +553,13 @@ public:
             } else {
                 fifo_.erase(fifo_.begin(), fifo_.begin() + static_cast<std::ptrdiff_t>(readPos));
             }
+        }
+
+        // WASAPI may suspend after a single short sound. Arm the active idle
+        // deadline for both event and polling capture even before a full packet
+        // exists. Defer padding until timeout so consecutive chunks still join.
+        if (inSilence_ && peakAbsInt16(fifo_.data(), fifo_.size()) > kSilencePeakThreshold) {
+            markAudible();
         }
     }
 
@@ -597,6 +609,14 @@ public:
     }
 
 private:
+    void markAudible() noexcept {
+        if (inSilence_) {
+            inSilence_ = false;
+            discontinuity_ = true;
+        }
+        silentStreak_ = 0;
+    }
+
     template <typename EmitFn>
     ur::AudioSendResult emitPacket(const int16_t *pcmSamples,
                                    uint64_t captureUs,
