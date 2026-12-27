@@ -49,9 +49,13 @@ set(UR_WIN_SDK_LIBS
     gdi32.lib
     user32.lib
     setupapi.lib
+    advapi32.lib
+    shell32.lib
+    wtsapi32.lib
 )
 
 set(UR_GPU_SOURCES
+    DesktopStateWin.cpp
     CaptureWin.cpp
     ColorConvertWin.cpp
     EncoderNvenc.cpp
@@ -64,6 +68,7 @@ set(UR_HOST_SOURCES
     AudioWin.cpp
     DirectTlsWin.cpp
     DisplayWin.cpp
+    InputWin.cpp
     UniVddBackend.cpp
     MetricsWin.cpp
     ChannelWin.cpp
@@ -104,8 +109,10 @@ target_link_libraries(UniVideo PRIVATE
 # Standalone unit test binary (enables UR_DIRECT_TLS_TEST for localhost TLS 1.3 mTLS test).
 add_executable(WinUnitTests
     WinUnitTests.cpp
+    DesktopStateWin.cpp
     DirectTlsWin.cpp
     DisplayWin.cpp
+    InputWin.cpp
 )
 ur_configure_msvc_target(WinUnitTests)
 target_compile_definitions(WinUnitTests PRIVATE UR_DIRECT_TLS_TEST)
@@ -120,6 +127,8 @@ target_link_libraries(WinUnitTests PRIVATE
     iphlpapi.lib
     crypt32.lib
     bcrypt.lib
+    advapi32.lib
+    wtsapi32.lib
 )
 
 # Standalone Windows GPU capture + HDR->NV12 + NVENC/MF HEVC smoke test binary.
@@ -129,3 +138,5 @@ add_executable(WinHostSmoke
 )
 ur_configure_msvc_target(WinHostSmoke)
 target_link_libraries(WinHostSmoke PRIVATE ${UR_WIN_SDK_LIBS})
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/service/ServiceTargets.cmake" OPTIONAL)

@@ -29,6 +29,14 @@ bool validSample(const uint8_t *data,size_t size,bool hevc,bool key) {
     return video && (!key || sync);
 }
 
+bool Decoder::useHdr() const noexcept {
+    if (authentication || !link->stats.enabled()) return false;
+#ifdef UR_FLASH_LAB
+    if (link->trial) return false;
+#endif
+    return link->format.hdr && link->format.hevc;
+}
+
 void Decoder::reset() {
     if (session) {
         VTDecompressionSessionWaitForAsynchronousFrames(session);
@@ -59,8 +67,11 @@ bool Decoder::configure(const Packet& p) {
     if (desc && CMFormatDescriptionEqual(desc,fmt)) { CFRelease(fmt); return true; }
     reset();
     desc=fmt;
+    const OSType pixelFormat=useHdr()
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     NSDictionary *spec=@{(__bridge id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
-    NSDictionary *attrs=@{(__bridge id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    NSDictionary *attrs=@{(__bridge id)kCVPixelBufferPixelFormatTypeKey:@(pixelFormat),
                            (__bridge id)kCVPixelBufferIOSurfacePropertiesKey:@{},
                            (__bridge id)kCVPixelBufferMetalCompatibilityKey:@YES};
     if (VTDecompressionSessionCreate(NULL,fmt,(__bridge CFDictionaryRef)spec,
@@ -105,6 +116,9 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
 #endif
     ) link->stats.ackSent(arrival,nowUS());
     const uint64_t captured=p.capture, seq=p.seq, marker=p.input;
+    const OSType expectedFormat=useHdr()
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 #if defined(UR_FIXTURE) && !defined(UR_SUNSHINE_WINDOW)
     // Simulate the callback only after VT actually consumed the input.
     // The fixture produces one or two distinct source frames respectively.
@@ -133,7 +147,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
                 }
                 if (CVPixelBufferGetWidth(img)!=size_t(link->format.width) ||
                     CVPixelBufferGetHeight(img)!=size_t(link->format.height) ||
-                    CVPixelBufferGetPixelFormatType(img)!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                    CVPixelBufferGetPixelFormatType(img)!=expectedFormat) {
                     link->stop(noDecoder); return;
                 }
                 Timing timing{captured,arrival,nowUS(),0,marker};

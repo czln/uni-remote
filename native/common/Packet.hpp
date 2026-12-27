@@ -43,6 +43,7 @@ static_assert(maxAudioPayload >= audioFrameBytes && (maxAudioPayload % 4u) == 0)
 struct StreamFormat {
     int width = 0, height = 0, fps = 0, kbps = 0;
     bool hevc = false;
+    bool hdr = false;
 };
 
 struct Frame {

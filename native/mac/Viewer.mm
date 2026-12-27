@@ -55,6 +55,49 @@ extern "C" void displayed(uint64_t index,double time);
 #endif
 
 namespace {
+enum class HdrMode : uint8_t {
+    sdr = 0,       // BGRA8Unorm (default SDR)
+    hdr10Pq = 1,   // BGR10A2Unorm + kCGColorSpaceITUR_2100_PQ + CAEDRMetadata (UR_HDR_PQ=1 or UR_HDR_FP16=0)
+    hdr10Fp16 = 2  // RGBA16Float + kCGColorSpaceExtendedLinearITUR_2020 (default HDR10)
+};
+static constexpr size_t kHdrModeCount=3;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+static constexpr float kHudWhiteNits=203.0f;
+#endif
+
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+static inline bool preferPqMode() {
+    const char *pq=getenv("UR_HDR_PQ");
+    if (pq && !strcmp(pq,"1")) return true;
+    const char *fp16=getenv("UR_HDR_FP16");
+    if (fp16 && !strcmp(fp16,"0")) return true;
+    return false;
+}
+static inline HdrMode resolveHdrMode(bool enable) {
+    if (!enable) return HdrMode::sdr;
+    return preferPqMode() ? HdrMode::hdr10Pq : HdrMode::hdr10Fp16;
+}
+#endif
+
+static inline MTLPixelFormat layerPixelFormatFor(HdrMode mode) {
+    switch (mode) {
+        case HdrMode::hdr10Pq: return MTLPixelFormatBGR10A2Unorm;
+        case HdrMode::hdr10Fp16: return MTLPixelFormatRGBA16Float;
+        case HdrMode::sdr:
+        default: return MTLPixelFormatBGRA8Unorm;
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static inline BOOL layerWantsEdr(CAMetalLayer *layer) {
+    return layer.wantsExtendedDynamicRangeContent;
+}
+static inline void setLayerWantsEdr(CAMetalLayer *layer,BOOL enabled) {
+    layer.wantsExtendedDynamicRangeContent=enabled;
+}
+#pragma clang diagnostic pop
+
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
 static constexpr int kHudRingSize=3;
 struct alignas(16) HudUniform {
@@ -80,38 +123,53 @@ id<MTLLibrary> shaderLibrary(id<MTLDevice> device) {
     }
     return library;
 }
-id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device) {
+id<MTLRenderPipelineState> videoPipeline(id<MTLDevice> device,HdrMode mode) {
     static id<MTLDevice> cachedDevice;
-    static id<MTLRenderPipelineState> cachedPipeline;
-    if (cachedDevice==device && cachedPipeline) return cachedPipeline;
+    static id<MTLRenderPipelineState> cachedPipelines[kHdrModeCount];
+    const size_t idx=size_t(mode);
+    if (idx>=kHdrModeCount) return nil;
+    if (cachedDevice!=device) {
+        for (size_t i=0;i<kHdrModeCount;++i) cachedPipelines[i]=nil;
+        cachedDevice=device;
+    }
+    if (cachedPipelines[idx]) return cachedPipelines[idx];
     id<MTLLibrary> library=shaderLibrary(device);
     if (!library) return nil;
     NSError *error=nil;
     MTLRenderPipelineDescriptor *pipeline=[MTLRenderPipelineDescriptor new];
     pipeline.vertexFunction=[library newFunctionWithName:@"vs"];
-    pipeline.fragmentFunction=[library newFunctionWithName:@"fs"];
-    pipeline.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+    NSString *fsName=@"fs";
+    if (mode==HdrMode::hdr10Pq) fsName=@"fs_hdr10";
+    else if (mode==HdrMode::hdr10Fp16) fsName=@"fs_hdr10_linear";
+    pipeline.fragmentFunction=[library newFunctionWithName:fsName];
+    pipeline.colorAttachments[0].pixelFormat=layerPixelFormatFor(mode);
     if (!pipeline.vertexFunction || !pipeline.fragmentFunction) return nil;
     id<MTLRenderPipelineState> result=[device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-    if (result) {
-        cachedDevice=device;
-        cachedPipeline=result;
-    }
+    if (result) cachedPipelines[idx]=result;
     return result;
 }
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
+id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     static id<MTLDevice> cachedDevice;
-    static id<MTLRenderPipelineState> cachedPipeline;
-    if (cachedDevice==device && cachedPipeline) return cachedPipeline;
+    static id<MTLRenderPipelineState> cachedPipelines[kHdrModeCount];
+    const size_t idx=size_t(mode);
+    if (idx>=kHdrModeCount) return nil;
+    if (cachedDevice!=device) {
+        for (size_t i=0;i<kHdrModeCount;++i) cachedPipelines[i]=nil;
+        cachedDevice=device;
+    }
+    if (cachedPipelines[idx]) return cachedPipelines[idx];
     id<MTLLibrary> library=shaderLibrary(device);
     if (!library) return nil;
     NSError *error=nil;
     MTLRenderPipelineDescriptor *pipeline=[MTLRenderPipelineDescriptor new];
     pipeline.vertexFunction=[library newFunctionWithName:@"hud_vs"];
-    pipeline.fragmentFunction=[library newFunctionWithName:@"hud_fs"];
+    NSString *fsName=@"hud_fs";
+    if (mode==HdrMode::hdr10Pq) fsName=@"hud_fs_hdr10";
+    else if (mode==HdrMode::hdr10Fp16) fsName=@"hud_fs_hdr10_linear";
+    pipeline.fragmentFunction=[library newFunctionWithName:fsName];
     MTLRenderPipelineColorAttachmentDescriptor *color=pipeline.colorAttachments[0];
-    color.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    color.pixelFormat=layerPixelFormatFor(mode);
     color.blendingEnabled=YES;
     color.rgbBlendOperation=MTLBlendOperationAdd;
     color.alphaBlendOperation=MTLBlendOperationAdd;
@@ -121,10 +179,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     color.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
     if (!pipeline.vertexFunction || !pipeline.fragmentFunction) return nil;
     id<MTLRenderPipelineState> result=[device newRenderPipelineStateWithDescriptor:pipeline error:&error];
-    if (result) {
-        cachedDevice=device;
-        cachedPipeline=result;
-    }
+    if (result) cachedPipelines[idx]=result;
     return result;
 }
 #endif
@@ -150,9 +205,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     uint64_t _seq;
     dispatch_queue_t _direct;
     uint64_t _drawCount;
-    bool _enqueued,_visible,_retryScheduled,_fullscreenFill,_displaySyncEnabled;
-    NSRect _lastRect,_lastHole;
+    bool _enqueued,_visible,_retryScheduled,_fullscreenFill,_directFullscreen,_displaySyncEnabled;
+    NSRect _lastRect,_lastHole,_lastChrome;
     bool _hasLayout;
+    HdrMode _hdrMode;
+    bool _hdr;
+    CGColorSpaceRef _colorSpace;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
     id<MTLRenderPipelineState> _hudPipeline;
     id<MTLTexture> _hudTexture;
@@ -189,9 +247,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     id<MTLDevice> device=MTLCreateSystemDefaultDevice();
     if (!device) return nil;
     _commands=[device newCommandQueue];
-    _pipeline=videoPipeline(device);
+    _hdrMode=HdrMode::sdr;
+    _hdr=false;
+    _colorSpace=nullptr;
+    _pipeline=videoPipeline(device,HdrMode::sdr);
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-    _hudPipeline=hudPipeline(device);
+    _hudPipeline=hudPipeline(device,HdrMode::sdr);
     _hudInFlight=std::make_shared<std::array<std::atomic<uint32_t>,kHudRingSize>>();
     for (auto& count : *_hudInFlight) count.store(0,std::memory_order_relaxed);
     _hudSlot=-1;
@@ -205,8 +266,17 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _layer.displaySyncEnabled=NO;
     _layer.framebufferOnly=YES;
     _layer.opaque=YES;
-    _layer.wantsExtendedDynamicRangeContent=NO;
+    setLayerWantsEdr(_layer,NO);
     _layer.maximumDrawableCount=2;
+#if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+    bool initTrial=false;
+#ifdef UR_FLASH_LAB
+    initTrial=bool(link->trial);
+#endif
+    if (link->format.hdr && link->format.hevc && link->stats.enabled() && !initTrial) {
+        if (![self applyHdrMode:resolveHdrMode(true)]) return nil;
+    }
+#endif
     _presentGate.setEnabled(true);
     _direct=dispatch_queue_create("local.uniremote.present",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
@@ -233,21 +303,102 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     return self;
 }
 
+- (BOOL)applyHdrMode:(HdrMode)mode {
+    if (!NSThread.isMainThread || !_layer || !_layer.device) return NO;
+    id<MTLDevice> device=_layer.device;
+    id<MTLRenderPipelineState> nextPipe=videoPipeline(device,mode);
+    if (!nextPipe) return NO;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+    id<MTLRenderPipelineState> nextHudPipe=hudPipeline(device,mode);
+    if (!nextHudPipe) return NO;
+#endif
+    CGColorSpaceRef nextSpace=nullptr;
+    CAEDRMetadata *nextMeta=nil;
+    if (mode==HdrMode::hdr10Pq) {
+        nextSpace=CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+        if (!nextSpace) return NO;
+        nextMeta=[CAEDRMetadata HDR10MetadataWithMinLuminance:0.0001f
+                                                 maxLuminance:1000.0f
+                                           opticalOutputScale:10000.0f];
+        if (!nextMeta) { CGColorSpaceRelease(nextSpace); return NO; }
+    } else if (mode==HdrMode::hdr10Fp16) {
+        nextSpace=CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
+        if (!nextSpace) return NO;
+    }
+    const bool enableHdr=(mode!=HdrMode::sdr);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _layer.pixelFormat=layerPixelFormatFor(mode);
+    _layer.colorspace=nextSpace;
+    _layer.EDRMetadata=nextMeta;
+    setLayerWantsEdr(_layer,enableHdr ? YES : NO);
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        _layer.preferredDynamicRange=enableHdr ? CADynamicRangeHigh : CADynamicRangeStandard;
+        _layer.contentsHeadroom=0.0;
+    }
+#endif
+    [CATransaction commit];
+    if (_colorSpace) CGColorSpaceRelease(_colorSpace);
+    _colorSpace=nextSpace;
+    {
+        std::lock_guard lock(_mutex);
+        _pipeline=nextPipe;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        _hudPipeline=nextHudPipe;
+#endif
+        _hdrMode=mode;
+        _hdr=enableHdr;
+    }
+    return YES;
+}
+
+- (BOOL)enableHdr {
+#if defined(UR_SYSTEM_LOGIN_ONLY) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
+    return NO;
+#else
+    if (!NSThread.isMainThread || _login || _hdr ||
+        !_link->stats.enabled() || _link->status()!=ur::waiting || !_link->format.hevc) return NO;
+#ifndef UR_RENDER_COMPARE
+    if (_streaming) return NO;
+#endif
+#ifdef UR_FLASH_LAB
+    if (_link->trial) return NO;
+#endif
+    if (![self applyHdrMode:resolveHdrMode(true)]) return NO;
+    _link->format.hdr=true;
+    if (_hasLayout) [self layout:_lastRect exclude:_lastHole chrome:_lastChrome];
+    return YES;
+#endif
+}
+
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {
+    [self layout:rect exclude:hole chrome:NSZeroRect];
+}
+
+- (void)layout:(NSRect)rect exclude:(NSRect)hole chrome:(NSRect)chrome {
     NSView *parent=_parent;
-    if (!parent || !parent.window || !_link->alive() || NSIsEmptyRect(rect)) return;
-    _lastRect=rect;
-    _lastHole=hole;
-    _hasLayout=true;
+    auto validRect=[](NSRect r) -> bool {
+        return std::isfinite(r.origin.x) && std::isfinite(r.origin.y) &&
+               std::isfinite(r.size.width) && std::isfinite(r.size.height) &&
+               r.size.width>0.0 && r.size.height>0.0;
+    };
+    if (!parent || !parent.window || !_link->alive() || !validRect(rect)) return;
+    if (!validRect(hole)) hole=NSZeroRect;
     const auto f=_link->format;
     const NSRect bounds=parent.bounds;
+    const NSRect viewportBounds=NSMakeRect(0,0,bounds.size.width,bounds.size.height);
     const CGFloat scale=parent.window.backingScaleFactor;
     // Exclusive fullscreen Direct-to-Display scanout: cover 100% of the
     // native display surface with an unmasked opaque framebuffer-only Metal
     // layer sized to exact native display pixels. When #perf-hud is visible
-    // and its captured Metal texture is ready, composite the HUD inside the
-    // same render pass instead of installing a CAShapeLayer mask. Never alter
-    // login surfaces or flash-lab trial sessions with a visible HUD.
+    // and its captured Metal texture is ready (and no top chrome overlay is
+    // active), composite the HUD inside the same render pass instead of
+    // installing a CAShapeLayer mask. When fullscreen chrome (.bar / notices)
+    // or DOM #perf-hud is active, keep _surface.frame and _layer.drawableSize
+    // completely stationary and punch exact boolean-subtracted cutouts in a
+    // single CAShapeLayer mask. Never alter login surfaces or flash-lab trial
+    // sessions with a visible HUD.
     bool isTrial=false;
 #ifdef UR_FLASH_LAB
     isTrial=bool(_link->trial);
@@ -265,73 +416,177 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         rect.origin.x<=0.5 && rect.origin.y<=0.5 &&
         rect.size.width>=bounds.size.width-1.0 &&
         rect.size.height>=bounds.size.height-1.0;
-    const bool directFullscreen=fullscreenBounds && (NSIsEmptyRect(hole) || (!isTrial && hasHudTex));
-    if (directFullscreen) {
+    NSRect clampedChrome=NSZeroRect;
+    if (fullscreenBounds && validRect(chrome) && !NSIsEmptyRect(viewportBounds)) {
+        const NSRect clipped=NSIntersectionRect(chrome,viewportBounds);
+        if (validRect(clipped)) clampedChrome=clipped;
+    }
+    _lastRect=rect;
+    _lastHole=hole;
+    _lastChrome=clampedChrome;
+    _hasLayout=true;
+    const bool hasChrome=!NSIsEmptyRect(clampedChrome);
+    const NSRect fsHole=(fullscreenBounds && !NSIsEmptyRect(hole) && !NSIsEmptyRect(viewportBounds) &&
+                         NSIntersectsRect(hole,viewportBounds)) ? hole : NSZeroRect;
+    const bool directFullscreen=fullscreenBounds && !hasChrome &&
+        (NSIsEmptyRect(fsHole) || (!isTrial && hasHudTex));
+    if (fullscreenBounds) {
         const CGSize nativeSize=CGSizeMake(std::max<CGFloat>(1,std::round(bounds.size.width*scale)),
                                            std::max<CGFloat>(1,std::round(bounds.size.height*scale)));
         bool changed=false;
         NSUInteger wantDrawables=2;
         {
             std::lock_guard lock(_mutex);
-            changed=!_fullscreenFill;
+            changed=!_fullscreenFill || (_directFullscreen!=directFullscreen);
             _fullscreenFill=true;
+            _directFullscreen=directFullscreen;
             // Exclusive Direct-to-Display with displaySync=NO uses 3 drawables
             // directly so brief 14-76 ms trackpad/OS DCP ASync->Sync kicks,
             // 11.4 ms ProMotion sawtooth beats, and external brightness ramps
             // are absorbed on frame #1 with zero mid-stream CATransaction
-            // switches. Strictly keep 2 in windowed, login, trial, and
+            // switches. Strictly keep 2 in masked, windowed, login, trial, and
             // displaySync=YES modes to preserve lowest latency.
-            wantDrawables=(!_displaySyncEnabled && !_login && !isTrial) ? 3u : 2u;
+            wantDrawables=(directFullscreen && !_displaySyncEnabled && !_login && !isTrial) ? 3u : 2u;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-            const NSRect nextHole=NSIsEmptyRect(hole) ? NSZeroRect : hole;
+            const bool hadHudHole=!NSIsEmptyRect(_hudHole);
+            const NSRect nextHole=(directFullscreen && !NSIsEmptyRect(fsHole)) ? fsHole : NSZeroRect;
             const bool hudChanged=!NSEqualRects(_hudHole,nextHole) || !CGSizeEqualToSize(_boundsSize,bounds.size);
             _hudHole=nextHole;
             _boundsSize=bounds.size;
+            if (!directFullscreen) {
+                _presentGate.clearDeferredHud();
+                _hudRedraw=false;
+            }
 #ifndef UR_RENDER_COMPARE
             const auto now=ur::nowUS();
             const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
-            if ((changed || hudChanged) && !isTrial && _lastImage && !_latest && streamStatic) {
+            if ((directFullscreen ? (changed || hudChanged) : hadHudHole) &&
+                !isTrial && _lastImage && !_latest && streamStatic) {
                 _hudRedraw=true;
                 [self scheduleLocked:false];
             }
 #else
+            (void)hadHudHole;
             (void)hudChanged;
 #endif
+#else
+            if (!directFullscreen) _presentGate.clearDeferredHud();
 #endif
         }
+        const bool isHdr=_hdr;
         bool dynamicRangeDiffers=false;
+        bool edrDiffers=false;
 #if defined(__MAC_26_0)
-        // On macOS 26+ Liquid Retina XDR, the desktop Space runs at headroom ~1.20.
-        // Leaving a fullscreen CAMetalLayer at CADynamicRangeStandard causes
-        // WindowServer to drop headroom 1.20 -> 1.00 after 15.0 s via a 2.0 s
-        // commitBrightness animation that forces Apple DCP from ASync to Sync.
-        // Match the display's existing SDR/Liquid-Glass headroom (capped at 1.25)
-        // while keeping BGRA8Unorm + wantsExtendedDynamicRangeContent=NO so SDR
-        // brightness/color and Direct-to-Display ASync swap stay identical.
         NSString *wantDynamicRange=nil;
         CGFloat wantHeadroom=0.0;
-        if (@available(macOS 26.0, *)) {
-            const CGFloat screenHeadroom=parent.window.screen ?
-                parent.window.screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-            const bool matchDesktopHeadroom=!isTrial && screenHeadroom>1.01;
-            wantDynamicRange=matchDesktopHeadroom ? CADynamicRangeConstrainedHigh : CADynamicRangeStandard;
-            wantHeadroom=matchDesktopHeadroom ? std::min<CGFloat>(screenHeadroom,1.25) : 0.0;
-            dynamicRangeDiffers=![_layer.preferredDynamicRange isEqualToString:wantDynamicRange] ||
-                std::fabs(double(_layer.contentsHeadroom)-double(wantHeadroom))>1e-3;
-        }
 #endif
-        if (changed || dynamicRangeDiffers || !NSEqualRects(_surface.frame,bounds) || _layer.mask!=nil ||
-            !_layer.opaque || !_layer.framebufferOnly || _layer.wantsExtendedDynamicRangeContent ||
-            _layer.maximumDrawableCount!=wantDrawables ||
-            _layer.contentsScale!=scale || !CGSizeEqualToSize(_layer.drawableSize,nativeSize)) {
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            if (!NSEqualRects(_surface.frame,bounds)) _surface.frame=bounds;
-            if (_layer.mask!=nil) _layer.mask=nil;
-            if (!_layer.opaque) _layer.opaque=YES;
-            if (!_layer.framebufferOnly) _layer.framebufferOnly=YES;
-            if (_layer.wantsExtendedDynamicRangeContent) _layer.wantsExtendedDynamicRangeContent=NO;
-            if (_layer.maximumDrawableCount!=wantDrawables) _layer.maximumDrawableCount=wantDrawables;
+        if (!isHdr) {
+            edrDiffers=bool(layerWantsEdr(_layer));
+#if defined(__MAC_26_0)
+            // On macOS 26+ Liquid Retina XDR, the desktop Space runs at headroom ~1.20.
+            // Leaving an unmasked fullscreen CAMetalLayer at CADynamicRangeStandard causes
+            // WindowServer to drop headroom 1.20 -> 1.00 after 15.0 s via a 2.0 s
+            // commitBrightness animation that forces Apple DCP from ASync to Sync.
+            // Match the display's existing SDR/Liquid-Glass headroom (capped at 1.25)
+            // while keeping BGRA8Unorm + wantsExtendedDynamicRangeContent=NO so SDR
+            // brightness/color and Direct-to-Display ASync swap stay identical.
+            // When HDR10 is active (_hdr == true), never overwrite pixelFormat,
+            // colorspace, EDR, preferredDynamicRange, or contentsHeadroom.
+            if (@available(macOS 26.0, *)) {
+                const CGFloat screenHeadroom=parent.window.screen ?
+                    parent.window.screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+                const bool matchDesktopHeadroom=directFullscreen && !isTrial && screenHeadroom>1.01;
+                wantDynamicRange=matchDesktopHeadroom ? CADynamicRangeConstrainedHigh : CADynamicRangeStandard;
+                wantHeadroom=matchDesktopHeadroom ? std::min<CGFloat>(screenHeadroom,1.25) : 0.0;
+                dynamicRangeDiffers=![_layer.preferredDynamicRange isEqualToString:wantDynamicRange] ||
+                    std::fabs(double(_layer.contentsHeadroom)-double(wantHeadroom))>1e-3;
+            }
+#endif
+        }
+        if (directFullscreen) {
+            if (changed || dynamicRangeDiffers || edrDiffers || !NSEqualRects(_surface.frame,bounds) ||
+                _layer.mask!=nil || !_layer.opaque || !_layer.framebufferOnly ||
+                _layer.maximumDrawableCount!=wantDrawables ||
+                _layer.contentsScale!=scale || !CGSizeEqualToSize(_layer.drawableSize,nativeSize)) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if (!NSEqualRects(_surface.frame,bounds)) _surface.frame=bounds;
+                if (_layer.mask!=nil) _layer.mask=nil;
+                if (!_layer.opaque) _layer.opaque=YES;
+                if (!_layer.framebufferOnly) _layer.framebufferOnly=YES;
+                if (!isHdr) {
+                    if (edrDiffers) setLayerWantsEdr(_layer,NO);
+#if defined(__MAC_26_0)
+                    if (@available(macOS 26.0, *)) {
+                        if (wantDynamicRange && ![_layer.preferredDynamicRange isEqualToString:wantDynamicRange])
+                            _layer.preferredDynamicRange=wantDynamicRange;
+                        if (std::fabs(double(_layer.contentsHeadroom)-double(wantHeadroom))>1e-3)
+                            _layer.contentsHeadroom=wantHeadroom;
+                    }
+#endif
+                }
+                if (_layer.maximumDrawableCount!=wantDrawables) _layer.maximumDrawableCount=wantDrawables;
+                if (_layer.contentsScale!=scale) _layer.contentsScale=scale;
+                if (!CGSizeEqualToSize(_layer.drawableSize,nativeSize)) _layer.drawableSize=nativeSize;
+                [CATransaction commit];
+            }
+            return;
+        }
+        const CGRect layerBounds=CGRectMake(0,0,bounds.size.width,bounds.size.height);
+        CGPathRef maskPath=CGPathCreateWithRect(layerBounds,NULL);
+        if (hasChrome && maskPath) {
+            const CGRect flippedChrome=CGRectMake(
+                clampedChrome.origin.x,
+                bounds.size.height-NSMaxY(clampedChrome),
+                clampedChrome.size.width,
+                clampedChrome.size.height);
+            CGPathRef chromePath=CGPathCreateWithRect(flippedChrome,NULL);
+            if (chromePath) {
+                CGPathRef next=CGPathCreateCopyBySubtractingPath(maskPath,chromePath,false);
+                CGPathRelease(chromePath);
+                if (next) {
+                    CGPathRelease(maskPath);
+                    maskPath=next;
+                }
+            }
+        }
+        if (!NSIsEmptyRect(fsHole) && maskPath) {
+            const NSRect expanded=NSInsetRect(fsHole,-0.5,-0.5);
+            const CGRect flippedHole=CGRectMake(
+                expanded.origin.x,
+                bounds.size.height-NSMaxY(expanded),
+                expanded.size.width,
+                expanded.size.height);
+            const CGFloat radius=std::max<CGFloat>(
+                0.0,
+                std::min<CGFloat>(12.0,std::min(flippedHole.size.width,flippedHole.size.height)*0.5-1e-3));
+            CGPathRef holePath=(radius>0.0)
+                ? CGPathCreateWithRoundedRect(flippedHole,radius,radius,NULL)
+                : CGPathCreateWithRect(flippedHole,NULL);
+            if (holePath) {
+                CGPathRef next=CGPathCreateCopyBySubtractingPath(maskPath,holePath,false);
+                CGPathRelease(holePath);
+                if (next) {
+                    CGPathRelease(maskPath);
+                    maskPath=next;
+                }
+            }
+        }
+        CAShapeLayer *clip=nil;
+        if (maskPath) {
+            clip=[CAShapeLayer layer];
+            clip.frame=layerBounds;
+            clip.path=maskPath;
+            clip.fillRule=kCAFillRuleEvenOdd;
+            CGPathRelease(maskPath);
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!NSEqualRects(_surface.frame,bounds)) _surface.frame=bounds;
+        if (!_layer.opaque) _layer.opaque=YES;
+        if (!_layer.framebufferOnly) _layer.framebufferOnly=YES;
+        if (!isHdr) {
+            if (edrDiffers) setLayerWantsEdr(_layer,NO);
 #if defined(__MAC_26_0)
             if (@available(macOS 26.0, *)) {
                 if (wantDynamicRange && ![_layer.preferredDynamicRange isEqualToString:wantDynamicRange])
@@ -340,15 +595,18 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
                     _layer.contentsHeadroom=wantHeadroom;
             }
 #endif
-            if (_layer.contentsScale!=scale) _layer.contentsScale=scale;
-            if (!CGSizeEqualToSize(_layer.drawableSize,nativeSize)) _layer.drawableSize=nativeSize;
-            [CATransaction commit];
         }
+        if (_layer.maximumDrawableCount!=wantDrawables) _layer.maximumDrawableCount=wantDrawables;
+        if (_layer.contentsScale!=scale) _layer.contentsScale=scale;
+        if (!CGSizeEqualToSize(_layer.drawableSize,nativeSize)) _layer.drawableSize=nativeSize;
+        _layer.mask=clip;
+        [CATransaction commit];
         return;
     }
     {
         std::lock_guard lock(_mutex);
         _fullscreenFill=false;
+        _directFullscreen=false;
         _presentGate.clearDeferredHud();
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         _hudHole=NSZeroRect;
@@ -371,10 +629,13 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _surface.frame=image;
     _layer.contentsScale=scale;
     if (_layer.maximumDrawableCount!=2) _layer.maximumDrawableCount=2;
+    const bool isHdr=_hdr;
+    if (bool(layerWantsEdr(_layer))!=isHdr) setLayerWantsEdr(_layer,isHdr ? YES : NO);
 #if defined(__MAC_26_0)
     if (@available(macOS 26.0, *)) {
-        if (![_layer.preferredDynamicRange isEqualToString:CADynamicRangeStandard])
-            _layer.preferredDynamicRange=CADynamicRangeStandard;
+        NSString *wantRange=isHdr ? CADynamicRangeHigh : CADynamicRangeStandard;
+        if (![_layer.preferredDynamicRange isEqualToString:wantRange])
+            _layer.preferredDynamicRange=wantRange;
         if (_layer.contentsHeadroom!=0.0) _layer.contentsHeadroom=0.0;
     }
 #endif
@@ -404,7 +665,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         {
             std::lock_guard lock(_mutex);
             _fullscreenFill=false;
+            _directFullscreen=false;
         }
+        _lastChrome=NSZeroRect;
         rect=NSIntersectionRect(rect,parent.bounds);
         if (NSIsEmptyRect(rect) && _layer.maximumDrawableCount!=2) {
             [CATransaction begin];
@@ -413,7 +676,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             [CATransaction commit];
         }
     }
-    if (!NSIsEmptyRect(rect)) [self layout:rect exclude:_lastHole];
+    if (!NSIsEmptyRect(rect)) [self layout:rect exclude:_lastHole chrome:_lastChrome];
 }
 
 - (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
@@ -458,6 +721,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     {
         std::lock_guard lock(_mutex);
         _fullscreenFill=false;
+        _directFullscreen=false;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         _hudTexture=nil;
         _hudSlot=-1;
@@ -478,11 +742,16 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         _audio.reset();
 #endif
     }
-    if (NSThread.isMainThread && _layer && _layer.maximumDrawableCount!=2) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _layer.maximumDrawableCount=2;
-        [CATransaction commit];
+    if (NSThread.isMainThread) _lastChrome=NSZeroRect;
+    if (NSThread.isMainThread && _layer) {
+        if (_hdr || _hdrMode!=HdrMode::sdr) (void)[self applyHdrMode:HdrMode::sdr];
+        _link->format.hdr=false;
+        if (_layer.maximumDrawableCount!=2) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _layer.maximumDrawableCount=2;
+            [CATransaction commit];
+        }
     }
 }
 
@@ -571,7 +840,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         // so we never steal a CAMetalDrawable slot from live video frames.
         const auto now=ur::nowUS();
         const bool streamStatic=!_lastVideoUs || now<=_lastVideoUs || now-_lastVideoUs>=50000ULL;
-        if (_fullscreenFill && (hasTex || hadTex) && _lastImage && !_latest && streamStatic) {
+        if (_directFullscreen && (hasTex || hadTex) && _lastImage && !_latest && streamStatic) {
             _hudRedraw=true;
             [self scheduleLocked:false];
         }
@@ -582,8 +851,8 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             if ((*_hudInFlight)[size_t(i)].load(std::memory_order_acquire)==0) _hudRing[i]=nil;
         }
     }
-    if (presenceChanged && _hasLayout && !NSIsEmptyRect(_lastHole)) {
-        [self layout:_lastRect exclude:_lastHole];
+    if (presenceChanged && _hasLayout && !NSIsEmptyRect(_lastHole) && NSIsEmptyRect(_lastChrome)) {
+        [self layout:_lastRect exclude:_lastHole chrome:_lastChrome];
     }
 }
 #endif
@@ -637,6 +906,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     });
     dispatch_resume(_pulse);
     __weak URViewer *weakSelf=self;
+    const bool isLogin=_login.has_value();
     dispatch_async(global,^{
         // Move the desktop timer's initial pulse here so it always precedes
         // the first video ACK on the same socket, including a static screen.
@@ -653,12 +923,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         ur::Decoder decoder(link,[weakSelf](ur::Image image,ur::Timing stamp,uint64_t index) {
             URViewer *viewer=weakSelf;
             if (viewer) [viewer publish:std::move(image) stamp:stamp seq:index];
-        },still,std::move(onAudio));
+        },still,std::move(onAudio),isLogin);
 #else
         ur::Decoder decoder(link,[weakSelf](ur::Image image,ur::Timing stamp,uint64_t index) {
             URViewer *viewer=weakSelf;
             if (viewer) [viewer publish:std::move(image) stamp:stamp seq:index];
-        },still);
+        },still,{},isLogin);
 #endif
         decoder.run();
     });
@@ -762,7 +1032,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     if (NSThread.isMainThread && _hasLayout && !_login) {
         NSView *parent=_parent;
         if (parent && parent.window && (parent.window.styleMask & NSWindowStyleMaskFullScreen)!=0)
-            [self layout:_lastRect exclude:_lastHole];
+            [self layout:_lastRect exclude:_lastHole chrome:_lastChrome];
     }
 }
 #endif
@@ -910,7 +1180,11 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     uint64_t guardTimeoutMs=0;
     bool fullscreenFill=false;
     bool hudOnly=false;
+    bool hdr=false;
+    id<MTLRenderPipelineState> pipe=nil;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
+    bool directFullscreen=false;
+    id<MTLRenderPipelineState> hudPipe=nil;
     id<MTLTexture> hudTex=nil;
     int hudSlot=-1;
     std::shared_ptr<std::array<std::atomic<uint32_t>,kHudRingSize>> hudInFlight=_hudInFlight;
@@ -964,7 +1238,11 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
         }
         fullscreenFill=_fullscreenFill;
+        hdr=_hdr;
+        pipe=_pipeline;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
+        directFullscreen=_directFullscreen;
+        hudPipe=_hudPipeline;
         hudTex=_hudTexture;
         if (hudTex && _hudSlot>=0 && _hudSlot<kHudRingSize && hudInFlight) {
             hudSlot=_hudSlot;
@@ -1027,7 +1305,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     }
     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
-    if (!enc || !make(&y,0,MTLPixelFormatR8Unorm) || !make(&uv,1,MTLPixelFormatRG8Unorm)) {
+    const MTLPixelFormat yFmt=hdr ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    const MTLPixelFormat uvFmt=hdr ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+    if (!enc || !pipe || !make(&y,0,yFmt) || !make(&uv,1,uvFmt)) {
         if (y) CFRelease(y);
         if (uv) CFRelease(uv);
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -1039,12 +1319,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         return;
     }
     if (letterbox) [enc setViewport:viewport];
-    [enc setRenderPipelineState:_pipeline];
+    [enc setRenderPipelineState:pipe];
     [enc setFragmentTexture:CVMetalTextureGetTexture(y) atIndex:0];
     [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-    if (fullscreenFill && !_login && !isTrial && hudTex && _hudPipeline &&
+    if (directFullscreen && !_login && !isTrial && hudTex && hudPipe &&
         !NSIsEmptyRect(hudHole) && !NSIsEmptyRect(hudRect) &&
         boundsSize.width>0 && boundsSize.height>0 && output.width>0 && output.height>0) {
         const double ow=double(output.width);
@@ -1066,10 +1346,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
                 },
                 {float(hw),float(hh)},
                 float(13.0*scale),
-                0.0f
+                hdr ? kHudWhiteNits : 0.0f
             };
             [enc setViewport:MTLViewport{0.0,0.0,ow,oh,0.0,1.0}];
-            [enc setRenderPipelineState:_hudPipeline];
+            [enc setRenderPipelineState:hudPipe];
             [enc setVertexBytes:&hudUniform length:sizeof(hudUniform) atIndex:0];
             [enc setFragmentBytes:&hudUniform length:sizeof(hudUniform) atIndex:0];
             [enc setFragmentTexture:hudTex atIndex:0];
@@ -1207,7 +1487,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
             [self scheduleLocked:false];
         }
-        wantThree=!enabled && _fullscreenFill && !_login && !isTrial;
+        wantThree=!enabled && _directFullscreen && !_login && !isTrial;
     }
     const NSUInteger wantDrawables=wantThree ? 3u : 2u;
     if (_layer.maximumDrawableCount!=wantDrawables) {
@@ -1244,6 +1524,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         audio=std::move(_audio);
 #endif
         _fullscreenFill=false;
+        _directFullscreen=false;
         _presentGate.reset();
         _presentGate.setEnabled(false);
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -1262,6 +1543,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
 #ifndef UR_RENDER_COMPARE
     auto teardown=^{
+        self->_lastChrome=NSZeroRect;
         if (self->_promotionLink) {
             [self->_promotionLink invalidate];
             self->_promotionLink=nil;
@@ -1275,6 +1557,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     else dispatch_async(dispatch_get_main_queue(),teardown);
 #else
     auto teardown=^{
+        self->_lastChrome=NSZeroRect;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         for (int i=0;i<kHudRingSize;++i) self->_hudRing[i]=nil;
 #endif
@@ -1293,6 +1576,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         else dispatch_async(dispatch_get_main_queue(),^{ [link invalidate]; });
     }
 #endif
+    if (_colorSpace) {
+        CGColorSpaceRelease(_colorSpace);
+        _colorSpace=nullptr;
+    }
     if (_cache) CFRelease(_cache);
 }
 @end

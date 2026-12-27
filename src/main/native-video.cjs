@@ -44,9 +44,30 @@ function validateFormat(settings,f) {
   return {width,height,kbps,fps,codec};
 }
 function validLayout(values,allowFullscreen=false) {
-  return Array.isArray(values) && values.length===8 &&
+  return Array.isArray(values) &&
+    (values.length===8 || (allowFullscreen===true && values.length===12)) &&
     values.every(n=>Number.isFinite(n) && n>=0 && n<=32768) &&
     values[1]>=(allowFullscreen===true ? 0 : 40) && values[2]>=1 && values[3]>=1;
+}
+function toU32(value) {
+  if (typeof value==='bigint') return Number(value & 0xffffffffn)>>>0;
+  if (Number.isInteger(value) && value>=-0x80000000 && value<=0xffffffff) return value>>>0;
+  return null;
+}
+function toI32(value) {
+  if (Number.isInteger(value) && value>=-0x80000000 && value<=0xffffffff) return value|0;
+  return null;
+}
+function toU64(value) {
+  if (value===undefined || value===null || value===0 || value===0n) return 0n;
+  if (Buffer.isBuffer(value)) {
+    if (value.length>=8) return value.readBigUInt64LE(0);
+    if (value.length>=4) return BigInt(value.readUInt32LE(0));
+    return null;
+  }
+  if (typeof value==='bigint') return value>=0n && value<=0xffffffffffffffffn ? value : null;
+  if (Number.isSafeInteger(value) && value>=0) return BigInt(value);
+  return null;
 }
 
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
@@ -58,7 +79,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
   try {tcp=lib.func('bool ur_tcp(int, void *)');} catch {}
-  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay,enableAudio,viewerSetAudio;
+  let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay,layoutOverlays,enableAudio,viewerSetAudio,enableHdr,displayHdr,viewerHdr,winHdrSupported,winVddSetHdr,winDesktopState,winIsServiceHost,winInputInit,winInputSend,winInputShutdown,winRunElevated;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
@@ -69,8 +90,22 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');} catch {}
     try {openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');} catch {}
     try {hudOverlay=lib.func('void ur_hud_overlay(void *, const uint8_t *, int, int, double, double, double, double)');} catch {}
+    try {layoutOverlays=lib.func('void ur_layout_overlays(void *, double, double, double, double, double, double, double, double, double, double, double, double)');} catch {}
     try {enableAudio=lib.func('bool ur_enable_audio(void *)');} catch {}
     try {viewerSetAudio=lib.func('bool ur_viewer_set_audio(void *, bool, float)');} catch {}
+    try {enableHdr=lib.func('bool ur_enable_hdr(void *)');} catch {}
+    try {displayHdr=lib.func('bool ur_display_hdr(uint32_t)');} catch {}
+    try {viewerHdr=lib.func('bool ur_viewer_hdr(uint64_t)');} catch {}
+    try {winHdrSupported=lib.func('bool ur_win_hdr_supported(bool, uint32_t)');} catch {}
+    try {winVddSetHdr=lib.func('bool ur_win_vdd_set_hdr(bool)');} catch {}
+    if (platform==='win32') {
+      try {winDesktopState=lib.func('int32_t ur_win_desktop_state(void *)');} catch {}
+      try {winIsServiceHost=lib.func('bool ur_win_is_service_host()');} catch {}
+      try {winInputInit=lib.func('bool ur_win_input_init()');} catch {}
+      try {winInputSend=lib.func('int32_t ur_win_input_send(int32_t, int32_t, int32_t, int32_t, uint32_t)');} catch {}
+      try {winInputShutdown=lib.func('void ur_win_input_shutdown()');} catch {}
+      try {winRunElevated=lib.func('int32_t ur_win_run_elevated(const char *, const char *, uint32_t)');} catch {}
+    }
   }
   const hasDirectHost=typeof openDirectHost==='function';
   const hasDirectViewer=typeof openDirectViewer==='function';
@@ -95,7 +130,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       enableTrial=lib.func('bool ur_flash_enable(void *,uint32_t)');
     } catch { /* An ordinary build deliberately omits experimental symbols. */ }
   }
-  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio})=>{
+  const endpointPointers=new WeakMap();
+  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,onDesktopState,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio,hdr})=>{
     const viewer=role==='viewer';
     const directMode=directTls!==undefined;
     const wipeDirect=()=>{
@@ -193,7 +229,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
     }
     if (!pointer) throw Error('原生视频组件无法启动，请检查显示器。');
-    let pipe,poll,timer,pendingReport,relay,ready=false;
+    let pipe,poll,timer,pendingReport,relay,ready=false,lastDesktopState=0;
     const loginViewer=viewer && authentication===true;
     function visible() {
       if (!pointer || !authentication) return false;
@@ -201,6 +237,17 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     }
     function currentStatus() {
       try {return status(pointer);} catch {return loginViewer?-9:-1;}
+    }
+    function checkDesktopState() {
+      if (!pointer || platform!=='win32' || viewer || authentication || trialMode!==undefined ||
+          typeof onDesktopState!=='function' || typeof winDesktopState!=='function') return;
+      let code=0;
+      try {code=winDesktopState(pointer);} catch {return;}
+      if (!Number.isInteger(code) || code<0 || code>3) return;
+      if (code!==lastDesktopState) {
+        lastDesktopState=code;
+        try {onDesktopState(code);} catch {}
+      }
     }
     function stop() {
       if (!pointer) return;
@@ -242,6 +289,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         onReady();
         if (pointer && !authentication) poll=setInterval(()=>check(),200);
       }
+      if (pointer && ready) checkDesktopState();
     }
     try {
       if (!directMode) {
@@ -300,6 +348,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (audio===true && authentication===false && trialMode===undefined && enableAudio) {
         try { enableAudio(pointer); } catch { /* Audio is non-fatal to video. */ }
       }
+      if (hdr===true && authentication===false && trialMode===undefined) {
+        let enabled=false;
+        if (enableHdr) {
+          try { enabled=enableHdr(pointer)===true; } catch {}
+        }
+        if (!enabled) throw Error('无法启用 HDR10 视频模式，请关闭 HDR 后重新连接。');
+      }
       start(pointer);
       poll=setInterval(()=>check(),20);
       const buffer=authentication?null:Buffer.alloc(4096);
@@ -328,7 +383,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       stop();
       throw error;
     }
-    return {
+    const sessionHandle={
       stop,
       ...(directMode ? {directTls:true,...(!viewer?{directPort:boundPort}:{})} : {}),
       ...(trialMode===undefined?{}:{
@@ -359,6 +414,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       confirmLoginSurface() {
         return !!(login && confirm && pointer && ready && visible() && confirm(pointer)===true);
       },
+      desktopState() {
+        if (!pointer || platform!=='win32' || typeof winDesktopState!=='function') return 0;
+        try {
+          const code=winDesktopState(pointer);
+          return Number.isInteger(code) && code>=0 && code<=3 ? code : 0;
+        } catch { return 0; }
+      },
       input(mark=0) {
         if (!pointer || authentication || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
         return input(pointer,mark);
@@ -371,7 +433,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         try { return viewerSetAudio(pointer,Boolean(enabled),clamped)===true; } catch { return false; }
       },
       layout(rect,allowFullscreen=false) {
-        if (pointer && viewer && validLayout(rect,allowFullscreen===true && !authentication)) layout(pointer,...rect);
+        if (!pointer || !viewer || !validLayout(rect,allowFullscreen===true && !authentication)) return;
+        if (layoutOverlays) {
+          if (rect.length===12) layoutOverlays(pointer,...rect);
+          else layoutOverlays(pointer,...rect,0,0,0,0);
+        } else {
+          layout(pointer,rect[0],rect[1],rect[2],rect[3],rect[4],rect[5],rect[6],rect[7]);
+        }
       },
       hudOverlay(bitmap,width=0,height=0,rect=[0,0,0,0]) {
         if (!pointer || !viewer || authentication || trialMode!==undefined || !hudOverlay) return false;
@@ -390,6 +458,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         return true;
       }
     };
+    endpointPointers.set(sessionHandle,()=>pointer);
+    return sessionHandle;
   };
   if (enableTrial) Object.defineProperty(launch,'trialLib',{value:lib});
   Object.defineProperty(launch,'classifyControl',{value:fd=>{
@@ -404,6 +474,106 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
   Object.defineProperty(launch,'audioHost',{value:typeof enableAudio==='function'});
   Object.defineProperty(launch,'audioViewer',{value:typeof enableAudio==='function' && typeof viewerSetAudio==='function'});
+  Object.defineProperty(launch,'hdrHost',{value:typeof enableHdr==='function'});
+  Object.defineProperty(launch,'hdrViewer',{get(){
+    if (typeof enableHdr!=='function') return false;
+    if (typeof viewerHdr==='function') {
+      try { return viewerHdr(0n)===true; } catch { return false; }
+    }
+    return false;
+  }});
+  Object.defineProperty(launch,'displayHdr',{value:id=>{
+    if (typeof displayHdr!=='function') return false;
+    const u=toU32(id);
+    if (u===null) return false;
+    try { return displayHdr(u)===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'viewerHdr',{value:(viewHandle=0n)=>{
+    if (typeof viewerHdr!=='function') return false;
+    const handle=toU64(viewHandle);
+    if (handle===null) return false;
+    try { return viewerHdr(handle)===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'winHdrSupported',{value:(virtualDisplay,displayId=0)=>{
+    if (typeof winHdrSupported!=='function') return false;
+    const u=toU32(displayId);
+    if (u===null) return false;
+    try { return winHdrSupported(Boolean(virtualDisplay),u)===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'winVddSetHdr',{value:enable=>{
+    if (typeof winVddSetHdr!=='function') return false;
+    try { return winVddSetHdr(Boolean(enable))===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'enableHdr',{value:endpoint=>{
+    if (!endpoint || typeof enableHdr!=='function') return false;
+    try { return enableHdr(endpoint)===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'winDesktopState',{value:(endpoint=null)=>{
+    if (platform!=='win32' || typeof winDesktopState!=='function') return 0;
+    const target=endpoint==null ? null
+      : (typeof endpoint==='object' && endpointPointers.has(endpoint)
+        ? endpointPointers.get(endpoint)() : endpoint);
+    try {
+      const code=winDesktopState(target ?? null);
+      return Number.isInteger(code) && code>=0 && code<=3 ? code : 0;
+    } catch { return 0; }
+  }});
+  Object.defineProperty(launch,'winIsServiceHost',{value:()=>{
+    if (platform!=='win32' || typeof winIsServiceHost!=='function') return false;
+    try { return winIsServiceHost()===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'winInputInit',{value:()=>{
+    if (platform!=='win32' || typeof winInputInit!=='function') return false;
+    try { return winInputInit()===true; } catch { return false; }
+  }});
+  Object.defineProperty(launch,'winInputSend',{value:(kind,p1=0,p2=0,p3=0,flags=0)=>{
+    if (platform!=='win32' || typeof winInputSend!=='function') return -1;
+    const k=toI32(kind), a=toI32(p1), b=toI32(p2), c=toI32(p3), f=toU32(flags);
+    if (k===null || a===null || b===null || c===null || f===null) return -1;
+    try {
+      const result=winInputSend(k,a,b,c,f);
+      return Number.isInteger(result) ? result : -1;
+    } catch { return -1; }
+  }});
+  Object.defineProperty(launch,'winInputShutdown',{value:()=>{
+    if (platform!=='win32' || typeof winInputShutdown!=='function') return;
+    try { winInputShutdown(); } catch {}
+  }});
+  Object.defineProperty(launch,'winRunElevated',{value:(exePathUtf8,argsUtf8='',timeoutMs=30000)=>{
+    if (platform!=='win32' || typeof winRunElevated!=='function') return -1;
+    const args=argsUtf8==null ? '' : argsUtf8;
+    if (typeof exePathUtf8!=='string' || !exePathUtf8 || typeof args!=='string') return -1;
+    const ms=toU32(timeoutMs);
+    if (ms===null) return -1;
+    try {
+      const code=winRunElevated(exePathUtf8,args,ms);
+      return Number.isInteger(code) ? code : -1;
+    } catch { return -1; }
+  }});
+  Object.defineProperty(launch,'winRunElevatedAsync',{value:(exePathUtf8,argsUtf8='',timeoutMs=30000)=>{
+    if (platform!=='win32' || typeof winRunElevated!=='function') return Promise.resolve(-1);
+    const args=argsUtf8==null ? '' : argsUtf8;
+    if (typeof exePathUtf8!=='string' || !exePathUtf8 || typeof args!=='string') return Promise.resolve(-1);
+    const ms=toU32(timeoutMs);
+    if (ms===null) return Promise.resolve(-1);
+    if (typeof winRunElevated.async==='function') {
+      return new Promise(resolve=>{
+        let settled=false;
+        const done=value=>{
+          if (settled) return;
+          settled=true;
+          resolve(Number.isInteger(value) ? value : -1);
+        };
+        try {
+          winRunElevated.async(exePathUtf8,args,ms,(error,code)=>done(error ? -1 : code));
+        } catch { done(-1); }
+      });
+    }
+    try {
+      const code=winRunElevated(exePathUtf8,args,ms);
+      return Promise.resolve(Number.isInteger(code) ? code : -1);
+    } catch { return Promise.resolve(-1); }
+  }});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
 function nativeVideoPath({packaged=false,platform=hostPlatform(),arch=hostArch(),

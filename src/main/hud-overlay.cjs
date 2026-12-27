@@ -82,16 +82,20 @@ function createHudOverlayController({
     clearNative();
   }
 
-  function onLayout(rect8, allowFullscreen = false) {
+  function onLayout(rect, allowFullscreen = false) {
     if (!allowed()) {
       clear();
       return false;
     }
-    if (!Array.isArray(rect8) || rect8.length !== 8 || !rect8.every(validCoord)) {
+    if (!Array.isArray(rect) || (rect.length !== 8 && rect.length !== 12) || !rect.every(validCoord)) {
       clear();
       return false;
     }
-    const [vx, vy, vw, vh, hx, hy, hw, hh] = rect8;
+    if (rect.length === 12 && rect[10] > 0 && rect[11] > 0) {
+      clear();
+      return false;
+    }
+    const [vx, vy, vw, vh, hx, hy, hw, hh] = rect;
     if (allowFullscreen !== true || vx > 0.5 || vy > 0.5 || vw < 1 || vh < 1 || hw <= 0 || hh <= 0) {
       clear();
       return false;

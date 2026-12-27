@@ -209,7 +209,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 - (instancetype)initWithLink:(ur::Link)link display:(CGDirectDisplayID)display authentication:(bool)authentication {
 #ifdef UR_SYSTEM_LOGIN_ONLY
     if (!authentication || !display || link->format.width>1920 || link->format.height>1080 ||
-        link->format.fps!=30 || !link->format.hevc) return nil;
+        link->format.fps!=30 || !link->format.hevc || link->format.hdr) return nil;
 #endif
     if (!(self=[super init])) return nil;
 #ifdef UR_WINDOW_DIAGNOSTIC
@@ -282,7 +282,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!NSThread.isMainThread || !link || link->stats.enabled() ||
         source.role!=role || preview::checkBoundWindow(source)!=1) return nil;
     const auto format=link->format;
-    if (!format.hevc || format.fps!=30 || format.kbps!=40000 ||
+    if (!format.hevc || format.hdr || format.fps!=30 || format.kbps!=40000 ||
         preview::previewSize(source.window.bounds)!=preview::Size{format.width,format.height}) return nil;
     if ((self=[self initWithLink:link display:(source.output ? source.output->id : 0)
                    authentication:true])) _windowSource=source;
@@ -408,6 +408,16 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         if (!self->_link->alive()) return;
         __weak URHost *weakSelf=self;
         if (self->_authentication && ![self allowed]) return;
+        if (self->_authentication && self->_link->format.hdr) {
+            self->_link->stop(ur::noCapture);
+            return;
+        }
+#ifdef UR_FLASH_LAB
+        if (self->_link->trial && self->_link->format.hdr) {
+            self->_link->stop(ur::noCapture);
+            return;
+        }
+#endif
         self->_encoder=std::make_unique<ur::Encoder>(self->_link->format,[weakSelf](ur::Frame&& frame) {
             URHost *host=weakSelf;
             if (host) [host writeFrame:std::move(frame)];
@@ -604,7 +614,44 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
     }
 #endif
+#ifdef UR_SYSTEM_LOGIN_ONLY
     SCStreamConfiguration *config=[SCStreamConfiguration new];
+#else
+#ifdef UR_FLASH_LAB
+    if (_link->trial && format.hdr) {
+        _link->stop(ur::noCapture);
+        return;
+    }
+    const bool hdr=format.hdr && !_authentication && !_link->trial;
+#else
+    const bool hdr=format.hdr && !_authentication;
+#endif
+    SCStreamConfiguration *config=nil;
+    if (hdr) {
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0,*)) {
+            config=[SCStreamConfiguration streamConfigurationWithPreset:
+                SCStreamConfigurationPresetCaptureHDRRecordingPreservedSDRHDR10];
+        } else
+#endif
+        if (@available(macOS 15.0,*)) {
+            config=[SCStreamConfiguration new];
+            config.pixelFormat=kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+            config.colorSpaceName=kCGColorSpaceITUR_2100_PQ;
+            config.colorMatrix=kCVImageBufferYCbCrMatrix_ITU_R_2020;
+            config.captureDynamicRange=SCCaptureDynamicRangeHDRCanonicalDisplay;
+        } else {
+            _link->stop(ur::noCapture);
+            return;
+        }
+        if (!config) {
+            _link->stop(ur::noCapture);
+            return;
+        }
+    } else {
+        config=[SCStreamConfiguration new];
+    }
+#endif
     config.width=format.width;
     config.height=format.height;
     config.scalesToFit=YES;
@@ -634,9 +681,17 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     config.capturesAudio=NO;
 #endif
     config.shouldBeOpaque=YES;
+#ifdef UR_SYSTEM_LOGIN_ONLY
     config.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     config.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     config.colorSpaceName=kCGColorSpaceITUR_709;
+#else
+    if (!hdr) {
+        config.pixelFormat=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        config.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+        config.colorSpaceName=kCGColorSpaceITUR_709;
+    }
+#endif
     config.queueDepth=5;
 #ifdef UR_DESKTOP_LATEST_FRAME
     if (_link->freshness) config.queueDepth=4;

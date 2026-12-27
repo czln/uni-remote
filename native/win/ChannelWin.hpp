@@ -26,7 +26,7 @@ public:
         stop(stopped);
     }
 
-    const StreamFormat format;
+    StreamFormat format;
     MetricsWin stats;
     std::unique_ptr<ur::flash::Freshness> freshness;
 

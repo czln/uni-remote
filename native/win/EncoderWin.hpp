@@ -8,11 +8,67 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 namespace ur::win {
+
+namespace hdr10 {
+
+// ITU-T H.265 Annex D SEI payload types for static HDR10 signaling.
+inline constexpr uint32_t kSeiTypeMdcv = 137u; // mastering_display_colour_volume
+inline constexpr uint32_t kSeiTypeCll = 144u;  // content_light_level_info
+
+inline constexpr uint16_t kDefaultMaxCll = 1000u;  // cd/m^2
+inline constexpr uint16_t kDefaultMaxFall = 400u;  // cd/m^2
+inline constexpr uint32_t kDefaultMaxMasteringLum = 10000000u; // 1000.0 cd/m^2 (0.0001 units)
+inline constexpr uint32_t kDefaultMinMasteringLum = 1u;        // 0.0001 cd/m^2 (0.0001 units)
+
+inline constexpr void writeBe16(uint8_t *dst, uint16_t v) noexcept {
+    dst[0] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    dst[1] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+inline constexpr void writeBe32(uint8_t *dst, uint32_t v) noexcept {
+    dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    dst[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+// Builds ITU-T H.265 D.2.28 Mastering Display Colour Volume (24 bytes, big-endian)
+// for BT.2020 primaries (in HEVC G, B, R order), D65 white point, 1000/0.0001 nits.
+inline constexpr std::array<uint8_t, 24> buildMdcvSeiPayload(
+    uint32_t maxLum0001Nits = kDefaultMaxMasteringLum,
+    uint32_t minLum0001Nits = kDefaultMinMasteringLum) noexcept {
+    std::array<uint8_t, 24> out{};
+    // HEVC display_primaries ordering: c=0 Green, c=1 Blue, c=2 Red (0.00002 units = * 50000)
+    writeBe16(out.data() + 0u,  8500u);  // Gx = 0.170
+    writeBe16(out.data() + 2u,  39850u); // Gy = 0.797
+    writeBe16(out.data() + 4u,  6550u);  // Bx = 0.131
+    writeBe16(out.data() + 6u,  2300u);  // By = 0.046
+    writeBe16(out.data() + 8u,  35400u); // Rx = 0.708
+    writeBe16(out.data() + 10u, 14600u); // Ry = 0.292
+    writeBe16(out.data() + 12u, 15635u); // Wx = 0.3127 (D65)
+    writeBe16(out.data() + 14u, 16450u); // Wy = 0.3290 (D65)
+    writeBe32(out.data() + 16u, maxLum0001Nits);
+    writeBe32(out.data() + 20u, minLum0001Nits);
+    return out;
+}
+
+// Builds ITU-T H.265 D.2.35 Content Light Level Information (4 bytes, big-endian).
+inline constexpr std::array<uint8_t, 4> buildCllSeiPayload(
+    uint16_t maxCll = kDefaultMaxCll,
+    uint16_t maxFall = kDefaultMaxFall) noexcept {
+    std::array<uint8_t, 4> out{};
+    writeBe16(out.data() + 0u, maxCll);
+    writeBe16(out.data() + 2u, maxFall);
+    return out;
+}
+
+} // namespace hdr10
 
 struct EncoderConfig {
     uint32_t width = 0;
@@ -20,6 +76,7 @@ struct EncoderConfig {
     uint32_t fps = 60;
     uint32_t bitrateKbps = 60000;
     bool hevc = true;
+    bool hdr10 = false;
     uint32_t vendorId = 0; // PCI vendor ID (0x10DE = NVIDIA)
     int asyncSlots = 0;    // 0 = sync mode; 1..4 = async pipelined slots (1 = single-slot overlap, 2 = 2-slot)
 };

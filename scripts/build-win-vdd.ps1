@@ -3,8 +3,8 @@
 param(
     [string]$OutDir = "",
     [string]$CertSubject = "CN=Uni Remote Local Virtual Display",
-    [string]$UmdfVersion = "2.31",
-    [string]$IddCxVersion = "1.4",
+    [string]$UmdfVersion = "2.33",
+    [string]$IddCxVersion = "1.10",
     [switch]$SkipSign
 )
 
@@ -115,7 +115,7 @@ function Find-WdkLayout {
 
     # Resolve UMDF 2 headers & x64 stub library (prefer requested version, fallback to 2.15 / 2.33 / highest).
     $wdfUmdfBase = Join-Path $selectedKit "Include\wdf\umdf"
-    $umdfCandidates = @(@($WantedUmdf, "2.31", "2.33", "2.35") | Select-Object -Unique)
+    $umdfCandidates = @(@($WantedUmdf, "2.33", "2.35", "2.31") | Select-Object -Unique)
     $resolvedUmdfVer = $null
     $wdfUmdfIncDir = $null
     $wdfUmdfStubLib = $null
@@ -276,7 +276,7 @@ $outCat = Join-Path $OutDir "univdd.cat"
 $outCer = Join-Path $OutDir "UniVdd.cer"
 $outSetup = Join-Path $OutDir "UniVddSetup.exe"
 
-# 1. Compile & link UniVdd.dll (UMDF 2 + IddCx 1.4 DLL, static /MT CRT).
+# 1. Compile & link UniVdd.dll (UMDF 2 + IddCx DLL, static /MT CRT).
 Write-Step "Compiling UniVddDriver.cpp..."
 & cl.exe /nologo /c /O2 /MT /std:c++20 /EHsc /W4 /wd4201 /utf-8 /permissive- /GS /guard:cf `
     /external:W0 `
@@ -344,7 +344,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Step "Staging UniVdd.inf (UmdfLibraryVersion=$($wdk.UmdfVersion).0)..."
 $driverDate = (Get-Date).ToString("MM/dd/yyyy")
 $infContent = Get-Content -LiteralPath $infTemplate -Raw -Encoding UTF8
-$infContent = [regex]::Replace($infContent, '(?m)^DriverVer\s*=.*$', "DriverVer   = $driverDate,1.0.0.0")
+$infContent = [regex]::Replace($infContent, '(?m)^DriverVer\s*=.*$', "DriverVer   = $driverDate,$($wdk.IddCxMajor).$($wdk.IddCxMinor).0.0")
 $infContent = [regex]::Replace($infContent, '(?m)^UmdfLibraryVersion\s*=.*$', "UmdfLibraryVersion = $($wdk.UmdfVersion).0")
 # Write ASCII/UTF-8 without BOM so Inf2Cat parses cleanly on all locales.
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

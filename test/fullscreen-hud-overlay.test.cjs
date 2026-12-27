@@ -429,7 +429,7 @@ test('hud-overlay controller uploads CPU-canvas BGRA frames synchronously withou
   assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),true);
   assert.equal(ctrl.hasFrame(),true);
 
-  // Revealing top bar (vy = 51) clears immediately and rejects subsequent stale frames.
+  // Revealing top bar (legacy vy = 51) clears immediately and rejects subsequent stale frames.
   assert.equal(ctrl.onLayout([0,51,1512,898,1060,111,440,501],true),false);
   assert.equal(ctrl.isActive(),false);
   assert.equal(ctrl.hasFrame(),false);
@@ -437,6 +437,27 @@ test('hud-overlay controller uploads CPU-canvas BGRA frames synchronously withou
   const countAfterReveal=uploads.length;
   assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),false);
   assert.equal(uploads.length,countAfterReveal);
+
+  // Stationary fullscreen video (vy = 0) with 12-element active top chrome overlay clears native HUD immediately
+  // and rejects subsequent stale frames; 12-element with zero chrome reactivates cleanly.
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,501],true),true);
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),true);
+  assert.equal(ctrl.hasFrame(),true);
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,98,440,501,0,38,1512,51],true),false);
+  assert.equal(ctrl.isActive(),false);
+  assert.equal(ctrl.hasFrame(),false);
+  assert.equal(uploads.at(-1).bmp,null);
+  const countAfterChrome=uploads.length;
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,98,440,501],dpr:2}),false);
+  assert.equal(uploads.length,countAfterChrome);
+
+  // Zero-size 12-element chrome activates; non-fullscreen 12-element or invalid coords/length clear cleanly.
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,501,0,0,0,0],true),true);
+  assert.equal(ctrl.isActive(),true);
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,501,0,0,0,0],false),false);
+  assert.equal(ctrl.isActive(),false);
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,501,0,0],true),false);
+  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,501,-1,0,10,10],true),false);
 
   // Login / authentication (isAllowed() === false) clears and refuses both onLayout and onFrame.
   ctrl.onLayout([0,0,1512,949,1060,60,440,501],true);
@@ -549,24 +570,33 @@ test('bootApp fullscreen Direct-to-Display renders #perf-hud on CPU canvas with 
 
   const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new FakeNode()]));
   const bar=new FakeNode();
+  const stageTop=new FakeNode();
   const stage=nodes.stage;
   stage.style={setProperty(){},removeProperty(){}};
-  stage.querySelector=sel=>sel==='.bar'?bar:new FakeNode();
+  stage.querySelector=sel=>sel==='.bar'?bar:sel==='.stage-top'?stageTop:new FakeNode();
   const video=nodes['remote-video'];
   const hud=nodes['perf-hud'];
   hud.hidden=true;
 
-  const fullW=1512, fullH=949, barH=51;
+  const fullW=1512, fullH=949, barTop=32, barH=51, uacH=36;
+  const isImmersive=()=>stage.classList.contains('fullscreen-immersive') &&
+    !stage.classList.contains('authentication');
+  bar.getBoundingClientRect=()=>stage.classList.contains('bar-revealed')
+    ? {x:0,y:barTop,left:0,top:barTop,width:fullW,height:barH,bottom:barTop+barH}
+    : {x:0,y:0,left:0,top:0,width:0,height:0};
+  nodes['uac-notice'].getBoundingClientRect=()=>nodes['uac-notice'].hidden===false
+    ? {x:0,y:0,left:0,top:0,width:fullW,height:uacH,bottom:uacH}
+    : {x:0,y:0,left:0,top:0,width:0,height:0};
+  // Fullscreen <video> stays 100% stationary at (0, 0, fullW, fullH) even when .bar or notices reveal.
   video.getBoundingClientRect=()=>{
-    const barHidden=stage.classList.contains('fullscreen-immersive') &&
-      !stage.classList.contains('authentication') &&
-      !stage.classList.contains('bar-revealed');
-    const y=barHidden?0:barH;
+    const y=isImmersive()?0:barH;
     return {x:0,y,left:0,top:y,width:fullW,height:fullH-y};
   };
-  hud.getBoundingClientRect=()=>hud.hidden
-    ? {x:0,y:0,left:0,top:0,width:0,height:0}
-    : {x:1060,y:60,left:1060,top:60,width:440,height:720};
+  hud.getBoundingClientRect=()=>{
+    if (hud.hidden) return {x:0,y:0,left:0,top:0,width:0,height:0};
+    const top=isImmersive() && stage.classList.contains('bar-revealed') ? 60+barTop : 60;
+    return {x:1060,y:top,left:1060,top,width:440,height:720};
+  };
 
   const canvasFx=createMockCanvasFactory();
   let app;
@@ -697,17 +727,64 @@ test('bootApp fullscreen Direct-to-Display renders #perf-hud on CPU canvas with 
   assert.ok(commands.some(([a,p])=>a==='displaySync' && p===true));
   assert.equal(hudFrames().length,beforeVsync+1);
 
-  // Revealing top bar flushes live DOM stats (no stale values when DOM HUD becomes visible!).
-  listener('fullscreenTop',{active:true});
+  // Revealing top bar while #perf-hud is open keeps video stationary at (0,0,fullW,fullH),
+  // sends 12-element layout with BOTH #perf-hud hole and .bar chrome cutout, clears native Canvas HUD,
+  // and flushes live DOM stats (no stale values when DOM HUD takes over!).
+  const clearsBeforeBar=commands.filter(([a])=>a==='hudClear').length;
+  const framesBeforeBar=hudFrames().length;
+  listener('fullscreenTop',{active:true,topInset:barTop});
   assert.equal(nodes['fps-stat'].textContent,'119 FPS');
+  assert.deepEqual(
+    commands.filter(([a])=>a==='layout').at(-1)[1],
+    [0,0,fullW,fullH,1060,60+barTop,440,720,0,0,fullW,barTop+barH]
+  );
+  assert.equal(commands.filter(([a])=>a==='hudClear').length,clearsBeforeBar+1);
+  // While .bar is revealed, 1 Hz ticks must NOT emit Canvas hudFrames (DOM HUD is active).
+  listener('nativeStats',{id:'fs-hud-1',sample:sample(5,119.8)});
+  await Promise.resolve();
+  assert.equal(hudFrames().length,framesBeforeBar);
 
-  // Clicking close button hides HUD and sends zero-hole layout immediately.
+  // Hiding .bar returns to 8-element stationary layout and seamlessly resumes Metal Canvas HUD!
   listener('fullscreenTop',{active:false});
   t.mock.timers.tick(500);
+  assert.deepEqual(
+    commands.filter(([a])=>a==='layout').at(-1)[1],
+    [0,0,fullW,fullH,1060,60,440,720]
+  );
+  assert.equal(hudFrames().length,framesBeforeBar+1,'hiding .bar resumes Canvas HUD immediately');
+
+  // Showing #uac-notice while #perf-hud is open also hands off cleanly to DOM HUD with 12-element chrome cutout,
+  // then seamlessly resumes Canvas HUD once the notice clears.
+  const clearsBeforeUac=commands.filter(([a])=>a==='hudClear').length;
+  const framesBeforeUac=hudFrames().length;
+  listener('state',{...baseState,session:{...desktopSession,hostDesktopState:'uacBlocked'},fullscreen:true});
+  assert.equal(nodes['uac-notice'].hidden,false);
+  assert.deepEqual(
+    commands.filter(([a])=>a==='layout').at(-1)[1],
+    [0,0,fullW,fullH,1060,60,440,720,0,0,fullW,uacH]
+  );
+  assert.equal(commands.filter(([a])=>a==='hudClear').length,clearsBeforeUac+1);
+  listener('nativeStats',{id:'fs-hud-1',sample:sample(6,119.9)});
+  await Promise.resolve();
+  assert.equal(hudFrames().length,framesBeforeUac,'no Canvas hudFrame while #uac-notice is overlaid');
+  listener('state',{...baseState,session:desktopSession,fullscreen:true});
+  assert.equal(nodes['uac-notice'].hidden,true);
+  assert.deepEqual(
+    commands.filter(([a])=>a==='layout').at(-1)[1],
+    [0,0,fullW,fullH,1060,60,440,720]
+  );
+  assert.ok(hudFrames().length>framesBeforeUac,'clearing #uac-notice resumes Canvas HUD immediately');
+  await Promise.resolve();
+  const framesAfterUacClear=hudFrames().length;
+  listener('nativeStats',{id:'fs-hud-1',sample:sample(7,120.0)});
+  await Promise.resolve();
+  assert.equal(hudFrames().length,framesAfterUacClear+1,'steady-state 1Hz Canvas HUD resumes cleanly after #uac-notice clears');
+
+  // Clicking close button hides HUD and sends 8-element zero-hole layout immediately.
   closeBtn.dispatchEvent(new Event('click'));
   assert.equal(hud.hidden,true);
   const lastLayout=commands.filter(([a])=>a==='layout').at(-1)[1];
-  assert.deepEqual(lastLayout.slice(4),[0,0,0,0]);
+  assert.deepEqual(lastLayout,[0,0,fullW,fullH,0,0,0,0]);
 });
 
 test('toggling wifiHint (optimal <-> awdl_active) in canvasOverlayMode performs ZERO DOM mutations and ZERO structural layout callbacks while updating CPU canvas',async t=>{
@@ -1109,7 +1186,7 @@ test('Metal HUD NDC mapping and 13pt rounded-box SDF match across 1x and 2x disp
   }
 });
 
-test('compiled UniVideo.dylib exports ur_hud_overlay symbol and Koffi ABI matches when available',t=>{
+test('compiled UniVideo.dylib exports ur_hud_overlay and ur_layout_overlays symbols and Koffi ABI matches when available',t=>{
   const dylib=path.resolve(__dirname,'../work/native/UniVideo.dylib');
   if (process.platform!=='darwin' || process.arch!=='arm64' || !fs.existsSync(dylib)) {
     t.skip('UniVideo.dylib not built in this environment');
@@ -1117,14 +1194,17 @@ test('compiled UniVideo.dylib exports ur_hud_overlay symbol and Koffi ABI matche
   }
   const symbols=execFileSync('nm',['-gU',dylib],{encoding:'utf8'});
   assert.match(symbols,/\b_ur_hud_overlay\b/);
+  assert.match(symbols,/\b_ur_layout_overlays\b/);
 
   let koffi=null;
   try { koffi=require('koffi'); } catch {}
   if (koffi) {
     const lib=koffi.load(dylib);
     const fn=lib.func('void ur_hud_overlay(void *, const uint8_t *, int, int, double, double, double, double)');
+    const layoutOverlays=lib.func('void ur_layout_overlays(void *, double, double, double, double, double, double, double, double, double, double, double, double)');
     // Calling with nullptr endpoint is a safe no-op, proving symbol export + Koffi marshalling for both null & Buffer.
     fn(null,null,0,0,0,0,0,0);
     fn(null,Buffer.alloc(16,0xff),2,2,10,20,2,2);
+    layoutOverlays(null,0,0,1512,949,1060,98,440,500,0,38,1512,51);
   }
 });

@@ -192,7 +192,7 @@ function readOnlyViewer(options) {
 
 async function makePairing(config) {
   const { dir, name, platform = process.platform, timeoutMs = 60_000,
-    heartbeatMs = 3000, nativeVideo = false, nativeAudio = false, independentDisplay = false, lockScreen = false, displayHints = false }=config;
+    heartbeatMs = 3000, nativeVideo = false, nativeAudio = false, nativeHdr = false, independentDisplay = false, lockScreen = false, displayHints = false }=config;
   if (!label(name) || !platformSupported(platform)) throw new Error('本机名称或平台无效');
   const viewer=readOnlyViewer(config);
   if (!viewer) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -243,13 +243,14 @@ async function makePairing(config) {
 
   const offersDisplay = platformSupported(platform) && !!media && independentDisplay === true;
   const offersAudio = platformSupported(platform) && !!media && nativeAudio === true;
+  const offersHdr = platformSupported(platform) && !!media && nativeHdr === true;
   const offersLogin = platform === 'darwin' && !!media && lockScreen === true;
 
   function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port}) {
     const session = new EventEmitter();
     let state = 'tls';
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
-    let display=false, audio=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
+    let display=false, audio=false, hdr=false, desktopState=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
     let connected=incoming, connectionRefused=false, qosChecked=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
@@ -307,6 +308,8 @@ async function makePairing(config) {
         // The new resolution is a host capability, independent of virtual mode.
         ...(incoming && media && {near4k:true}),
         ...(incoming && !lockedAtStart && offersAudio && {audio:true}),
+        ...(incoming && !lockedAtStart && offersHdr && {hdr:true}),
+        ...(incoming && !lockedAtStart && media && platform==='win32' && {desktopState:true}),
         // Only advertise the query to an already pinned login controller.
         // The hello itself never reports a display, resolution or refresh rate.
         ...(incoming && canSuggest && {displayHints:true}),
@@ -376,6 +379,8 @@ async function makePairing(config) {
         loginRequired=requiresLogin;
         firstLogin=requiresLogin && !incoming && msg.firstLogin===true;
         audio=!incoming && negotiated && !requiresLogin && msg.audio===true;
+        hdr=!incoming && negotiated && !requiresLogin && msg.hdr===true;
+        desktopState=!incoming && negotiated && !requiresLogin && msg.desktopState===true;
         canSuggest=!!(display && trustedReconnect && loginRequired && !firstLogin &&
           (incoming ? displayHints===true : near4k && msg.displayHints===true));
         peer = Object.freeze({ id: peerId, name: msg.name, platform: msg.platform });
@@ -458,6 +463,8 @@ async function makePairing(config) {
     Object.defineProperties(session, {
       nativeVideo: { get: () => negotiated },
       nativeAudio: { get: () => audio },
+      nativeHdr: { get: () => hdr },
+      desktopState: { get: () => desktopState },
       independentDisplay: { get: () => display },
       near4k: { get: () => near4k },
       displayHints: { get: () => canSuggest },

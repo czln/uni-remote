@@ -1,8 +1,13 @@
 #include "../common/BridgeApi.h"
 #include "ChannelWin.hpp"
+#include "DesktopStateWin.hpp"
 #include "DirectTlsWin.hpp"
 #include "DisplayWin.hpp"
 #include "HostWin.hpp"
+#include "InputWin.hpp"
+
+#include <objbase.h>
+#include <shellapi.h>
 
 #include <cstring>
 #include <memory>
@@ -51,7 +56,7 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_host(
     cfg.proof = proof;
 
     auto link = std::make_shared<ur::win::ChannelWin>(
-        ur::StreamFormat{w, h, fps, kbps, hevc}, ur::Diagnostics::desktop);
+        ur::StreamFormat{w, h, fps, kbps, hevc, false}, ur::Diagnostics::desktop);
     uint16_t port = 0;
     if (!link->openDirectHost(cfg, &port) || port < 1024) {
         return nullptr;
@@ -139,6 +144,14 @@ UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *ep) {
     return ep->host->enableAudio();
 }
 
+UR_BRIDGE_API bool ur_enable_hdr(UrEndpoint *ep) {
+    if (!ep || ep->started || !ep->host || !ep->link ||
+        !ep->link->stats.enabled() || ep->link->status() != ur::waiting) {
+        return false;
+    }
+    return ep->host->enableHdr();
+}
+
 // Safe stubs for koffi unconditional / optional bindings on Milestone 1 host DLL.
 // Note: ur_open_direct_viewer is deliberately omitted until Milestone 2 so
 // native-video.cjs sets directTlsHost=true and directTlsViewer=false.
@@ -197,4 +210,126 @@ UR_BRIDGE_API int ur_display_restore_state(uint64_t token) {
 
 UR_BRIDGE_API bool ur_display_waiting(uint64_t token) {
     return ur::win::defaultDisplayManager().waiting(token);
+}
+
+UR_BRIDGE_API bool ur_win_hdr_supported(bool virtualDisplay, uint32_t displayId) {
+    return ur::win::isHdrSupported(virtualDisplay, displayId);
+}
+
+UR_BRIDGE_API bool ur_win_vdd_set_hdr(bool enable) {
+    if (enable && !ur::win::isHdrSupported(true, 0)) {
+        ur::win::setNextVddHdr(false);
+        return false;
+    }
+    ur::win::setNextVddHdr(enable);
+    return true;
+}
+
+namespace {
+
+bool utf8ToWide(const char *utf8, std::wstring &out) noexcept {
+    out.clear();
+    if (!utf8 || utf8[0] == '\0') {
+        return true;
+    }
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, nullptr, 0);
+    if (needed <= 1) {
+        return false;
+    }
+    std::wstring buf(static_cast<size_t>(needed), L'\0');
+    const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, buf.data(), needed);
+    if (written <= 1) {
+        return false;
+    }
+    buf.resize(static_cast<size_t>(written - 1));
+    out = std::move(buf);
+    return true;
+}
+
+} // namespace
+
+UR_BRIDGE_API int32_t ur_win_desktop_state(UrEndpoint *endpoint) {
+    if (endpoint && endpoint->host) {
+        return endpoint->host->desktopState();
+    }
+    return static_cast<int32_t>(ur::win::probeWinDesktopState());
+}
+
+UR_BRIDGE_API bool ur_win_is_service_host(void) {
+    return ur::win::isRunningAsSystem();
+}
+
+UR_BRIDGE_API bool ur_win_input_init(void) {
+    return ur::win::InputWin::instance().init();
+}
+
+UR_BRIDGE_API int32_t ur_win_input_send(
+    int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags) {
+    return ur::win::InputWin::instance().send(kind, p1, p2, p3, flags);
+}
+
+UR_BRIDGE_API void ur_win_input_shutdown(void) {
+    ur::win::InputWin::instance().shutdown();
+}
+
+UR_BRIDGE_API int32_t ur_win_run_elevated(
+    const char *exePathUtf8, const char *argsUtf8, uint32_t timeoutMs) {
+    if (!exePathUtf8 || exePathUtf8[0] == '\0') {
+        return -1;
+    }
+
+    std::wstring exeWide;
+    std::wstring argsWide;
+    if (!utf8ToWide(exePathUtf8, exeWide) || exeWide.empty()) {
+        return -1;
+    }
+    if (argsUtf8 && argsUtf8[0] != '\0' && !utf8ToWide(argsUtf8, argsWide)) {
+        return -1;
+    }
+
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needCoUninit = (comHr == S_OK || comHr == S_FALSE);
+    struct ScopedComUninit {
+        bool active = false;
+        ~ScopedComUninit() {
+            if (active) CoUninitialize();
+        }
+    } comGuard{needCoUninit};
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    sei.hwnd = nullptr;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exeWide.c_str();
+    sei.lpParameters = argsWide.empty() ? nullptr : argsWide.c_str();
+    sei.lpDirectory = nullptr;
+    sei.nShow = SW_HIDE;
+
+    SetLastError(0);
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_CANCELLED) {
+            return -2;
+        }
+        return -1;
+    }
+
+    if (!sei.hProcess) {
+        return -1;
+    }
+
+    const DWORD waitRes = WaitForSingleObject(sei.hProcess, static_cast<DWORD>(timeoutMs));
+    if (waitRes != WAIT_OBJECT_0) {
+        CloseHandle(sei.hProcess);
+        return -1;
+    }
+
+    DWORD exitCode = 0;
+    const BOOL gotCode = GetExitCodeProcess(sei.hProcess, &exitCode);
+    CloseHandle(sei.hProcess);
+    if (!gotCode) {
+        return -1;
+    }
+    return static_cast<int32_t>(exitCode);
 }

@@ -15,6 +15,7 @@
 #include "StillFrame.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -25,6 +26,23 @@
 #include <vector>
 
 namespace ur::win {
+
+// Shared capture-pacer configuration helper used by HostWin on initial setup
+// and on DXGI AcquireResult::Reinitialized (takes captureHz by value so a
+// moved-from local CaptureWin pointer can never be dereferenced).
+inline void configureHostCapturePacer(
+    CapturePacer &pacer, int targetFps, double captureHz, double fallbackSourceHz) noexcept {
+    // Prefer exact rational refreshHz from QueryDisplayConfig (e.g. 119.88 Hz)
+    // over Electron's integer-truncated displayFrequency (119 Hz). When the
+    // display rate does not match targetFps (e.g. 30 FPS on 120 Hz or 60 FPS on
+    // 144/165/240 Hz), fall back to CapturePacer::enable(fps, false) so DXGI
+    // never floods unpaced frames.
+    const double actualHz =
+        (std::isfinite(captureHz) && captureHz > 0.0) ? captureHz : fallbackSourceHz;
+    if (!pacer.configure(targetFps, actualHz, false) && targetFps > 0) {
+        pacer.enable(static_cast<uint32_t>(targetFps), false);
+    }
+}
 
 class HostWin final {
 public:
@@ -38,6 +56,8 @@ public:
     bool useLocalCursor() noexcept;
     bool useSingleSlotEncoder() noexcept;
     bool enableAudio() noexcept;
+    bool enableHdr() noexcept;
+    int32_t desktopState() const noexcept;
 
     void start();
     void stop();
@@ -92,6 +112,7 @@ private:
     std::atomic<unsigned> codecDrops_{0};
     std::atomic<unsigned> consecutiveCodecFailures_{0};
     std::atomic<bool> forceNextIdr_{true};
+    std::atomic<int32_t> desktopState_{0};
 
     HANDLE wakeEvent_ = nullptr;
 

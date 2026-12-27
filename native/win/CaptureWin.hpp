@@ -11,6 +11,9 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "DesktopStateWin.hpp"
+
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -22,6 +25,7 @@ struct DisplayInfo {
     uint32_t height = 0;
     double refreshHz = 0.0;
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     bool isHdr = false;
     float sdrWhiteNits = 200.0f;
     float maxLuminance = 1000.0f;
@@ -69,6 +73,7 @@ struct CapturedFrame {
     bool desktopUpdated = false;
     bool cursorUpdated = false;
     bool isHdr = false;
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     float sdrWhiteNits = 200.0f;
     float maxLuminance = 1000.0f;
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
@@ -133,6 +138,13 @@ public:
 
     const DisplayInfo &info() const noexcept { return info_; }
 
+    int32_t desktopState() const noexcept {
+        return desktopState_.load(std::memory_order_acquire);
+    }
+    void setDesktopStateSink(std::atomic<int32_t> *sink) noexcept {
+        desktopStateSink_ = sink;
+    }
+
     AcquireResult acquire(uint32_t timeoutMs, CapturedFrame &out);
 
     // Re-exposes the cached GPU desktop frame (for still-frame recovery or cursor redraw).
@@ -167,6 +179,14 @@ private:
     ID3D11Texture2D *outputDesktopTexture() const noexcept;
     bool updatePointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo);
     bool uploadCursorTexture(uint32_t width, uint32_t height, const uint8_t *bgra, CursorMode mode);
+    void setDesktopState(WinDesktopState state) noexcept;
+
+    std::atomic<int32_t> desktopState_{0};
+    std::atomic<int32_t> *desktopStateSink_ = nullptr;
+    HDESK initialDesktop_ = nullptr;
+    HDESK attachedDesktop_ = nullptr;
+    DWORD captureThreadId_ = 0;
+    uint64_t lastDesktopProbeUs_ = 0;
 
     bool localCursor_ = false;
     bool captureHasVideoSupport_ = false;

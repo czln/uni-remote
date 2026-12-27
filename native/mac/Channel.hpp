@@ -35,7 +35,9 @@ class Channel final {
     std::mutex writeLock;
     ChannelState state;
 public:
-    const StreamFormat format;
+    // Fixed at open, except format.hdr which may be enabled pre-start on the
+    // main thread before any worker queue starts.
+    StreamFormat format;
     Metrics stats;
 #ifdef UR_DESKTOP_LATEST_FRAME
     // Allocated before start only for an opted-in host. Once running, all

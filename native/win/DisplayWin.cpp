@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cwctype>
 #include <limits>
 #include <string_view>
@@ -40,6 +41,53 @@ static_assert(sizeof(DisplayConfigSourceDpiScaleGet) == 32,
               "Unexpected DisplayConfigSourceDpiScaleGet layout");
 static_assert(sizeof(DisplayConfigSourceDpiScaleSet) == 24,
               "Unexpected DisplayConfigSourceDpiScaleSet layout");
+
+// Windows DisplayConfig Advanced Color / HDR device info structs (defined locally
+// with exact Win10/Win11 24H2 ABI layout so compilation does not depend on NTDDI_VERSION).
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDeviceInfoGetAdvancedColorInfo =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(9);
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDeviceInfoSetAdvancedColorState =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(10);
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDeviceInfoGetAdvancedColorInfo2 =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(15);
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDeviceInfoSetHdrState =
+    static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(16);
+
+constexpr uint32_t kAdvancedColorModeHdr = 2u;
+
+struct DisplayConfigGetAdvancedColorInfo {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    uint32_t value;
+    uint32_t colorEncoding;
+    uint32_t bitsPerColorChannel;
+};
+
+struct DisplayConfigSetAdvancedColorState {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    uint32_t value;
+};
+
+struct DisplayConfigGetAdvancedColorInfo2 {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    uint32_t value;
+    uint32_t colorEncoding;
+    uint32_t bitsPerColorChannel;
+    uint32_t activeColorMode;
+};
+
+struct DisplayConfigSetHdrState {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    uint32_t value;
+};
+
+static_assert(sizeof(DisplayConfigGetAdvancedColorInfo) == 32,
+              "Unexpected DisplayConfigGetAdvancedColorInfo layout");
+static_assert(sizeof(DisplayConfigSetAdvancedColorState) == 24,
+              "Unexpected DisplayConfigSetAdvancedColorState layout");
+static_assert(sizeof(DisplayConfigGetAdvancedColorInfo2) == 36,
+              "Unexpected DisplayConfigGetAdvancedColorInfo2 layout");
+static_assert(sizeof(DisplayConfigSetHdrState) == 24,
+              "Unexpected DisplayConfigSetHdrState layout");
 
 constexpr std::array<int, 12> kWindowsDpiSteps = {
     100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
@@ -264,6 +312,8 @@ DisplayManager::DisplayManager(std::unique_ptr<IVddBackend> backend)
 
 DisplayManager::~DisplayManager() {
     std::lock_guard<std::mutex> lock(mu_);
+    nextVddHdr_ = false;
+    activeVddHdr_ = false;
     if (slots_.empty()) return;
 
     std::vector<ActiveSlot> leaked;
@@ -356,6 +406,127 @@ uint64_t DisplayManager::selectPreferredRenderGpuLuid() {
 bool DisplayManager::supported() const {
     std::lock_guard<std::mutex> lock(mu_);
     return backend_ != nullptr && backend_->isSupported();
+}
+
+bool DisplayManager::isWin11_24H2OrNewer() noexcept {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+
+    using RtlGetVersionFn = LONG(WINAPI *)(OSVERSIONINFOW *);
+    const FARPROC proc = GetProcAddress(ntdll, "RtlGetVersion");
+    if (!proc) return false;
+
+    RtlGetVersionFn rtlGetVersion = nullptr;
+    static_assert(sizeof(rtlGetVersion) == sizeof(proc));
+    std::memcpy(&rtlGetVersion, &proc, sizeof(rtlGetVersion));
+
+    OSVERSIONINFOW vi{};
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (rtlGetVersion(&vi) != 0) return false;
+
+    return vi.dwMajorVersion > 10u ||
+           (vi.dwMajorVersion == 10u && vi.dwBuildNumber >= 26100u);
+}
+
+bool DisplayManager::queryTargetHdrActive(LUID adapterId, uint32_t targetId) noexcept {
+    // Win11 24H2+: GET_ADVANCED_COLOR_INFO_2 cleanly distinguishes HDR from WCG/ACM.
+    DisplayConfigGetAdvancedColorInfo2 info2{};
+    info2.header.type = kDeviceInfoGetAdvancedColorInfo2;
+    info2.header.size = sizeof(info2);
+    info2.header.adapterId = adapterId;
+    info2.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&info2.header) == ERROR_SUCCESS) {
+        const bool active = (info2.value & 0x2u) != 0u;
+        return active && info2.activeColorMode == kAdvancedColorModeHdr;
+    }
+
+    // Fallback for pre-24H2 builds: GET_ADVANCED_COLOR_INFO.
+    DisplayConfigGetAdvancedColorInfo info1{};
+    info1.header.type = kDeviceInfoGetAdvancedColorInfo;
+    info1.header.size = sizeof(info1);
+    info1.header.adapterId = adapterId;
+    info1.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&info1.header) == ERROR_SUCCESS) {
+        const bool enabled = (info1.value & 0x2u) != 0u;
+        const bool wideColorEnforced = (info1.value & 0x4u) != 0u;
+        return enabled && !wideColorEnforced;
+    }
+    return false;
+}
+
+bool DisplayManager::enableTargetHdr(LUID adapterId, uint32_t targetId) noexcept {
+    if (queryTargetHdrActive(adapterId, targetId)) {
+        return true;
+    }
+
+    // Win11 24H2+: SET_HDR_STATE toggles HDR cleanly without engaging ACM/WCG.
+    DisplayConfigSetHdrState setHdr{};
+    setHdr.header.type = kDeviceInfoSetHdrState;
+    setHdr.header.size = sizeof(setHdr);
+    setHdr.header.adapterId = adapterId;
+    setHdr.header.id = targetId;
+    setHdr.value = 1u;
+    if (DisplayConfigSetDeviceInfo(&setHdr.header) == ERROR_SUCCESS) {
+        return true;
+    }
+
+    // Fallback for older builds: SET_ADVANCED_COLOR_STATE.
+    DisplayConfigSetAdvancedColorState setAc{};
+    setAc.header.type = kDeviceInfoSetAdvancedColorState;
+    setAc.header.size = sizeof(setAc);
+    setAc.header.adapterId = adapterId;
+    setAc.header.id = targetId;
+    setAc.value = 1u;
+    return DisplayConfigSetDeviceInfo(&setAc.header) == ERROR_SUCCESS;
+}
+
+bool DisplayManager::isHdrSupported(bool virtualDisplay, uint32_t displayId) const {
+    if (virtualDisplay) {
+        if (!isWin11_24H2OrNewer()) return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        return backend_ != nullptr && backend_->isSupported() && backend_->supportsHdr10();
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
+    if (!queryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, activePaths, activeModes) ||
+        activePaths.empty()) {
+        return false;
+    }
+
+    const DISPLAYCONFIG_PATH_INFO *selected = nullptr;
+    if (displayId != 0u) {
+        for (const auto &p : activePaths) {
+            if (p.targetInfo.id == displayId) {
+                selected = &p;
+                break;
+            }
+        }
+    }
+    if (!selected) {
+        for (const auto &p : activePaths) {
+            const auto *srcMode = findSourceMode(p, activeModes);
+            if (srcMode && srcMode->position.x == 0 && srcMode->position.y == 0) {
+                selected = &p;
+                break;
+            }
+        }
+    }
+    if (!selected) {
+        selected = &activePaths[0];
+    }
+
+    return queryTargetHdrActive(selected->targetInfo.adapterId, selected->targetInfo.id);
+}
+
+void DisplayManager::setNextVddHdr(bool enable) {
+    std::lock_guard<std::mutex> lock(mu_);
+    nextVddHdr_ = enable;
+}
+
+bool DisplayManager::isActiveVddHdr() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return activeVddHdr_;
 }
 
 bool DisplayManager::captureSnapshot(TopologySnapshot &out) {
@@ -580,11 +751,23 @@ bool DisplayManager::findVirtualTarget(
 }
 
 uint64_t DisplayManager::open(int width, int height, int fps, bool exclusive) {
-    if (!isSupportedSize(width, height)) return 0;
+    if (!isSupportedSize(width, height)) {
+        std::lock_guard<std::mutex> lock(mu_);
+        nextVddHdr_ = false;
+        return 0;
+    }
     const int normFps = normalizeFps(fps);
-    if (normFps == 0) return 0;
+    if (normFps == 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        nextVddHdr_ = false;
+        return 0;
+    }
 
     std::lock_guard<std::mutex> lock(mu_);
+    const bool requestedHdr = nextVddHdr_;
+    nextVddHdr_ = false;
+    activeVddHdr_ = false;
+
     if (!backend_ || !backend_->isSupported()) return 0;
     if (!slots_.empty()) return 0;
 
@@ -600,11 +783,14 @@ uint64_t DisplayManager::open(int width, int height, int fps, bool exclusive) {
     TopologySnapshot before;
     if (!captureSnapshot(before)) return 0;
 
+    const bool wantHdr = requestedHdr && isWin11_24H2OrNewer() && backend_->supportsHdr10();
+
     VddMonitorSpec spec{};
     spec.width = width;
     spec.height = height;
     spec.fps = normFps;
     spec.renderLuid = selectPreferredRenderGpuLuid();
+    spec.hdr10 = wantHdr;
 
     VddMonitorHandle mon{};
     if (!backend_->createMonitor(spec, mon)) {
@@ -655,6 +841,8 @@ uint64_t DisplayManager::open(int width, int height, int fps, bool exclusive) {
     slot.virtualSourceId = virtSourceId;
     slot.virtualTargetId = virtTargetId;
     slot.deviceName = std::move(virtDeviceName);
+    slot.hdrRequested = wantHdr;
+    slot.hdrActive = false;
     slot.verifiedHz = (liveHz > 0.0 && std::abs(liveHz - static_cast<double>(normFps)) < kHzTolerance)
                           ? liveHz
                           : 0.0;
@@ -1145,6 +1333,74 @@ int DisplayManager::promote(uint64_t handle) {
 
         double verifiedHz = 0.0;
         if (verifyLiveMatchesSlot(slot, slot.width, slot.height, slot.fps, verifiedHz)) {
+            if (slot.hdrRequested) {
+                bool hdrOn = queryTargetHdrActive(slot.virtualAdapterId, slot.virtualTargetId);
+                bool invokedToggle = false;
+                if (!hdrOn && !slot.hdrAttempted) {
+                    slot.hdrAttempted = true;
+                    invokedToggle = true;
+                    for (int attempt = 0; attempt < 4 && !hdrOn; ++attempt) {
+                        (void)enableTargetHdr(slot.virtualAdapterId, slot.virtualTargetId);
+                        for (int poll = 0; poll < 5; ++poll) {
+                            Sleep(50);
+                            if (queryTargetHdrActive(slot.virtualAdapterId, slot.virtualTargetId)) {
+                                hdrOn = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Calling SET_HDR_STATE (whether HDR activated or degraded to SDR) can cause
+                // Windows CCD to revert transient monitor positions back to the physical primary.
+                // Re-verify topology unconditionally after toggling and re-apply promotion if needed.
+                double postHdrHz = verifiedHz;
+                if (invokedToggle &&
+                    !verifyLiveMatchesSlot(slot, slot.width, slot.height, slot.fps, postHdrHz)) {
+                    if (applyPromotionTopology(slot)) {
+                        for (int poll = 0; poll < 24; ++poll) {
+                            LiveVirtualState postLive{};
+                            if (queryLiveVirtualState(
+                                    slot.virtualAdapterId, slot.virtualTargetId, slot.deviceName, postLive) &&
+                                postLive.pathActive &&
+                                postLive.atOrigin &&
+                                (!slot.exclusive || postLive.soleActiveMonitor)) {
+                                slot.virtualSourceId = postLive.sourceId;
+                                if (!postLive.deviceName.empty()) {
+                                    slot.deviceName = postLive.deviceName;
+                                }
+                                (void)applyExactModeIfNeeded(slot, postLive);
+                                (void)applyDesiredDpi(
+                                    postLive.sourceAdapterId,
+                                    postLive.sourceId,
+                                    desiredDpiPercent(slot.width));
+                                if (verifyLiveMatchesSlot(
+                                        slot, slot.width, slot.height, slot.fps, postHdrHz)) {
+                                    break;
+                                }
+                            }
+                            Sleep(50);
+                        }
+                    }
+                }
+
+                // Require a live topology verification pass before marking promoted = true;
+                // otherwise return false so promote() returns 0 and retries cleanly.
+                if (!verifyLiveMatchesSlot(slot, slot.width, slot.height, slot.fps, postHdrHz)) {
+                    slot.hdrActive = false;
+                    activeVddHdr_ = false;
+                    return false;
+                }
+
+                hdrOn = queryTargetHdrActive(slot.virtualAdapterId, slot.virtualTargetId);
+                // Gracefully degrade to SDR without failing the session if Windows refuses HDR.
+                slot.hdrActive = hdrOn;
+                activeVddHdr_ = hdrOn;
+                verifiedHz = postHdrHz;
+            } else {
+                slot.hdrActive = false;
+                activeVddHdr_ = false;
+            }
             slot.verifiedHz = verifiedHz;
             slot.promoted = true;
             return true;
@@ -1437,6 +1693,9 @@ bool DisplayManager::checkRestoredTopology(const RestoreRecord &rec, bool backen
 }
 
 uint64_t DisplayManager::retireSlotLocked(ActiveSlot &&slot, bool fastShutdown) {
+    nextVddHdr_ = false;
+    activeVddHdr_ = false;
+
     uint64_t token = nextRestoreToken_++;
     if (token == 0) token = nextRestoreToken_++;
 
@@ -1575,6 +1834,18 @@ bool DisplayManager::waiting(uint64_t token) {
 DisplayManager &defaultDisplayManager() {
     static DisplayManager instance;
     return instance;
+}
+
+bool isHdrSupported(bool virtualDisplay, uint32_t displayId) {
+    return defaultDisplayManager().isHdrSupported(virtualDisplay, displayId);
+}
+
+void setNextVddHdr(bool enable) {
+    defaultDisplayManager().setNextVddHdr(enable);
+}
+
+bool isActiveVddHdr() {
+    return defaultDisplayManager().isActiveVddHdr();
 }
 
 } // namespace ur::win

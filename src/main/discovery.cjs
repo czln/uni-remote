@@ -110,11 +110,12 @@ function sendBroadcastAcross(socket, packet, targets, port = PORT,
   next();
 }
 // Only the sender's observed address can be dialled. A beacon is a hint, never a grant.
-function discover({identity, advertise, update, warn}) {
+function discover({identity, advertise, update, warn, outboundOnly = false}) {
   const peers = new Map();
   const packet = Buffer.from(JSON.stringify({ ...identity, service: SERVICE, port: PORT }));
+  const emitOnly = outboundOnly === true;
   let sock, timer, previous, bound = false, sending = false;
-  const emit = () => update([...peers.values()].map(x => x.device));
+  const emit = () => { if (!emitOnly && typeof update === 'function') update([...peers.values()].map(x => x.device)); };
   function tick() {
     const list = interfaces();
     const fingerprint = JSON.stringify(list.map(i => i.address + '/' + i.netmask));
@@ -122,34 +123,36 @@ function discover({identity, advertise, update, warn}) {
       if (sock) sock.close();
       bound = false;
       sending = false;
-      if (peers.size) { peers.clear(); emit(); }
+      if (!emitOnly && peers.size) { peers.clear(); emit(); }
       previous = fingerprint;
-      const socket = sock = dgram.createSocket({type: 'udp4', reuseAddr: true});
+      const socket = sock = dgram.createSocket(emitOnly ? {type: 'udp4'} : {type: 'udp4', reuseAddr: true});
       socket.on('error', () => {
         if (socket !== sock) return;
         try { socket.close(); } catch {}
         sock = null;
         bound = false;
         sending = false;
-        warn('局域网发现不可用，可手动输入 IP 连接。');
+        warn?.('局域网发现不可用，可手动输入 IP 连接。');
       });
-      socket.on('message', (msg,remote) => {
-        if (socket !== sock) return;
-        const device = beacon(msg,remote,identity.id,list);
-        if (!device) return;
-        const old = peers.get(device.id);
-        if (!old && peers.size >= 64) return;
-        peers.set(device.id,{time: Date.now(),device});
-        if (!old || JSON.stringify(old.device) !== JSON.stringify(device)) emit();
-      });
-      socket.bind(PORT, '0.0.0.0', () => {
+      if (!emitOnly) {
+        socket.on('message', (msg,remote) => {
+          if (socket !== sock) return;
+          const device = beacon(msg,remote,identity.id,list);
+          if (!device) return;
+          const old = peers.get(device.id);
+          if (!old && peers.size >= 64) return;
+          peers.set(device.id,{time: Date.now(),device});
+          if (!old || JSON.stringify(old.device) !== JSON.stringify(device)) emit();
+        });
+      }
+      socket.bind(emitOnly ? 0 : PORT, '0.0.0.0', () => {
         if (socket !== sock) return;
         bound = true;
         try { socket.setBroadcast(true); } catch {}
         send(socket, list);
       });
     } else if (bound) send(sock, list);
-    if (prune(peers, Date.now())) emit();
+    if (!emitOnly && prune(peers, Date.now())) emit();
 
     function send(socket, currentList) {
       if (!socket || socket !== sock || !bound || sending || !advertise()) return;

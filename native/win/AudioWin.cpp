@@ -415,6 +415,21 @@ OpenOutcome openWasapiLoopback(IMMDeviceEnumerator *enumerator,
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
     }
     if (FAILED(hr) || !device) {
+        // Safety fallback for SYSTEM Session 1 where HKCU (.DEFAULT) may lack a
+        // per-user default render endpoint: pick the first active render endpoint.
+        IMMDeviceCollection *coll = nullptr;
+        const HRESULT enumHr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &coll);
+        if (SUCCEEDED(enumHr) && coll) {
+            UINT count = 0;
+            if (SUCCEEDED(coll->GetCount(&count)) && count > 0u) {
+                hr = coll->Item(0u, &device);
+            } else {
+                hr = kHrNotFound;
+            }
+            safeRelease(coll);
+        }
+    }
+    if (FAILED(hr) || !device) {
         return (hr == kHrNotFound) ? OpenOutcome::NoDevice : OpenOutcome::RetryableError;
     }
 

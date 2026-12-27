@@ -251,6 +251,212 @@ float2 psUV(VSOut inp) : SV_Target {
 #endif
 )HLSL";
 
+constexpr const char kHdr10ShaderSource[] = R"HLSL(
+cbuffer ConvertParams : register(b0) {
+    float2 srcSize;
+    float2 dstSize;
+    float2 invDstSize;
+    uint2  uvSize;
+    uint   inputMode;
+    uint   rotation;
+    float  sdrWhiteScale;
+    float  sdrWhiteNits;
+    float4 cursorRect;
+    uint   cursorMode;
+    uint   is1to1;
+    uint2  _pad;
+};
+
+Texture2D<float4> srcTex    : register(t0);
+#if !defined(UR_HDR_FAST_1TO1) || (UR_HDR_FAST_1TO1 == 0)
+Texture2D<float4> cursorTex : register(t1);
+SamplerState linearSampler  : register(s0);
+SamplerState pointSampler   : register(s1);
+#endif
+
+static const float3x3 BT709_TO_BT2020 = float3x3(
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953
+);
+
+float3 srgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 1e-6), 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 linearNormalizedToPq(float3 l) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    float3 y = saturate(l);
+    float3 ym1 = pow(max(y, 1e-12), m1);
+    float3 num = c1 + c2 * ym1;
+    float3 den = 1.0 + c3 * ym1;
+    float3 pq = saturate(pow(max(num / den, 1e-6), m2));
+    return lerp(float3(0.0, 0.0, 0.0), pq, step(1e-12, y));
+}
+
+float3 srgbToPq2020(float3 srgb) {
+    float3 lin2020 = max(mul(BT709_TO_BT2020, srgbToLinear(srgb)), 0.0);
+    float scale = max(sdrWhiteNits, 80.0) / 10000.0;
+    return linearNormalizedToPq(lin2020 * scale);
+}
+
+float3 inputRgbToPq2020(float3 rgb) {
+    if (inputMode == 1u) {
+        // scRGB FP16 linear (1.0 = 80 nits): apply BT.709 -> BT.2020 matrix BEFORE
+        // clamping negative components to preserve wide-gamut scRGB colors, then
+        // scale by 80 / 10000 without tone-mapping to preserve DWM HDR + SDR white calibration.
+        float3 lin2020 = mul(BT709_TO_BT2020, rgb);
+        return linearNormalizedToPq(max(lin2020, 0.0) * (80.0 / 10000.0));
+    }
+    if (inputMode == 2u) {
+        // R10G10B10A2_UNORM + G2084_NONE_P2020: direct PQ passthrough (zero double EOTF/OETF).
+        return saturate(rgb);
+    }
+    // inputMode == 0: B8G8R8A8_UNORM GDI Frame-1 fallback or SDR surface.
+    return srgbToPq2020(rgb);
+}
+
+// ITU-R BT.2020 NCL limited-range 10-bit (Y in [64..940], Cb/Cr in [64..960])
+// packed into MSB-aligned P010 UNORM16: (round(v10) * 64.0) / 65535.0.
+float pqRgbToP010Y(float3 rgb) {
+    float yFull = dot(rgb, float3(0.2627, 0.6780, 0.0593));
+    float y10 = round(clamp(64.0 + 876.0 * yFull, 64.0, 940.0));
+    return (y10 * 64.0) / 65535.0;
+}
+
+float2 pqRgbToP010UV(float3 rgb) {
+    float cbFull = dot(rgb, float3(-0.13963006, -0.36036994,  0.50000000));
+    float crFull = dot(rgb, float3( 0.50000000, -0.45978570, -0.04021430));
+    float cb10 = round(clamp(512.0 + 896.0 * cbFull, 64.0, 960.0));
+    float cr10 = round(clamp(512.0 + 896.0 * crFull, 64.0, 960.0));
+    return float2((cb10 * 64.0) / 65535.0, (cr10 * 64.0) / 65535.0);
+}
+
+#if !defined(UR_HDR_FAST_1TO1) || (UR_HDR_FAST_1TO1 == 0)
+float2 applyRotation(float2 uv) {
+    if (rotation == 1u) return float2(uv.y, 1.0 - uv.x);
+    if (rotation == 2u) return float2(1.0 - uv.x, 1.0 - uv.y);
+    if (rotation == 3u) return float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+float3 sampleDisplayPq(float2 uv) {
+    float2 sampleUv = applyRotation(uv);
+    float3 pq = inputRgbToPq2020(srcTex.SampleLevel(linearSampler, sampleUv, 0.0).rgb);
+
+    if (cursorMode != 0u) {
+        float2 px = uv * srcSize;
+        float2 cuv = (px - cursorRect.xy) / max(cursorRect.zw, float2(1.0, 1.0));
+        if (all(cuv >= 0.0) && all(cuv < 1.0)) {
+            float4 cur = cursorTex.SampleLevel(pointSampler, cuv, 0.0);
+            if (cursorMode == 1u) {
+                if (cur.a > 0.0) {
+                    float3 curPq = srgbToPq2020(cur.rgb);
+                    pq = lerp(pq, curPq, cur.a);
+                }
+            } else if (cursorMode == 2u) {
+                if (cur.a > 0.75) {
+                    pq = srgbToPq2020(cur.rgb);
+                } else if (cur.a > 0.25) {
+                    float3 whitePq = srgbToPq2020(float3(1.0, 1.0, 1.0));
+                    float3 sdrEst = saturate(pq / max(whitePq, 1e-4));
+                    pq = srgbToPq2020(1.0 - sdrEst);
+                }
+            } else if (cursorMode == 3u) {
+                if (cur.a < 0.5) {
+                    pq = srgbToPq2020(cur.rgb);
+                } else if (any(cur.rgb > 0.0)) {
+                    float3 whitePq = srgbToPq2020(float3(1.0, 1.0, 1.0));
+                    uint3 a = uint3(round(saturate(pq / max(whitePq, 1e-4)) * 255.0));
+                    uint3 b = uint3(round(saturate(cur.rgb) * 255.0));
+                    pq = srgbToPq2020(float3(a ^ b) / 255.0);
+                }
+            }
+        }
+    }
+
+    return pq;
+}
+#endif
+
+#if defined(UR_COMPUTE) && (UR_COMPUTE != 0)
+RWTexture2D<unorm float>  outY  : register(u0);
+RWTexture2D<unorm float2> outUV : register(u1);
+
+[numthreads(16, 16, 1)]
+void csMain(uint3 dtid : SV_DispatchThreadID) {
+    uint2 uvCoord = dtid.xy;
+    if (uvCoord.x >= uvSize.x || uvCoord.y >= uvSize.y) {
+        return;
+    }
+
+    uint2 base = uvCoord * 2u;
+    uint2 p00 = base;
+    uint2 p10 = base + uint2(1u, 0u);
+    uint2 p01 = base + uint2(0u, 1u);
+    uint2 p11 = base + uint2(1u, 1u);
+
+#if defined(UR_HDR_FAST_1TO1) && (UR_HDR_FAST_1TO1 != 0)
+    float3 c00 = inputRgbToPq2020(srcTex.Load(int3(int2(p00), 0)).rgb);
+    float3 c10 = inputRgbToPq2020(srcTex.Load(int3(int2(p10), 0)).rgb);
+    float3 c01 = inputRgbToPq2020(srcTex.Load(int3(int2(p01), 0)).rgb);
+    float3 c11 = inputRgbToPq2020(srcTex.Load(int3(int2(p11), 0)).rgb);
+#else
+    float2 uv00 = (float2(p00) + 0.5) * invDstSize;
+    float2 uv10 = (float2(p10) + 0.5) * invDstSize;
+    float2 uv01 = (float2(p01) + 0.5) * invDstSize;
+    float2 uv11 = (float2(p11) + 0.5) * invDstSize;
+    float3 c00 = sampleDisplayPq(uv00);
+    float3 c10 = sampleDisplayPq(uv10);
+    float3 c01 = sampleDisplayPq(uv01);
+    float3 c11 = sampleDisplayPq(uv11);
+#endif
+
+    outY[p00] = pqRgbToP010Y(c00);
+    outY[p10] = pqRgbToP010Y(c10);
+    outY[p01] = pqRgbToP010Y(c01);
+    outY[p11] = pqRgbToP010Y(c11);
+
+    float3 rgbAvg = 0.25 * (c00 + c10 + c01 + c11);
+    outUV[uvCoord] = pqRgbToP010UV(rgbAvg);
+}
+#else
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut vsMain(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+
+float psY(VSOut inp) : SV_Target {
+    float3 rgb = sampleDisplayPq(inp.uv);
+    return pqRgbToP010Y(rgb);
+}
+
+float2 psUV(VSOut inp) : SV_Target {
+    float2 halfTexel = 0.5 * invDstSize;
+    float3 c00 = sampleDisplayPq(inp.uv + float2(-halfTexel.x, -halfTexel.y));
+    float3 c10 = sampleDisplayPq(inp.uv + float2( halfTexel.x, -halfTexel.y));
+    float3 c01 = sampleDisplayPq(inp.uv + float2(-halfTexel.x,  halfTexel.y));
+    float3 c11 = sampleDisplayPq(inp.uv + float2( halfTexel.x,  halfTexel.y));
+    float3 rgb = 0.25 * (c00 + c10 + c01 + c11);
+    return pqRgbToP010UV(rgb);
+}
+#endif
+)HLSL";
+
 uint32_t rotationToIndex(DXGI_MODE_ROTATION rot) noexcept {
     switch (rot) {
         case DXGI_MODE_ROTATION_ROTATE90:  return 1u;
@@ -260,28 +466,37 @@ uint32_t rotationToIndex(DXGI_MODE_ROTATION rot) noexcept {
     }
 }
 
-uint32_t formatToInputMode(DXGI_FORMAT fmt, bool isHdr) noexcept {
-    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) return 1u;
-    if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM && isHdr) return 2u;
-    return 0u;
-}
-
 bool isComputeDisabledByEnv() noexcept {
     char buf[8]{};
     const DWORD len = GetEnvironmentVariableA("UR_WIN_COLOR_RTV", buf, static_cast<DWORD>(sizeof(buf)));
     return len == 1u && buf[0] == '1';
 }
 
-bool compileShaderBlob(const char *entry, const char *target,
-                       const D3D_SHADER_MACRO *defines,
-                       ComPtr<ID3DBlob> &outBlob) {
+bool compileShaderSourceBlob(const char *source, const char *sourceName,
+                             const char *entry, const char *target,
+                             const D3D_SHADER_MACRO *defines,
+                             ComPtr<ID3DBlob> &outBlob) {
     constexpr UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    const size_t srcLen = std::strlen(kShaderSource);
+    const size_t srcLen = std::strlen(source);
     ComPtr<ID3DBlob> errBlob;
-    return SUCCEEDED(D3DCompile(kShaderSource, srcLen, "ColorConvertWin.hlsl",
+    return SUCCEEDED(D3DCompile(source, srcLen, sourceName,
                                 defines, nullptr, entry, target, flags, 0u,
                                 &outBlob, &errBlob)) &&
            outBlob != nullptr;
+}
+
+bool compileShaderBlob(const char *entry, const char *target,
+                       const D3D_SHADER_MACRO *defines,
+                       ComPtr<ID3DBlob> &outBlob) {
+    return compileShaderSourceBlob(kShaderSource, "ColorConvertWin.hlsl",
+                                   entry, target, defines, outBlob);
+}
+
+bool compileHdr10ShaderBlob(const char *entry, const char *target,
+                            const D3D_SHADER_MACRO *defines,
+                            ComPtr<ID3DBlob> &outBlob) {
+    return compileShaderSourceBlob(kHdr10ShaderSource, "ColorConvertWinHdr10.hlsl",
+                                   entry, target, defines, outBlob);
 }
 
 } // namespace
@@ -291,7 +506,8 @@ ColorConvertWin::~ColorConvertWin() {
 }
 
 bool ColorConvertWin::init(ID3D11Device *device, ID3D11DeviceContext *context,
-                           uint32_t dstWidth, uint32_t dstHeight, uint32_t poolSize) {
+                           uint32_t dstWidth, uint32_t dstHeight, uint32_t poolSize,
+                           bool hdr10) {
     static_assert(offsetof(ConvertParamsCB, srcSize) == 0u);
     static_assert(offsetof(ConvertParamsCB, dstSize) == 8u);
     static_assert(offsetof(ConvertParamsCB, invDstSize) == 16u);
@@ -315,6 +531,7 @@ bool ColorConvertWin::init(ID3D11Device *device, ID3D11DeviceContext *context,
     context_ = context;
     dstWidth_ = dstWidth;
     dstHeight_ = dstHeight;
+    hdr10_ = hdr10;
 
     D3D11_BUFFER_DESC cbDesc{};
     cbDesc.ByteWidth = static_cast<UINT>(sizeof(ConvertParamsCB));
@@ -345,9 +562,9 @@ bool ColorConvertWin::init(ID3D11Device *device, ID3D11DeviceContext *context,
         return false;
     }
 
-    // Prefer single-pass cs_5_0 compute NV12 converter when driver supports NV12 UAVs.
+    // Prefer single-pass cs_5_0 compute NV12/P010 converter when driver supports UAVs.
     bool computeReady = false;
-    if (!isComputeDisabledByEnv() && probeComputeNv12Support() && compileComputeShaders()) {
+    if (!isComputeDisabledByEnv() && probeComputeSupport() && compileComputeShaders()) {
         if (createPool(poolSize, true)) {
             computeReady = true;
         } else {
@@ -357,6 +574,7 @@ bool ColorConvertWin::init(ID3D11Device *device, ID3D11DeviceContext *context,
             csFull_.Reset();
             csSdrFast_.Reset();
             csSdrFast1to1_.Reset();
+            csHdrFast1to1_.Reset();
         }
     }
 
@@ -389,6 +607,7 @@ void ColorConvertWin::shutdown() {
     nextSlot_ = 0u;
     hasLastCb_ = false;
     lastCb_ = {};
+    hdr10_ = false;
     useCompute_ = false;
     resetSourceCache();
     depthState_.Reset();
@@ -402,6 +621,7 @@ void ColorConvertWin::shutdown() {
     psUV_.Reset();
     psY_.Reset();
     vs_.Reset();
+    csHdrFast1to1_.Reset();
     csSdrFast1to1_.Reset();
     csSdrFast_.Reset();
     csFull_.Reset();
@@ -411,49 +631,53 @@ void ColorConvertWin::shutdown() {
     dstHeight_ = 0u;
 }
 
-bool ColorConvertWin::probeComputeNv12Support() const {
+bool ColorConvertWin::probeComputeSupport() const {
     if (!device_ || device_->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
         return false;
     }
 
-    UINT nv12Support = 0u;
-    if (FAILED(device_->CheckFormatSupport(DXGI_FORMAT_NV12, &nv12Support)) ||
-        (nv12Support & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0u) {
+    const DXGI_FORMAT texFmt = hdr10_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const DXGI_FORMAT yFmt = hdr10_ ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT uvFmt = hdr10_ ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+
+    UINT texSupport = 0u;
+    if (FAILED(device_->CheckFormatSupport(texFmt, &texSupport)) ||
+        (texSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D) == 0u) {
         return false;
     }
 
-    UINT r8Support = 0u;
-    UINT r8g8Support = 0u;
-    if (FAILED(device_->CheckFormatSupport(DXGI_FORMAT_R8_UNORM, &r8Support)) ||
-        (r8Support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0u) {
+    UINT ySupport = 0u;
+    UINT uvSupport = 0u;
+    if (FAILED(device_->CheckFormatSupport(yFmt, &ySupport)) ||
+        (ySupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0u) {
         return false;
     }
-    if (FAILED(device_->CheckFormatSupport(DXGI_FORMAT_R8G8_UNORM, &r8g8Support)) ||
-        (r8g8Support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0u) {
-        return false;
-    }
-
-    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r8Fmt2{DXGI_FORMAT_R8_UNORM, 0u};
-    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r8g8Fmt2{DXGI_FORMAT_R8G8_UNORM, 0u};
-    if (SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &r8Fmt2,
-                                               static_cast<UINT>(sizeof(r8Fmt2)))) &&
-        (r8Fmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0u) {
-        return false;
-    }
-    if (SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &r8g8Fmt2,
-                                               static_cast<UINT>(sizeof(r8g8Fmt2)))) &&
-        (r8g8Fmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0u) {
+    if (FAILED(device_->CheckFormatSupport(uvFmt, &uvSupport)) ||
+        (uvSupport & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW) == 0u) {
         return false;
     }
 
-    // Live probe: create a minimal 16x16 NV12 texture with UAV+SRV bind flags
-    // and verify both plane UAVs (R8_UNORM for Y, R8G8_UNORM for UV) succeed.
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 yFmt2{yFmt, 0u};
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 uvFmt2{uvFmt, 0u};
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &yFmt2,
+                                               static_cast<UINT>(sizeof(yFmt2)))) &&
+        (yFmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0u) {
+        return false;
+    }
+    if (SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &uvFmt2,
+                                               static_cast<UINT>(sizeof(uvFmt2)))) &&
+        (uvFmt2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0u) {
+        return false;
+    }
+
+    // Live probe: create a minimal 16x16 NV12/P010 texture with UAV+SRV bind flags
+    // and verify both plane UAVs succeed.
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = 16u;
     desc.Height = 16u;
     desc.MipLevels = 1u;
     desc.ArraySize = 1u;
-    desc.Format = DXGI_FORMAT_NV12;
+    desc.Format = texFmt;
     desc.SampleDesc.Count = 1u;
     desc.SampleDesc.Quality = 0u;
     desc.Usage = D3D11_USAGE_DEFAULT;
@@ -465,7 +689,7 @@ bool ColorConvertWin::probeComputeNv12Support() const {
     }
 
     D3D11_UNORDERED_ACCESS_VIEW_DESC yDesc{};
-    yDesc.Format = DXGI_FORMAT_R8_UNORM;
+    yDesc.Format = yFmt;
     yDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
     yDesc.Texture2D.MipSlice = 0u;
     ComPtr<ID3D11UnorderedAccessView> yUav;
@@ -474,7 +698,7 @@ bool ColorConvertWin::probeComputeNv12Support() const {
     }
 
     D3D11_UNORDERED_ACCESS_VIEW_DESC uvDesc{};
-    uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uvDesc.Format = uvFmt;
     uvDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
     uvDesc.Texture2D.MipSlice = 0u;
     ComPtr<ID3D11UnorderedAccessView> uvUav;
@@ -486,6 +710,33 @@ bool ColorConvertWin::probeComputeNv12Support() const {
 }
 
 bool ColorConvertWin::compileComputeShaders() {
+    if (hdr10_) {
+        static constexpr D3D_SHADER_MACRO kCsHdrFullDefs[] = {
+            {"UR_COMPUTE", "1"},
+            {nullptr, nullptr},
+        };
+        static constexpr D3D_SHADER_MACRO kCsHdrFast1to1Defs[] = {
+            {"UR_COMPUTE", "1"},
+            {"UR_HDR_FAST_1TO1", "1"},
+            {nullptr, nullptr},
+        };
+
+        ComPtr<ID3DBlob> fullBlob, fast1to1Blob;
+        if (!compileHdr10ShaderBlob("csMain", "cs_5_0", kCsHdrFullDefs, fullBlob) ||
+            !compileHdr10ShaderBlob("csMain", "cs_5_0", kCsHdrFast1to1Defs, fast1to1Blob)) {
+            return false;
+        }
+        if (FAILED(device_->CreateComputeShader(fullBlob->GetBufferPointer(),
+                                                fullBlob->GetBufferSize(), nullptr, &csFull_)) ||
+            FAILED(device_->CreateComputeShader(fast1to1Blob->GetBufferPointer(),
+                                                fast1to1Blob->GetBufferSize(), nullptr, &csHdrFast1to1_))) {
+            csFull_.Reset();
+            csHdrFast1to1_.Reset();
+            return false;
+        }
+        return true;
+    }
+
     static constexpr D3D_SHADER_MACRO kCsFullDefs[] = {
         {"UR_COMPUTE", "1"},
         {nullptr, nullptr},
@@ -524,6 +775,21 @@ bool ColorConvertWin::compileComputeShaders() {
 }
 
 bool ColorConvertWin::compileRtvShaders() {
+    if (hdr10_) {
+        ComPtr<ID3DBlob> vsBlob, psYBlob, psUVBlob;
+        if (!compileHdr10ShaderBlob("vsMain", "vs_5_0", nullptr, vsBlob) ||
+            !compileHdr10ShaderBlob("psY", "ps_5_0", nullptr, psYBlob) ||
+            !compileHdr10ShaderBlob("psUV", "ps_5_0", nullptr, psUVBlob)) {
+            return false;
+        }
+        if (FAILED(device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs_)) ||
+            FAILED(device_->CreatePixelShader(psYBlob->GetBufferPointer(), psYBlob->GetBufferSize(), nullptr, &psY_)) ||
+            FAILED(device_->CreatePixelShader(psUVBlob->GetBufferPointer(), psUVBlob->GetBufferSize(), nullptr, &psUV_))) {
+            return false;
+        }
+        return true;
+    }
+
     static constexpr D3D_SHADER_MACRO kPsFastDefs[] = {
         {"UR_SDR_FAST", "1"},
         {nullptr, nullptr},
@@ -579,6 +845,10 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
     pool_.clear();
     pool_.reserve(poolSize);
 
+    const DXGI_FORMAT texFmt = hdr10_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const DXGI_FORMAT yFmt = hdr10_ ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT uvFmt = hdr10_ ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+
     for (uint32_t i = 0; i < poolSize; ++i) {
         Nv12Slot slot{};
         D3D11_TEXTURE2D_DESC desc{};
@@ -586,7 +856,7 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
         desc.Height = dstHeight_;
         desc.MipLevels = 1u;
         desc.ArraySize = 1u;
-        desc.Format = DXGI_FORMAT_NV12;
+        desc.Format = texFmt;
         desc.SampleDesc.Count = 1u;
         desc.SampleDesc.Quality = 0u;
         desc.Usage = D3D11_USAGE_DEFAULT;
@@ -602,7 +872,7 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
 
         if (computeMode) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC yDesc{};
-            yDesc.Format = DXGI_FORMAT_R8_UNORM;
+            yDesc.Format = yFmt;
             yDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
             yDesc.Texture2D.MipSlice = 0u;
             if (FAILED(device_->CreateUnorderedAccessView(slot.texture.Get(), &yDesc, &slot.yUav)) ||
@@ -611,7 +881,7 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
             }
 
             D3D11_UNORDERED_ACCESS_VIEW_DESC uvDesc{};
-            uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+            uvDesc.Format = uvFmt;
             uvDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
             uvDesc.Texture2D.MipSlice = 0u;
             if (FAILED(device_->CreateUnorderedAccessView(slot.texture.Get(), &uvDesc, &slot.uvUav)) ||
@@ -620,7 +890,7 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
             }
         } else {
             D3D11_RENDER_TARGET_VIEW_DESC yDesc{};
-            yDesc.Format = DXGI_FORMAT_R8_UNORM;
+            yDesc.Format = yFmt;
             yDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
             yDesc.Texture2D.MipSlice = 0u;
             if (FAILED(device_->CreateRenderTargetView(slot.texture.Get(), &yDesc, &slot.yRtv)) ||
@@ -629,7 +899,7 @@ bool ColorConvertWin::createPool(uint32_t poolSize, bool computeMode) {
             }
 
             D3D11_RENDER_TARGET_VIEW_DESC uvDesc{};
-            uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+            uvDesc.Format = uvFmt;
             uvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
             uvDesc.Texture2D.MipSlice = 0u;
             if (FAILED(device_->CreateRenderTargetView(slot.texture.Get(), &uvDesc, &slot.uvRtv)) ||
@@ -764,7 +1034,7 @@ bool ColorConvertWin::convertIntoSlot(const CapturedFrame &frame, uint32_t slotI
     cb.invDstSize[1] = 1.0f / cb.dstSize[1];
     cb.uvSize[0] = dstWidth_ / 2u;
     cb.uvSize[1] = dstHeight_ / 2u;
-    cb.inputMode = formatToInputMode(frame.format, frame.isHdr);
+    cb.inputMode = hdr10::formatToInputMode(frame.format, frame.colorSpace);
     cb.rotation = rotationToIndex(frame.rotation);
     const float clampedNits = std::isfinite(frame.sdrWhiteNits)
                                   ? std::clamp(frame.sdrWhiteNits, 80.0f, 1000.0f)
@@ -795,13 +1065,15 @@ bool ColorConvertWin::convertIntoSlot(const CapturedFrame &frame, uint32_t slotI
         return false;
     }
 
-    const bool fastSdr = (cb.inputMode == 0u && cb.rotation == 0u && cb.cursorMode == 0u);
+    const bool fastPath = hdr10_
+        ? (cb.rotation == 0u && cb.cursorMode == 0u)
+        : (cb.inputMode == 0u && cb.rotation == 0u && cb.cursorMode == 0u);
     const Nv12Slot &slot = pool_[static_cast<size_t>(slotIdx)];
 
     if (useCompute_) {
-        dispatchCompute(slot, srcSrv, cursorSrv, fastSdr, exact1to1);
+        dispatchCompute(slot, srcSrv, cursorSrv, fastPath, exact1to1);
     } else {
-        drawRtv(slot, srcSrv, cursorSrv, fastSdr);
+        drawRtv(slot, srcSrv, cursorSrv, fastPath);
     }
     return true;
 }
@@ -817,7 +1089,19 @@ void ColorConvertWin::dispatchCompute(const Nv12Slot &slot,
     context_->CSSetConstantBuffers(0u, 1u, cbs);
     context_->CSSetUnorderedAccessViews(0u, 2u, uavs, nullptr);
 
-    if (fastSdr && fast1to1) {
+    if (hdr10_) {
+        if (fastSdr && fast1to1 && csHdrFast1to1_) {
+            ID3D11ShaderResourceView *srvs[1] = {srcSrv};
+            context_->CSSetShaderResources(0u, 1u, srvs);
+            context_->CSSetShader(csHdrFast1to1_.Get(), nullptr, 0u);
+        } else {
+            ID3D11ShaderResourceView *srvs[2] = {srcSrv, cursorSrv};
+            ID3D11SamplerState *samps[2] = {linearSampler_.Get(), pointSampler_.Get()};
+            context_->CSSetShaderResources(0u, 2u, srvs);
+            context_->CSSetSamplers(0u, 2u, samps);
+            context_->CSSetShader(csFull_.Get(), nullptr, 0u);
+        }
+    } else if (fastSdr && fast1to1) {
         ID3D11ShaderResourceView *srvs[1] = {srcSrv};
         context_->CSSetShaderResources(0u, 1u, srvs);
         context_->CSSetShader(csSdrFast1to1_.Get(), nullptr, 0u);
@@ -841,7 +1125,7 @@ void ColorConvertWin::dispatchCompute(const Nv12Slot &slot,
     const uint32_t groupsY = (uvH + 15u) / 16u;
     context_->Dispatch(groupsX, groupsY, 1u);
 
-    // Unbind UAV/SRV cleanly so NVENC/MF reads the NV12 texture and CaptureWin writes
+    // Unbind UAV/SRV cleanly so NVENC/AMF/MF reads the NV12/P010 texture and CaptureWin writes
     // the next source frame with zero D3D11 resource hazards.
     ID3D11UnorderedAccessView *nullUavs[2] = {nullptr, nullptr};
     ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
@@ -867,7 +1151,9 @@ void ColorConvertWin::drawRtv(const Nv12Slot &slot,
     context_->PSSetShaderResources(0u, 2u, srvs);
     context_->PSSetSamplers(0u, 2u, samps);
 
-    // Pass 1: Luma (Y) plane -> R8_UNORM RTV (dstWidth x dstHeight)
+    const bool useFastPs = !hdr10_ && fastSdr;
+
+    // Pass 1: Luma (Y) plane -> R8_UNORM (NV12) or R16_UNORM (P010) RTV (dstWidth x dstHeight)
     D3D11_VIEWPORT vpY{};
     vpY.Width = static_cast<float>(dstWidth_);
     vpY.Height = static_cast<float>(dstHeight_);
@@ -875,10 +1161,10 @@ void ColorConvertWin::drawRtv(const Nv12Slot &slot,
     ID3D11RenderTargetView *yRtv = slot.yRtv.Get();
     context_->RSSetViewports(1u, &vpY);
     context_->OMSetRenderTargets(1u, &yRtv, nullptr);
-    context_->PSSetShader(fastSdr ? psYSdrFast_.Get() : psY_.Get(), nullptr, 0u);
+    context_->PSSetShader(useFastPs ? psYSdrFast_.Get() : psY_.Get(), nullptr, 0u);
     context_->Draw(3u, 0u);
 
-    // Pass 2: Chroma (UV) plane -> R8G8_UNORM RTV (dstWidth/2 x dstHeight/2)
+    // Pass 2: Chroma (UV) plane -> R8G8_UNORM (NV12) or R16G16_UNORM (P010) RTV (dstWidth/2 x dstHeight/2)
     D3D11_VIEWPORT vpUV{};
     vpUV.Width = static_cast<float>(dstWidth_ / 2u);
     vpUV.Height = static_cast<float>(dstHeight_ / 2u);
@@ -886,10 +1172,10 @@ void ColorConvertWin::drawRtv(const Nv12Slot &slot,
     ID3D11RenderTargetView *uvRtv = slot.uvRtv.Get();
     context_->RSSetViewports(1u, &vpUV);
     context_->OMSetRenderTargets(1u, &uvRtv, nullptr);
-    context_->PSSetShader(fastSdr ? psUVSdrFast_.Get() : psUV_.Get(), nullptr, 0u);
+    context_->PSSetShader(useFastPs ? psUVSdrFast_.Get() : psUV_.Get(), nullptr, 0u);
     context_->Draw(3u, 0u);
 
-    // Unbind RTV/SRV cleanly so NVENC/MF reads the NV12 texture with no D3D11 resource hazard.
+    // Unbind RTV/SRV cleanly so NVENC/AMF/MF reads the NV12/P010 texture with no D3D11 resource hazard.
     ID3D11RenderTargetView *nullRtv[1] = {nullptr};
     ID3D11ShaderResourceView *nullSrvs[2] = {nullptr, nullptr};
     context_->OMSetRenderTargets(1u, nullRtv, nullptr);

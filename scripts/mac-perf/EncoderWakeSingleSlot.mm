@@ -184,6 +184,7 @@ unsigned gHostSingleSlotCalls=0;
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view { return nil; }
 - (void)enableStillRecovery {}
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {}
+- (BOOL)enableHdr { return NO; }
 - (void)setDisplaySync:(BOOL)enabled {}
 - (NSNumber *)sampleDisplaySync { return nil; }
 #ifdef UR_DESKTOP_AUDIO

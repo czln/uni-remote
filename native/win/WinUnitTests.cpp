@@ -26,9 +26,14 @@
 #include <openssl/x509.h>
 
 #include "AudioWin.hpp"
+#include "ColorConvertWin.hpp"
+#include "DesktopStateWin.hpp"
 #include "DirectTls.hpp"
 #include "DirectTlsWin.hpp"
+#include "EncoderWin.hpp"
 #include "HevcBitstream.hpp"
+#include "HostWin.hpp"
+#include "InputWin.hpp"
 #include "LocalNetworkWin.hpp"
 #include "MetricsCore.hpp"
 #include "Packet.hpp"
@@ -1041,6 +1046,482 @@ bool testDirectTlsAudioLane() {
     return true;
 }
 
+bool testHdr10ColorAndSei() {
+    using namespace ur::win::hdr10;
+
+    // 1. StreamFormat::hdr defaults to false (both default-init and 5-field aggregate init)
+    //    and wire Packet size stays strictly 72 bytes.
+    static_assert(sizeof(ur::Packet) == 72u);
+    const ur::StreamFormat defFmt{};
+    const ur::StreamFormat sdrFmt{3840, 2160, 60, 60000, true};
+    const ur::StreamFormat hdrFmt{3840, 2160, 60, 60000, true, true};
+    if (defFmt.hdr || sdrFmt.hdr || !hdrFmt.hdr) {
+        std::fprintf(stderr, "FAIL: StreamFormat::hdr default/explicit check failed\n");
+        return false;
+    }
+
+    // 2. Capture format/colorSpace -> inputMode classification (guards G10_NONE_P709 + R10G10B10A2).
+    if (formatToInputMode(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) != 1u ||
+        formatToInputMode(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) != 1u ||
+        formatToInputMode(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) != 2u ||
+        formatToInputMode(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) != 0u ||
+        formatToInputMode(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) != 0u ||
+        formatToInputMode(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) != 0u) {
+        std::fprintf(stderr, "FAIL: formatToInputMode classification failed\n");
+        return false;
+    }
+
+    // 3. BT.709 -> BT.2020 matrix: white invariance, inverse roundtrip, and wide-gamut negative scRGB.
+    const auto white2020 = bt709ToBt2020({1.0f, 1.0f, 1.0f});
+    for (int c = 0; c < 3; ++c) {
+        if (std::fabs(white2020[static_cast<size_t>(c)] - 1.0f) > 1e-5f) {
+            std::fprintf(stderr, "FAIL: BT709->BT2020 white point drift on channel %d (%f)\n",
+                         c, white2020[static_cast<size_t>(c)]);
+            return false;
+        }
+    }
+    const std::array<std::array<float, 3>, 4> testColors = {{
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.35f, 0.72f, 0.19f},
+    }};
+    for (const auto &c2020 : testColors) {
+        const auto inScRgb = bt2020ToBt709(c2020);
+        const auto back2020 = bt709ToBt2020(inScRgb);
+        for (int ch = 0; ch < 3; ++ch) {
+            if (std::fabs(back2020[static_cast<size_t>(ch)] - c2020[static_cast<size_t>(ch)]) > 1e-4f) {
+                std::fprintf(stderr, "FAIL: BT2020<->BT709 matrix roundtrip mismatch on ch %d\n", ch);
+                return false;
+            }
+        }
+    }
+    // Pure Rec.2020 green at 1000 nits encoded in scRGB (1.0 = 80 nits) has negative R & B!
+    const auto pure2020GreenScRgb = bt2020ToBt709({0.0f, 1000.0f / 80.0f, 0.0f});
+    if (!(pure2020GreenScRgb[0] < 0.0f && pure2020GreenScRgb[2] < 0.0f)) {
+        std::fprintf(stderr, "FAIL: expected negative R/B scRGB components for pure BT.2020 green\n");
+        return false;
+    }
+    const auto pqWideGreen = scRgbToPq2020(pure2020GreenScRgb);
+    const float expected1000Pq = linearNormalizedToPq(1000.0f / 10000.0f);
+    if (pqWideGreen[0] > 1e-3f || pqWideGreen[2] > 1e-3f ||
+        std::fabs(pqWideGreen[1] - expected1000Pq) > 1e-4f) {
+        std::fprintf(stderr, "FAIL: scRgbToPq2020 failed to preserve wide-gamut negative scRGB (%f,%f,%f)\n",
+                     pqWideGreen[0], pqWideGreen[1], pqWideGreen[2]);
+        return false;
+    }
+
+    // 4. ST.2084 PQ OETF/EOTF reference values and roundtrip + sRGB EOTF at 203 nits.
+    if (linearNormalizedToPq(0.0f) != 0.0f || pqToLinearNits(0.0f) != 0.0f ||
+        std::fabs(linearNormalizedToPq(1.0f) - 1.0f) > 1e-6f ||
+        std::fabs(linearNormalizedToPq(203.0f / 10000.0f) - 0.580688f) > 1e-4f ||
+        std::fabs(linearNormalizedToPq(1000.0f / 10000.0f) - 0.751827f) > 1e-4f) {
+        std::fprintf(stderr, "FAIL: ST.2084 PQ reference anchor mismatch\n");
+        return false;
+    }
+    const std::array<float, 9> nitsSamples = {
+        0.0001f, 0.01f, 1.0f, 80.0f, 203.0f, 400.0f, 1000.0f, 4000.0f, 10000.0f
+    };
+    for (const float nits : nitsSamples) {
+        const float pq = linearNormalizedToPq(nits / 10000.0f);
+        const float recovered = pqToLinearNits(pq);
+        const float tol = std::max(1e-4f, nits * 1e-3f);
+        if (std::fabs(recovered - nits) > tol) {
+            std::fprintf(stderr, "FAIL: PQ roundtrip mismatch at %.4f nits -> %.4f nits\n",
+                         nits, recovered);
+            return false;
+        }
+    }
+    const auto srgbWhitePq = srgbToPq2020({1.0f, 1.0f, 1.0f}, 203.0f);
+    for (int ch = 0; ch < 3; ++ch) {
+        if (std::fabs(srgbWhitePq[static_cast<size_t>(ch)] - linearNormalizedToPq(203.0f / 10000.0f)) > 1e-4f) {
+            std::fprintf(stderr, "FAIL: srgbToPq2020(white, 203 nits) mismatch on ch %d\n", ch);
+            return false;
+        }
+    }
+
+    // 5. P010 MSB packing & BT.2020 NCL limited-range YCbCr roundtrip.
+    for (uint32_t v10 = 0u; v10 <= 1023u; ++v10) {
+        const float unorm = packP010Unorm16(static_cast<float>(v10));
+        const uint32_t u16 = static_cast<uint32_t>(std::lround(unorm * 65535.0f));
+        if (u16 != (v10 << 6u) || (u16 & 0x3Fu) != 0u) {
+            std::fprintf(stderr, "FAIL: P010 MSB packing mismatch at v10=%u -> 0x%04X\n", v10, u16);
+            return false;
+        }
+    }
+    const auto toU16 = [](float unorm) -> uint16_t {
+        return static_cast<uint16_t>(std::lround(unorm * 65535.0f));
+    };
+    const uint16_t blackY = toU16(pqRgbToP010Y({0.0f, 0.0f, 0.0f}));
+    const auto blackUV = pqRgbToP010UV({0.0f, 0.0f, 0.0f});
+    const uint16_t whiteY = toU16(pqRgbToP010Y({1.0f, 1.0f, 1.0f}));
+    const auto whiteUV = pqRgbToP010UV({1.0f, 1.0f, 1.0f});
+    if (blackY != 0x1000u || toU16(blackUV[0]) != 0x8000u || toU16(blackUV[1]) != 0x8000u ||
+        whiteY != 0xEB00u || toU16(whiteUV[0]) != 0x8000u || toU16(whiteUV[1]) != 0x8000u) {
+        std::fprintf(stderr, "FAIL: P010 limited-range black/white packing mismatch "
+                             "(black=0x%04X/0x%04X/0x%04X white=0x%04X/0x%04X/0x%04X)\n",
+                     blackY, toU16(blackUV[0]), toU16(blackUV[1]),
+                     whiteY, toU16(whiteUV[0]), toU16(whiteUV[1]));
+        return false;
+    }
+    // Verify P010 BT.2020 NCL roundtrip matching macOS Metal Shader.h inverse matrix.
+    const std::array<std::array<float, 3>, 5> pqSamples = {{
+        {0.58f, 0.58f, 0.58f},
+        {0.75f, 0.12f, 0.08f},
+        {0.10f, 0.80f, 0.25f},
+        {0.20f, 0.30f, 0.90f},
+        {0.92f, 0.64f, 0.41f},
+    }};
+    for (const auto &pqRgb : pqSamples) {
+        const float yUnorm = pqRgbToP010Y(pqRgb);
+        const auto uvUnorm = pqRgbToP010UV(pqRgb);
+        const float y = (yUnorm * 65535.0f / 64.0f - 64.0f) / 876.0f;
+        const float cb = (uvUnorm[0] * 65535.0f / 64.0f - 512.0f) / 896.0f;
+        const float cr = (uvUnorm[1] * 65535.0f / 64.0f - 512.0f) / 896.0f;
+        const float r = std::clamp(y + 1.4746f * cr, 0.0f, 1.0f);
+        const float g = std::clamp(y - 0.1645531f * cb - 0.5713531f * cr, 0.0f, 1.0f);
+        const float b = std::clamp(y + 1.8814f * cb, 0.0f, 1.0f);
+        if (std::fabs(r - pqRgb[0]) > 0.0025f ||
+            std::fabs(g - pqRgb[1]) > 0.0025f ||
+            std::fabs(b - pqRgb[2]) > 0.0025f) {
+            std::fprintf(stderr, "FAIL: BT.2020 NCL P010 roundtrip drift "
+                                 "(in=%.4f,%.4f,%.4f out=%.4f,%.4f,%.4f)\n",
+                         pqRgb[0], pqRgb[1], pqRgb[2], r, g, b);
+            return false;
+        }
+    }
+
+    // 6. HDR10 MDCV (SEI 137) & CLL (SEI 144) payload layout + HevcBitstream PrefixSEI passthrough.
+    const auto mdcv = buildMdcvSeiPayload();
+    const auto cll = buildCllSeiPayload();
+    auto readBe16 = [](const uint8_t *p) -> uint16_t {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8u) | p[1]);
+    };
+    auto readBe32 = [](const uint8_t *p) -> uint32_t {
+        return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+               (static_cast<uint32_t>(p[2]) << 8u) | p[3];
+    };
+    if (kSeiTypeMdcv != 137u || kSeiTypeCll != 144u ||
+        mdcv.size() != 24u || cll.size() != 4u ||
+        readBe16(mdcv.data() + 0) != 8500u ||   // BT.2020 Gx
+        readBe16(mdcv.data() + 2) != 39850u ||  // BT.2020 Gy
+        readBe16(mdcv.data() + 4) != 6550u ||   // BT.2020 Bx
+        readBe16(mdcv.data() + 6) != 2300u ||   // BT.2020 By
+        readBe16(mdcv.data() + 8) != 35400u ||  // BT.2020 Rx
+        readBe16(mdcv.data() + 10) != 14600u || // BT.2020 Ry
+        readBe16(mdcv.data() + 12) != 15635u || // D65 Wx
+        readBe16(mdcv.data() + 14) != 16450u || // D65 Wy
+        readBe32(mdcv.data() + 16) != 10000000u || // 1000.0 nits
+        readBe32(mdcv.data() + 20) != 1u ||        // 0.0001 nits
+        readBe16(cll.data() + 0) != 1000u ||
+        readBe16(cll.data() + 2) != 400u) {
+        std::fprintf(stderr, "FAIL: HDR10 MDCV/CLL SEI payload structure mismatch\n");
+        return false;
+    }
+
+    // Verify HevcBitstream::annexBToHvcc preserves NAL 39 (PrefixSEI: MDCV + CLL) before IDR_W_RADL.
+    // Apply ITU-T H.265 RBSP emulation-prevention escaping (00 00 00..03 -> 00 00 03 00..03) just as
+    // NVENC does when writing MDCV minLuminance=1 (0x00 0x00 0x00 0x01) into Annex-B NAL 39.
+    auto appendRbspEscaped = [](std::vector<uint8_t> &dst, const uint8_t *src, size_t len) {
+        unsigned zeros = 0u;
+        for (size_t i = 0; i < len; ++i) {
+            const uint8_t b = src[i];
+            if (zeros == 2u && b <= 3u) {
+                dst.push_back(0x03u);
+                zeros = 0u;
+            }
+            dst.push_back(b);
+            zeros = (b == 0u) ? (zeros + 1u) : 0u;
+        }
+    };
+    std::vector<uint8_t> hdrIdrAnnexB = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0x80,       // VPS (32)
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02, 0x60, 0x00, 0x80, // SPS (33)
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0x73,                   // PPS (34)
+        0x00, 0x00, 0x00, 0x01, 0x4E, 0x01, 0x89, 0x18,                   // PrefixSEI (39), type=137, size=24
+    };
+    appendRbspEscaped(hdrIdrAnnexB, mdcv.data(), mdcv.size());
+    hdrIdrAnnexB.push_back(0x80u);
+    const std::vector<uint8_t> cllHeader = {
+        0x00, 0x00, 0x00, 0x01, 0x4E, 0x01, 0x90, 0x04, // PrefixSEI (39), type=144, size=4
+    };
+    hdrIdrAnnexB.insert(hdrIdrAnnexB.end(), cllHeader.begin(), cllHeader.end());
+    appendRbspEscaped(hdrIdrAnnexB, cll.data(), cll.size());
+    hdrIdrAnnexB.push_back(0x80u);
+    const std::vector<uint8_t> idrSlice = {
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x55, 0x66, 0x77, // IDR_W_RADL (19)
+    };
+    hdrIdrAnnexB.insert(hdrIdrAnnexB.end(), idrSlice.begin(), idrSlice.end());
+
+    std::vector<uint8_t> hvcc;
+    std::array<uint32_t, 3> sets{};
+    bool isSync = false;
+    if (!ur::annexBToHvcc(hdrIdrAnnexB.data(), hdrIdrAnnexB.size(), hvcc, sets, isSync) ||
+        !isSync || !sets[0] || !sets[1] || !sets[2]) {
+        std::fprintf(stderr, "FAIL: annexBToHvcc rejected HDR10 IDR with PrefixSEI 137/144\n");
+        return false;
+    }
+    const size_t psPrefix = static_cast<size_t>(sets[0]) + sets[1] + sets[2];
+    if (!ur::validHevcHvccSample(hvcc.data() + psPrefix, hvcc.size() - psPrefix, true)) {
+        std::fprintf(stderr, "FAIL: validHevcHvccSample rejected HDR10 IDR with PrefixSEI\n");
+        return false;
+    }
+    // First HVCC NAL in body must be PrefixSEI (39) carrying MDCV (137).
+    const uint32_t firstBodyLen = ur::hevc::readBe32(hvcc.data() + psPrefix);
+    if (firstBodyLen < 4u ||
+        ur::hevc::nalType(hvcc[psPrefix + 4u]) != ur::hevc::nalPrefixSei ||
+        hvcc[psPrefix + 6u] != 137u) {
+        std::fprintf(stderr, "FAIL: PrefixSEI MDCV (137) not preserved in HVCC body\n");
+        return false;
+    }
+
+    std::printf("PASS: HDR10 color math (BT.709->BT.2020, ST.2084 PQ, P010 MSB packing, MDCV/CLL SEI)\n");
+    return true;
+}
+
+bool testDesktopStateWin() {
+    static_assert(static_cast<int32_t>(ur::win::WinDesktopState::Normal) == 0);
+    static_assert(static_cast<int32_t>(ur::win::WinDesktopState::UacBlocked) == 1);
+    static_assert(static_cast<int32_t>(ur::win::WinDesktopState::Locked) == 2);
+    static_assert(static_cast<int32_t>(ur::win::WinDesktopState::SecureDesktopActive) == 3);
+
+    const bool sys1 = ur::win::isRunningAsSystem();
+    const bool sys2 = ur::win::isRunningAsSystem();
+    if (sys1 != sys2) {
+        std::fprintf(stderr, "FAIL: isRunningAsSystem() not deterministic\n");
+        return false;
+    }
+
+    std::wstring dummyName = L"nonempty";
+    if (ur::win::queryDesktopName(nullptr, dummyName) || !dummyName.empty()) {
+        std::fprintf(stderr, "FAIL: queryDesktopName(nullptr) should return false and clear output\n");
+        return false;
+    }
+
+    std::wstring threadDeskName;
+    if (!ur::win::queryDesktopName(GetThreadDesktop(GetCurrentThreadId()), threadDeskName) ||
+        threadDeskName.empty()) {
+        std::fprintf(stderr, "FAIL: queryDesktopName(GetThreadDesktop) failed\n");
+        return false;
+    }
+
+    const bool unlocked = ur::win::isConsoleSessionUnlocked();
+    const ur::win::WinDesktopState state = ur::win::probeWinDesktopState();
+    const int32_t code = static_cast<int32_t>(state);
+    if (code < 0 || code > 3) {
+        std::fprintf(stderr, "FAIL: probeWinDesktopState() returned out-of-range code %d\n", code);
+        return false;
+    }
+
+    if (!unlocked) {
+        if (state != ur::win::WinDesktopState::Locked) {
+            std::fprintf(stderr, "FAIL: locked/non-active session must report WinDesktopState::Locked (got %d)\n",
+                         code);
+            return false;
+        }
+        ur::win::WinDesktopState matchState = ur::win::WinDesktopState::Normal;
+        if (ur::win::isCurrentThreadOnActiveInputDesktop(&matchState) ||
+            matchState != ur::win::WinDesktopState::Locked) {
+            std::fprintf(stderr, "FAIL: isCurrentThreadOnActiveInputDesktop must reject locked session\n");
+            return false;
+        }
+        HDESK attached = nullptr;
+        if (ur::win::switchThreadToActiveInputDesktop(attached, /*requireUnlocked=*/true) ||
+            attached != nullptr) {
+            std::fprintf(stderr, "FAIL: switchThreadToActiveInputDesktop must refuse locked session\n");
+            return false;
+        }
+    } else if (state == ur::win::WinDesktopState::Locked) {
+        std::fprintf(stderr, "FAIL: unlocked session reported WinDesktopState::Locked\n");
+        return false;
+    }
+
+    HDESK nullAttached = nullptr;
+    ur::win::restoreInitialDesktop(nullptr, nullAttached);
+    if (nullAttached != nullptr) {
+        std::fprintf(stderr, "FAIL: restoreInitialDesktop mutated null handle\n");
+        return false;
+    }
+
+    std::printf("PASS: DesktopStateWin (isSystem=%d, unlocked=%d, state=%d, threadDesk=%ls)\n",
+                sys1 ? 1 : 0, unlocked ? 1 : 0, code, threadDeskName.c_str());
+    return true;
+}
+
+bool testInputWinLifecycleAndValidation() {
+    auto &input = ur::win::InputWin::instance();
+    input.shutdown();
+
+    if (input.initialized()) {
+        std::fprintf(stderr, "FAIL: InputWin should report uninitialized before init\n");
+        return false;
+    }
+    if (input.send(ur::win::InputWin::kKindMouse, 0, 0, 0, MOUSEEVENTF_MOVE) != -1 ||
+        input.send(ur::win::InputWin::kKindKey, 0, 0, 0, 0) != -1 ||
+        input.send(99, 0, 0, 0, 0) != -1) {
+        std::fprintf(stderr, "FAIL: InputWin::send before init must return -1\n");
+        return false;
+    }
+
+    if (!input.init() || !input.initialized() || !input.init()) {
+        std::fprintf(stderr, "FAIL: InputWin::init() or idempotent re-init failed\n");
+        input.shutdown();
+        return false;
+    }
+
+    // Invalid input kinds must return 0 (dropped) without invoking SendInput.
+    if (input.send(0, 0, 0, 0, 0) != 0 ||
+        input.send(3, 0, 0, 0, 0) != 0 ||
+        input.send(-7, 0, 0, 0, 0) != 0) {
+        std::fprintf(stderr, "FAIL: InputWin::send invalid kind validation failed\n");
+        input.shutdown();
+        return false;
+    }
+
+    // Harmless zero-delta relative mouse move verifies worker round-trip + lock gate.
+    const bool unlocked = ur::win::isConsoleSessionUnlocked();
+    const int32_t moveRes = input.send(ur::win::InputWin::kKindMouse, 0, 0, 0, MOUSEEVENTF_MOVE);
+    if (!unlocked) {
+        if (moveRes != -1) {
+            std::fprintf(stderr, "FAIL: InputWin::send must return -1 when session is locked/inactive (got %d)\n",
+                         moveRes);
+            input.shutdown();
+            return false;
+        }
+    } else if (moveRes != 1 && moveRes != 0) {
+        std::fprintf(stderr, "FAIL: InputWin::send returned unexpected %d on unlocked session\n", moveRes);
+        input.shutdown();
+        return false;
+    }
+
+    input.shutdown();
+    if (input.initialized()) {
+        std::fprintf(stderr, "FAIL: InputWin still initialized after shutdown\n");
+        return false;
+    }
+    input.shutdown(); // idempotent shutdown
+
+    if (input.send(ur::win::InputWin::kKindMouse, 0, 0, 0, MOUSEEVENTF_MOVE) != -1) {
+        std::fprintf(stderr, "FAIL: InputWin::send after shutdown must return -1\n");
+        return false;
+    }
+
+    // Verify clean re-init + shutdown cycle.
+    if (!input.init() || !input.initialized()) {
+        std::fprintf(stderr, "FAIL: InputWin second init cycle failed\n");
+        input.shutdown();
+        return false;
+    }
+    input.shutdown();
+
+    std::printf("PASS: InputWin lifecycle, invalid-kind validation, and lock-gated send (unlocked=%d, moveRes=%d)\n",
+                unlocked ? 1 : 0, moveRes);
+    return true;
+}
+
+bool testHostWinPacerAndReinitSafety() {
+    // 1. Exact rational 119.88 Hz capture for 120 FPS (matched mode).
+    {
+        ur::CapturePacer pacer;
+        ur::win::configureHostCapturePacer(pacer, 120, 119.88, 119.0);
+        const uint64_t t0 = 1'000'000ULL;
+        if (pacer.delayUS(t0) != 0ULL) {
+            std::fprintf(stderr, "FAIL: matched 120 FPS pacer delayed initial frame\n");
+            return false;
+        }
+        pacer.accepted(t0);
+        // Matched mode permits one startup burst, then paces a rapid third frame.
+        pacer.accepted(t0 + 100ULL);
+        if (pacer.delayUS(t0 + 200ULL) == 0ULL) {
+            std::fprintf(stderr, "FAIL: matched 120 FPS pacer failed to pace burst frames\n");
+            return false;
+        }
+    }
+
+    // 2. Double-source 120 Hz display for 60 FPS target (holds early sub-frame updates).
+    {
+        ur::CapturePacer pacer;
+        ur::win::configureHostCapturePacer(pacer, 60, 119.88, 60.0);
+        const uint64_t t0 = 2'000'000ULL;
+        if (pacer.delayUS(t0) != 0ULL) {
+            std::fprintf(stderr, "FAIL: double-source 60@120 pacer delayed first frame\n");
+            return false;
+        }
+        pacer.accepted(t0);
+        pacer.observed(t0 + 4000ULL);
+        if (pacer.delayUS(t0 + 4000ULL) == 0ULL) {
+            std::fprintf(stderr, "FAIL: double-source 60@120 pacer admitted 4 ms early frame\n");
+            return false;
+        }
+    }
+
+    // 3. Mismatched 144 Hz display for 60 FPS target -> falls back to explicit 60 FPS pacing.
+    {
+        ur::CapturePacer pacer;
+        ur::win::configureHostCapturePacer(pacer, 60, 144.0, 144.0);
+        const uint64_t t0 = 3'000'000ULL;
+        if (pacer.delayUS(t0) != 0ULL) {
+            std::fprintf(stderr, "FAIL: fallback 60@144 pacer delayed first frame\n");
+            return false;
+        }
+        pacer.accepted(t0);
+        const uint64_t waitUs = pacer.delayUS(t0 + 2000ULL);
+        if (waitUs < 10000ULL) {
+            std::fprintf(stderr, "FAIL: fallback 60@144 pacer delay too small (%llu us)\n",
+                         static_cast<unsigned long long>(waitUs));
+            return false;
+        }
+    }
+
+    // 4. Zero / NaN / post-move null-capture reinit safety (regression for HostWin.cpp 0xc0000005).
+    {
+        ur::CapturePacer pacer;
+        auto localCaptureInfo = std::make_unique<ur::win::DisplayInfo>();
+        localCaptureInfo->refreshHz = 119.88;
+        const double sourceHz = 60.0;
+
+        auto configurePacer = [&](double captureHz) {
+            ur::win::configureHostCapturePacer(pacer, 60, captureHz, sourceHz);
+        };
+
+        // Initial configure before move.
+        configurePacer(localCaptureInfo->refreshHz);
+
+        // Move local unique_ptr into member (localCaptureInfo is now nullptr).
+        std::unique_ptr<ur::win::DisplayInfo> memberCaptureInfo = std::move(localCaptureInfo);
+        if (localCaptureInfo != nullptr || memberCaptureInfo == nullptr) {
+            std::fprintf(stderr, "FAIL: move semantics sanity check failed\n");
+            return false;
+        }
+
+        // Reinit with live memberCaptureInfo, null fallback, and NaN fallback must never crash.
+        configurePacer(memberCaptureInfo ? memberCaptureInfo->refreshHz : 0.0);
+        configurePacer(localCaptureInfo ? localCaptureInfo->refreshHz : 0.0);
+        configurePacer(std::numeric_limits<double>::quiet_NaN());
+
+        // Matched fallback (sourceHz=60.0) paces burst frames cleanly after startup slack.
+        const uint64_t t0 = 4'000'000ULL;
+        pacer.accepted(t0);
+        pacer.accepted(t0 + 100ULL);
+        if (pacer.delayUS(t0 + 200ULL) == 0ULL) {
+            std::fprintf(stderr, "FAIL: matched fallback pacer after NaN/zero captureHz failed to pace\n");
+            return false;
+        }
+
+        // Unmatched fallback when both captureHz and sourceHz are invalid -> explicit 60 FPS pacing.
+        ur::win::configureHostCapturePacer(pacer, 60, std::numeric_limits<double>::quiet_NaN(), 0.0);
+        const uint64_t t1 = 5'000'000ULL;
+        pacer.accepted(t1);
+        if (pacer.delayUS(t1 + 2000ULL) < 10000ULL) {
+            std::fprintf(stderr, "FAIL: explicit fallback pacer after NaN/0 Hz failed to pace\n");
+            return false;
+        }
+    }
+
+    std::printf("PASS: HostWin configureHostCapturePacer math & non-null reinit safety\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1053,6 +1534,10 @@ int main() {
     if (!testAudioPcmConverter()) return 1;
     if (!testAudioPacketizerAndSilenceGate()) return 1;
     if (!testDirectTlsAudioLane()) return 1;
+    if (!testHdr10ColorAndSei()) return 1;
+    if (!testDesktopStateWin()) return 1;
+    if (!testInputWinLifecycleAndValidation()) return 1;
+    if (!testHostWinPacerAndReinitSafety()) return 1;
     std::printf("ALL WIN UNIT TESTS PASSED!\n");
     return 0;
 }

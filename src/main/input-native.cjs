@@ -139,20 +139,87 @@ function packLParam(x, y) {
   return (((y & 0xffff) << 16) | (x & 0xffff)) | 0;
 }
 
+function createWindowsService(nativeVideo) {
+  let closed = false;
+  const buttons = [[2, 4], [32, 64], [8, 16]];
+  function send(kind, p1, p2, p3, flags) {
+    if (closed) throw new Error('Windows 未接受输入，请检查桌面状态和应用权限');
+    const res = nativeVideo.winInputSend(kind, p1 | 0, p2 | 0, p3 | 0, flags >>> 0);
+    if (res === 1) return true;
+    if (res === 0) return false;
+    throw new Error('Windows 未接受输入，请检查桌面状态和应用权限');
+  }
+  function mouse(flags, data, p) {
+    let dx = 0;
+    let dy = 0;
+    if (p) {
+      dx = p.x | 0;
+      dy = p.y | 0;
+      flags |= 0x8001; // MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE
+    }
+    return send(1, dx, dy, data | 0, flags >>> 0);
+  }
+  return {
+    serviceInput: true,
+    position({ x, y }) {
+      return {
+        x: Math.round(x * 65535),
+        y: Math.round(y * 65535),
+      };
+    },
+    move(p) {
+      return mouse(0, 0, p);
+    },
+    button(index, down, p) {
+      return mouse(buttons[index][down ? 0 : 1], 0, p);
+    },
+    key(code, down) {
+      const scan = code.win;
+      const extended = scan > 255 ? 1 : 0;
+      const flags = (8 | extended | (down ? 0 : 2)) >>> 0; // SCANCODE | EXTENDEDKEY | KEYUP
+      return send(2, 0, scan & 255, 0, flags);
+    },
+    wheel(dx, dy) {
+      let ok = true;
+      if (dy) ok = mouse(0x0800, -Math.round(dy * 1.2)) && ok;
+      if (dx) ok = mouse(0x1000, Math.round(dx * 1.2)) && ok;
+      return ok;
+    },
+    reset() {},
+    shutdown() {
+      if (closed) return;
+      closed = true;
+      try { nativeVideo.winInputShutdown?.(); } catch {}
+    },
+  };
+}
+
 function createWindows(ffi, {
   getLastError: customGetLastError,
   setLastError: customSetLastError,
   ownWindow,
+  serviceHost = false,
+  nativeVideo,
   now = () => performance.now(),
 } = {}) {
-  const user = ffi.load('user32.dll');
+  // In Windows SYSTEM service mode, Electron's main thread owns hidden Chromium
+  // windows so SetThreadDesktop(Winlogon) would fail with ERROR_BUSY (170).
+  // Route input to the dedicated windowless InputWin thread in UniVideo.dll.
+  if (serviceHost === true &&
+      typeof nativeVideo?.winInputInit === 'function' &&
+      typeof nativeVideo?.winInputSend === 'function' &&
+      nativeVideo.winInputInit() === true) {
+    return createWindowsService(nativeVideo);
+  }
+  const loader = ffi || require('koffi');
+  const user = loader.load('user32.dll');
   const send = user.func('SendInput', 'uint32_t', ['uint32_t', 'void *', 'int32_t']);
   let kernel = null;
   let getLastError = typeof customGetLastError === 'function' ? customGetLastError : null;
   let setLastError = typeof customSetLastError === 'function' ? customSetLastError : null;
   if (!getLastError || !setLastError) {
     try {
-      kernel = ffi.load('kernel32.dll');
+      kernel = loader.load('kernel32.dll');
     } catch { /* Mocked FFI fixtures may only stub user32/SendInput. */ }
   }
   if (!getLastError && kernel) {
@@ -419,7 +486,7 @@ function createWindows(ffi, {
 
   // INPUT has a DWORD type and an aligned union of MOUSEINPUT/KEYBDINPUT.
   // Zero-filled padding and dwExtraInfo are required on both architectures.
-  const wide = ffi.sizeof('void *') === 8;
+  const wide = loader.sizeof('void *') === 8;
   const offset = wide ? 8 : 4;
   const size = wide ? 40 : 28;
   function emit(input) {

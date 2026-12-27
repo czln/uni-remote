@@ -56,7 +56,7 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize, loginSurface, outputReady, ownWindow } = {}) {
+function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, outputReady, ownWindow, serviceHost = false, nativeVideo } = {}) {
   if (platform==='darwin' && typeof outputReady!=='function') throw Error('无法核实显示状态，已禁止键鼠输入。');
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
       displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error('登录窗口不可用。');
@@ -71,7 +71,11 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
     }
     return !frozen;
   }
-  const native = platform === 'darwin' ? createMac(ffi,loginOwner,canPost) : platform === 'win32' ? createWindows(ffi, { ownWindow }) : null;
+  const native = platform === 'darwin'
+    ? createMac(ffi || require('koffi'), loginOwner, canPost)
+    : platform === 'win32'
+      ? createWindows(ffi, { ownWindow, serviceHost, nativeVideo })
+      : null;
   if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
   const held = new Set();
   const buttons = new Set();
@@ -186,7 +190,12 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
       turn = undefined;
     }
   }
-  return { handle, releaseAll, freeze(){frozen=true;releaseAll();} };
+  return {
+    handle,
+    releaseAll,
+    freeze() { frozen = true; releaseAll(); },
+    shutdown() { native.shutdown?.(); },
+  };
 }
 
 module.exports = { createInput };

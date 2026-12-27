@@ -8,6 +8,9 @@ const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
 const DESKTOP_START_MS=30000, DESKTOP_ATTEMPTS=16, MAX_REDIAL_MS=2000;
 const NEAR_4K=[3520,1980];
 const NEAR_4K_ERROR='3520 × 1980 需要两端都支持该原生档位，请更新 Uni Remote 或选择其他分辨率。';
+const HDR_NOTICE_MAC_VIRTUAL='macOS 独立主屏不支持 HDR，已自动回退为 SDR';
+const HDR_NOTICE_HOST_SDR='对端当前显示模式不支持 HDR，已自动回退为 SDR';
+const HDR_FALLBACK_REASONS=new Set(['mac-virtual','host-sdr']);
 // Append only. The original display-mode codes 1–8 are already on the wire.
 const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160],NEAR_4K];
 // A one-based, paired 60/120 Hz display-mode table shared with the native
@@ -60,6 +63,8 @@ function quality(q,native=true) {
     throw Error('编码流水模式设置无效。');
   if (q.audio!==undefined && typeof q.audio!=='boolean')
     throw Error('音频传输设置无效。');
+  if (q.hdr!==undefined && typeof q.hdr!=='boolean')
+    throw Error('HDR 视频设置无效。');
   return {width:q.width,height:q.height,fps:q.fps,
     ...(q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
     ...(q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
@@ -101,6 +106,7 @@ class Controller {
     }
     const settings = quality(q,true);
     if (q.audio===false) settings.audio=false;
+    if (q.hdr===true) settings.hdr=true;
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
       if (settings.latestFrame) throw Error('性能对照不能混用连接偏好的最新帧策略。');
@@ -168,6 +174,7 @@ class Controller {
     clearTimeout(current.handoff?.redial);
     this.active=null;
     this.pendingResume=null;
+    delete current.view.hostDesktopState;
     this.state.session=null;
     this.state.error=message;
     this.onEnd(current.view.role);
@@ -194,14 +201,21 @@ class Controller {
       Object.assign(view,{phase,peer,code});
       this.update();
     };
+    const resetWinVddHdr=()=>{
+      if (!current.winVddHdrArmed) return;
+      current.winVddHdrArmed=false;
+      try { this.native?.winVddSetHdr?.(false); } catch {}
+    };
     link.on('close',reason=>{
       if (this.active!==current) return;
       delete view.loginControl;
+      delete view.hostDesktopState;
       clearTimeout(current.timeout);
       clearTimeout(current.authDeadline);
       const released=releaseOnClose(current.input,current.resetFailed);
       if (role==='viewer' && view.authentication && current.video?.loginBlank?.()) current.loginFrameLost=true;
       current.video?.stop();
+      resetWinVddHdr();
       if (!released) return this.finish(current,'共享已停止，部分键鼠按键未能释放。请在本机按下并松开相关按键，检查系统权限。');
       const handoff=current.handoff;
       const initial=current.resume && role==='viewer' && link.peerId && handoff;
@@ -300,10 +314,17 @@ class Controller {
       const wantAudio=!view.authentication && !current.trial && requested.audio!==false &&
         this.native?.audioViewer===true && link.nativeAudio===true;
       if (wantAudio) current.audioRequested=true;
+      const wantHdr=!view.authentication && !current.trial && requested.hdr===true &&
+        this.native?.hdrViewer===true && link.nativeHdr===true;
+      if (wantHdr) current.hdrRequested=true;
+      const wantDesktopState=!view.authentication && !current.trial && link.desktopState===true;
+      if (wantDesktopState) current.desktopStateNegotiated=true;
       link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
         ...(current.trial?{trial:current.trial}:{}),video:'metal',
         ...(wantDirectTls?{directTls:true}:{}),
-        ...(wantAudio?{audio:true}:{})});
+        ...(wantAudio?{audio:true}:{}),
+        ...(wantHdr?{hdr:true}:{}),
+        ...(wantDesktopState?{desktopState:true}:{})});
       this.emit('begin',{id,role,settings,...auth,native:true});
     };
     link.on('ready',()=>{
@@ -425,6 +446,26 @@ class Controller {
                  current.gotDescription || current.trial || view.authentication ||
                  link.loginRequired || current.audioRequested!==true || msg.audio!==true))))
         return fail(Error('未协商音频传输。'));
+      if (msg.settings?.hdr!==undefined || msg.settings?.hdrFallback!==undefined ||
+          (msg.hdr!==undefined && (
+            role==='host'
+              ? (msg.type!=='start' || msg.video!=='metal' || view.authentication ||
+                 link.loginRequired || msg.trial!==undefined || msg.hdr!==true)
+              : (msg.type!=='videoReady' || !current.native || !current.requested ||
+                 current.gotDescription || current.trial || view.authentication ||
+                 link.loginRequired || current.hdrRequested!==true || msg.hdr!==true))) ||
+          (msg.hdrFallback!==undefined && (
+            role!=='viewer' || msg.type!=='videoReady' || !current.native || !current.requested ||
+            current.gotDescription || current.trial || view.authentication ||
+            link.loginRequired || current.hdrRequested!==true || msg.hdr===true ||
+            !HDR_FALLBACK_REASONS.has(msg.hdrFallback))))
+        return fail(Error('未协商 HDR 视频模式。'));
+      if (msg.settings?.desktopState!==undefined ||
+          (msg.desktopState!==undefined && (
+            role!=='host' || msg.type!=='start' || msg.video!=='metal' ||
+            view.authentication || link.loginRequired || msg.trial!==undefined ||
+            msg.desktopState!==true)))
+        return fail(Error('未协商桌面状态通知。'));
       // Login always has a local pointer. A separate desktop exchange must
       // explicitly confirm which end draws it, including after a handoff.
       if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
@@ -495,13 +536,30 @@ class Controller {
         if (role==='host' && current.consoleAnnounced && msg.type==='consoleConfirmed') this.stop();
         return; // Discard in-flight input and media messages from the old surface.
       }
-      const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort,audio)=>{
+      const syncHostDesktopState=()=>{
+        if (this.active!==current || !link.ready || role!=='host' || view.authentication ||
+            current.trial || !current.desktopStateNegotiated || view.phase!=='streaming') return;
+        const next=current.hostDesktopStateDesired==='uacBlocked' ? 'uacBlocked' : 'normal';
+        if (next===current.hostDesktopStateSent) return;
+        current.hostDesktopStateSent=next;
+        link.send({type:'hostDesktopState',state:next});
+      };
+      const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort,audio,hdr)=>{
         const alive=()=>this.active===current && link.ready;
+        const hostPlatform=this.state?.platform || process.platform;
         const makeOptions=extra=>({role,format,
           ...(latestFrame?{latestFrame:true}:{}),
           ...(encoderSlots===1?{encoderSlots:1}:{}),
           ...(audio===true && !view.authentication && !current.trial?{audio:true}:{}),
+          ...(hdr===true && !view.authentication && !current.trial?{hdr:true}:{}),
           ...(role==='host' && !view.authentication && cursorMode==='local'?{localCursor:true}:{}),
+          ...(role==='host' && !view.authentication && !current.trial && hostPlatform==='win32' ? {
+            onDesktopState:code=>{
+              if (!alive() || view.authentication || current.trial) return;
+              current.hostDesktopStateDesired=code===1 ? 'uacBlocked' : 'normal';
+              syncHostDesktopState();
+            }
+          } : {}),
           displayId:display?.id,sourceHz:display?.displayFrequency,authentication:!!view.authentication,
           ...extra,
           onError:error=>{
@@ -528,6 +586,7 @@ class Controller {
             if (role==='viewer' || current.watching) {
               clearTimeout(current.timeout);
               show('streaming');
+              syncHostDesktopState();
             }
           },
           onSample:sample=>{
@@ -579,17 +638,34 @@ class Controller {
           }
           const audio=msg.audio===true && current.audioRequested===true &&
             !view.authentication && !current.trial;
-          view.video={width:format.width,height:format.height,fps:format.fps,...(settings.virtual?{virtual:true}:{}),
+          const hdr=msg.hdr===true && current.hdrRequested===true &&
+            !view.authentication && !current.trial;
+          let hdrNotice='';
+          if (!view.authentication && !current.trial && requested.hdr===true && !hdr) {
+            if (msg.hdrFallback==='mac-virtual' ||
+                (link.peer?.platform==='darwin' && settings.virtual===true)) {
+              hdrNotice=HDR_NOTICE_MAC_VIRTUAL;
+            } else if (msg.hdrFallback==='host-sdr' ||
+                (this.native?.hdrViewer===true && !link.nativeHdr) ||
+                current.hdrRequested===true) {
+              hdrNotice=HDR_NOTICE_HOST_SDR;
+            }
+          }
+          view.video={width:format.width,height:format.height,fps:format.fps,
+            ...(settings.virtual?{virtual:true}:{}),
             ...(msg.latestFrame?{latestFrame:true}:{}),
             ...(msg.encoderSlots===1?{encoderSlots:1}:{}),
             ...(directPort!==undefined?{directTls:true}:{}),
             ...(audio?{audio:true}:{}),
+            ...(hdr?{hdr:true}:{}),
             ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
+          if (hdrNotice) view.hdrNotice=hdrNotice;
+          else delete view.hdrNotice;
           if (audio) {
             view.audioMuted=false;
             view.audioVolume=1;
           }
-          startNative(format,undefined,undefined,undefined,undefined,directMaterial,directPort,audio);
+          startNative(format,undefined,undefined,undefined,undefined,directMaterial,directPort,audio,hdr);
         } catch (error) { fail(error); }
         return;
       }
@@ -625,16 +701,58 @@ class Controller {
             startDeadline();
           }
           if (settings.virtual && !link.independentDisplay) throw Error('双方未协商独立主屏。');
+          current.desktopStateNegotiated=msg.desktopState===true && !view.authentication && !current.trial;
+          current.hostDesktopStateSent='normal';
+          current.hostDesktopStateDesired='normal';
+          const hostPlatform=this.state?.platform || process.platform;
+          const wantHostHdr=msg.hdr===true && !view.authentication && !current.trial;
+          let useHdr=false, hdrFallback='';
+          if (wantHostHdr) {
+            if (this.native.hdrHost!==true) {
+              hdrFallback='host-sdr';
+            } else if (hostPlatform==='darwin') {
+              if (settings.virtual===true) hdrFallback='mac-virtual';
+            } else if (hostPlatform==='win32' && settings.virtual===true) {
+              if (this.native.winHdrSupported?.(true,0)===true &&
+                  this.native.winVddSetHdr?.(true)===true) {
+                current.winVddHdrArmed=true;
+              } else {
+                hdrFallback='host-sdr';
+              }
+            }
+          }
           // The host must verify an empty console locally. Asking for an
           // independent desktop never grants permission to wake a monitor.
           const source=await this.prepare(true,settings,!!view.authentication,!!loginMode,loginMode);
-          if (this.active!==current) return;
+          if (this.active!==current) {
+            resetWinVddHdr();
+            return;
+          }
           current.input=source.input;
           const format=resolveFormat(settings,source.display);
           if (settings.virtual) {
             if (!source.virtual || format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps)
               throw Error('系统没有应用请求的独立主屏模式。');
-            view.video={width:format.width,height:format.height,fps:format.fps,virtual:true};
+          }
+          if (wantHostHdr && !hdrFallback) {
+            if (hostPlatform==='darwin') {
+              if (this.native.displayHdr?.(source.display?.id)===true) useHdr=true;
+              else hdrFallback='host-sdr';
+            } else if (hostPlatform==='win32') {
+              if (this.native.winHdrSupported?.(false,source.display?.id ?? 0)===true) {
+                useHdr=true;
+              } else {
+                resetWinVddHdr();
+                hdrFallback='host-sdr';
+              }
+            } else {
+              hdrFallback='host-sdr';
+            }
+          }
+          if (settings.virtual || useHdr) {
+            view.video={width:format.width,height:format.height,fps:format.fps,
+              ...(settings.virtual?{virtual:true}:{}),
+              ...(useHdr?{hdr:true}:{})};
           }
           current.gotDescription=current.offered=true;
           const cursorMode=!view.authentication && this.native.localCursor===true ? settings.cursorMode : undefined;
@@ -648,7 +766,7 @@ class Controller {
             ? link.directMediaMaterial() : null;
           const audio=msg.audio===true && this.native.audioHost===true &&
             !view.authentication && !current.trial;
-          const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial,undefined,audio);
+          const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial,undefined,audio,useHdr);
           if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
             throw Error('原生直连端口无效。');
           if (this.active!==current || !link.ready) return;
@@ -657,10 +775,12 @@ class Controller {
             ...(encoderSlots===1?{encoderSlots:1}:{}),
             ...(directMaterial?{directPort}:{}),
             ...(audio?{audio:true}:{}),
+            ...(useHdr?{hdr:true}:{}),
+            ...(hdrFallback?{hdrFallback}:{}),
             ...(current.trial?{trial:current.trial}:{}),
             ...(cursorMode?{cursorMode}:{}),
             ...(view.authentication?{authentication:true}:{})});
-        }).catch(fail);
+        }).catch(error=>{resetWinVddHdr();fail(error);});
         return;
       }
       if (role==='host' && view.phase==='negotiating' && msg.type==='watching' && current.input && current.gotDescription && current.offered) {
@@ -677,7 +797,7 @@ class Controller {
           view.loginControl=true;
         }
         current.watching=true;
-        if (current.mediaReady) {clearTimeout(current.timeout);show('streaming');}
+        if (current.mediaReady) {clearTimeout(current.timeout);show('streaming');syncHostDesktopState();}
         return;
       }
       if (role==='host' && msg.type==='input' && current.manualLogin) {
@@ -703,6 +823,18 @@ class Controller {
           if (view.authentication) this.endLoginMedia();
           else fail(err);
         }
+        return;
+      }
+      if (msg.type==='hostDesktopState') {
+        if (role!=='viewer' || view.authentication || current.trial ||
+            !current.desktopStateNegotiated || view.phase!=='streaming' ||
+            Object.keys(msg).length!==2 ||
+            (msg.state!=='uacBlocked' && msg.state!=='normal')) {
+          return link.close('会话消息无效');
+        }
+        if (msg.state==='uacBlocked') view.hostDesktopState='uacBlocked';
+        else delete view.hostDesktopState;
+        this.update();
         return;
       }
       if (role==='viewer' && msg.type==='hostStats') {
@@ -838,6 +970,7 @@ class Controller {
     if (this.active?.waiting) return this.finish(this.active,message);
     if (this.active) {
       delete this.active.view.loginControl;
+      delete this.active.view.hostDesktopState;
       this.active.resume=false;
       this.active.cancelled=true;
       this.active.localStop=!message;

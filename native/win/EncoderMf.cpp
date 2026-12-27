@@ -330,7 +330,15 @@ bool createOutputMediaType(const EncoderConfig &cfg,
     outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_HEVC);
     outType->SetUINT32(MF_MT_AVG_BITRATE, avgBits);
     outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (includeProfileAndColor) {
+    if (cfg.hdr10) {
+        outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10);
+        if (includeProfileAndColor) {
+            outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
+            outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
+            outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
+            outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        }
+    } else if (includeProfileAndColor) {
         outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
         outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
         outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
@@ -350,13 +358,20 @@ bool createInputMediaType(const EncoderConfig &cfg,
     if (FAILED(MFCreateMediaType(&inType)) || !inType) return false;
 
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+    inType->SetGUID(MF_MT_SUBTYPE, cfg.hdr10 ? MFVideoFormat_P010 : MFVideoFormat_NV12);
     inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     if (includeColor) {
-        inType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
-        inType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
-        inType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
-        inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        if (cfg.hdr10) {
+            inType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
+            inType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
+            inType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
+            inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        } else {
+            inType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+            inType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+            inType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+            inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+        }
     }
     MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, cfg.width, cfg.height);
     MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, cfg.fps, 1u);
@@ -713,13 +728,17 @@ bool EncoderMf::open(ID3D11Device *device, const EncoderConfig &cfg) {
     mfStarted_ = true;
     useCbr_ = isCbrRequestedByEnv();
 
-    MFT_REGISTER_TYPE_INFO inInfo{MFMediaType_Video, MFVideoFormat_NV12};
+    MFT_REGISTER_TYPE_INFO inInfo{MFMediaType_Video, cfg.hdr10 ? MFVideoFormat_P010 : MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO outInfo{MFMediaType_Video, MFVideoFormat_HEVC};
     IMFActivate **activates = nullptr;
     UINT32 count = 0u;
 
     const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &inInfo, &outInfo, &activates, &count)) ||
+    // In HDR10 (P010) mode, enumerate with pInputType = nullptr so AMDh265Encoder
+    // (which omits P010 from its static MFT registry entry despite supporting it at
+    // SetInputType) is discovered alongside NVIDIA/Intel/DX12 HEVC MFTs.
+    const MFT_REGISTER_TYPE_INFO *enumInInfo = cfg.hdr10 ? nullptr : &inInfo;
+    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, enumInInfo, &outInfo, &activates, &count)) ||
         count == 0u || !activates) {
         close();
         return false;

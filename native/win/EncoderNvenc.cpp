@@ -30,6 +30,16 @@ bool envRequestsCbr() noexcept {
     return len > 0 && len < sizeof(buf) && _stricmp(buf, "cbr") == 0;
 }
 
+NV_ENC_SEI_PAYLOAD *hdr10IdrSeiPayloads() noexcept {
+    static auto mdcv = hdr10::buildMdcvSeiPayload();
+    static auto cll = hdr10::buildCllSeiPayload();
+    static NV_ENC_SEI_PAYLOAD payloads[2] = {
+        {static_cast<uint32_t>(mdcv.size()), hdr10::kSeiTypeMdcv, mdcv.data()},
+        {static_cast<uint32_t>(cll.size()), hdr10::kSeiTypeCll, cll.data()},
+    };
+    return payloads;
+}
+
 } // namespace
 
 EncoderNvenc::~EncoderNvenc() {
@@ -144,6 +154,11 @@ bool EncoderNvenc::open(ID3D11Device *device, const EncoderConfig &cfg) {
         return val;
     };
 
+    if (cfg_.hdr10 && queryCap(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) <= 0) {
+        close();
+        return false;
+    }
+
     bool useAsync = false;
     if (cfg.asyncSlots > 0 &&
         fn_.nvEncGetEncodeCaps &&
@@ -167,7 +182,7 @@ bool EncoderNvenc::open(ID3D11Device *device, const EncoderConfig &cfg) {
 
     encConfig_ = presetCfg.presetCfg;
     encConfig_.version = NV_ENC_CONFIG_VER;
-    encConfig_.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+    encConfig_.profileGUID = cfg_.hdr10 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
     encConfig_.gopLength = NVENC_INFINITE_GOPLENGTH;
     encConfig_.frameIntervalP = 1; // IPP, zero B-frames
     encConfig_.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
@@ -178,7 +193,7 @@ bool EncoderNvenc::open(ID3D11Device *device, const EncoderConfig &cfg) {
     // for >35 Mbps or >60 fps (mid/high-range 4K60 and 4K120 100-150 Mbps).
     hevc.tier = (cfg_.bitrateKbps > 35000u || cfg_.fps > 60u) ? NV_ENC_TIER_HEVC_HIGH : NV_ENC_TIER_HEVC_MAIN;
     hevc.chromaFormatIDC = 1;
-    hevc.pixelBitDepthMinus8 = 0;
+    hevc.pixelBitDepthMinus8 = cfg_.hdr10 ? 2u : 0u;
     hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
     hevc.repeatSPSPPS = 1;
     hevc.disableSPSPPS = 0;
@@ -194,15 +209,21 @@ bool EncoderNvenc::open(ID3D11Device *device, const EncoderConfig &cfg) {
         hevc.numRefL0 = NV_ENC_NUM_REF_FRAMES_1;
     }
 
-    // Signal BT.709 limited range (matching macOS VideoToolbox & Metal viewer).
+    // Signal BT.709 (SDR) or BT.2020 NCL + ST.2084 PQ (HDR10) limited range.
     auto &vui = hevc.hevcVUIParameters;
     vui.videoSignalTypePresentFlag = 1;
     vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
     vui.videoFullRangeFlag = 0;
     vui.colourDescriptionPresentFlag = 1;
-    vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-    vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-    vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    if (cfg_.hdr10) {
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+    } else {
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    }
 
     applyRateControlLocked(currentKbps_);
 
@@ -311,7 +332,7 @@ NV_ENC_REGISTERED_PTR EncoderNvenc::getOrRegisterTextureLocked(ID3D11Texture2D *
     reg.pitch = 0;
     reg.subResourceIndex = 0;
     reg.resourceToRegister = tex;
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferFormat = cfg_.hdr10 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
 
     if (fn_.nvEncRegisterResource(encoder_, &reg) != NV_ENC_SUCCESS || !reg.registeredResource) {
@@ -407,8 +428,13 @@ bool EncoderNvenc::submitAsync(ID3D11Texture2D *nv12Tex,
         pic.frameIdx = frameIdx_++;
         pic.inputTimeStamp = timestampUs;
         pic.inputDuration = 1000000ULL / std::max<uint32_t>(cfg_.fps, 1u);
+        const bool emitIdr = forceIdr || (pic.frameIdx == 0u);
         if (forceIdr) {
             pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        }
+        if (cfg_.hdr10 && emitIdr) {
+            pic.codecPicParams.hevcPicParams.seiPayloadArrayCnt = 2u;
+            pic.codecPicParams.hevcPicParams.seiPayloadArray = hdr10IdrSeiPayloads();
         }
 
         const NVENCSTATUS encStatus = fn_.nvEncEncodePicture(encoder_, &pic);
@@ -595,8 +621,13 @@ bool EncoderNvenc::encode(ID3D11Texture2D *nv12Tex,
     pic.frameIdx = frameIdx_++;
     pic.inputTimeStamp = ptsUs;
     pic.inputDuration = 1000000ULL / std::max<uint32_t>(cfg_.fps, 1u);
+    const bool emitIdr = forceIdr || (pic.frameIdx == 0u);
     if (forceIdr) {
         pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    }
+    if (cfg_.hdr10 && emitIdr) {
+        pic.codecPicParams.hevcPicParams.seiPayloadArrayCnt = 2u;
+        pic.codecPicParams.hevcPicParams.seiPayloadArray = hdr10IdrSeiPayloads();
     }
 
     const NVENCSTATUS encStatus = fn_.nvEncEncodePicture(encoder_, &pic);

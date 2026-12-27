@@ -318,7 +318,13 @@ bool EncoderAmf::open(ID3D11Device *device, const EncoderConfig &cfg) {
     }
 
     (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcProfile, amf::AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN);
+        encoder_.get(), amf::kPropHevcProfile,
+        cfg_.hdr10 ? amf::AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10
+                   : amf::AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN);
+    if (cfg_.hdr10) {
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcColorBitDepth, amf::AMF_COLOR_BIT_DEPTH_10);
+    }
     const amf::amf_int64 tier = (cfg_.bitrateKbps > 35000u || cfg_.fps > 60u)
         ? amf::AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
         : amf::AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
@@ -363,30 +369,48 @@ bool EncoderAmf::open(ID3D11Device *device, const EncoderConfig &cfg) {
     (void)amf::setPropertyBool(encoder_.get(), amf::kPropHevcFillerDataEnable, false);
     (void)applyBitrateLocked(currentKbps_);
 
-    // BT.709 studio-range VUI metadata verified on VCN 3.0.
+    // BT.709 (SDR) or BT.2020 + ST.2084 PQ (HDR10) studio-range VUI metadata verified on VCN 3.0.
     // Deliberately omit HevcInputFullRangeColor and HevcOutMatrixCoeff (AMF_INVALID_ARG on VCN 3.0).
-    (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcInColorProfile,
-        amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-    (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcOutColorProfile,
-        amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
-    (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcNominalRange,
-        amf::AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO);
-    (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcOutColorPrimaries,
-        amf::AMF_COLOR_PRIMARIES_BT709);
-    (void)amf::setPropertyInt64(
-        encoder_.get(), amf::kPropHevcOutColorTransferChar,
-        amf::AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    if (cfg_.hdr10) {
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcInColorProfile,
+            amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorProfile,
+            amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcNominalRange,
+            amf::AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorPrimaries,
+            amf::AMF_COLOR_PRIMARIES_BT2020);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorTransferChar,
+            amf::AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
+    } else {
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcInColorProfile,
+            amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorProfile,
+            amf::AMF_VIDEO_CONVERTER_COLOR_PROFILE_709);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcNominalRange,
+            amf::AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorPrimaries,
+            amf::AMF_COLOR_PRIMARIES_BT709);
+        (void)amf::setPropertyInt64(
+            encoder_.get(), amf::kPropHevcOutColorTransferChar,
+            amf::AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    }
 
     // Kernel event wait inside QueryOutput (eliminates polling jitter & CPU spin).
     (void)amf::setPropertyInt64(encoder_.get(), amf::kPropHevcQueryTimeout, kQueryTimeoutMs);
 
     if (encoder_->pVtbl->Init(
             encoder_.get(),
-            amf::AMF_SURFACE_NV12,
+            cfg_.hdr10 ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12,
             static_cast<amf::amf_int32>(cfg_.width),
             static_cast<amf::amf_int32>(cfg_.height)) != amf::AMF_OK) {
         close();

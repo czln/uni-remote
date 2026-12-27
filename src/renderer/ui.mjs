@@ -64,6 +64,12 @@ export function createUI(actions) {
   }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
   if (audioStream) audioStream.checked = preferAudio;
+  const hdrStream = $('hdr-stream');
+  const hdrKey = 'uni-remote.hdr';
+  let preferHdr = false;
+  try { preferHdr = window.localStorage.getItem(hdrKey) === '1'; }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  if (hdrStream) hdrStream.checked = preferHdr;
   const themeSelect = $('theme-mode');
   const themeKey = 'uni-remote.theme';
   let themeMode = 'system';
@@ -73,7 +79,8 @@ export function createUI(actions) {
   let permsPopoverOpen = false;
   let permsInlineMode = false;
   let advancedPopoverOpen = false;
-  let state, toastTimer, refreshTimer, loginTimer, pendingDial;
+  let state, toastTimer, hdrNoticeTimer, refreshTimer, loginTimer, pendingDial;
+  let hdrNoticeKey = '', hdrNoticeDismissedKey = '', uacNoticeOpen = false;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
   let pointerImage;
@@ -208,6 +215,52 @@ export function createUI(actions) {
     if (text) toastTimer = setTimeout(() => notify(''), 6500);
   }
 
+  function notifyNoticeToggle() {
+    if (typeof actions?.onNoticeToggle === 'function') actions.onNoticeToggle();
+    else actions?.onHdrNoticeToggle?.();
+  }
+
+  function setHdrNotice(text, key = '') {
+    clearTimeout(hdrNoticeTimer);
+    hdrNoticeTimer = undefined;
+    const box = $('hdr-notice');
+    const label = $('hdr-notice-text');
+    const clean = messageText(text);
+    if (!box || !label) return;
+    const wasOpen = hdrNoticeKey !== '';
+    if (!clean) {
+      box.hidden = true;
+      label.textContent = '';
+      hdrNoticeKey = '';
+      if (wasOpen) notifyNoticeToggle();
+      return;
+    }
+    hdrNoticeKey = key;
+    label.textContent = clean;
+    box.hidden = false;
+    if (!wasOpen) notifyNoticeToggle();
+    hdrNoticeTimer = setTimeout(() => {
+      if (hdrNoticeKey === key) {
+        hdrNoticeDismissedKey = key;
+        setHdrNotice('');
+      }
+    }, 7000);
+  }
+
+  function setUacNotice(open) {
+    const box = $('uac-notice');
+    const next = Boolean(open);
+    if (!box) {
+      uacNoticeOpen = false;
+      return;
+    }
+    box.hidden = !next;
+    if (uacNoticeOpen !== next) {
+      uacNoticeOpen = next;
+      notifyNoticeToggle();
+    }
+  }
+
   function applyTheme(mode, {persist = false, notifyMain = false, silentPersist = false} = {}) {
     const next = normalizeTheme(mode);
     themeMode = next;
@@ -267,6 +320,7 @@ export function createUI(actions) {
     const parts = [slots];
     if (!latestFrame.disabled && latestFrame.checked) parts.push('最新');
     if (state?.nativeAudio === true && audioStream && !audioStream.checked) parts.push('静音');
+    if (state?.nativeHdr === true && hdrStream && !hdrStream.disabled && hdrStream.checked) parts.push('HDR');
     summary.textContent = parts.join(' · ');
   }
 
@@ -320,6 +374,10 @@ export function createUI(actions) {
       encoderSlots.disabled = latestFrame.disabled;
       encoderSlots.value = encoderSlots.disabled ? '2' : preferSlots;
     }
+    if (hdrStream) {
+      hdrStream.disabled = !native || state?.nativeHdr !== true;
+      hdrStream.checked = !hdrStream.disabled && preferHdr;
+    }
     updateAdvancedSummary();
   }
 
@@ -334,6 +392,7 @@ export function createUI(actions) {
     if (fps >= 60 && !latestFrame.disabled && latestFrame.checked) opts.latestFrame = true;
     if (fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
     if (audioStream && audioStream.checked === false) opts.audio = false;
+    if (state?.nativeHdr === true && hdrStream && !hdrStream.disabled && hdrStream.checked === true) opts.hdr = true;
     return opts;
   }
 
@@ -463,6 +522,93 @@ export function createUI(actions) {
     return visible;
   }
 
+  function renderWinService(s, readonly) {
+    const visible = !readonly && s.platform === 'win32';
+    const notice = $('win-mode-notice');
+    const row = $('win-service-row');
+    const ws = visible && s.winService && typeof s.winService === 'object' ? s.winService : null;
+    const inService = ws?.mode === 'service';
+    const installed = ws?.installed === true;
+    const running = ws?.running === true;
+    const supported = ws ? ws.supported !== false : false;
+    const busy = ws?.busy === true;
+    const errText = messageText(ws?.error || '');
+
+    if (notice) {
+      notice.hidden = !visible;
+      if (visible) {
+        notice.classList?.toggle?.('is-service', inService);
+        notice.classList?.toggle?.('is-user', !inService);
+        const iconUse = $('win-mode-icon');
+        if (iconUse) iconUse.setAttribute('href', inService ? '#i-shield' : '#i-alert');
+        const text = $('win-mode-text');
+        if (text) {
+          text.textContent = inService
+            ? '系统服务模式运行中 · 支持 UAC 安全桌面'
+            : '当前为非系统服务模式：遇到 UAC 安全桌面弹窗时无法远程查看或点击，将自动暂停画面并提示控制端。';
+        }
+        const switchBtn = $('win-mode-switch');
+        if (switchBtn) {
+          switchBtn.hidden = inService;
+          switchBtn.disabled = Boolean(s.session);
+        }
+      }
+    }
+
+    if (row) {
+      row.hidden = !visible;
+      row.classList?.toggle?.('is-busy', visible && busy);
+      if (visible) {
+        const modeEl = $('win-service-mode');
+        if (modeEl) {
+          modeEl.textContent = inService
+            ? '当前模式：系统服务模式（SYSTEM，支持 UAC 安全桌面）'
+            : '当前模式：普通/管理员模式（非系统服务，不支持 UAC 安全桌面）';
+        }
+        const statusEl = $('win-service-status');
+        if (statusEl) {
+          statusEl.textContent = busy ? '正在切换…'
+            : !ws || !supported ? '不可用'
+            : inService || running ? '服务运行中'
+            : installed ? '已安装 · 未运行' : '未安装';
+          statusEl.classList?.toggle?.('online', !busy && supported && (inService || running));
+          statusEl.classList?.toggle?.('busy', busy);
+        }
+        const disabled = !supported || busy || Boolean(s.session);
+        const enableBtn = $('win-service-enable');
+        if (enableBtn) {
+          enableBtn.hidden = inService;
+          enableBtn.disabled = disabled;
+          enableBtn.textContent = busy ? '正在切换…' : '切换为系统服务模式';
+        }
+        const stopBtn = $('win-service-stop');
+        if (stopBtn) {
+          stopBtn.hidden = !inService;
+          stopBtn.disabled = disabled;
+          stopBtn.textContent = busy ? '正在切换…' : '切回普通模式';
+        }
+        const uninstallBtn = $('win-service-uninstall');
+        if (uninstallBtn) {
+          uninstallBtn.hidden = !inService && !installed;
+          uninstallBtn.disabled = disabled;
+        }
+        const refreshBtn = $('win-service-refresh');
+        if (refreshBtn) refreshBtn.disabled = disabled;
+        const stateEl = $('win-service-state');
+        if (stateEl) {
+          const statusMsg = busy ? '正在处理服务切换，请在系统管理员授权弹窗中确认…' : '';
+          if (stateEl.textContent !== statusMsg) stateEl.textContent = statusMsg;
+        }
+        const errEl = $('win-service-error');
+        if (errEl) {
+          errEl.hidden = !errText;
+          if (errEl.textContent !== errText) errEl.textContent = errText;
+        }
+      }
+    }
+    return visible;
+  }
+
   const permissionHelp=$('permission-tip').textContent;
   function renderHome(s) {
     const nativeReady=s.nativeVideo===true;
@@ -507,7 +653,9 @@ export function createUI(actions) {
     $('allow').setAttribute('aria-checked', String(!readonly && Boolean(s.enabled)));
     const item = !readonly && s.platform==='darwin' && s.loginItem;
     const first=renderFirstLogin(s);
+    const winServiceVisible = renderWinService(s, readonly);
     $('manage-label').textContent = $('trust-title').textContent = readonly ? '已记住的设备' :
+      winServiceVisible ? '信任与服务' :
       item || first ? '信任与启动' : '信任管理';
     $('login-item-row').hidden = !item;
     const missingStartup=!!item && !first && s.firstLogin===null && s.standardProfile===true && s.enabled===true;
@@ -523,6 +671,8 @@ export function createUI(actions) {
     $('display-mode-row').hidden = s.nativeVideo !== true;
     const audioChoice = $('audio-stream-choice');
     if (audioChoice) audioChoice.hidden = s.nativeAudio !== true;
+    const hdrChoice = $('hdr-stream-choice');
+    if (hdrChoice) hdrChoice.hidden = s.nativeHdr !== true;
     syncAdvancedPanel();
     const postingDenied=s.platform==='darwin' && s.permissions?.input && s.canPost===false;
     const screenMissing=s.platform==='darwin' && !s.permissions?.screen;
@@ -660,6 +810,22 @@ export function createUI(actions) {
       : [trial.trial+'/'+trial.total,['','文字','拖动','滚动','动态'][trial.phase],trial.fps+' FPS 档'].join(' · ');
     video.inert = !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
+    const viewerHdrBadge = $('viewer-hdr');
+    if (viewerHdrBadge) viewerHdrBadge.hidden = !(watching && !authentication && !trial && s?.video?.hdr === true);
+    const hdrNoticeText = watching && !authentication && !trial && typeof s?.hdrNotice === 'string'
+      ? s.hdrNotice : '';
+    if (!hdrNoticeText) {
+      if (!s) hdrNoticeDismissedKey = '';
+      if (hdrNoticeKey) setHdrNotice('');
+      else if ($('hdr-notice')) $('hdr-notice').hidden = true;
+    } else {
+      const nextNoticeKey = s.id + ':' + hdrNoticeText;
+      if (nextNoticeKey !== hdrNoticeDismissedKey && nextNoticeKey !== hdrNoticeKey) {
+        setHdrNotice(hdrNoticeText, nextNoticeKey);
+      }
+    }
+    const uacBlocked = watching && !authentication && !trial && s?.hostDesktopState === 'uacBlocked';
+    setUacNotice(uacBlocked);
     $('host-virtual').hidden = !(!viewer && streaming && virtual);
     $('open-login').hidden = !login;
     $('remember').disabled=viewerOnly();
@@ -701,7 +867,9 @@ export function createUI(actions) {
       streaming: ['这台电脑正在被控制', (virtual
         ? '对方可以查看并操作独立主屏。断开后会请求系统恢复原布局。'
         : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint +
-          (state.platform==='darwin' || state.platform==='win32' ? '最小化可移开窗口。关闭会断开本次连接。' : '')]
+          (state.platform==='darwin' || state.platform==='win32' ? '最小化可移开窗口。关闭会断开本次连接。' : '') +
+          (state.platform==='win32' && state.winService?.mode!=='service'
+            ? '非系统服务模式遇到 UAC 安全桌面时画面将暂停，需在本机确认。' : '')]
     };
     const [title, hint] = blocked ? ['无法建立新配对','当前资料只读。请取消连接，选择双方都已记住的设备。']
       : labels[s.phase] || labels.connecting;
@@ -794,6 +962,15 @@ export function createUI(actions) {
       updateAdvancedSummary();
       try { window.localStorage.setItem(audioKey, preferAudio ? '1' : '0'); }
       catch { notify('无法保存声音传输设置，当前窗口内仍可使用。'); }
+    };
+  }
+  if (hdrStream) {
+    hdrStream.onchange = () => {
+      if (hdrStream.disabled || state?.session) return;
+      preferHdr = hdrStream.checked;
+      updateAdvancedSummary();
+      try { window.localStorage.setItem(hdrKey, preferHdr ? '1' : '0'); }
+      catch { notify('无法保存 HDR 设置，当前窗口内仍可使用。'); }
     };
   }
   applyTheme(themeMode);
@@ -908,14 +1085,56 @@ export function createUI(actions) {
     refreshTimer = setTimeout(() => $('refresh').classList.remove('busy'), 680);
     call('refresh');
   };
-  $('manage').onclick = () => {
+  function openTrustModal() {
     if (!state || state.session || $('trust').open) return;
     closePopovers();
     permissionsOpened=false;
     $('first-login-peer').value='';
     renderFirstLogin(state);
     $('trust').showModal();
-  };
+  }
+  $('manage').onclick = openTrustModal;
+  const winModeSwitch = $('win-mode-switch');
+  if (winModeSwitch) {
+    winModeSwitch.onclick = () => {
+      if (viewerOnly() || state?.platform !== 'win32') return;
+      openTrustModal();
+    };
+  }
+  const winServiceControl = event => event?.isTrusted === true && document.hasFocus() && $('trust').open &&
+    !viewerOnly() && !state?.session && state?.platform === 'win32' &&
+    state?.winService?.supported !== false && state?.winService?.busy !== true &&
+    !event.currentTarget?.disabled;
+  const winServiceEnable = $('win-service-enable');
+  if (winServiceEnable) {
+    winServiceEnable.onclick = event => {
+      if (!winServiceControl(event) || state.winService?.mode === 'service') return;
+      const action = state.winService?.installed === true ? 'start' : 'install';
+      call('winServiceAction', {action});
+    };
+  }
+  const winServiceStop = $('win-service-stop');
+  if (winServiceStop) {
+    winServiceStop.onclick = event => {
+      if (!winServiceControl(event) || state.winService?.mode !== 'service') return;
+      call('winServiceAction', {action: 'stop'});
+    };
+  }
+  const winServiceUninstall = $('win-service-uninstall');
+  if (winServiceUninstall) {
+    winServiceUninstall.onclick = event => {
+      if (!winServiceControl(event)) return;
+      if (state.winService?.mode !== 'service' && state.winService?.installed !== true) return;
+      call('winServiceAction', {action: 'uninstall'});
+    };
+  }
+  const winServiceRefresh = $('win-service-refresh');
+  if (winServiceRefresh) {
+    winServiceRefresh.onclick = event => {
+      if (!winServiceControl(event)) return;
+      call('winServiceAction', {action: 'refresh'});
+    };
+  }
   $('trust-close').onclick = () => $('trust').close();
   $('permit-screen').onclick = () => call('permission', 'screen');
   $('permit-input').onclick = () => call('permission', 'input');
@@ -980,6 +1199,21 @@ export function createUI(actions) {
       if (s?.role !== 'viewer' || s.phase !== 'streaming' || s.authentication === true ||
           s.trial || s.video?.audio !== true) return;
       call('setAudio', s.audioMuted === true);
+      if (!video.inert) video.focus({preventScroll: true});
+    };
+  }
+  const hdrNoticeClose = $('hdr-notice-close');
+  if (hdrNoticeClose) {
+    hdrNoticeClose.addEventListener('mousedown', event => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    hdrNoticeClose.addEventListener('pointerdown', event => {
+      event.stopPropagation();
+    });
+    hdrNoticeClose.onclick = () => {
+      if (hdrNoticeKey) hdrNoticeDismissedKey = hdrNoticeKey;
+      setHdrNotice('');
       if (!video.inert) video.focus({preventScroll: true});
     };
   }

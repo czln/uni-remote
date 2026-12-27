@@ -1,0 +1,637 @@
+'use strict';
+
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { PIPE_NAME, MAX_IPC_LINE_BYTES, sanitizeHostStatus } = require('./win-service-host.cjs');
+
+const DEFAULT_STATUS_TIMEOUT_MS = 3000;
+const DEFAULT_ELEVATED_TIMEOUT_MS = 30000;
+const DEFAULT_PIPE_WAIT_MS = 8000;
+const DEFAULT_RPC_TIMEOUT_MS = 5000;
+const TOKEN_QUERY = 0x0008;
+const TOKEN_ELEVATION_CLASS = 20;
+
+function resolveServiceExe({
+  packaged = false,
+  resourcesPath = typeof process === 'object' ? process?.resourcesPath : undefined,
+  baseDir = path.resolve(__dirname, '../..'),
+  platform = process.platform,
+  existsSync = fs.existsSync,
+  statSync = fs.statSync,
+} = {}) {
+  if (platform !== 'win32') return null;
+  const candidates = [];
+  if (packaged && typeof resourcesPath === 'string' && resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'UniRemoteService.exe'));
+  }
+  candidates.push(
+    path.join(baseDir, 'work', 'native', 'UniRemoteService.exe'),
+    path.join(baseDir, 'work', 'native', 'win-build', 'UniRemoteService.exe')
+  );
+  if (!packaged && typeof resourcesPath === 'string' && resourcesPath) {
+    candidates.push(path.join(resourcesPath, 'UniRemoteService.exe'));
+  }
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+function quoteWinArg(arg) {
+  const s = String(arg);
+  if (/[\x00-\x1f]/.test(s)) throw Error('参数包含非法控制字符');
+  if (s.length > 0 && !/[\s"]/.test(s)) return s;
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      backslashes++;
+    } else if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes) {
+        out += '\\'.repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes) out += '\\'.repeat(backslashes * 2);
+  out += '"';
+  return out;
+}
+
+function formatWinArgs(args) {
+  if (!Array.isArray(args)) return '';
+  return args.map(quoteWinArg).join(' ');
+}
+
+function psSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function isProcessElevated({ platform = process.platform, ffi } = {}) {
+  if (platform !== 'win32') return false;
+  try {
+    const k = ffi || require('koffi');
+    const outPtr = k.out(k.pointer('void *'));
+    const kernel32 = k.load('kernel32.dll');
+    const advapi32 = k.load('advapi32.dll');
+    const getCurrentProcess = kernel32.func('GetCurrentProcess', 'void *', []);
+    const closeHandle = kernel32.func('CloseHandle', 'int', ['void *']);
+    const openProcessToken = advapi32.func('OpenProcessToken', 'int', ['void *', 'uint32_t', outPtr]);
+    const getTokenInformation = advapi32.func('GetTokenInformation', 'int', ['void *', 'uint32_t', 'void *', 'uint32_t', 'void *']);
+
+    const tokenOut = [null];
+    if (!openProcessToken(getCurrentProcess(), TOKEN_QUERY, tokenOut) || !tokenOut[0]) {
+      return false;
+    }
+    const hToken = tokenOut[0];
+    try {
+      const elevBuf = Buffer.alloc(4);
+      const lenBuf = Buffer.alloc(4);
+      if (!getTokenInformation(hToken, TOKEN_ELEVATION_CLASS, elevBuf, 4, lenBuf)) {
+        return false;
+      }
+      return elevBuf.readUInt32LE(0) !== 0;
+    } finally {
+      try { closeHandle(hToken); } catch {}
+    }
+  } catch {
+    return false;
+  }
+}
+
+function parseServiceStatusJson(stdout, supported) {
+  const empty = {
+    supported,
+    installed: false,
+    running: false,
+    startType: 'unknown',
+    hostPid: 0,
+    consoleSession: -1,
+    serviceDataDir: '',
+    appDir: '',
+    electronExe: '',
+  };
+  if (typeof stdout !== 'string' || !stdout.trim()) return empty;
+  let parsed;
+  try {
+    const lines = stdout.trim().split(/\r?\n/);
+    parsed = JSON.parse(lines[lines.length - 1]);
+  } catch {
+    return empty;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+  const startType = ['auto', 'manual', 'disabled', 'unknown'].includes(parsed.startType)
+    ? parsed.startType : 'unknown';
+  return {
+    supported,
+    installed: parsed.installed === true,
+    running: parsed.running === true,
+    startType,
+    hostPid: Number.isInteger(parsed.hostPid) && parsed.hostPid > 0 ? parsed.hostPid : 0,
+    consoleSession: Number.isInteger(parsed.consoleSession) ? parsed.consoleSession : -1,
+    serviceDataDir: typeof parsed.serviceDataDir === 'string' ? parsed.serviceDataDir : '',
+    appDir: typeof parsed.appDir === 'string' ? parsed.appDir : '',
+    electronExe: typeof parsed.electronExe === 'string' ? parsed.electronExe : '',
+  };
+}
+
+function createWinServiceClient({
+  platform = process.platform,
+  packaged = false,
+  resourcesPath,
+  baseDir,
+  serviceExe,
+  pipePath = PIPE_NAME,
+  nativeVideo,
+  execFile = childProcess.execFile,
+  runElevated: customRunElevated,
+  netModule = net,
+  onStatus,
+  onDisconnect,
+  pollMs = 2500,
+  pipeWaitMs = DEFAULT_PIPE_WAIT_MS,
+  waitFn = delay,
+} = {}) {
+  const resolvedExe = typeof serviceExe === 'string' && serviceExe
+    ? serviceExe
+    : resolveServiceExe({ packaged, resourcesPath, baseDir, platform });
+  const supported = platform === 'win32' && !!resolvedExe;
+
+  let socket = null;
+  let connectPromise = null;
+  let nextReqId = 1;
+  const pending = new Map();
+  let pollTimer = null;
+  let reconnectTimer = null;
+  let autoReconnect = false;
+  let disposed = false;
+  let busy = false;
+  let lastHostStatus = null;
+
+  function rejectAllPending(reason) {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(Error(reason));
+    }
+  }
+
+  function execFilePromise(file, args, options) {
+    return new Promise((resolve, reject) => {
+      execFile(file, args, options, (err, stdout, stderr) => {
+        if (err) {
+          err.stdout = stdout;
+          err.stderr = stderr;
+          return reject(err);
+        }
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+      });
+    });
+  }
+
+  async function queryStatus() {
+    if (!supported) {
+      return parseServiceStatusJson('', false);
+    }
+    try {
+      const { stdout } = await execFilePromise(resolvedExe, ['status'], {
+        windowsHide: true,
+        timeout: DEFAULT_STATUS_TIMEOUT_MS,
+        maxBuffer: 65536,
+      });
+      return parseServiceStatusJson(stdout, true);
+    } catch (err) {
+      if (typeof err?.stdout === 'string' && err.stdout.trim()) {
+        return parseServiceStatusJson(err.stdout, true);
+      }
+      return {
+        ...parseServiceStatusJson('', true),
+        error: '无法查询系统服务状态',
+      };
+    }
+  }
+
+  async function runElevatedHelper(args, timeoutMs = DEFAULT_ELEVATED_TIMEOUT_MS) {
+    if (!supported) return -1;
+    const argLine = formatWinArgs(args);
+    if (typeof customRunElevated === 'function') {
+      return await Promise.resolve(customRunElevated(resolvedExe, args, argLine, timeoutMs));
+    }
+    if (typeof nativeVideo?.winRunElevatedAsync === 'function') {
+      try {
+        return Number(await nativeVideo.winRunElevatedAsync(resolvedExe, argLine, timeoutMs));
+      } catch {
+        return -1;
+      }
+    }
+    if (typeof nativeVideo?.winRunElevated === 'function') {
+      try {
+        return Number(await Promise.resolve(nativeVideo.winRunElevated(resolvedExe, argLine, timeoutMs)));
+      } catch {
+        return -1;
+      }
+    }
+    // Fallback when UniVideo.dll lacks ur_win_run_elevated.
+    // Pass the Win32-quoted argLine as a single string so PowerShell 5.1 does
+    // not split paths containing spaces (e.g. "%APPDATA%\Uni Remote").
+    const argClause = argLine ? ` -ArgumentList ${psSingleQuote(argLine)}` : '';
+    const script = [
+      'try {',
+      `  $p = Start-Process -FilePath ${psSingleQuote(resolvedExe)}${argClause} -Verb RunAs -WindowStyle Hidden -PassThru -Wait`,
+      '  if ($null -eq $p) { exit 1 }',
+      '  exit $p.ExitCode',
+      '} catch [System.ComponentModel.Win32Exception] {',
+      '  if ($_.Exception.NativeErrorCode -eq 1223) { exit 1223 }',
+      '  exit 1',
+      '} catch {',
+      '  exit 1',
+      '}',
+    ].join('; ');
+    try {
+      await execFilePromise('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script,
+      ], {
+        windowsHide: true,
+        timeout: timeoutMs + 5000,
+        maxBuffer: 65536,
+      });
+      return 0;
+    } catch (err) {
+      const code = err?.code;
+      if (code === 1223) return -2;
+      if (typeof code === 'number' && Number.isInteger(code)) return code;
+      return -1;
+    }
+  }
+
+  function handlePipeMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    if (msg.event === 'status' && msg.data && typeof msg.data === 'object') {
+      lastHostStatus = sanitizeHostStatus(msg.data);
+      onStatus?.(lastHostStatus);
+      return;
+    }
+    if (msg.reqId !== undefined && pending.has(msg.reqId)) {
+      const entry = pending.get(msg.reqId);
+      clearTimeout(entry.timer);
+      pending.delete(msg.reqId);
+      if (msg.ok === true) {
+        if (msg.data && typeof msg.data === 'object' && msg.data.mode === 'service') {
+          lastHostStatus = sanitizeHostStatus(msg.data);
+        }
+        entry.resolve(msg.data);
+      } else {
+        entry.reject(Error(typeof msg.error === 'string' && msg.error ? msg.error : '服务请求失败'));
+      }
+    }
+  }
+
+  function scheduleReconnect() {
+    if (disposed || !autoReconnect || reconnectTimer || socket) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (disposed || !autoReconnect || socket) return;
+      void connectPipe({ keepReconnecting: true }).catch(() => {
+        if (autoReconnect && !disposed) scheduleReconnect();
+      });
+    }, 1000);
+    reconnectTimer.unref?.();
+  }
+
+  function startPollTimer() {
+    if (pollTimer || !(pollMs > 0)) return;
+    pollTimer = setInterval(() => {
+      if (disposed || !socket || socket.destroyed) return;
+      void sendCommand('status', {}, { autoConnect: false, timeoutMs: 2000 })
+        .then(data => {
+          if (!disposed && data) {
+            lastHostStatus = sanitizeHostStatus(data);
+            onStatus?.(lastHostStatus);
+          }
+        })
+        .catch(() => {});
+    }, pollMs);
+    pollTimer.unref?.();
+  }
+
+  function connectPipe({ keepReconnecting = true } = {}) {
+    if (disposed) return Promise.reject(Error('服务客户端已关闭'));
+    if (keepReconnecting) autoReconnect = true;
+    if (socket && !socket.destroyed && socket.writable) return Promise.resolve();
+    if (connectPromise) return connectPromise;
+
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+
+    connectPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const conn = netModule.createConnection(pipePath);
+      conn.setEncoding('utf8');
+      let buffer = '';
+
+      conn.once('connect', () => {
+        connectPromise = null;
+        if (disposed) {
+          conn.destroy();
+          if (!settled) { settled = true; reject(Error('服务客户端已关闭')); }
+          return;
+        }
+        socket = conn;
+        startPollTimer();
+        if (!settled) { settled = true; resolve(); }
+      });
+
+      conn.on('data', chunk => {
+        if (conn !== socket) return;
+        buffer += chunk;
+        if (Buffer.byteLength(buffer, 'utf8') > MAX_IPC_LINE_BYTES * 2) {
+          conn.destroy();
+          return;
+        }
+        let nl;
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          try {
+            handlePipeMessage(JSON.parse(line));
+          } catch {}
+        }
+      });
+
+      conn.on('error', err => {
+        if (!settled) {
+          settled = true;
+          connectPromise = null;
+          reject(err);
+        }
+      });
+
+      conn.once('close', () => {
+        const wasActive = socket === conn;
+        if (wasActive) {
+          socket = null;
+          clearInterval(pollTimer);
+          pollTimer = null;
+          rejectAllPending('与系统服务的本地通信已断开');
+          onDisconnect?.();
+        }
+        if (!settled) {
+          settled = true;
+          connectPromise = null;
+          reject(Error('无法连接到系统服务通道'));
+        }
+        if (autoReconnect && !disposed) scheduleReconnect();
+      });
+    });
+
+    return connectPromise;
+  }
+
+  function disconnectPipe() {
+    autoReconnect = false;
+    clearInterval(pollTimer);
+    pollTimer = null;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const old = socket;
+    socket = null;
+    connectPromise = null;
+    rejectAllPending('已断开与系统服务的本地通信');
+    if (old) {
+      try { old.destroy(); } catch {}
+    }
+  }
+
+  async function sendCommand(cmd, args = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, autoConnect = true } = {}) {
+    if (disposed) throw Error('服务客户端已关闭');
+    if ((!socket || socket.destroyed) && autoConnect) {
+      await connectPipe({ keepReconnecting: autoReconnect });
+    }
+    if (!socket || socket.destroyed || !socket.writable) {
+      throw Error('未连接到系统服务');
+    }
+    const reqId = nextReqId++;
+    const payload = { reqId, cmd, ...(args && typeof args === 'object' ? args : {}) };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        reject(Error('系统服务响应超时'));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(reqId, { resolve, reject, timer });
+      try {
+        socket.write(JSON.stringify(payload) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(reqId);
+        reject(err);
+      }
+    });
+  }
+
+  async function waitForPipeReady(timeoutMs = pipeWaitMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (!disposed && Date.now() <= deadline) {
+      try {
+        await connectPipe({ keepReconnecting: false });
+        const data = await sendCommand('status', {}, { timeoutMs: 1500, autoConnect: false });
+        if (data && data.mode === 'service') {
+          lastHostStatus = sanitizeHostStatus(data);
+          autoReconnect = true;
+          return lastHostStatus;
+        }
+      } catch {
+        disconnectPipe();
+      }
+      if (Date.now() >= deadline) break;
+      await waitFn(200);
+    }
+    return null;
+  }
+
+  async function enableService({
+    userData,
+    appDir = '',
+    electronExe,
+    stopLocalHost,
+    restoreLocalHost,
+    hasActiveSession,
+  } = {}) {
+    if (busy) return { ok: false, error: '正在切换运行模式，请稍候。' };
+    if (!supported) {
+      return { ok: false, error: '未找到 UniRemoteService.exe，当前无法切换为系统服务模式。' };
+    }
+    if (hasActiveSession?.()) {
+      return { ok: false, error: '当前有正在进行的连接，请先断开后再切换为系统服务模式。' };
+    }
+    if (!electronExe || typeof electronExe !== 'string') {
+      return { ok: false, error: '无法确定应用可执行文件路径。' };
+    }
+
+    busy = true;
+    let wasLocalEnabled = false;
+    try {
+      wasLocalEnabled = Boolean(await stopLocalHost?.());
+      const args = ['install', '--electron', electronExe];
+      if (typeof appDir === 'string' && appDir) args.push('--app', appDir);
+      if (typeof userData === 'string' && userData) args.push('--import-from', userData);
+      args.push('--start');
+
+      const exitCode = await runElevatedHelper(args, DEFAULT_ELEVATED_TIMEOUT_MS);
+      if (exitCode !== 0) {
+        if (wasLocalEnabled) {
+          try { await restoreLocalHost?.(); } catch {}
+        }
+        const status = await queryStatus();
+        const cancelled = exitCode === -2;
+        return {
+          ok: false,
+          cancelled,
+          exitCode,
+          status,
+          error: cancelled
+            ? '已取消管理员授权，当前保持普通模式。'
+            : exitCode === 5
+              ? '需要管理员权限才能安装并启动系统服务。'
+              : `切换为系统服务模式失败（错误码 ${exitCode}），已恢复普通模式。`,
+        };
+      }
+
+      const hostStatus = await waitForPipeReady(pipeWaitMs);
+      const status = await queryStatus();
+      if (!status.running && !hostStatus) {
+        if (wasLocalEnabled) {
+          try { await restoreLocalHost?.(); } catch {}
+        }
+        return {
+          ok: false,
+          status,
+          error: '系统服务未能正常启动，已恢复普通模式。',
+        };
+      }
+      if (hostStatus) {
+        onStatus?.(hostStatus);
+      } else {
+        autoReconnect = true;
+        scheduleReconnect();
+      }
+      return { ok: true, status, hostStatus };
+    } catch (error) {
+      if (wasLocalEnabled) {
+        try { await restoreLocalHost?.(); } catch {}
+      }
+      const status = await queryStatus().catch(() => parseServiceStatusJson('', supported));
+      return {
+        ok: false,
+        status,
+        error: error?.message || '切换为系统服务模式失败，已恢复普通模式。',
+      };
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function disableService({
+    userData,
+    uninstall = false,
+    startLocalHost,
+    reloadUserData,
+    hasActiveSession,
+  } = {}) {
+    if (busy) return { ok: false, error: '正在切换运行模式，请稍候。' };
+    if (!supported) {
+      return { ok: false, error: '未找到 UniRemoteService.exe，当前无法管理系统服务。' };
+    }
+    if (hasActiveSession?.()) {
+      return { ok: false, error: '当前有正在进行的连接，请先断开后再切换运行模式。' };
+    }
+
+    busy = true;
+    try {
+      disconnectPipe();
+      const args = [uninstall ? 'uninstall' : 'stop'];
+      if (typeof userData === 'string' && userData) args.push('--export-to', userData);
+
+      const exitCode = await runElevatedHelper(args, DEFAULT_ELEVATED_TIMEOUT_MS);
+      if (exitCode !== 0) {
+        const status = await queryStatus();
+        if (status.running) {
+          void connectPipe({ keepReconnecting: true }).catch(() => {});
+        }
+        const cancelled = exitCode === -2;
+        return {
+          ok: false,
+          cancelled,
+          exitCode,
+          status,
+          error: cancelled
+            ? '已取消管理员授权，当前仍保持系统服务模式。'
+            : exitCode === 5
+              ? '需要管理员权限才能停止或卸载系统服务。'
+              : `${uninstall ? '卸载' : '停止'}系统服务失败（错误码 ${exitCode}）。`,
+        };
+      }
+
+      lastHostStatus = null;
+      await reloadUserData?.();
+      await startLocalHost?.();
+      const status = await queryStatus();
+      return { ok: true, status };
+    } catch (error) {
+      const status = await queryStatus().catch(() => parseServiceStatusJson('', supported));
+      if (status.running) {
+        void connectPipe({ keepReconnecting: true }).catch(() => {});
+      }
+      return {
+        ok: false,
+        status,
+        error: error?.message || `${uninstall ? '卸载' : '停止'}系统服务失败。`,
+      };
+    } finally {
+      busy = false;
+    }
+  }
+
+  function close() {
+    disposed = true;
+    disconnectPipe();
+  }
+
+  return {
+    supported,
+    serviceExe: resolvedExe,
+    pipePath,
+    get busy() { return busy; },
+    get connected() { return Boolean(socket && !socket.destroyed && socket.writable); },
+    get lastHostStatus() { return lastHostStatus; },
+    queryStatus,
+    connectPipe,
+    disconnectPipe,
+    sendCommand,
+    waitForPipeReady,
+    enableService,
+    disableService,
+    close,
+  };
+}
+
+module.exports = {
+  PIPE_NAME,
+  resolveServiceExe,
+  quoteWinArg,
+  formatWinArgs,
+  isProcessElevated,
+  parseServiceStatusJson,
+  createWinServiceClient,
+};

@@ -149,6 +149,16 @@ function buildWindows(temp, app, output, png) {
   const resources = join(dir, 'resources');
   fs.copyFileSync(png, join(resources, 'uni-remote.png'));
   const binding = install(temp, resources, 'win32-x64', app);
+  const bundledWinNative = [];
+  for (const name of ['UniVideo.dll', 'UniRemoteService.exe']) {
+    const src = join(work, 'native', name);
+    if (!fs.existsSync(src)) continue;
+    assert.ok(!fs.lstatSync(src).isSymbolicLink(), '拒绝打包链接 ' + src);
+    const dst = join(resources, name);
+    fs.copyFileSync(src, dst);
+    assert.match(run('file', ['-b', dst]), /PE32\+.*x86-64/);
+    bundledWinNative.push('resources/' + name);
+  }
   for (const file of [binding, join(dir, executable)]) {
     assert.match(run('file', ['-b', file]), /PE32\+.*x86-64/);
   }
@@ -158,7 +168,7 @@ function buildWindows(temp, app, output, png) {
   const entries = new Set(run('unzip', ['-Z1', zip]).split('\n'));
   assert.deepEqual([...entries].filter(file => file.endsWith('.node')), [path.relative(temp, binding)]);
   for (const file of [executable, 'resources.pak', 'icudtl.dat', 'ffmpeg.dll', 'LICENSE', 'LICENSES.chromium.html',
-    'resources/app/' + pkg.main, 'resources/app/src/renderer/app.mjs', path.relative(dir, binding)]) {
+    'resources/app/' + pkg.main, 'resources/app/src/renderer/app.mjs', path.relative(dir, binding), ...bundledWinNative]) {
     assert.ok(entries.has(pkg.productName + '/' + file), 'Windows ZIP 文件缺失 ' + file);
   }
   console.log('已验证 Windows ZIP、运行时和原生模块的 x64 文件结构，仍须在 Windows 上实测');

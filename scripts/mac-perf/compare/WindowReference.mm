@@ -132,8 +132,8 @@ Encoder::Encoder(StreamFormat f,OnFrame send,OnDrop drop)
 Encoder::~Encoder() {finish();}
 
 bool Encoder::open() {
-    const auto [w,h,fps,kbps,hevc]=format;
-    if (reference || !hevc || !callback || error || lastInput ||
+    const auto [w,h,fps,kbps,hevc,hdr]=format;
+    if (reference || !hevc || hdr || !callback || error || lastInput ||
         w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
         (fps!=60 && fps!=120) || kbps<500 || kbps>160000) return false;
     auto state=std::make_unique<Reference>(*this);

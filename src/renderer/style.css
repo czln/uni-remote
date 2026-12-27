@@ -510,6 +510,43 @@ button[role=switch]:disabled { opacity: 0.45; }
 }
 .notice-strip p { color: var(--soft); font-size: 12px; }
 
+/* Windows Non-Service / Service Mode Notice Strip */
+.win-mode-notice.is-user {
+  background: var(--amber-bg);
+  border-bottom: 1px solid var(--amber-border);
+}
+.win-mode-notice.is-service {
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  padding-block: 6px;
+}
+.win-mode-inner {
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+.win-mode-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.win-mode-notice.is-user .win-mode-copy { color: var(--ink); }
+.win-mode-notice.is-user .win-mode-copy .icon { color: var(--amber-dot); }
+.win-mode-notice.is-service .win-mode-copy { color: var(--soft); }
+.win-mode-notice.is-service .win-mode-copy .icon { color: var(--green); }
+#win-mode-switch {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  flex: none;
+  border-color: var(--amber-border);
+  background: var(--card);
+}
+#win-mode-switch:enabled:hover { background: var(--btn-hover); }
+
 /* ==================== Dual-Mode Permissions Panel ==================== */
 /* Mode 1: Popover dropdown anchored beneath topbar trigger */
 .permissions-panel[data-mode="popover"] {
@@ -1086,11 +1123,50 @@ dialog h2, #session h2 { font-size: 16px; font-weight: 600; }
 dialog p { margin-top: 7px; }
 
 #trusted { margin-top: 14px; overflow: auto; max-height: 48vh; }
-#trust:has(#login-item-row:not([hidden])) #trusted { max-height: 32vh; }
-#login-item-row, #first-login-row {
+#trust:has(#login-item-row:not([hidden])) #trusted,
+#trust:has(#win-service-row:not([hidden])) #trusted { max-height: 32vh; }
+#login-item-row, #first-login-row, #win-service-row {
   margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
+}
+.win-service-mode {
+  color: var(--ink);
+  font-weight: 500;
+}
+.win-service-status.online {
+  color: var(--green);
+  border-color: var(--green-ring);
+  background: var(--green-ring);
+}
+.win-service-status.busy {
+  color: var(--amber);
+  border-color: var(--amber-border);
+  background: var(--amber-bg);
+}
+.win-service-actions {
+  margin-top: 12px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.win-service-actions #win-service-refresh { margin-left: auto; }
+#win-service-uninstall {
+  color: var(--danger-ink);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+#win-service-uninstall:enabled:hover { filter: brightness(1.06); }
+#win-service-state { color: var(--soft); font-weight: 500; overflow-wrap: anywhere; }
+#win-service-state:empty { margin: 0; }
+.win-service-error {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: var(--danger-ink);
+  background: var(--danger-soft);
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
 }
 #login-item-state, #first-login-state { color: var(--soft); font-weight: 500; overflow-wrap: anywhere; }
 #login-item-state:empty, #first-login-state:empty { margin: 0; }
@@ -1195,8 +1271,28 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
 
 /* ==================== Streaming Stage ==================== */
 #stage { background: #090b0e; color: #f0f1f4; display: flex; flex-direction: column; }
+.stage-top {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+#stage.fullscreen-immersive:not(.authentication) .stage-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  pointer-events: none;
+}
+#stage.fullscreen-immersive:not(.authentication).bar-revealed .stage-top {
+  background: #13151a;
+  pointer-events: auto;
+}
+#stage.fullscreen-immersive:not(.authentication) .stage-top > * {
+  pointer-events: auto;
+}
 #stage.fullscreen-immersive:not(.authentication):not(.bar-revealed) .bar { display: none; }
-#stage.fullscreen-immersive:not(.authentication).bar-revealed .bar { margin-top: var(--fullscreen-bar-inset, 0px); border-top: 1px solid rgba(255, 255, 255, 0.08); }
+#stage.fullscreen-immersive:not(.authentication).bar-revealed .bar { margin-top: var(--fullscreen-bar-inset, 0px); }
 .bar {
   flex: none;
   background: #13151a;
@@ -1225,6 +1321,70 @@ body.platform-darwin:not(.is-fullscreen) .bar {
   color: #c5ccd8;
   border-color: rgba(255, 255, 255, 0.10);
 }
+.bar .hdr-badge {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.34);
+  font-family: var(--mono);
+  letter-spacing: 0.03em;
+}
+.hdr-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 14px;
+  min-height: 34px;
+  background: #1c1914;
+  color: #fde68a;
+  border-bottom: 1px solid rgba(245, 158, 11, 0.28);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.hdr-notice > .icon {
+  width: 14px;
+  height: 14px;
+  color: #f59e0b;
+}
+#hdr-notice-text {
+  overflow-wrap: anywhere;
+}
+#hdr-notice-close {
+  width: 24px;
+  height: 24px;
+  color: #d6c39c;
+  margin-left: 4px;
+}
+#hdr-notice-close:hover {
+  background: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+#stage.authentication .hdr-notice { display: none !important; }
+.uac-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 7px 14px;
+  min-height: 36px;
+  background: #23190e;
+  color: #fde68a;
+  border-bottom: 1px solid rgba(245, 158, 11, 0.42);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.uac-notice > .icon {
+  width: 15px;
+  height: 15px;
+  color: #f59e0b;
+}
+#uac-notice-text {
+  overflow-wrap: anywhere;
+}
+#stage.authentication .uac-notice { display: none !important; }
 .login-badge {
   display: inline-flex;
   align-items: center;
@@ -1354,5 +1514,6 @@ video {
 }
 @media (prefers-reduced-motion: no-preference) {
   .busy .icon { animation: spin 0.65s ease-in-out; }
+  #win-service-row.is-busy #win-service-refresh .icon { animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
 }

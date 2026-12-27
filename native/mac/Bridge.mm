@@ -1,6 +1,9 @@
 #include "../common/BridgeApi.h"
 #include "Endpoints.hpp"
 #include "DirectTls.hpp"
+#if !defined(UR_STILL_CPU) && !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+#import <QuartzCore/QuartzCore.h>
+#endif
 #ifdef UR_WINDOW_PREVIEW
 #include "preview/Lease.h"
 #endif
@@ -270,6 +273,91 @@ UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *endpoint,bool enabled,float v
     }
 }
 #endif
+#if !defined(UR_STILL_CPU) && !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+namespace {
+bool isVirtualDisplayId(CGDirectDisplayID id) {
+    if (!id) return true;
+    const uint32_t vendor=CGDisplayVendorNumber(id);
+    const uint32_t model=CGDisplayModelNumber(id);
+    return (vendor==0x5552u && model==0x1001u) || model==0x76697274u;
+}
+bool screenSupportsHdr(NSScreen *screen) {
+    if (!screen) return false;
+    NSNumber *num=screen.deviceDescription[@"NSScreenNumber"];
+    if (![num isKindOfClass:NSNumber.class]) return false;
+    if (isVirtualDisplayId(CGDirectDisplayID(num.unsignedIntValue))) return false;
+    return screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1.01;
+}
+}
+#endif
+UR_BRIDGE_API bool ur_enable_hdr(UrEndpoint *endpoint) {
+#if defined(UR_STILL_CPU) || defined(UR_SYSTEM_LOGIN_ONLY) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
+    (void)endpoint;
+    return false;
+#else
+    if (!NSThread.isMainThread || !endpoint || endpoint->authentication || endpoint->started ||
+        !endpoint->link->stats.enabled() || endpoint->link->status()!=ur::waiting) return false;
+#ifdef UR_FLASH_LAB
+    if (endpoint->link->trial) return false;
+#endif
+    if (!endpoint->link->format.hevc || endpoint->link->format.hdr) return false;
+    @autoreleasepool {
+        if (endpoint->host) {
+            if (@available(macOS 15.0, *)) {
+                endpoint->link->format.hdr=true;
+                return true;
+            }
+            return false;
+        }
+        if (![(URViewer *)endpoint->session enableHdr]) return false;
+        endpoint->link->format.hdr=true;
+        return true;
+    }
+#endif
+}
+UR_BRIDGE_API bool ur_display_hdr(uint32_t display) {
+#if defined(UR_STILL_CPU) || defined(UR_SYSTEM_LOGIN_ONLY) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
+    (void)display;
+    return false;
+#else
+    if (!NSThread.isMainThread || !display) return false;
+    if (@available(macOS 15.0, *)) {
+        const CGDirectDisplayID target=CGDirectDisplayID(display);
+        if (isVirtualDisplayId(target)) return false;
+        @autoreleasepool {
+            for (NSScreen *screen in NSScreen.screens) {
+                NSNumber *num=screen.deviceDescription[@"NSScreenNumber"];
+                if ([num isKindOfClass:NSNumber.class] &&
+                    CGDirectDisplayID(num.unsignedIntValue)==target) {
+                    return screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1.01;
+                }
+            }
+            return false;
+        }
+    }
+    return false;
+#endif
+}
+UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view) {
+#if defined(UR_STILL_CPU) || defined(UR_SYSTEM_LOGIN_ONLY) || defined(UR_FIXTURE) || defined(UR_WINDOW_FIXTURE)
+    (void)view;
+    return false;
+#else
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        if (![CAEDRMetadata isAvailable]) return false;
+        if (view) {
+            NSView *nsView=(__bridge NSView *)(void *)(uintptr_t)view;
+            NSScreen *screen=nsView.window ? nsView.window.screen : nil;
+            return screenSupportsHdr(screen);
+        }
+        for (NSScreen *screen in NSScreen.screens) {
+            if (screenSupportsHdr(screen)) return true;
+        }
+        return false;
+    }
+#endif
+}
 UR_BRIDGE_API void ur_start(UrEndpoint *endpoint) {
     endpoint->started=true;
     @autoreleasepool { [endpoint->session start]; }
@@ -277,7 +365,8 @@ UR_BRIDGE_API void ur_start(UrEndpoint *endpoint) {
 #ifdef UR_FLASH_LAB
 UR_BRIDGE_API bool ur_flash_enable(UrEndpoint *ep,uint32_t mode) {
     if (!ep || ep->started || ep->authentication || !NSThread.isMainThread ||
-        !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness || ep->singleSlot || mode>3) return false;
+        !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness ||
+        ep->singleSlot || ep->link->format.hdr || mode>3) return false;
     const auto& f=ep->link->format;
     if (f.width!=3840 || f.height!=2160 || !f.hevc || (f.fps!=60 && f.fps!=120)) return false;
     ep->link->trial=std::make_unique<ur::flash::Trial>(mode);
@@ -401,6 +490,19 @@ UR_BRIDGE_API bool ur_tcp(int socket,uint64_t *out) {
 UR_BRIDGE_API void ur_layout(UrEndpoint *endpoint,double x,double y,double w,double h,double hx,double hy,double hw,double hh) {
     if (!endpoint->host && NSThread.isMainThread) @autoreleasepool {
         [(URViewer*)endpoint->session layout:NSMakeRect(x,y,w,h) exclude:NSMakeRect(hx,hy,hw,hh)];
+    }
+}
+UR_BRIDGE_API void ur_layout_overlays(
+    UrEndpoint *endpoint,double x,double y,double width,double height,
+    double holeX,double holeY,double holeWidth,double holeHeight,
+    double chromeX,double chromeY,double chromeWidth,double chromeHeight) {
+    if (endpoint && !endpoint->host && NSThread.isMainThread) @autoreleasepool {
+        const NSRect chrome=endpoint->authentication
+            ? NSZeroRect
+            : NSMakeRect(chromeX,chromeY,chromeWidth,chromeHeight);
+        [(URViewer*)endpoint->session layout:NSMakeRect(x,y,width,height)
+                                     exclude:NSMakeRect(holeX,holeY,holeWidth,holeHeight)
+                                      chrome:chrome];
     }
 }
 #if !defined(UR_SYSTEM_LOGIN_ONLY)

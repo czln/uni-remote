@@ -1,6 +1,6 @@
 ;
 ; UniVdd.inf
-; Uni Remote Clean-Room UMDF 2 + IddCx 1.4 Indirect Virtual Display Driver
+; Uni Remote Clean-Room UMDF 2 + IddCx 1.10 Indirect Virtual Display Driver
 ;
 
 [Version]
@@ -66,7 +66,7 @@ UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
 UmdfHostProcessSharing     = ProcessSharingDisabled
 
 [UniVdd_UmdfInstall]
-UmdfLibraryVersion = 2.31.0
+UmdfLibraryVersion = 2.33.0
 ServiceBinary      = %13%\UniVdd.dll
 UmdfExtensions     = IddCx0102
 

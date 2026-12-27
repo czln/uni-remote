@@ -13,6 +13,8 @@ int reads=0,writes=0;
 bool failRead=false;
 NSNumber *observed=nil;
 int hostAudioEnableCalls=0, viewerAudioEnableCalls=0, viewerSetAudioCalls=0;
+int viewerHdrEnableCalls=0;
+bool viewerHdrAccept=true;
 bool lastAudioEnabled=false;
 float lastAudioVolume=-1.0f;
 
@@ -41,6 +43,7 @@ NSDictionary *sample(Endpoint& endpoint) {
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view { return nil; }
 - (void)enableStillRecovery {}
 - (void)layout:(NSRect)rect exclude:(NSRect)hole {}
+- (BOOL)enableHdr { ++viewerHdrEnableCalls; return viewerHdrAccept ? YES : NO; }
 - (void)setDisplaySync:(BOOL)enabled { ++writes; } // a request is not read-back
 - (NSNumber *)sampleDisplaySync {
     ++reads;
@@ -124,10 +127,78 @@ static void testAudioBridgeGuards() {
     std::puts("PASS ur_enable_audio & ur_viewer_set_audio bridge guards");
 }
 
+static void testHdrBridgeGuards() {
+    viewerHdrEnableCalls=0;
+    viewerHdrAccept=true;
+    assert(!ur_enable_hdr(nullptr));
+    assert(!ur_display_hdr(0));
+    assert(!ur_display_hdr(0xDEADBEEFu));
+
+    auto hostCh=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
+    auto viewerCh=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
+    auto h264Ch=std::make_shared<ur::Channel>(ur::StreamFormat{1920,1080,60,20000,false});
+    auto disabledCh=std::make_shared<ur::Channel>(ur::StreamFormat{1920,1080,30,40000,true},ur::Diagnostics::disabled);
+    Endpoint host{hostCh,[URHost new],true,false};
+    Endpoint viewer{viewerCh,[URViewer new],false,false};
+    Endpoint loginHost{hostCh,[URHost new],true,true};
+    Endpoint loginViewer{viewerCh,[URViewer new],false,true};
+    Endpoint h264Host{h264Ch,[URHost new],true,false};
+    Endpoint h264Viewer{h264Ch,[URViewer new],false,false};
+    Endpoint disabledHost{disabledCh,[URHost new],true,false};
+
+    // Login, disabled-stats, H.264, and off-main-thread calls must be rejected.
+    assert(!ur_enable_hdr(&loginHost) && !ur_enable_hdr(&loginViewer));
+    assert(!ur_enable_hdr(&disabledHost) && !ur_enable_hdr(&h264Host) && !ur_enable_hdr(&h264Viewer));
+    std::thread bg([&] {
+        assert(!ur_enable_hdr(&host));
+        assert(!ur_enable_hdr(&viewer));
+        assert(!ur_display_hdr(CGMainDisplayID()));
+        assert(!ur_viewer_hdr(0));
+    });
+    bg.join();
+    assert(viewerHdrEnableCalls==0 && !hostCh->format.hdr && !viewerCh->format.hdr);
+
+    // Viewer rejection leaves format.hdr false.
+    viewerHdrAccept=false;
+    assert(!ur_enable_hdr(&viewer) && viewerHdrEnableCalls==1 && !viewerCh->format.hdr);
+    viewerHdrAccept=true;
+
+    // Pre-start desktop host (macOS 15+) & viewer succeed once; duplicate call rejected.
+    bool hostHdrAvail=false;
+    if (@available(macOS 15.0, *)) hostHdrAvail=true;
+    assert(ur_enable_hdr(&host)==hostHdrAvail && hostCh->format.hdr==hostHdrAvail);
+    assert(!ur_enable_hdr(&host));
+    assert(ur_enable_hdr(&viewer) && viewerHdrEnableCalls==2 && viewerCh->format.hdr);
+    assert(!ur_enable_hdr(&viewer) && viewerHdrEnableCalls==2);
+
+    // Post-start ur_enable_hdr must be rejected.
+    auto startedCh=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,60,40000,true});
+    Endpoint startedViewer{startedCh,[URViewer new],false,false};
+    ur_start(&startedViewer);
+    assert(!ur_enable_hdr(&startedViewer) && !startedCh->format.hdr);
+
+    // Display & viewer capability probes must agree with NSScreen/CAEDRMetadata.
+    bool anyPhysicalHdr=false;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSNumber *num=screen.deviceDescription[@"NSScreenNumber"];
+        if (![num isKindOfClass:NSNumber.class]) continue;
+        const CGDirectDisplayID sid=CGDirectDisplayID(num.unsignedIntValue);
+        const bool isVirt=(CGDisplayVendorNumber(sid)==0x5552u && CGDisplayModelNumber(sid)==0x1001u) ||
+                          CGDisplayModelNumber(sid)==0x76697274u;
+        const bool screenHdr=!isVirt && screen.maximumPotentialExtendedDynamicRangeColorComponentValue>1.01;
+        assert(ur_display_hdr(uint32_t(sid))==(hostHdrAvail && screenHdr));
+        if (screenHdr) anyPhysicalHdr=true;
+    }
+    const bool expectViewer=[CAEDRMetadata isAvailable] && anyPhysicalHdr;
+    assert(ur_viewer_hdr(0)==expectViewer);
+    std::puts("PASS ur_enable_hdr, ur_display_hdr & ur_viewer_hdr bridge guards");
+}
+
 int main() {
     @autoreleasepool {
         testLatestFrame();
         testAudioBridgeGuards();
+        testHdrBridgeGuards();
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
         Endpoint viewer{link,[URViewer new],false,false};
         Endpoint host{link,[URHost new],true,false};

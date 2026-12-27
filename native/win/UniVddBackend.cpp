@@ -138,6 +138,20 @@ bool UniVddBackend::isSupported() const {
     return ok;
 }
 
+bool UniVddBackend::supportsHdr10() const {
+    const std::wstring path = findDeviceInterfacePath();
+    if (path.empty()) return false;
+
+    const HANDLE h = openDeviceHandle(path);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    UniVddQueryInfoOut info{};
+    const bool ok = queryInfo(h, info) && info.maxMonitors > 0u &&
+                    (info.reserved & kUniVddCapHdr10) != 0u;
+    CloseHandle(h);
+    return ok;
+}
+
 bool UniVddBackend::createMonitor(const VddMonitorSpec &spec, VddMonitorHandle &out) {
     out = {};
     if (spec.width <= 0 || spec.height <= 0 || spec.fps <= 0) return false;
@@ -157,7 +171,7 @@ bool UniVddBackend::createMonitor(const VddMonitorSpec &spec, VddMonitorHandle &
     req.width = w;
     req.height = hPx;
     req.fps = fps;
-    req.flags = 0u;
+    req.flags = spec.hdr10 ? kUniVddMonitorFlagHdr10 : 0u;
     req.renderLuid = u64ToLuid(spec.renderLuid);
 
     UniVddAddMonitorOut resp{};

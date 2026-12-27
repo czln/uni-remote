@@ -24,6 +24,7 @@ public:
     UniVddBackend &operator=(const UniVddBackend &) = delete;
 
     bool isSupported() const override;
+    bool supportsHdr10() const override;
     bool createMonitor(const VddMonitorSpec &spec, VddMonitorHandle &out) override;
     bool destroyMonitor(const VddMonitorHandle &handle) override;
     bool isMonitorAlive(const VddMonitorHandle &handle) const override;

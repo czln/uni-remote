@@ -600,6 +600,7 @@ inline constexpr const wchar_t *kPropHevcOutputDataType = L"HevcOutputDataType";
 
 // Color metadata keys verified on AMD VCN 3.0 (do NOT set HevcInputFullRangeColor
 // or HevcOutMatrixCoeff, which return AMF_INVALID_ARG on VCN 3.0).
+inline constexpr const wchar_t *kPropHevcColorBitDepth = L"HevcColorBitDepth";
 inline constexpr const wchar_t *kPropHevcInColorProfile = L"HevcInColorProfile";
 inline constexpr const wchar_t *kPropHevcOutColorProfile = L"HevcOutColorProfile";
 inline constexpr const wchar_t *kPropHevcNominalRange = L"HevcNominalRange";
@@ -673,14 +674,24 @@ enum AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM : int64_t {
     AMF_VIDEO_CONVERTER_COLOR_PROFILE_JPEG = 3
 };
 
+enum AMF_COLOR_BIT_DEPTH_ENUM : int64_t {
+    AMF_COLOR_BIT_DEPTH_UNDEFINED = 0,
+    AMF_COLOR_BIT_DEPTH_8 = 8,
+    AMF_COLOR_BIT_DEPTH_10 = 10
+};
+
 enum AMF_COLOR_PRIMARIES_ENUM : int64_t {
     AMF_COLOR_PRIMARIES_UNDEFINED = 0,
-    AMF_COLOR_PRIMARIES_BT709 = 1
+    AMF_COLOR_PRIMARIES_BT709 = 1,
+    AMF_COLOR_PRIMARIES_UNSPECIFIED = 2,
+    AMF_COLOR_PRIMARIES_BT2020 = 9
 };
 
 enum AMF_COLOR_TRANSFER_CHARACTERISTIC_ENUM : int64_t {
     AMF_COLOR_TRANSFER_CHARACTERISTIC_UNDEFINED = 0,
-    AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709 = 1
+    AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709 = 1,
+    AMF_COLOR_TRANSFER_CHARACTERISTIC_UNSPECIFIED = 2,
+    AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084 = 16
 };
 
 // -----------------------------------------------------------------------------

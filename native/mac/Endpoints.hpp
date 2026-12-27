@@ -55,6 +55,7 @@ namespace preview { struct Source; }
 - (NSNumber *)sampleDisplaySync;
 #endif
 - (void)layout:(NSRect)rect exclude:(NSRect)hole;
+- (BOOL)enableHdr;
 #ifdef UR_DESKTOP_AUDIO
 - (BOOL)enableAudio;
 - (BOOL)setAudioEnabled:(BOOL)enabled volume:(float)volume;
@@ -64,6 +65,10 @@ namespace preview { struct Source; }
 @interface URViewer (LoginVisibility)
 - (void)requireLoginSurface;
 - (BOOL)loginVisible;
+@end
+
+@interface URViewer (OverlayLayout)
+- (void)layout:(NSRect)rect exclude:(NSRect)hole chrome:(NSRect)chrome;
 @end
 
 #if !defined(UR_SYSTEM_LOGIN_ONLY)

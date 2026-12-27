@@ -40,5 +40,20 @@ contextBridge.exposeInMainWorld('uni',{
              payload.volume<0 || payload.volume>1))) return;
     }
     ipcRenderer.send('uni:cmd',action,payload,id);
+  },
+  winServiceAction(payload) {
+    if (!document.hasFocus() || document.hidden || !navigator.userActivation?.isActive) {
+      return Promise.resolve(null);
+    }
+    if (!payload || typeof payload!=='object' || Array.isArray(payload)) {
+      return Promise.resolve(null);
+    }
+    const keys=Object.keys(payload);
+    if (keys.length!==1 || keys[0]!=='action' ||
+        !['install','start','stop','uninstall','refresh'].includes(payload.action)) {
+      return Promise.resolve(null);
+    }
+    if (typeof ipcRenderer.invoke!=='function') return Promise.resolve(null);
+    return ipcRenderer.invoke('uni-remote:win-service',{action:payload.action});
   }
 });

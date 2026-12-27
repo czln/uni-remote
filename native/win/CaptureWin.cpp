@@ -348,9 +348,30 @@ CaptureWin::~CaptureWin() {
     shutdown();
 }
 
+void CaptureWin::setDesktopState(WinDesktopState state) noexcept {
+    const int32_t code = static_cast<int32_t>(state);
+    desktopState_.store(code, std::memory_order_release);
+    if (desktopStateSink_) {
+        desktopStateSink_->store(code, std::memory_order_release);
+    }
+}
+
 bool CaptureWin::init(bool localCursor) {
     shutdown();
     localCursor_ = localCursor;
+
+    initialDesktop_ = GetThreadDesktop(GetCurrentThreadId());
+    captureThreadId_ = GetCurrentThreadId();
+    lastDesktopProbeUs_ = nowUS();
+    const WinDesktopState initState = probeWinDesktopState();
+    setDesktopState(initState);
+    if (initState == WinDesktopState::Locked) {
+        shutdown();
+        return false;
+    }
+    if (initState == WinDesktopState::SecureDesktopActive && isRunningAsSystem()) {
+        (void)switchThreadToActiveInputDesktop(attachedDesktop_, /*requireUnlocked=*/true);
+    }
 
     // Ensure the capture thread is Per-Monitor-V2 DPI aware so DXGI reports
     // true physical resolution (e.g. 3840x2160 at 200% DPI) and DuplicateOutput1
@@ -382,6 +403,10 @@ bool CaptureWin::init(bool localCursor) {
     }
     refreshDisplayMetadata();
     if (!createDuplication()) {
+        shutdown();
+        return false;
+    }
+    if (!isConsoleSessionUnlocked()) {
         shutdown();
         return false;
     }
@@ -429,6 +454,17 @@ void CaptureWin::shutdown() {
     cursorW_ = 0;
     cursorH_ = 0;
     cursorMode_ = CursorMode::None;
+    if (attachedDesktop_ != nullptr) {
+        const HDESK restoreTarget =
+            (captureThreadId_ != 0 && GetCurrentThreadId() == captureThreadId_)
+                ? initialDesktop_
+                : nullptr;
+        restoreInitialDesktop(restoreTarget, attachedDesktop_);
+    }
+    initialDesktop_ = nullptr;
+    captureThreadId_ = 0;
+    lastDesktopProbeUs_ = 0;
+    setDesktopState(WinDesktopState::Normal);
 }
 
 bool CaptureWin::selectPrimaryAdapterAndOutput() {
@@ -740,11 +776,13 @@ void CaptureWin::refreshDisplayMetadata() {
     }
 
     info_.isHdr = false;
+    info_.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     info_.maxLuminance = 1000.0f;
     ComPtr<IDXGIOutput6> output6;
     if (SUCCEEDED(output_.As(&output6)) && output6) {
         DXGI_OUTPUT_DESC1 desc1{};
         if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+            info_.colorSpace = desc1.ColorSpace;
             info_.isHdr =
                 (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) ||
                 (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
@@ -838,6 +876,50 @@ AcquireResult CaptureWin::tryRecoverDuplication() {
         return AcquireResult::Error;
     }
 
+    const WinDesktopState state = probeWinDesktopState();
+    lastDesktopProbeUs_ = nowUS();
+    setDesktopState(state);
+
+    if (state == WinDesktopState::Locked) {
+        // Security boundary: NEVER attach to Winlogon when the console session is locked (Win+L).
+        duplication_.Reset();
+        if (attachedDesktop_ != nullptr &&
+            captureThreadId_ != 0 && GetCurrentThreadId() == captureThreadId_) {
+            restoreInitialDesktop(initialDesktop_, attachedDesktop_);
+        }
+        Sleep(100);
+        return AcquireResult::Timeout;
+    }
+
+    if (state == WinDesktopState::UacBlocked) {
+        // Non-service mode blocked by UAC Secure Desktop:
+        // Short-circuit BEFORE resetDesktopSurfaces() so the last valid pre-UAC
+        // GPU frame stays intact (zero black frames, zero DXGI/factory churn).
+        Sleep(100);
+        return AcquireResult::Timeout;
+    }
+
+    if (state == WinDesktopState::SecureDesktopActive) {
+        if (!isRunningAsSystem()) {
+            setDesktopState(WinDesktopState::UacBlocked);
+            Sleep(100);
+            return AcquireResult::Timeout;
+        }
+        // SYSTEM service mode with unlocked session: follow WinSta0\Winlogon BEFORE
+        // enumerating outputs / creating DXGI duplication so UAC renders live.
+        duplication_.Reset();
+        if (!switchThreadToActiveInputDesktop(attachedDesktop_, /*requireUnlocked=*/true)) {
+            setDesktopState(probeWinDesktopState());
+            Sleep(100);
+            return AcquireResult::Timeout;
+        }
+    } else if (isRunningAsSystem()) {
+        // Normal (WinSta0\Default): if SYSTEM service mode previously followed Winlogon,
+        // switch back cleanly to Default before recreating DXGI duplication.
+        duplication_.Reset();
+        (void)switchThreadToActiveInputDesktop(attachedDesktop_, /*requireUnlocked=*/true);
+    }
+
     const std::wstring prevDeviceName = info_.outputDeviceName;
     const uint32_t prevWidth = info_.width;
     const uint32_t prevHeight = info_.height;
@@ -922,6 +1004,9 @@ AcquireResult CaptureWin::tryRecoverDuplication() {
             }
         }
         // Keep retrying transiently while session is alive (UAC / secure desktop / mode switch).
+        const WinDesktopState postFailState = probeWinDesktopState();
+        lastDesktopProbeUs_ = nowUS();
+        setDesktopState(postFailState);
         Sleep(50);
         return AcquireResult::Timeout;
     }
@@ -938,6 +1023,15 @@ bool CaptureWin::captureGdiSnapshot(CapturedFrame &out) {
     ID3D11Device *encDev = encodeDevice();
     ID3D11DeviceContext *encCtx = encodeContext();
     if (!device_ || !context_ || !encDev || !encCtx) return false;
+
+    // Guard before BitBlt: abort if locked, UacBlocked, or active input desktop differs
+    // from this thread's desktop (prevents emitting an all-black UAC/secure-desktop frame).
+    WinDesktopState preState = WinDesktopState::Normal;
+    if (!isCurrentThreadOnActiveInputDesktop(&preState)) {
+        setDesktopState(preState);
+        return false;
+    }
+    setDesktopState(preState);
 
     int srcX = 0;
     int srcY = 0;
@@ -1002,12 +1096,17 @@ bool CaptureWin::captureGdiSnapshot(CapturedFrame &out) {
     const BOOL bltOk = BitBlt(
         memDc, 0, 0, static_cast<int>(w), static_cast<int>(h),
         screenDc, srcX, srcY, SRCCOPY | CAPTUREBLT);
+    bool postDesktopOk = false;
     if (bltOk) {
         GdiFlush();
+        // Guard after BitBlt: discard if desktop switched or UAC/Lock appeared mid-BitBlt.
+        WinDesktopState postState = WinDesktopState::Normal;
+        postDesktopOk = isCurrentThreadOnActiveInputDesktop(&postState);
+        setDesktopState(postState);
     }
 
     bool uploaded = false;
-    if (bltOk) {
+    if (bltOk && postDesktopOk) {
         D3D11_TEXTURE2D_DESC srcDesc{};
         srcDesc.Width = w;
         srcDesc.Height = h;
@@ -1046,6 +1145,7 @@ bool CaptureWin::captureGdiSnapshot(CapturedFrame &out) {
     out.desktopUpdated = true;
     out.cursorUpdated = false;
     out.isHdr = false;
+    out.colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     out.sdrWhiteNits = info_.sdrWhiteNits;
     out.maxLuminance = info_.maxLuminance;
     out.rotation = DXGI_MODE_ROTATION_IDENTITY;
@@ -1382,11 +1482,35 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
     const HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &resource);
 
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        const uint64_t now = nowUS();
+        if (lastDesktopProbeUs_ == 0 ||
+            (now >= lastDesktopProbeUs_ && (now - lastDesktopProbeUs_) >= 150000ULL)) {
+            lastDesktopProbeUs_ = now;
+            WinDesktopState st = WinDesktopState::Normal;
+            const bool threadMatchesInput = isCurrentThreadOnActiveInputDesktop(&st);
+            setDesktopState(st);
+            if (st == WinDesktopState::Locked) {
+                duplication_.Reset();
+                if (attachedDesktop_ != nullptr &&
+                    captureThreadId_ != 0 && GetCurrentThreadId() == captureThreadId_) {
+                    restoreInitialDesktop(initialDesktop_, attachedDesktop_);
+                }
+                return AcquireResult::Timeout;
+            }
+            if (st == WinDesktopState::UacBlocked) {
+                return AcquireResult::Timeout;
+            }
+            if (!threadMatchesInput && isRunningAsSystem() &&
+                (st == WinDesktopState::SecureDesktopActive || st == WinDesktopState::Normal)) {
+                duplication_.Reset();
+                return tryRecoverDuplication();
+            }
+        }
+
         // On a completely static Windows desktop (e.g. host window minimized to taskbar),
         // DXGI can return WAIT_TIMEOUT indefinitely. Fall back to a one-shot GDI snapshot
         // after ~200ms so Frame 1 delivers immediately instead of hitting startDeadline.
         if (!hasDesktopFrame_) {
-            const uint64_t now = nowUS();
             if (firstFrameWaitStartUs_ == 0) {
                 firstFrameWaitStartUs_ = now;
             } else if (now >= firstFrameWaitStartUs_ && (now - firstFrameWaitStartUs_) >= 200000ULL) {
@@ -1429,6 +1553,49 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
 
     const uint64_t captureUs = nowUS();
 
+    // Enforce lock-screen security boundary on every frame whenever desktop state is
+    // non-Normal (SecureDesktopActive / Locked / UacBlocked) and periodically (~150ms)
+    // during Normal streaming so Lock Screen frames are never emitted.
+    const int32_t curDesktopCode = desktopState_.load(std::memory_order_relaxed);
+    const bool nonNormalDesktop =
+        (curDesktopCode != static_cast<int32_t>(WinDesktopState::Normal));
+    const bool onSecureDesktop =
+        (curDesktopCode == static_cast<int32_t>(WinDesktopState::SecureDesktopActive));
+    const bool duePeriodicLockCheck =
+        (lastDesktopProbeUs_ == 0) ||
+        (captureUs >= lastDesktopProbeUs_ && (captureUs - lastDesktopProbeUs_) >= 150000ULL);
+    if (nonNormalDesktop || duePeriodicLockCheck) {
+        if (duePeriodicLockCheck) {
+            lastDesktopProbeUs_ = captureUs;
+        }
+        if (!isConsoleSessionUnlocked()) {
+            duplication_->ReleaseFrame();
+            duplication_.Reset();
+            if (attachedDesktop_ != nullptr &&
+                captureThreadId_ != 0 && GetCurrentThreadId() == captureThreadId_) {
+                restoreInitialDesktop(initialDesktop_, attachedDesktop_);
+            }
+            setDesktopState(WinDesktopState::Locked);
+            return AcquireResult::Timeout;
+        }
+        if (!onSecureDesktop && nonNormalDesktop) {
+            const WinDesktopState freshState = probeWinDesktopState();
+            setDesktopState(freshState);
+            if (freshState == WinDesktopState::Locked ||
+                freshState == WinDesktopState::UacBlocked) {
+                duplication_->ReleaseFrame();
+                if (freshState == WinDesktopState::Locked) {
+                    duplication_.Reset();
+                    if (attachedDesktop_ != nullptr &&
+                        captureThreadId_ != 0 && GetCurrentThreadId() == captureThreadId_) {
+                        restoreInitialDesktop(initialDesktop_, attachedDesktop_);
+                    }
+                }
+                return AcquireResult::Timeout;
+            }
+        }
+    }
+
     bool cursorChanged = false;
     if (!localCursor_) {
         if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
@@ -1465,6 +1632,10 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
         } else {
             D3D11_TEXTURE2D_DESC srcDesc{};
             acquiredTex->GetDesc(&srcDesc);
+            if (desktopCopyDesc_.Format != DXGI_FORMAT_UNKNOWN &&
+                desktopCopyDesc_.Format != srcDesc.Format) {
+                refreshDisplayMetadata();
+            }
             if (!ensureDesktopCopy(srcDesc)) {
                 copyOk = false;
             } else if (hasSeparateEncodeDevice() &&
@@ -1567,6 +1738,7 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
     out.desktopUpdated = desktopChanged;
     out.cursorUpdated = cursorChanged;
     out.isHdr = desktopCopyFromGdi_ ? false : info_.isHdr;
+    out.colorSpace = desktopCopyFromGdi_ ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : info_.colorSpace;
     out.sdrWhiteNits = info_.sdrWhiteNits;
     out.maxLuminance = info_.maxLuminance;
     out.rotation = desktopCopyFromGdi_ ? DXGI_MODE_ROTATION_IDENTITY : info_.rotation;
@@ -1583,6 +1755,9 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
 }
 
 bool CaptureWin::latestFrame(CapturedFrame &out) const {
+    if (desktopState_.load(std::memory_order_acquire) == static_cast<int32_t>(WinDesktopState::Locked)) {
+        return false;
+    }
     ID3D11Texture2D *outTex = outputDesktopTexture();
     if (!hasDesktopFrame_ || !outTex) return false;
     out = {};
@@ -1595,6 +1770,7 @@ bool CaptureWin::latestFrame(CapturedFrame &out) const {
     out.desktopUpdated = false;
     out.cursorUpdated = false;
     out.isHdr = desktopCopyFromGdi_ ? false : info_.isHdr;
+    out.colorSpace = desktopCopyFromGdi_ ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : info_.colorSpace;
     out.sdrWhiteNits = info_.sdrWhiteNits;
     out.maxLuminance = info_.maxLuminance;
     out.rotation = desktopCopyFromGdi_ ? DXGI_MODE_ROTATION_IDENTITY : info_.rotation;

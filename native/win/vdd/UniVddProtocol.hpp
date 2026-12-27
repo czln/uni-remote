@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-// Shared user-mode <-> UMDF 2 / IddCx 1.4 IOCTL contract for Uni Remote's
+// Shared user-mode <-> UMDF 2 / IddCx 1.10 IOCTL contract for Uni Remote's
 // clean-room Windows Virtual Display Driver (UniVdd).
 
 // Unique device interface GUID published by UniVddDriver.cpp via
@@ -29,6 +29,13 @@ inline constexpr char UNIVDD_EDID_MONITOR_NAME_A[] = "UniRemoteVDD";
 
 inline constexpr uint32_t UNIVDD_PROTOCOL_VERSION = 1u;
 inline constexpr uint32_t UNIVDD_MAX_MONITORS = 4u;
+
+// Optional capability bits returned in UniVddQueryInfoOut::reserved (0 on legacy 1.4 driver).
+inline constexpr uint32_t kUniVddCapHdr10 = 0x1u;
+
+// Optional monitor creation flags passed in UniVddAddMonitorIn::flags (0 = default 128B SDR EDID).
+inline constexpr uint32_t kUniVddMonitorFlagHdr10 = 0x1u;
+inline constexpr uint32_t kUniVddMonitorFlagMask = kUniVddMonitorFlagHdr10;
 
 inline constexpr uint32_t UNIVDD_MIN_WIDTH = 640u;
 inline constexpr uint32_t UNIVDD_MAX_WIDTH = 3840u;
@@ -50,7 +57,7 @@ struct UniVddQueryInfoOut {
     uint32_t version;         // UNIVDD_PROTOCOL_VERSION (1)
     uint32_t maxMonitors;     // UNIVDD_MAX_MONITORS
     uint32_t activeMonitors;  // Number of currently arrived virtual monitors
-    uint32_t reserved;        // 0
+    uint32_t reserved;        // Capability bitmask (e.g. kUniVddCapHdr10; 0 on legacy 1.4)
     LUID     adapterLuid;     // Last reported OS adapter LUID (or {0,0} if idle)
 };
 static_assert(sizeof(UniVddQueryInfoOut) == 24, "Unexpected UniVddQueryInfoOut layout");
@@ -60,7 +67,7 @@ struct UniVddAddMonitorIn {
     uint32_t width;           // Even, [640..3840]
     uint32_t height;          // Even, [480..2160]
     uint32_t fps;             // 60 or 120
-    uint32_t flags;           // Reserved (must be 0)
+    uint32_t flags;           // Bitmask: 0 = SDR (default), kUniVddMonitorFlagHdr10 = opt-in HDR10
     LUID     renderLuid;      // Preferred GPU LUID for IddCxAdapterSetRenderAdapter ({0,0} = OS default)
 };
 static_assert(sizeof(UniVddAddMonitorIn) == 24, "Unexpected UniVddAddMonitorIn layout");

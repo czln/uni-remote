@@ -38,6 +38,7 @@ struct VddMonitorSpec {
     int height = 0;
     int fps = 60;            // 60 or 120
     uint64_t renderLuid = 0; // LUID of preferred GPU (e.g. RTX 3080 Ti) for IddCxAdapterSetRenderAdapter
+    bool hdr10 = false;      // Opt-in HDR10 virtual monitor (false = default 128B SDR EDID)
 };
 
 struct VddMonitorHandle {
@@ -52,6 +53,7 @@ class IVddBackend {
 public:
     virtual ~IVddBackend() = default;
     virtual bool isSupported() const = 0;
+    virtual bool supportsHdr10() const { return false; }
     virtual bool createMonitor(const VddMonitorSpec &spec, VddMonitorHandle &out) = 0;
     virtual bool destroyMonitor(const VddMonitorHandle &handle) = 0;
     virtual bool isMonitorAlive(const VddMonitorHandle &handle) const = 0;

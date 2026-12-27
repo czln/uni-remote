@@ -209,6 +209,20 @@ bool HostWin::enableAudio() noexcept {
     return true;
 }
 
+bool HostWin::enableHdr() noexcept {
+    if (started_.load(std::memory_order_acquire) || !link_ ||
+        !link_->stats.enabled() || link_->status() != waiting ||
+        !link_->format.hevc || link_->format.hdr) {
+        return false;
+    }
+    link_->format.hdr = true;
+    return true;
+}
+
+int32_t HostWin::desktopState() const noexcept {
+    return desktopState_.load(std::memory_order_acquire);
+}
+
 void HostWin::applyPowerThrottling(bool enable) noexcept {
     static SRWLOCK sessionBoostLock = SRWLOCK_INIT;
     static int sessionBoostRefs = 0;
@@ -370,9 +384,11 @@ void HostWin::teardownPipeline() {
         converter_.reset();
     }
     if (capture_) {
+        capture_->setDesktopStateSink(nullptr);
         capture_->shutdown();
         capture_.reset();
     }
+    desktopState_.store(0, std::memory_order_release);
 }
 
 void HostWin::stop() {
@@ -696,26 +712,20 @@ void HostWin::runCaptureLoop() {
     }
 
     auto capture = std::make_unique<CaptureWin>();
+    capture->setDesktopStateSink(&desktopState_);
     if (!capture->init(localCursor_)) {
+        capture->setDesktopStateSink(nullptr);
         capture->shutdown();
+        desktopState_.store(0, std::memory_order_release);
         link_->stop(noCapture);
         uninitCom();
         return;
     }
 
-    auto configurePacer = [&]() {
-        // Prefer exact rational refreshHz from QueryDisplayConfig (e.g. 119.88 Hz)
-        // over Electron's integer-truncated displayFrequency (119 Hz). When the
-        // display rate does not match fmt.fps (e.g. 30 FPS on 120 Hz or 60 FPS on
-        // 144/165/240 Hz), fall back to CapturePacer::enable(fps, false) so DXGI
-        // never floods unpaced frames.
-        const double captureHz = capture->info().refreshHz;
-        const double actualHz = (std::isfinite(captureHz) && captureHz > 0.0) ? captureHz : sourceHz_;
-        if (!pacer_.configure(fmt.fps, actualHz, false) && fmt.fps > 0) {
-            pacer_.enable(static_cast<uint32_t>(fmt.fps), false);
-        }
+    auto configurePacer = [&](double captureHz) {
+        configureHostCapturePacer(pacer_, fmt.fps, captureHz, sourceHz_);
     };
-    configurePacer();
+    configurePacer(capture->info().refreshHz);
 
     EncoderConfig encCfg{};
     encCfg.width = static_cast<uint32_t>(fmt.width);
@@ -723,12 +733,15 @@ void HostWin::runCaptureLoop() {
     encCfg.fps = static_cast<uint32_t>(fmt.fps);
     encCfg.bitrateKbps = static_cast<uint32_t>(fmt.kbps);
     encCfg.hevc = true;
+    encCfg.hdr10 = fmt.hdr;
     encCfg.vendorId = capture->encodeAdapterVendorId();
     encCfg.asyncSlots = singleSlot_ ? 1 : 2;
 
     auto encoder = createEncoderWin(capture->encodeDevice(), encCfg);
     if (!encoder) {
+        capture->setDesktopStateSink(nullptr);
         capture->shutdown();
+        desktopState_.store(0, std::memory_order_release);
         link_->stop(noEncoder);
         uninitCom();
         return;
@@ -743,9 +756,12 @@ void HostWin::runCaptureLoop() {
     if (!converter->init(capture->encodeDevice(), capture->encodeContext(),
                          static_cast<uint32_t>(fmt.width),
                          static_cast<uint32_t>(fmt.height),
-                         poolSize)) {
+                         poolSize,
+                         fmt.hdr)) {
         encoder->close();
+        capture->setDesktopStateSink(nullptr);
         capture->shutdown();
+        desktopState_.store(0, std::memory_order_release);
         link_->stop(noCapture);
         uninitCom();
         return;
@@ -1037,7 +1053,7 @@ void HostWin::runCaptureLoop() {
         }
         if (res == AcquireResult::Reinitialized) {
             converter_->resetSourceCache();
-            configurePacer();
+            configurePacer(capture_ ? capture_->info().refreshHz : 0.0);
             forceNextIdr_.store(true, std::memory_order_release);
             hasPending = false;
             pendingFrame = {};

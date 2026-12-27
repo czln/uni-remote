@@ -43,8 +43,9 @@ CVPixelBufferPoolRef Encoder::poolForTrial() const {
 #endif
 
 VTCompressionSessionRef Encoder::createSession(int rateKbps, int& outTimebase) const {
-    const auto [w, h, fps, kbps, hevc] = format;
+    const auto [w, h, fps, kbps, hevc, hdr] = format;
     (void)kbps;
+    if (hdr && !hevc) return nullptr;
     auto codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     // Only the private benchmark build can select alternate rate-control experiments.
     int speed = 2;
@@ -57,7 +58,7 @@ VTCompressionSessionRef Encoder::createSession(int rateKbps, int& outTimebase) c
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     VTCompressionSessionRef next = nullptr;
 #ifdef UR_POOL_BENCH
-    if (trialStamps.empty() || w != 3840 || h != 2160 || fps != 120 || format.kbps != 100000 || !hevc)
+    if (trialStamps.empty() || w != 3840 || h != 2160 || fps != 120 || format.kbps != 100000 || !hevc || hdr)
         return nullptr;
     NSDictionary *attrs = describePoolInput ?
         @{(__bridge id)kCVPixelBufferWidthKey:@(w), (__bridge id)kCVPixelBufferHeightKey:@(h),
@@ -93,10 +94,13 @@ VTCompressionSessionRef Encoder::createSession(int rateKbps, int& outTimebase) c
         expected = std::min(expected, 2073600 / blocks); // AVC level 5.2 macroblocks/s.
     }
     const int64_t bitrate = int64_t(rateKbps) * 1000 * speed;
-    CFStringRef profile = hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel;
+    CFStringRef profile = hevc
+        ? (hdr ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+        : kVTProfileLevel_H264_High_AutoLevel;
     if (!set(kVTCompressionPropertyKey_RealTime, @YES) ||
         !set(kVTCompressionPropertyKey_AllowFrameReordering, @NO) ||
         !set(kVTCompressionPropertyKey_ProfileLevel, (__bridge id)profile) ||
+        (hdr && !set(kVTCompressionPropertyKey_OutputBitDepth, @10)) ||
         !set(kVTCompressionPropertyKey_AverageBitRate, @(bitrate)) ||
         !(hevc ? (set(kVTCompressionPropertyKey_ExpectedFrameRate, @65535) ||
                   set(kVTCompressionPropertyKey_ExpectedFrameRate, @(expected)))
@@ -110,19 +114,28 @@ VTCompressionSessionRef Encoder::createSession(int rateKbps, int& outTimebase) c
     if (getenv("UR_TEST_DELAY_LIMIT") &&
         !set(kVTCompressionPropertyKey_MaxFrameDelayCount, @1)) return destroy();
 #endif
-    set(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
-    set(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    if (hdr) {
+        if (!set(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_2020) ||
+            !set(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
+            !set(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_2020))
+            return destroy();
+        if (@available(macOS 14.0, *)) {
+            set(kVTCompressionPropertyKey_HDRMetadataInsertionMode, (__bridge id)kVTHDRMetadataInsertionMode_Auto);
+        }
+    } else {
+        set(kVTCompressionPropertyKey_ColorPrimaries, (__bridge id)kCVImageBufferColorPrimaries_ITU_R_709_2);
+        set(kVTCompressionPropertyKey_TransferFunction, (__bridge id)kCVImageBufferTransferFunction_ITU_R_709_2);
+        set(kVTCompressionPropertyKey_YCbCrMatrix, (__bridge id)kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    }
     if (VTCompressionSessionPrepareToEncodeFrames(next) != noErr) return destroy();
     outTimebase = tb;
     return next;
 }
 
 bool Encoder::open() {
-    const auto [w, h, fps, kbps, hevc] = format;
-    (void)hevc;
+    const auto [w, h, fps, kbps, hevc, hdr] = format;
     if (session || w < 16 || h < 16 || w > 3840 || h > 3840 || w % 2 || h % 2 ||
-        fps < 1 || fps > 120 || kbps < 500 || kbps > 200000) return false;
+        fps < 1 || fps > 120 || kbps < 500 || kbps > 200000 || (hdr && !hevc)) return false;
     int nextTimebase = 0;
     VTCompressionSessionRef next = createSession(currentRateKbps, nextTimebase);
     if (!next) return false;
@@ -222,9 +235,14 @@ bool Encoder::encode(CVPixelBufferRef buffer, uint64_t index, uint64_t display, 
 #ifdef UR_POOL_BENCH
     if (index>trialStamps.size()) {error=true; return false;}
 #endif
+    const OSType pixelFormat = CVPixelBufferGetPixelFormatType(buffer);
+    const bool validPixelFormat = format.hdr
+        ? (pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+           pixelFormat == kCVPixelFormatType_64RGBAHalf)
+        : (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     if (CVPixelBufferGetWidth(buffer) != size_t(format.width) ||
         CVPixelBufferGetHeight(buffer) != size_t(format.height) ||
-        CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        !validPixelFormat) {
         error = true;
         return false;
     }

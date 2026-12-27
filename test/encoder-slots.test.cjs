@@ -54,10 +54,11 @@ function setupSession(t,{request,locked=false,supported=true,metal=true,hz=120,f
   return {link,next,c,state,opens,prepared,layouts};
 }
 
-function nativeVideoFixture({version=1,legacy=false,singleSlot=()=>true,latest=()=>true,enable=()=>true}={}) {
+function nativeVideoFixture({version=1,legacy=false,hasLayoutOverlays=!legacy,singleSlot=()=>true,latest=()=>true,enable=()=>true}={}) {
   const source=fs.readFileSync(path.join(__dirname,'../src/main/native-video.cjs'),'utf8');
   const events=[];
   const layoutCalls=[];
+  const layoutOverlayCalls=[];
   class Pipe {
     constructor({fd}) {assert.equal(fd,92);events.push('adopt');}
     on() {}
@@ -70,6 +71,8 @@ function nativeVideoFixture({version=1,legacy=false,singleSlot=()=>true,latest=(
   const lib={func(signature) {
     const name=signature.match(/ur_\w+/)[0];
     if (legacy && ['ur_use_local_cursor','ur_use_latest_frame','ur_use_single_slot_encoder'].includes(name))
+      throw Error('unsupported symbol');
+    if (!hasLayoutOverlays && name==='ur_layout_overlays')
       throw Error('unsupported symbol');
     return (...args)=>{
       if (name==='ur_version') return version;
@@ -86,6 +89,7 @@ function nativeVideoFixture({version=1,legacy=false,singleSlot=()=>true,latest=(
       if (name==='ur_status') return 1;
       if (name==='ur_flash_enable') return true;
       if (name==='ur_layout') layoutCalls.push(args.slice(1));
+      if (name==='ur_layout_overlays') layoutOverlayCalls.push(args.slice(1));
     };
   }};
   const mod={exports:{}};
@@ -99,7 +103,7 @@ function nativeVideoFixture({version=1,legacy=false,singleSlot=()=>true,latest=(
   const launch=mod.exports.loadVideo('fixture',{getNativeWindowHandle:()=>Buffer.alloc(8,1)},version,{flashLab:true});
   const open=opts=>launch({role:'host',authentication:false,localCursor:false,displayId:1,socket,
     format:{width:3840,height:2160,fps:120,codec:'H265',kbps:100000},...opts});
-  return {launch,events,open,layoutCalls};
+  return {launch,events,open,layoutCalls,layoutOverlayCalls};
 }
 
 test('quality validates encoderSlots, omits default 2, and includes 1 on 60/120 FPS native only',()=>{
@@ -232,36 +236,79 @@ test('native-video calls ur_use_single_slot_encoder before transfer, cleans up o
   }
 });
 
-test('validLayout and session layout command permit y=0 ONLY for desktop fullscreen, never windowed or login',t=>{
+test('validLayout and session layout command permit y=0 and 12-element overlay ONLY for desktop fullscreen, never windowed or login',t=>{
   const full=[0,0,3024,1964,0,0,0,0];
+  const fullOverlay=[0,0,3024,1964,0,0,0,0,0,38,3024,51];
+  const fullDualOverlay=[0,0,3024,1964,2572,98,440,500,0,38,3024,51];
   const windowed=[0,51,1020,657,0,0,0,0];
+  const windowedOverlay=[0,51,1020,657,0,0,0,0,0,0,1020,51];
   assert.equal(validLayout(full),false);
   assert.equal(validLayout(full,false),false);
   assert.equal(validLayout(full,true),true);
   assert.equal(validLayout(windowed),true);
   assert.equal(validLayout(windowed,true),true);
-  for (const bad of [[0,0,0,1964,0,0,0,0],[0,0,3024,0,0,0,0,0],[0,-1,3024,1964,0,0,0,0],
-      [0,0,3024,1964,NaN,0,0,0],[0,0,32769,1964,0,0,0,0],[0,0,3024,1964]]) {
+  // 12-element chrome overlay layout is accepted ONLY when allowFullscreen === true.
+  assert.equal(validLayout(fullOverlay),false);
+  assert.equal(validLayout(fullOverlay,false),false);
+  assert.equal(validLayout(fullOverlay,1),false);
+  assert.equal(validLayout(windowedOverlay),false);
+  assert.equal(validLayout(windowedOverlay,false),false);
+  assert.equal(validLayout(fullOverlay,true),true);
+  assert.equal(validLayout(fullDualOverlay,true),true);
+  assert.equal(validLayout([0,0,3024,1964,0,0,0,0,0,0,0,0],true),true);
+  for (const bad of [
+      [0,0,0,1964,0,0,0,0],[0,0,3024,0,0,0,0,0],[0,-1,3024,1964,0,0,0,0],
+      [0,0,3024,1964,NaN,0,0,0],[0,0,32769,1964,0,0,0,0],[0,0,3024,1964],
+      [0,0,3024,1964,0,0,0,0,-1,38,3024,51],[0,0,3024,1964,0,0,0,0,0,-1,3024,51],
+      [0,0,3024,1964,0,0,0,0,0,38,-5,51],[0,0,3024,1964,0,0,0,0,0,38,3024,NaN],
+      [0,0,3024,1964,0,0,0,0,0,38,32769,51],[0,0,3024,1964,0,0,0,0,0,38,Infinity,51],
+      [0,0,3024,1964,0,0,0,0,0,38],[0,0,3024,1964,0,0,0,0,0,38,3024,51,0]]) {
     assert.equal(validLayout(bad,true),false);
   }
 
-  // native-video layout(rect, allowFullscreen) blocks y=0 on login even if allowFullscreen=true
-  const {open,layoutCalls}=nativeVideoFixture();
+  // When ur_layout_overlays is bound: pads 8-element calls with 0,0,0,0 and passes 12-element overlays directly,
+  // while blocking y=0 and 12-element layouts on windowed and login viewers.
+  const {open,layoutCalls,layoutOverlayCalls}=nativeVideoFixture({hasLayoutOverlays:true});
   const deskViewer=open({role:'viewer',authentication:false});
   deskViewer.layout(full);
   deskViewer.layout(full,false);
   deskViewer.layout(full,1);
+  deskViewer.layout(fullOverlay,false);
+  deskViewer.layout(windowedOverlay,false);
+  assert.equal(layoutOverlayCalls.length,0);
   assert.equal(layoutCalls.length,0);
   deskViewer.layout(full,true);
-  assert.deepEqual(layoutCalls,[full]);
+  deskViewer.layout(fullDualOverlay,true);
+  assert.deepEqual(layoutOverlayCalls,[[...full,0,0,0,0],fullDualOverlay]);
+  assert.equal(layoutCalls.length,0);
   deskViewer.stop();
 
   const loginViewer=open({role:'viewer',authentication:true,format:{...login,codec:'H265',kbps:40000}});
   loginViewer.layout(full,true);
-  assert.equal(layoutCalls.length,1);
+  loginViewer.layout(fullOverlay,true);
+  loginViewer.layout(windowedOverlay,true);
+  assert.equal(layoutOverlayCalls.length,2);
   loginViewer.layout(windowed,true);
-  assert.deepEqual(layoutCalls,[full,windowed]);
+  assert.deepEqual(layoutOverlayCalls,[[...full,0,0,0,0],fullDualOverlay,[...windowed,0,0,0,0]]);
   loginViewer.stop();
+
+  // Older dylib / Windows DLL without ur_layout_overlays falls back cleanly to 8-arg ur_layout.
+  const legacyFx=nativeVideoFixture({hasLayoutOverlays:false});
+  const legacyDesk=legacyFx.open({role:'viewer',authentication:false});
+  legacyDesk.layout(full,false);
+  legacyDesk.layout(fullOverlay,false);
+  assert.equal(legacyFx.layoutCalls.length,0);
+  legacyDesk.layout(full,true);
+  legacyDesk.layout(fullDualOverlay,true);
+  assert.deepEqual(legacyFx.layoutCalls,[full,fullDualOverlay.slice(0,8)]);
+  legacyDesk.stop();
+
+  const legacyLogin=legacyFx.open({role:'viewer',authentication:true,format:{...login,codec:'H265',kbps:40000}});
+  legacyLogin.layout(full,true);
+  legacyLogin.layout(fullOverlay,true);
+  legacyLogin.layout(windowed,true);
+  assert.deepEqual(legacyFx.layoutCalls,[full,fullDualOverlay.slice(0,8),windowed]);
+  legacyLogin.stop();
 
   // session.cjs forwards state.fullscreen === true && !view.authentication
   const desktopViewer=setupSession(t,{request:desktop,fullscreen:false});
@@ -269,18 +316,18 @@ test('validLayout and session layout command permit y=0 ONLY for desktop fullscr
   desktopViewer.opens[0].onReady();
   desktopViewer.c.command(desktopViewer.state.session.id,'layout',full);
   desktopViewer.state.fullscreen=true;
-  desktopViewer.c.command(desktopViewer.state.session.id,'layout',full);
+  desktopViewer.c.command(desktopViewer.state.session.id,'layout',fullOverlay);
   assert.deepEqual(desktopViewer.layouts,[
     {rect:full,allowFullscreen:false},
-    {rect:full,allowFullscreen:true}
+    {rect:fullOverlay,allowFullscreen:true}
   ]);
 
   const lockedViewer=setupSession(t,{request:desktop,locked:true,fullscreen:true});
   lockedViewer.c.command(lockedViewer.state.session.id,'openLogin');
   lockedViewer.link.emit('message',{type:'videoReady',authentication:true,format:{...login,kbps:40000,codec:'H265'}});
   lockedViewer.opens[0].onReady();
-  lockedViewer.c.command(lockedViewer.state.session.id,'layout',full);
-  assert.deepEqual(lockedViewer.layouts,[{rect:full,allowFullscreen:false}]);
+  lockedViewer.c.command(lockedViewer.state.session.id,'layout',fullOverlay);
+  assert.deepEqual(lockedViewer.layouts,[{rect:fullOverlay,allowFullscreen:false}]);
 });
 
 test('UI persists encoderSlots, preserves preference across 30 FPS toggles, and omits default 2',async t=>{

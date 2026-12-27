@@ -5,20 +5,23 @@ import {createHudCanvasRenderer} from './hud-canvas.mjs';
 import {createHistory} from './history.mjs';
 import {createExportSender} from './export-chunks.mjs';
 
-export function computeFullscreenTopInset(win, platform) {
+export function computeFullscreenTopInset(win, platform, measuredInset) {
   if (platform !== 'darwin') return 0;
-  // In macOS native fullscreen, hovering the top edge slides down the native
-  // titlebar (~32 pt) above the webview; on non-notch displays the macOS menu
-  // bar (~25 pt) also slides inside the fullscreen bounds (~57 pt total).
-  // On notch MacBooks, screen.height - innerHeight reflects the notch strip
-  // that already hosts the menu bar, so only titlebar clearance is needed.
+  if (typeof measuredInset === 'number' && Number.isFinite(measuredInset) && measuredInset >= 0) {
+    return Math.round(measuredInset);
+  }
+  // Fallback when main-process display/window metrics are not yet available:
+  // on notch MacBooks, screen.height - innerHeight reflects the notch strip
+  // that already hosts the menu bar, so only native fullscreen titlebar
+  // clearance (~32 pt on macOS 26/27) is needed. On non-notch displays both
+  // the menu bar (~25 pt) and titlebar (~32 pt) slide inside the window.
   const screenH = win?.screen?.height;
   const innerH = win?.innerHeight;
   if (Number.isFinite(screenH) && Number.isFinite(innerH) &&
       screenH > 0 && innerH > 0 && screenH - innerH >= 20) {
-    return 38;
+    return 32;
   }
-  return 60;
+  return 57;
 }
 
 export function createFullscreenBar({
@@ -47,8 +50,27 @@ export function createFullscreenBar({
   let ac = null;
   let currentPlatform;
   let topInset = 0;
+  let measuredTopInset;
+  let measuredNotchStrip;
 
   const topLeaveEdgePx = Math.max(revealEdgePx, 24);
+  const currentNotchStrip = () => {
+    const screenH = win?.screen?.height;
+    const innerH = win?.innerHeight;
+    if (!Number.isFinite(screenH) || !Number.isFinite(innerH) || screenH <= 0 || innerH <= 0) {
+      return null;
+    }
+    return screenH - innerH >= 20;
+  };
+  const setMeasuredInset = val => {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      measuredTopInset = Math.round(val);
+      measuredNotchStrip = currentNotchStrip();
+    } else if (val === null) {
+      measuredTopInset = undefined;
+      measuredNotchStrip = undefined;
+    }
+  };
   const isAuth = () => Boolean(stage?.classList?.contains?.('authentication') ||
     stage?.classList?.has?.('authentication'));
   const inBar = node => Boolean(bar && node && (node === bar || bar.contains?.(node)));
@@ -64,7 +86,7 @@ export function createFullscreenBar({
     return Math.max(hideZonePx, bottom + 24, topInset + hideZonePx);
   };
   function syncTopInset() {
-    const next = active ? computeFullscreenTopInset(win, currentPlatform) : 0;
+    const next = active ? computeFullscreenTopInset(win, currentPlatform, measuredTopInset) : 0;
     if (next === topInset) return false;
     topInset = next;
     if (next > 0) stage?.style?.setProperty?.('--fullscreen-bar-inset', `${next}px`);
@@ -171,9 +193,11 @@ export function createFullscreenBar({
     clearTimers();
     setRevealed(true);
   }
-  function setExternalTopHover(enabled) {
+  function setExternalTopHover(enabled, nextMeasuredInset) {
     const next = Boolean(enabled);
     const prev = externalTopHover;
+    if (nextMeasuredInset !== undefined) setMeasuredInset(nextMeasuredInset);
+    const insetChanged = active ? syncTopInset() : false;
     externalTopHover = next;
     if (!active || isAuth()) {
       externalTopHover = false;
@@ -181,9 +205,15 @@ export function createFullscreenBar({
     }
     if (next) {
       clearTimers();
-      if (dragging) return false;
-      return setRevealed(true);
+      if (dragging) {
+        if (insetChanged && revealed) onChange?.();
+        return false;
+      }
+      const changed = setRevealed(true);
+      if (!changed && insetChanged && revealed) onChange?.();
+      return changed;
     }
+    if (insetChanged && revealed) onChange?.();
     if (prev && revealed) {
       if (pointerLeftTop) {
         pointerLeftTop = false;
@@ -195,6 +225,13 @@ export function createFullscreenBar({
   }
   function onResize() {
     if (!active) return;
+    if (measuredTopInset !== undefined && measuredNotchStrip !== null) {
+      const nextNotch = currentNotchStrip();
+      if (nextNotch !== null && nextNotch !== measuredNotchStrip) {
+        measuredTopInset = undefined;
+        measuredNotchStrip = undefined;
+      }
+    }
     if (syncTopInset() && revealed) onChange?.();
   }
   function onBarFocusIn() {
@@ -237,10 +274,15 @@ export function createFullscreenBar({
     bar?.addEventListener('focusin', onBarFocusIn, {signal});
     bar?.addEventListener('focusout', onBarFocusOut, {signal});
   }
-  function setActive(enabled, platform = currentPlatform) {
+  function setActive(enabled, platform = currentPlatform, nextMeasuredInset) {
     currentPlatform = platform;
+    if (nextMeasuredInset !== undefined) setMeasuredInset(nextMeasuredInset);
     const want = Boolean(enabled) && !isAuth();
     if (want === active) {
+      if (!want) {
+        measuredTopInset = undefined;
+        measuredNotchStrip = undefined;
+      }
       const insetChanged = syncTopInset();
       if (!want) {
         externalTopHover = false;
@@ -255,6 +297,10 @@ export function createFullscreenBar({
     }
     active = want;
     revealed = false;
+    if (!active) {
+      measuredTopInset = undefined;
+      measuredNotchStrip = undefined;
+    }
     syncTopInset();
     if (active) {
       attach();
@@ -279,7 +325,7 @@ export function createFullscreenBar({
 }
 
 export function bootApp() {
-  const {command,listen}=window.uni;
+  const {command,listen,winServiceAction}=window.uni;
   let session,media,history,loginRequest,exportChunks,platform,hudOverlaySupported;
   let latestStatsRow,statsDirty=false;
   const ui=createUI({
@@ -312,12 +358,16 @@ export function bootApp() {
     },
     refresh:()=>command('refresh'),
     permission:kind=>command('permission',kind),
-    setTheme:mode=>command('theme',mode)
+    setTheme:mode=>command('theme',mode),
+    winServiceAction:payload=>{if (!session) return winServiceAction?.(payload);},
+    onNoticeToggle:()=>media?.layout?.()
   });
   const watching=()=>session?.role==='viewer' && session.phase==='streaming';
   const diagnostics=()=>watching() && !session.authentication;
   const canUseCanvasHud=()=>hudOverlaySupported===true || (hudOverlaySupported===undefined && platform==='darwin');
   const stage=document.getElementById('stage');
+  const stageBar=stage?.querySelector?.('.bar');
+  const stageTop=stage?.querySelector?.('.stage-top');
   const hudCanvas=createHudCanvasRenderer();
   let cachedHudDipRect=null;
   let hudFrameSent=false;
@@ -353,9 +403,47 @@ export function bootApp() {
     if (width < 1 || height < 1 || width > 4096 || height > 4096) return null;
     return [left, top, width, height];
   }
+  function computeTopOverlayRect() {
+    if (!fullscreenBar.isActive()) return null;
+    const nodes=[];
+    const barRevealed=fullscreenBar.isRevealed() && stageBar && stageBar.hidden!==true;
+    if (barRevealed) nodes.push(stageBar);
+    const hdrNotice=document.getElementById('hdr-notice');
+    if (hdrNotice?.hidden===false) nodes.push(hdrNotice);
+    const uacNotice=document.getElementById('uac-notice');
+    if (uacNotice?.hidden===false) nodes.push(uacNotice);
+    if (!nodes.length) return null;
+    let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
+    for (const node of nodes) {
+      const rect=node.getBoundingClientRect?.();
+      if (!rect) continue;
+      const x=Number.isFinite(rect.x) ? rect.x : rect.left;
+      const y=Number.isFinite(rect.y) ? rect.y : rect.top;
+      const w=rect.width;
+      const h=rect.height;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) ||
+          w<=0 || h<=0) continue;
+      const left=Math.max(0, x);
+      const top=Math.max(0, y);
+      const right=Math.max(left, x + w);
+      const bottom=Math.max(top, y + h);
+      if (right<=left || bottom<=top) continue;
+      if (left<minX) minX=left;
+      if (top<minY) minY=top;
+      if (right>maxX) maxX=right;
+      if (bottom>maxY) maxY=bottom;
+    }
+    if (!Number.isFinite(minX) || maxX<=minX || maxY<=minY) return null;
+    // Extend the Metal chrome cutout all the way to y = 0 whenever .bar is
+    // revealed so Metal never renders remote desktop pixels behind or between
+    // macOS's sliding titlebar and .bar (backed by .stage-top's opaque fill).
+    if (barRevealed) minY=0;
+    return {x:minX, y:minY, w:maxX-minX, h:maxY-minY};
+  }
+  const hasTopOverlay=()=>computeTopOverlayRect()!==null;
   const wantCanvasOverlay=()=>Boolean(
     diagnostics() && !session.trial && fullscreenBar.isActive() && !fullscreenBar.isRevealed() &&
-    panel.isOpen() && cachedHudDipRect && canUseCanvasHud() && hudCanvas.isSupported()
+    !hasTopOverlay() && panel.isOpen() && cachedHudDipRect && canUseCanvasHud() && hudCanvas.isSupported()
   );
   function renderAndSendHudFrame(targetId) {
     if (!wantCanvasOverlay() || session?.id!==targetId) return false;
@@ -380,7 +468,7 @@ export function bootApp() {
   }
   const fullscreenBar=createFullscreenBar({
     stage,
-    bar:stage?.querySelector?.('.bar'),
+    bar:stageBar,
     onChange:()=>{
       if (!fullscreenBar.isActive() || fullscreenBar.isRevealed()) {
         cancelHudRender();
@@ -398,7 +486,7 @@ export function bootApp() {
   },{isLogin:()=>session?.authentication===true,getPlatform:()=>platform});
   const notifyHudDirty=({structural=false,scroll=false}={})=>{
     if (!diagnostics() || session.trial || !fullscreenBar.isActive() || fullscreenBar.isRevealed() ||
-        !panel.isOpen() || !canUseCanvasHud() || !hudCanvas.isSupported()) return;
+        hasTopOverlay() || !panel.isOpen() || !canUseCanvasHud() || !hudCanvas.isSupported()) return;
     const targetId=session.id;
     if (structural || !cachedHudDipRect) {
       media?.layout?.();
@@ -460,11 +548,15 @@ export function bootApp() {
       video.dataset.nativeHeight=String(height);
       const r=video.getBoundingClientRect();
       const p=hud.getBoundingClientRect();
-      command('layout',[r.x,r.y,r.width,r.height,p.x,p.y,p.width,p.height],id);
+      const topOverlay=computeTopOverlayRect();
+      const layoutRect=topOverlay
+        ? [r.x,r.y,r.width,r.height,p.x,p.y,p.width,p.height,topOverlay.x,topOverlay.y,topOverlay.w,topOverlay.h]
+        : [r.x,r.y,r.width,r.height,p.x,p.y,p.width,p.height];
+      command('layout',layoutRect,id);
       const dipRect=computeClippedHudRect(r, p);
       const useCanvas=Boolean(
         diagnostics() && !session.trial && fullscreenBar.isActive() && !fullscreenBar.isRevealed() &&
-        panel.isOpen() && dipRect && canUseCanvasHud() && hudCanvas.isSupported()
+        topOverlay===null && panel.isOpen() && dipRect && canUseCanvasHud() && hudCanvas.isSupported()
       );
       if (useCanvas) {
         cachedHudDipRect=dipRect;
@@ -484,6 +576,7 @@ export function bootApp() {
     const observer=new ResizeObserver(layout);
     observer.observe(video);
     observer.observe(hud);
+    if (stageTop) observer.observe(stageTop);
     window.addEventListener('resize',layout);
     return {layout,stop(){
       observer.disconnect();
@@ -558,11 +651,11 @@ export function bootApp() {
         panel.setLatestFrame(session.latestFrameRequested,session.video?.latestFrame);
         panel.setEncoderSlots?.(session.encoderSlotsRequested,session.video?.encoderSlots);
       }
-      if (!fullscreenBar.setActive(payload.fullscreen===true && diagnostics(), payload.platform)) media?.layout?.();
+      if (!fullscreenBar.setActive(payload.fullscreen===true && diagnostics(), payload.platform, payload.fullscreenTopInset)) media?.layout?.();
       return;
     }
     if(type==='fullscreenTop') {
-      fullscreenBar.setExternalTopHover(payload?.active===true);
+      fullscreenBar.setExternalTopHover(payload?.active===true, payload?.topInset);
       return;
     }
     if(!session || session.id!==payload.id) return;

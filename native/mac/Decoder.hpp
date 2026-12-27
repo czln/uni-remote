@@ -32,6 +32,7 @@ class Decoder final {
     std::shared_ptr<StillFeedback> still;
     OnAudio onAudio;
     std::array<uint8_t,maxAudioPayload> audioBuf{};
+    bool authentication=false;
     VTDecompressionSessionRef session=nullptr;
     CMVideoFormatDescriptionRef desc=nullptr;
     DecodeSlots capacity;
@@ -42,14 +43,17 @@ class Decoder final {
     void decoded(Image image,Timing timing,uint64_t seq,uint64_t first,bool patchFrame);
     bool readPatch(const Packet& p,uint64_t first);
 #endif
+    bool useHdr() const noexcept;
     bool configure(const Packet &p);
     bool readFrame(const Packet &p,uint64_t first);
     bool readAudio(const Packet &p);
     bool accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_t bytes);
     void reset();
 public:
-    Decoder(Link link,Display display,std::shared_ptr<StillFeedback> still={},OnAudio onAudio={})
-        : link(link),display(std::move(display)),still(std::move(still)),onAudio(std::move(onAudio)) {}
+    Decoder(Link link,Display display,std::shared_ptr<StillFeedback> still={},OnAudio onAudio={},
+            bool authentication=false)
+        : link(link),display(std::move(display)),still(std::move(still)),onAudio(std::move(onAudio)),
+          authentication(authentication) {}
     ~Decoder() { reset(); }
     Decoder(const Decoder&)=delete;
     Decoder& operator=(const Decoder&)=delete;

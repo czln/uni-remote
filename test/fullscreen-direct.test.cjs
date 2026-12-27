@@ -71,8 +71,21 @@ function computeMetalFullscreenViewport(outputWidth,outputHeight,formatWidth,for
   return {letterbox,vx,vy,vw,vh};
 }
 
-test('style.css hides .bar only for non-authentication unrevealed fullscreen-immersive stage',()=>{
+test('index.html and style.css float .stage-top as fullscreen overlay without shifting windowed or login flow',()=>{
+  const html=readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
   const css=readFileSync(path.resolve(__dirname,'../src/renderer/style.css'),'utf8');
+  const stageIdx=html.indexOf('id="stage"');
+  const topStart=html.indexOf('<div class="stage-top">',stageIdx);
+  const barEnd=html.indexOf('</header>',topStart);
+  const hdrIdx=html.indexOf('id="hdr-notice"',topStart);
+  const uacIdx=html.indexOf('id="uac-notice"',topStart);
+  const videoIdx=html.indexOf('id="remote-video"',stageIdx);
+  assert.ok(stageIdx>0 && topStart>stageIdx && barEnd>topStart && hdrIdx>barEnd && uacIdx>hdrIdx && videoIdx>uacIdx);
+
+  assert.match(css,/\.stage-top\s*\{[^}]*flex:\s*none;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/);
+  assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\)\s+\.stage-top\s*\{[^}]*position:\s*absolute;[^}]*top:\s*0;[^}]*left:\s*0;[^}]*right:\s*0;[^}]*z-index:\s*5;[^}]*pointer-events:\s*none;/);
+  assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\)\.bar-revealed\s+\.stage-top\s*\{[^}]*background:\s*#13151a;[^}]*pointer-events:\s*auto;/);
+  assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\)\s+\.stage-top\s*>\s*\*\s*\{\s*pointer-events:\s*auto;\s*\}/);
   assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\):not\(\.bar-revealed\)\s+\.bar\s*\{\s*display\s*:\s*none\s*;?\s*\}/);
   assert.match(css,/(?:^|\n)\.bar\s*\{[^}]*flex:\s*none;/);
   assert.match(css,/body\.platform-darwin\.is-fullscreen\s+\.bar\s*\{[^}]*-webkit-app-region:\s*no-drag/);
@@ -237,23 +250,39 @@ test('top-edge hover reveals .bar only when no buttons are held, and moving belo
   assert.equal(changes,6);
 });
 
-test('bootApp wires fullscreen-immersive layout (y=0 vs y=51) and keeps login bar visible',async t=>{
+test('bootApp keeps fullscreen video stationary with 12-element .bar overlay and keeps windowed/login in flex flow',async t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   const {bootApp}=await import('../src/renderer/app.mjs');
   const html=readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
   const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new MockNode()]));
   const bar=new MockNode();
+  const stageTop=new MockNode();
   const stage=nodes.stage;
-  stage.querySelector=selector=>selector==='.bar'?bar:new MockNode();
+  const stageProps=new Map();
+  stage.style={
+    setProperty:(k,v)=>stageProps.set(k,v),
+    removeProperty:k=>stageProps.delete(k)
+  };
+  stage.querySelector=selector=>selector==='.bar'?bar:selector==='.stage-top'?stageTop:new MockNode();
   const video=nodes['remote-video'];
   const hud=nodes['perf-hud'];
   hud.hidden=true;
   const fullW=1512, fullH=982, barH=51;
+  const isImmersive=()=>stage.classList.contains('fullscreen-immersive') &&
+    !stage.classList.contains('authentication');
+  const barTop=()=>Number.parseInt(stageProps.get('--fullscreen-bar-inset')||'0',10);
+  bar.getBoundingClientRect=()=>{
+    if (isImmersive()) {
+      if (!stage.classList.contains('bar-revealed')) return {x:0,y:0,left:0,top:0,width:0,height:0};
+      const top=barTop();
+      return {x:0,y:top,left:0,top,width:fullW,height:barH,bottom:top+barH};
+    }
+    return {x:0,y:0,left:0,top:0,width:fullW,height:barH,bottom:barH};
+  };
+  // In fullscreen immersive desktop, <video> stays 100% stationary at (0, 0, fullW, fullH)
+  // regardless of whether .bar is hidden or revealed; windowed and login keep normal y = 51 flex flow.
   video.getBoundingClientRect=()=>{
-    const barHidden=stage.classList.contains('fullscreen-immersive') &&
-      !stage.classList.contains('authentication') &&
-      !stage.classList.contains('bar-revealed');
-    const y=barHidden?0:barH;
+    const y=isImmersive()?0:barH;
     return {x:0,y,left:0,top:y,width:fullW,height:fullH-y};
   };
   hud.getBoundingClientRect=()=>hud.hidden
@@ -277,8 +306,11 @@ test('bootApp wires fullscreen-immersive layout (y=0 vs y=51) and keeps login ba
   });
 
   const commands=[];
+  const observed=[];
+  const resizeCallbacks=[];
   let listener;
   const win=Object.assign(new EventTarget(),{
+    screen:{height:982},innerHeight:949,innerWidth:fullW,
     localStorage:{getItem:()=>null,setItem(){}},
     uni:{
       command:(action,payload,id)=>commands.push([action,payload,id]),
@@ -296,7 +328,11 @@ test('bootApp wires fullscreen-immersive layout (y=0 vs y=51) and keeps login ba
     createElementNS:()=>new MockNode()
   });
   global.Option=MockNode;
-  global.ResizeObserver=class {observe(){} disconnect(){}};
+  global.ResizeObserver=class {
+    constructor(cb){this.cb=cb;resizeCallbacks.push(cb);}
+    observe(target){observed.push(target);}
+    disconnect(){}
+  };
   Object.defineProperty(global,'navigator',{value:{userActivation:{isActive:true}},configurable:true});
   nodes.resolution.value='3840x2160';
   nodes.fps.value='120';
@@ -316,41 +352,50 @@ test('bootApp wires fullscreen-immersive layout (y=0 vs y=51) and keeps login ba
   };
   const layouts=()=>commands.filter(([a])=>a==='layout').map(([,rect])=>rect);
 
-  // Start native desktop viewer in windowed mode.
+  // Start native desktop viewer in windowed mode: 8-element layout with y = 51 flex flow.
   listener('state',{...baseState,session:{...desktopSession,phase:'negotiating'}});
   listener('begin',{id:'desk-1',role:'viewer',native:true,settings:{width:3840,height:2160,fps:120}});
   listener('state',{...baseState,session:desktopSession,fullscreen:false});
   assert.equal(stage.classList.contains('fullscreen-immersive'),false);
+  assert.equal(observed.includes(stageTop),true,'.stage-top must be observed by ResizeObserver');
   assert.deepEqual(layouts().at(-1),[0,barH,fullW,fullH-barH,0,0,0,0]);
 
-  // Enter fullscreen: .bar hides and layout expands to [0, 0, fullW, fullH, 0, 0, 0, 0].
+  // Enter fullscreen: .bar hides and layout expands to 8-element [0, 0, fullW, fullH, 0, 0, 0, 0].
   listener('state',{...baseState,session:desktopSession,fullscreen:true});
   assert.equal(stage.classList.contains('fullscreen-immersive'),true);
   assert.equal(stage.classList.contains('bar-revealed'),false);
   assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
 
-  // Hover top edge: .bar reveals and layout pushes video back to y = 51.
+  // Hover top edge: .bar reveals as an overlay — video stays stationary at [0, 0, fullW, fullH]
+  // and layout sends 12-element chrome cutout starting at y = 0 down to bar.bottom [..., 0, 0, fullW, 32 + 51]!
   win.dispatchEvent(pointerEvent('pointermove',{clientY:0,buttons:0}));
   assert.equal(stage.classList.contains('bar-revealed'),true);
-  assert.deepEqual(layouts().at(-1),[0,barH,fullW,fullH-barH,0,0,0,0]);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH]);
+
+  // Dynamic .stage-top height change via ResizeObserver triggers layout() immediately.
+  const countBeforeResize=layouts().length;
+  resizeCallbacks.at(-1)();
+  assert.equal(layouts().length,countBeforeResize+1);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH]);
 
   // Periodic state updates while revealed must NOT prematurely hide .bar.
   listener('state',{...baseState,session:desktopSession,fullscreen:true});
   assert.equal(stage.classList.contains('bar-revealed'),true);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH]);
 
-  // Move below hide zone: after 500 ms .bar hides and returns to y = 0 full-screen layout.
+  // Move below hide zone: after 500 ms .bar hides and returns to 8-element [0, 0, fullW, fullH, 0, 0, 0, 0].
   win.dispatchEvent(pointerEvent('pointermove',{clientY:250,buttons:0}));
   t.mock.timers.tick(500);
   assert.equal(stage.classList.contains('bar-revealed'),false);
   assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
 
-  // Exit fullscreen: classes cleared and windowed y = 51 layout sent.
+  // Exit fullscreen: classes cleared and windowed 8-element y = 51 layout sent.
   listener('state',{...baseState,session:desktopSession,fullscreen:false});
   assert.equal(stage.classList.contains('fullscreen-immersive'),false);
   assert.equal(stage.classList.contains('bar-revealed'),false);
   assert.deepEqual(layouts().at(-1),[0,barH,fullW,fullH-barH,0,0,0,0]);
 
-  // System login session in fullscreen MUST NEVER hide .bar.
+  // System login session in fullscreen MUST NEVER hide .bar or send 12-element overlay layout.
   const loginSession={
     id:'login-1',role:'viewer',phase:'streaming',authentication:true,host:peer.host,peer,
     loginDeadlineMs:Date.now()+60000,video:{width:1920,height:1080,fps:30}
@@ -442,12 +487,16 @@ test('macOS fullscreen revealed .bar clears native sliding titlebar/menubar and 
   assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\)\.bar-revealed\s+\.bar\s*\{[^}]*margin-top\s*:\s*var\(--fullscreen-bar-inset,\s*0px\)/);
   assert.match(perfCss,/#stage\.fullscreen-immersive:not\(\.authentication\)\.bar-revealed\s+\.perf-hud\s*\{[^}]*top\s*:\s*calc\(60px\s*\+\s*var\(--fullscreen-bar-inset,\s*0px\)\)/);
 
-  // Notch MacBook Pro (menu bar sits in notch strip above contentView -> 38px titlebar inset).
-  assert.equal(computeFullscreenTopInset({screen:{height:982},innerHeight:949},'darwin'),38);
-  // Non-notch / external macOS display (menu bar + titlebar slide inside contentView -> 60px inset).
-  assert.equal(computeFullscreenTopInset({screen:{height:1440},innerHeight:1440},'darwin'),60);
-  // Non-macOS platforms need no top inset.
-  assert.equal(computeFullscreenTopInset({screen:{height:1080},innerHeight:1080},'win32'),0);
+  // Notch MacBook Pro fallback (menu bar sits in notch strip above contentView -> 32px titlebar inset).
+  assert.equal(computeFullscreenTopInset({screen:{height:982},innerHeight:949},'darwin'),32);
+  // Non-notch / external macOS display fallback (menu bar 25pt + titlebar 32pt -> 57px inset).
+  assert.equal(computeFullscreenTopInset({screen:{height:1440},innerHeight:1440},'darwin'),57);
+  // Explicit main-process measured inset takes precedence (e.g. macOS 14/15 28pt notched, 53pt non-notched, 64pt Large menu bar).
+  assert.equal(computeFullscreenTopInset({screen:{height:982},innerHeight:949},'darwin',28),28);
+  assert.equal(computeFullscreenTopInset({screen:{height:1440},innerHeight:1440},'darwin',53),53);
+  assert.equal(computeFullscreenTopInset({screen:{height:1440},innerHeight:1440},'darwin',64),64);
+  // Non-macOS platforms need no top inset even if a value is passed.
+  assert.equal(computeFullscreenTopInset({screen:{height:1080},innerHeight:1080},'win32',32),0);
 
   const props=new Map();
   const stage=new MockNode();
@@ -464,10 +513,20 @@ test('macOS fullscreen revealed .bar clears native sliding titlebar/menubar and 
   let changes=0;
   const ctrl=createFullscreenBar({stage,bar,win,doc,onChange:()=>{changes++;}});
 
-  // Enter macOS notch fullscreen: inset is 38px.
+  // Enter macOS notch fullscreen: fallback inset is 32px.
   assert.equal(ctrl.setActive(true,'darwin'),true);
-  assert.equal(ctrl.topInset(),38);
-  assert.equal(props.get('--fullscreen-bar-inset'),'38px');
+  assert.equal(ctrl.topInset(),32);
+  assert.equal(props.get('--fullscreen-bar-inset'),'32px');
+
+  // Main-process measured inset (e.g. macOS 14/15 28px titlebar) applies immediately via setActive.
+  assert.equal(ctrl.setActive(true,'darwin',28),false);
+  assert.equal(ctrl.topInset(),28);
+  assert.equal(props.get('--fullscreen-bar-inset'),'28px');
+
+  // Restore 32px measured inset for macOS 26/27 notched display.
+  assert.equal(ctrl.setActive(true,'darwin',32),false);
+  assert.equal(ctrl.topInset(),32);
+  assert.equal(props.get('--fullscreen-bar-inset'),'32px');
 
   // Fast flick straight into macOS menu bar (documentElement mouseleave at clientY <= 0) reveals .bar.
   docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:-1,buttons:1}));
@@ -475,22 +534,31 @@ test('macOS fullscreen revealed .bar clears native sliding titlebar/menubar and 
   docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:0,buttons:0}));
   assert.equal(ctrl.isRevealed(),true);
 
-  // Hovering the offset buttons (y = 38..89px, well below legacy 72px) must NEVER auto-hide .bar.
-  win.dispatchEvent(pointerEvent('pointermove',{clientY:88,buttons:0}));
+  // Hovering the offset buttons (y = 32..83px, below legacy 72px) must NEVER auto-hide .bar.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:82,buttons:0}));
   t.mock.timers.tick(2000);
   assert.equal(ctrl.isRevealed(),true);
 
-  // Moving to an external non-notch display updates inset to 60px and notifies layout while revealed.
+  // Moving to an external non-notch display clears stale notch measured inset, updates to 57px, and notifies layout while revealed.
   const beforeResizeChanges=changes;
   win.screen={height:1440};
   win.innerHeight=1440;
   win.dispatchEvent(new Event('resize'));
-  assert.equal(ctrl.topInset(),60);
-  assert.equal(props.get('--fullscreen-bar-inset'),'60px');
+  assert.equal(ctrl.topInset(),57);
+  assert.equal(props.get('--fullscreen-bar-inset'),'57px');
   assert.equal(changes,beforeResizeChanges+1);
 
-  // On non-notch display (.bar bottom = 111px), hovering y = 110px stays open; y = 160px hides after 500 ms.
-  win.dispatchEvent(pointerEvent('pointermove',{clientY:110,buttons:0}));
+  // Main-process live inset update on external display (e.g. 64px Large menu bar) updates immediately while revealed.
+  ctrl.setExternalTopHover(true,64);
+  assert.equal(ctrl.topInset(),64);
+  assert.equal(props.get('--fullscreen-bar-inset'),'64px');
+  assert.equal(changes,beforeResizeChanges+2);
+  ctrl.setExternalTopHover(false,57);
+  assert.equal(ctrl.topInset(),57);
+  assert.equal(props.get('--fullscreen-bar-inset'),'57px');
+
+  // On non-notch display (.bar bottom = 108px), hovering y = 107px stays open; y = 160px hides after 500 ms.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:107,buttons:0}));
   t.mock.timers.tick(2000);
   assert.equal(ctrl.isRevealed(),true);
   win.dispatchEvent(pointerEvent('pointermove',{clientY:160,buttons:0}));
@@ -613,27 +681,35 @@ test('setExternalTopHover reveals .bar across native titlebar/blur and hides cle
   ctrl.destroy();
 });
 
-test('bootApp wires fullscreenTop IPC events to reveal and auto-hide .bar and update layout',async t=>{
+test('bootApp wires fullscreenTop IPC events to reveal/hide 12-element chrome overlay while video stays stationary',async t=>{
   t.mock.timers.enable({apis:['setTimeout','Date']});
   const {bootApp}=await import('../src/renderer/app.mjs');
   const html=readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
   const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new MockNode()]));
   const bar=new MockNode();
+  const stageTop=new MockNode();
   const stage=nodes.stage;
-  stage.style={setProperty(){},removeProperty(){}};
-  stage.querySelector=selector=>selector==='.bar'?bar:new MockNode();
+  const stageProps=new Map();
+  stage.style={
+    setProperty:(k,v)=>stageProps.set(k,v),
+    removeProperty:k=>stageProps.delete(k)
+  };
+  stage.querySelector=selector=>selector==='.bar'?bar:selector==='.stage-top'?stageTop:new MockNode();
   const video=nodes['remote-video'];
   const hud=nodes['perf-hud'];
   hud.hidden=true;
-  const fullW=1512, fullH=945, barTop=38, barH=51;
-  bar.getBoundingClientRect=()=>({x:0,y:barTop,left:0,top:barTop,width:fullW,height:barH,bottom:barTop+barH});
-  video.getBoundingClientRect=()=>{
-    const barHidden=stage.classList.contains('fullscreen-immersive') &&
-      !stage.classList.contains('authentication') &&
-      !stage.classList.contains('bar-revealed');
-    const y=barHidden?0:barTop+barH;
-    return {x:0,y,left:0,top:y,width:fullW,height:fullH-y};
+  const fullW=1512, fullH=949, barH=51, noticeH=34;
+  const barTop=()=>Number.parseInt(stageProps.get('--fullscreen-bar-inset')||'0',10);
+  bar.getBoundingClientRect=()=>stage.classList.contains('bar-revealed')
+    ? {x:0,y:barTop(),left:0,top:barTop(),width:fullW,height:barH,bottom:barTop()+barH}
+    : {x:0,y:0,left:0,top:0,width:0,height:0};
+  nodes['hdr-notice'].getBoundingClientRect=()=>{
+    if (nodes['hdr-notice'].hidden!==false) return {x:0,y:0,left:0,top:0,width:0,height:0};
+    const y=stage.classList.contains('bar-revealed')?barTop()+barH:0;
+    return {x:0,y,left:0,top:y,width:fullW,height:noticeH,bottom:y+noticeH};
   };
+  // Fullscreen <video> never shifts when .bar or notices reveal/hide.
+  video.getBoundingClientRect=()=>({x:0,y:0,left:0,top:0,width:fullW,height:fullH});
   hud.getBoundingClientRect=()=>({x:0,y:0,left:0,top:0,width:0,height:0});
 
   let app;
@@ -700,71 +776,141 @@ test('bootApp wires fullscreenTop IPC events to reveal and auto-hide .bar and up
   assert.equal(stage.classList.contains('bar-revealed'),false);
   assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
 
-  // Main process reports cursor entered macOS notch / menu bar -> .bar reveals and video moves below .bar.
-  listener('fullscreenTop',{active:true});
-  assert.equal(stage.classList.contains('bar-revealed'),true);
-  assert.deepEqual(layouts().at(-1),[0,barTop+barH,fullW,fullH-(barTop+barH),0,0,0,0]);
+  // Standalone #hdr-notice while .bar is hidden sits cleanly at y = 0 with zero wasted top inset.
+  listener('state',{...baseState,session:{...desktopSession,hdrNotice:'已降级 SDR'},fullscreen:true,fullscreenTopInset:32});
+  assert.equal(stage.classList.contains('bar-revealed'),false);
+  assert.equal(nodes['hdr-notice'].hidden,false);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,noticeH]);
 
-  // Main process reports cursor left keepalive zone -> after 500 ms .bar hides and Direct-to-Display returns.
-  listener('fullscreenTop',{active:false});
+  // Main process reports cursor entered macOS notch / menu bar -> .bar reveals above #hdr-notice
+  // with 12-element chrome overlay cutout covering y = 0 .. notice.bottom [..., 0, 0, fullW, 32 + 51 + 34]
+  // so zero remote wallpaper pixels can ever peek above .bar.
+  listener('fullscreenTop',{active:true,topInset:32});
+  assert.equal(stage.classList.contains('bar-revealed'),true);
+  assert.equal(stageProps.get('--fullscreen-bar-inset'),'32px');
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH+noticeH]);
+
+  // Dismissing #hdr-notice while .bar stays revealed narrows chrome cutout back to y = 0 .. bar.bottom.
+  nodes['hdr-notice-close'].onclick();
+  assert.equal(nodes['hdr-notice'].hidden,true);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH]);
+
+  // Dynamic inset override (e.g. macOS 14/15 28px titlebar) immediately adjusts inset and cutout height.
+  listener('fullscreenTop',{active:true,topInset:28});
+  assert.equal(stageProps.get('--fullscreen-bar-inset'),'28px');
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,28+barH]);
+  listener('fullscreenTop',{active:true,topInset:32});
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0,0,0,fullW,32+barH]);
+
+  // Main process reports cursor left keepalive zone -> after 500 ms .bar hides and 8-element Direct-to-Display returns.
+  listener('fullscreenTop',{active:false,topInset:32});
   t.mock.timers.tick(500);
   assert.equal(stage.classList.contains('bar-revealed'),false);
   assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
 });
 
-test('main-process fullscreenTop cursor zone and monitor handle notch, non-notch, multi-display, and lifecycle cleanly',t=>{
+test('main-process fullscreenTop inset, cursor zone, and monitor handle macOS 14/15/26/27, notch, non-notch, multi-display, and lifecycle cleanly',t=>{
   t.mock.timers.enable({apis:['setInterval']});
-  const {classifyFullscreenTopCursor,createMacFullscreenTopMonitor}=require('../src/main/window-fullscreen.cjs');
+  const {
+    macTitlebarHeight,
+    computeMacFullscreenTopInset,
+    measureMacFullscreenTopInset,
+    classifyFullscreenTopCursor,
+    createMacFullscreenTopMonitor
+  }=require('../src/main/window-fullscreen.cjs');
 
-  // 14" notch MacBook Pro: display y=0..982, fullscreen window y=37..982 (height 945).
+  // macOS titlebar height tracks OS version accurately (10.15=22, 11..15=28, 26/27+=32) and honors explicit measurement.
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'19.6.0'}),22);
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'23.6.0'}),28);
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'24.3.0'}),28);
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'25.0.0'}),32);
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'27.3.0'}),32);
+  assert.equal(macTitlebarHeight({platform:'darwin',osRelease:'27.3.0',titlebarHeight:30}),30);
+  assert.equal(macTitlebarHeight({platform:'win32',osRelease:'10.0.22631'}),0);
+
+  // 14" notch MacBook Pro: display y=0..982, fullscreen window y=33..982 (macOS 27) or y=37..982 (macOS 14/15).
   const notchDisplay={x:0,y:0,width:1512,height:982};
-  const notchWin={x:0,y:37,width:1512,height:945};
-  // Notch / macOS menu bar strip (y = 0..36) and top 4pt of webview (y = 37..41) reveal!
-  for (const y of [0,10,36,37,41]) {
-    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:false}),true,`notch y=${y} reveals`);
-  }
-  // Clicking remote Chrome tabs at webview clientY = 15..35 (screen y = 52..72) must NEVER falsely reveal!
-  for (const y of [42,52,60,72,200]) {
-    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false,`notch y=${y} does not false-trigger`);
-  }
-  // Once revealed (active=true), keepalive holds across white native titlebar (37..75) and .bar (75..126) up to win.y+115 (152).
-  for (const y of [10,37,55,95,126,152]) {
-    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:true}),true,`notch keepalive y=${y}`);
-  }
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:153},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false,'notch drops past win.y+115');
+  const notchWorkArea={x:0,y:33,width:1512,height:949};
+  const notchWin={x:0,y:33,width:1512,height:949};
+  const notchWin15={x:0,y:37,width:1512,height:945};
+  assert.equal(computeMacFullscreenTopInset({winBounds:notchWin,displayBounds:notchDisplay,displayWorkArea:notchWorkArea,platform:'darwin',osRelease:'27.3.0'}),32);
+  assert.equal(computeMacFullscreenTopInset({winBounds:notchWin15,displayBounds:notchDisplay,displayWorkArea:{x:0,y:37,width:1512,height:945},platform:'darwin',osRelease:'24.3.0'}),28);
 
-  // External / non-notch macOS display: display y=0..1440, win y=0..1440.
+  // External / non-notch macOS display: menu bar derived live from display.workArea.y - display.bounds.y + titlebarHeight.
   const extDisplay={x:0,y:0,width:2560,height:1440};
   const extWin={x:0,y:0,width:2560,height:1440};
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:0},winBounds:extWin,displayBounds:extDisplay,active:false}),true);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:4},winBounds:extWin,displayBounds:extDisplay,active:false}),true);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:5},winBounds:extWin,displayBounds:extDisplay,active:false}),false);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:15},winBounds:extWin,displayBounds:extDisplay,active:false}),false,'remote tab at y=15 must not false-trigger');
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:111},winBounds:extWin,displayBounds:extDisplay,active:true}),true,'non-notch keepalive covers .bar');
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:137},winBounds:extWin,displayBounds:extDisplay,active:true}),true);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:138},winBounds:extWin,displayBounds:extDisplay,active:true}),false);
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:25,width:2560,height:1360},platform:'darwin',osRelease:'27.3.0'}),57);
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:24,width:2560,height:1360},platform:'darwin',osRelease:'27.3.0'}),56);
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:25,width:2560,height:1360},platform:'darwin',osRelease:'24.3.0'}),53);
+  // Accessibility "Menu bar size: Large" (workArea.y = 32) automatically expands inset!
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:32,width:2560,height:1353},platform:'darwin',osRelease:'27.3.0'}),64);
+  // Auto-hidden menu bar on desktop (workArea.y === bounds.y) falls back to 25pt (macOS 14+) / 24pt (macOS <= 13).
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:0,width:2560,height:1440},platform:'darwin',osRelease:'27.3.0'}),57);
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,displayWorkArea:{x:0,y:0,width:2560,height:1440},platform:'darwin',osRelease:'22.6.0'}),52);
+  // Permanent menu bar ("Automatically hide menu bar: Never" -> winBounds.y = 25) only adds titlebarHeight!
+  assert.equal(computeMacFullscreenTopInset({winBounds:{x:0,y:25,width:2560,height:1415},displayBounds:extDisplay,displayWorkArea:{x:0,y:25,width:2560,height:1360},platform:'darwin',osRelease:'27.3.0'}),32);
+  // Secondary monitor above primary (negative Y coordinates).
+  assert.equal(computeMacFullscreenTopInset({winBounds:{x:0,y:-1440,width:2560,height:1440},displayBounds:{x:0,y:-1440,width:2560,height:1440},displayWorkArea:{x:0,y:-1415,width:2560,height:1415},platform:'darwin',osRelease:'27.3.0'}),57);
+  // Non-darwin returns 0.
+  assert.equal(computeMacFullscreenTopInset({winBounds:extWin,displayBounds:extDisplay,platform:'win32'}),0);
+
+  // measureMacFullscreenTopInset reads explicit window bounds/contentBounds delta when non-zero (non-hiddenInset).
+  const stdTitledWin={
+    isDestroyed:()=>false,
+    isFullScreen:()=>false,
+    getBounds:()=>({x:0,y:33,width:1512,height:949}),
+    getContentBounds:()=>({x:0,y:63,width:1512,height:919})
+  };
+  assert.equal(measureMacFullscreenTopInset({platform:'darwin',win:stdTitledWin,screen:{getDisplayMatching:()=>({bounds:notchDisplay,workArea:notchWorkArea})},osRelease:'27.3.0'}),30);
+
+  // Notch / macOS menu bar strip (y = 0..32) and top 4pt of webview (y = 33..37) reveal!
+  for (const y of [0,10,32,33,37]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,displayWorkArea:notchWorkArea,active:false,osRelease:'27.3.0'}),true,`notch y=${y} reveals`);
+  }
+  // Clicking remote Chrome tabs at webview clientY = 15..35 (screen y = 48..68) must NEVER falsely reveal!
+  for (const y of [38,48,58,68,200]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,displayWorkArea:notchWorkArea,active:false,osRelease:'27.3.0'}),false,`notch y=${y} does not false-trigger`);
+  }
+  // Once revealed (active=true), keepalive holds across native titlebar (33..65) and .bar (65..116) up to win.y+32+51+24 (140).
+  for (const y of [10,33,55,95,116,140]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,displayWorkArea:notchWorkArea,active:true,osRelease:'27.3.0'}),true,`notch keepalive y=${y}`);
+  }
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:141},winBounds:notchWin,displayBounds:notchDisplay,displayWorkArea:notchWorkArea,active:true,osRelease:'27.3.0'}),false,'notch drops past win.y+107');
+
+  // External / non-notch macOS display (macOS 27, workArea.y=25 -> topInset=57 -> keepalive=57+51+24=132).
+  const extWorkArea={x:0,y:25,width:2560,height:1360};
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:0},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:false,osRelease:'27.3.0'}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:4},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:false,osRelease:'27.3.0'}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:5},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:false,osRelease:'27.3.0'}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:15},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:false,osRelease:'27.3.0'}),false,'remote tab at y=15 must not false-trigger');
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:108},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:true,osRelease:'27.3.0'}),true,'non-notch keepalive covers .bar');
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:132},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:true,osRelease:'27.3.0'}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:133},winBounds:extWin,displayBounds:extDisplay,displayWorkArea:extWorkArea,active:true,osRelease:'27.3.0'}),false);
 
   // Multi-monitor isolation: cursor on monitor above (y < display.y) or to the right (x >= width) never triggers or keeps alive.
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:-10},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false);
-  assert.equal(classifyFullscreenTopCursor({cursor:{x:-1,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:-10},winBounds:notchWin,displayBounds:notchDisplay,active:false,osRelease:'27.3.0'}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:false,osRelease:'27.3.0'}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true,osRelease:'27.3.0'}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:-1,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true,osRelease:'27.3.0'}),false);
 
   // Lifecycle test for createMacFullscreenTopMonitor.
   let cursor={x:700,y:300};
   let focused=true;
   let destroyed=false;
+  let activeBounds=notchWin;
+  let activeDisplay={bounds:notchDisplay,workArea:notchWorkArea};
   const events=[];
+  const insetEvents=[];
   const state={fullscreen:false,session:null};
   const win={
     isDestroyed:()=>destroyed,
     isMinimized:()=>false,
     isVisible:()=>true,
     isFocused:()=>focused,
-    getBounds:()=>notchWin
+    getBounds:()=>activeBounds
   };
   const screen={
-    getDisplayMatching:()=>({bounds:notchDisplay}),
+    getDisplayMatching:()=>activeDisplay,
     getCursorScreenPoint:()=>cursor
   };
 
@@ -773,7 +919,13 @@ test('main-process fullscreenTop cursor zone and monitor handle notch, non-notch
   assert.equal(win32Mon.sync(),false);
   assert.equal(win32Mon.isRunning(),false);
 
-  const mon=createMacFullscreenTopMonitor({platform:'darwin',win,screen,state,onChange:v=>events.push(v),pollIntervalMs:80});
+  const mon=createMacFullscreenTopMonitor({
+    platform:'darwin',win,screen,state,
+    onChange:(v,inset)=>events.push([v,inset]),
+    onInsetChange:inset=>insetEvents.push(inset),
+    pollIntervalMs:80,
+    osRelease:'27.3.0'
+  });
   assert.equal(mon.sync(),false);
   assert.equal(mon.isRunning(),false);
 
@@ -783,51 +935,66 @@ test('main-process fullscreenTop cursor zone and monitor handle notch, non-notch
   assert.equal(mon.sync(),false);
   assert.equal(mon.isRunning(),false);
 
-  // Desktop viewer fullscreen starts polling.
+  // Desktop viewer fullscreen starts polling and measures exact notch inset (32).
   state.session={role:'viewer',phase:'streaming'};
   assert.equal(mon.sync(),true);
   assert.equal(mon.isRunning(),true);
+  assert.equal(mon.getTopInset(),32);
 
   // Cursor at remote tab (y=52) -> zero IPC events.
   cursor={x:700,y:52};
   t.mock.timers.tick(240);
   assert.deepEqual(events,[]);
 
-  // Cursor enters notch (y=12) -> single edge-triggered true event.
+  // Cursor enters notch (y=12) -> single edge-triggered [true, 32] event.
   cursor={x:700,y:12};
   t.mock.timers.tick(240);
-  assert.deepEqual(events,[true]);
+  assert.deepEqual(events,[[true,32]]);
 
-  // Cursor moves down onto white native titlebar (y=60) and .bar (y=105) -> stays true without duplicate IPC.
-  cursor={x:700,y:60};
+  // Cursor moves down onto white native titlebar (y=55) and .bar (y=105) -> stays true without duplicate IPC.
+  cursor={x:700,y:55};
   t.mock.timers.tick(80);
   cursor={x:700,y:105};
   t.mock.timers.tick(80);
-  assert.deepEqual(events,[true]);
+  assert.deepEqual(events,[[true,32]]);
 
-  // Cursor drops below keepalive (y=200) -> single false event.
+  // Moving fullscreen window to external display while revealed emits onInsetChange(57) cleanly!
+  activeBounds=extWin;
+  activeDisplay={bounds:extDisplay,workArea:extWorkArea};
+  cursor={x:900,y:95};
+  t.mock.timers.tick(80);
+  assert.equal(mon.getTopInset(),57);
+  assert.deepEqual(insetEvents,[57]);
+  activeBounds=notchWin;
+  activeDisplay={bounds:notchDisplay,workArea:notchWorkArea};
+  cursor={x:700,y:95};
+  t.mock.timers.tick(80);
+  assert.equal(mon.getTopInset(),32);
+  assert.deepEqual(insetEvents,[57,32]);
+
+  // Cursor drops below keepalive (y=200) -> single [false, 32] event.
   cursor={x:700,y:200};
   t.mock.timers.tick(160);
-  assert.deepEqual(events,[true,false]);
+  assert.deepEqual(events,[[true,32],[false,32]]);
 
   // Losing focus (e.g. switched Spaces) clears active cleanly and suppresses reveal while unfocused.
   cursor={x:700,y:10};
   t.mock.timers.tick(80);
-  assert.deepEqual(events,[true,false,true]);
+  assert.deepEqual(events,[[true,32],[false,32],[true,32]]);
   focused=false;
   t.mock.timers.tick(80);
-  assert.deepEqual(events,[true,false,true,false]);
+  assert.deepEqual(events,[[true,32],[false,32],[true,32],[false,32]]);
   t.mock.timers.tick(160);
-  assert.deepEqual(events,[true,false,true,false]);
+  assert.deepEqual(events,[[true,32],[false,32],[true,32],[false,32]]);
 
   // Leaving fullscreen stops polling and clears active immediately.
   focused=true;
   t.mock.timers.tick(80);
-  assert.deepEqual(events,[true,false,true,false,true]);
+  assert.deepEqual(events,[[true,32],[false,32],[true,32],[false,32],[true,32]]);
   state.fullscreen=false;
   assert.equal(mon.sync(),false);
   assert.equal(mon.isRunning(),false);
-  assert.deepEqual(events,[true,false,true,false,true,false]);
+  assert.deepEqual(events,[[true,32],[false,32],[true,32],[false,32],[true,32],[false,32]]);
 
   // Destroy cleans up silently without emitting after close.
   state.fullscreen=true;

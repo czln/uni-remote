@@ -70,12 +70,19 @@ UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *endpoint);
 UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_enable_hdr(UrEndpoint *endpoint);
 
 UR_BRIDGE_API bool ur_tcp(int socket, uint64_t *out);
 UR_BRIDGE_API void ur_layout(
     UrEndpoint *endpoint,
     double x, double y, double w, double h,
     double hx, double hy, double hw, double hh);
+#ifdef __APPLE__
+UR_BRIDGE_API void ur_layout_overlays(
+    UrEndpoint *endpoint, double x, double y, double width, double height,
+    double holeX, double holeY, double holeWidth, double holeHeight,
+    double chromeX, double chromeY, double chromeWidth, double chromeHeight);
+#endif
 UR_BRIDGE_API void ur_sync(UrEndpoint *endpoint, bool enabled);
 
 // ---------------------------------------------------------------------------
@@ -94,6 +101,8 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
     const uint8_t *peerPin, const uint8_t *proof);
 
 UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *endpoint, bool enabled, float volume);
+UR_BRIDGE_API bool ur_display_hdr(uint32_t display);
+UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view);
 
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display, int w, int h, int *fd);
@@ -143,5 +152,26 @@ UR_BRIDGE_API bool ur_display_verify(uint64_t handle, int w, int h, int fps);
 UR_BRIDGE_API uint64_t ur_display_retire(uint64_t handle);
 UR_BRIDGE_API int ur_display_restore_state(uint64_t token);
 UR_BRIDGE_API bool ur_display_waiting(uint64_t token);
+UR_BRIDGE_API bool ur_win_hdr_supported(bool virtualDisplay, uint32_t displayId);
+UR_BRIDGE_API bool ur_win_vdd_set_hdr(bool enable);
+
+// Windows desktop / UAC / Service Mode / Input / Elevation C ABI exports.
+// ur_win_desktop_state returns:
+//   0 = Normal, 1 = UacBlocked, 2 = Locked, 3 = SecureDesktopActive
+//   (when endpoint == nullptr, probes current process/session state directly).
+UR_BRIDGE_API int32_t ur_win_desktop_state(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_win_is_service_host(void);
+UR_BRIDGE_API bool ur_win_input_init(void);
+// kind: 1 = mouse (p1=dx, p2=dy, p3=mouseData, flags=dwFlags),
+//       2 = key   (p1=wVk, p2=wScan, p3=0, flags=dwFlags).
+// Returns: 1 = sent, 0 = dropped/blocked, -1 = locked/not-init.
+UR_BRIDGE_API int32_t ur_win_input_send(
+    int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags);
+UR_BRIDGE_API void ur_win_input_shutdown(void);
+// Launches exePathUtf8 with argsUtf8 via ShellExecuteExW(L"runas", ...) with
+// SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI and waits up to timeoutMs.
+// Returns child exit code (>= 0), -2 on ERROR_CANCELLED, -1 on error/timeout.
+UR_BRIDGE_API int32_t ur_win_run_elevated(
+    const char *exePathUtf8, const char *argsUtf8, uint32_t timeoutMs);
 
 #endif // _WIN32

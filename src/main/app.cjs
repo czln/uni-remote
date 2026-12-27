@@ -16,7 +16,7 @@ const {prepareDetachedLogin}=require('./detached-login.cjs');
 const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
 const {installUIRecovery}=require('./ui-recovery.cjs');
-const {installFullscreen,fullscreenMenu,createMacFullscreenTopMonitor}=require('./window-fullscreen.cjs');
+const {installFullscreen,fullscreenMenu,measureMacFullscreenTopInset,createMacFullscreenTopMonitor}=require('./window-fullscreen.cjs');
 const {createAgentAccess}=require('./login-agent-access.cjs');
 const {createLoginItem}=require('./login-item.cjs');
 const {firstLoginSettings}=require('./first-login.cjs');
@@ -31,12 +31,17 @@ const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
 const {createHudOverlayController}=require('./hud-overlay.cjs');
 const {createWifiProbe}=require('./wifi-probe.cjs');
+const {createServiceHostIpc,createStopEventWatcher,parseStopEventName,isWinSessionLocked}=require('./win-service-host.cjs');
+const {createWinServiceClient,isProcessElevated}=require('./win-service-client.cjs');
 
 const page=path.join(__dirname,'../renderer/index.html');
 const isMac=process.platform==='darwin';
+const isWin=process.platform==='win32';
 const review=isMac && app.isPackaged && app.commandLine.hasSwitch('review-login');
-const backgroundHost=isMac && app.isPackaged && app.commandLine.hasSwitch('background-host');
-const detachedHost=backgroundHost && process.argv.includes('--detached-host');
+const macBackgroundHost=isMac && app.isPackaged && app.commandLine.hasSwitch('background-host');
+const winServiceHost=isWin && (app.commandLine?.hasSwitch?.('service-host') || process.argv.includes('--service-host'));
+const backgroundHost=macBackgroundHost || winServiceHost;
+const detachedHost=macBackgroundHost && process.argv.includes('--detached-host');
 const background=review || backgroundHost;
 // Only fixed phases. No content, device identifiers, input or auth metrics.
 function status(phase) {
@@ -146,7 +151,7 @@ async function boot() {
   const primary=native && displayApi ? createVirtualDisplay({api:displayApi,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
-  const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
+  const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
     lockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
@@ -157,14 +162,30 @@ async function boot() {
   const selection=isMac && app.isPackaged ? controllerMenu({app,win,dialog,dir,defaultDir,options,local:()=>local(),canChoose:()=>canChoose()}) : null;
   const selected=selection ? await selection.start() : {pairing:await makePairing(options)};
   if (!selected || win.isDestroyed()) {app.quit();return;}
-  const {pairing,valid}=selected;
+  let {pairing}=selected;
+  const {valid}=selected;
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,
     nativeAudio:native?.audioViewer===true,
+    nativeHdr:native?.hdrViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
+  let serviceHostState=null;
+  let winService=null;
+  if (isWin && !viewerProfile) {
+    state.winService={
+      supported:false,
+      installed:false,
+      running:false,
+      mode:'user',
+      elevated:isProcessElevated({platform}),
+      busy:false,
+      error:''
+    };
+  }
+  const serviceActive=()=>state.winService?.mode==='service';
   if (review && app.commandLine.hasSwitch('review-headless') && native) {
     const target=app.commandLine.getSwitchValue('review-login');
     if (allowed(target)) state.reviewTarget=target+':'+PORT;
@@ -175,7 +196,7 @@ async function boot() {
       : null;
   const trialPeer=trialRole?pairing.trusted()[0].id:null;
   state.flashAvailable=trialRole==='viewer';
-  let server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0,preVirtualBounds=null;
+  let controller,server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0,preVirtualBounds=null;
   let permissionsPending=false,permissionEpoch=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
@@ -200,14 +221,18 @@ async function boot() {
     state.firstLogin=firstLogin?.read()??null;
     if (state.loginItem) state.preLogin=require('./login-readiness.cjs').readLoginReadiness();
   }
-  let locked=powerMonitor.getSystemIdleState(1)==='locked', suspended=false,recovery;
+  // On win32, do not latch locked=true at boot: cold-boot logon fires
+  // WTS_SESSION_LOGON (not WTS_SESSION_UNLOCK), and live winDesktopState()===2
+  // already enforces lock-screen blocking dynamically without latching.
+  let locked=isWin ? false : powerMonitor.getSystemIdleState(1)==='locked', suspended=false,recovery;
   function mode() {
     try {
       if (recovery && !recovery.ready()) return 'blocked';
-      return consoleMode({session:machine?.session(),lockEvent:locked,asleep:suspended,disposed,canAuthenticate,requiresSession:isMac});
+      const lockState=isWin ? isWinSessionLocked(native,locked,controller?.active?.video ?? null) : locked;
+      return consoleMode({session:machine?.session(),lockEvent:lockState,asleep:suspended,disposed,canAuthenticate,requiresSession:isMac});
     } catch {return 'blocked';}
   }
-  const available=()=>!disposed && !suspended && !locked && (!machine || mode()==='desktop');
+  const available=()=>!disposed && !suspended && !(isWin ? isWinSessionLocked(native,locked,controller?.active?.video ?? null) : locked) && (!machine || mode()==='desktop');
   local=()=>available() && mode()==='desktop' && !state.session && !firstLogin?.busy;
   canChoose=()=>!hostingChanges && !server && !state.enabled;
   readStartup();
@@ -240,12 +265,30 @@ async function boot() {
     current?.release();
   }
   let previousPhase, fullscreenTopMonitor;
+  function syncFullscreenTopInset() {
+    if (platform!=='darwin' || !state.fullscreen || win.isDestroyed()) {
+      state.fullscreenTopInset=0;
+      return;
+    }
+    const measured=fullscreenTopMonitor?.getTopInset?.() ?? measureMacFullscreenTopInset({platform,win,screen});
+    if (typeof measured==='number' && Number.isFinite(measured) && measured>=0) {
+      state.fullscreenTopInset=measured;
+    } else {
+      delete state.fullscreenTopInset;
+    }
+  }
   function update(){
     if (state.session?.phase==='handoff') {
       activeDisplay=undefined;
       endActivity();
     }
-    state.trusted=pairing.trusted();
+    if (serviceActive() && serviceHostState) {
+      state.enabled=serviceHostState.enabled===true;
+      state.trusted=Array.isArray(serviceHostState.trusted) ? serviceHostState.trusted : [];
+      if (!controller.active) state.session=serviceHostState.session || null;
+    } else {
+      state.trusted=pairing.trusted();
+    }
     state.addresses=interfaces().map(i=>i.address);
     if (background) {
       const s=state.session;
@@ -255,6 +298,7 @@ async function boot() {
       if (phase!==previousPhase) {previousPhase=phase;status(phase);}
     }
     fullscreenTopMonitor?.sync();
+    syncFullscreenTopInset();
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
@@ -273,11 +317,27 @@ async function boot() {
     win,
     screen,
     state,
-    onChange:active=>emit('fullscreenTop',{active})
+    onChange:(active,topInset)=>{
+      if (typeof topInset==='number' && Number.isFinite(topInset) && topInset>=0) {
+        state.fullscreenTopInset=topInset;
+      }
+      emit('fullscreenTop',{
+        active,
+        ...(typeof topInset==='number' && Number.isFinite(topInset) && topInset>=0 ? {topInset} : {})
+      });
+    },
+    onInsetChange:topInset=>{
+      if (typeof topInset==='number' && Number.isFinite(topInset) && topInset>=0 &&
+          state.fullscreenTopInset!==topInset) {
+        state.fullscreenTopInset=topInset;
+        emit('fullscreenTop',{active:fullscreenTopMonitor.isActive(),topInset});
+      }
+    }
   });
   const setFullscreen=installFullscreen({win,state,changed:()=>{
     if (!state.fullscreen) hudOverlay?.clear();
     fullscreenTopMonitor.sync();
+    syncFullscreenTopInset();
     emit('state',state);
   }});
   const exportStats=createExporter({
@@ -294,6 +354,7 @@ async function boot() {
     activeDisplay=undefined;
     const savedBounds=preVirtualBounds;
     preVirtualBounds=null;
+    if (platform==='win32') { try { native?.winVddSetHdr?.(false); } catch {} }
     const released=primary?.release();
     stopBlocker();
     if(!disposed) {
@@ -455,7 +516,7 @@ async function boot() {
     return role==='host'?state.enabled && machine?.physicallyDetached?.()===true
       :!state.enabled && available() && !win.isDestroyed() && (!viewerProfile || valid());
   }:undefined;
-  const controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,trialAllowed,
+  controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,trialAllowed,
     manualLoginConfirmation:isMac,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
     if(role==='host' && available() && !backgroundHost && !win.isVisible() && output.ready()) {
       win.showInactive();
@@ -470,6 +531,7 @@ async function boot() {
 
   async function enable(value,restore=false) {
     if (viewerProfile || selection?.busy) return;
+    if (serviceActive() && value) return;
     ++hostingChanges;
     try {await setHosting(value,restore);} finally {--hostingChanges;}
   }
@@ -478,7 +540,15 @@ async function boot() {
     const epoch=++listenEpoch;
     if(!value) {
       state.enabled=false;
-      server?.close(); server=undefined;
+      const oldServer=server; server=undefined;
+      if (oldServer) {
+        await new Promise(resolve=>{
+          let done=false;
+          const finish=()=>{if(!done){done=true;resolve();}};
+          oldServer.once('close',finish);
+          try { oldServer.close(finish); } catch { finish(); }
+        });
+      }
       if(state.session?.role==='host') controller.stop();
       try {firstLogin?.revoke();} catch {warn('首次登录授权清除失败，请检查此应用的数据目录。');}
     } else if (!server) {
@@ -487,10 +557,11 @@ async function boot() {
         return;
       }
       try {
-        // The pre-login listener relinquishes its port when LoginWindow
-        // exits. Only retry this very short overlap on an existing opt-in.
+        // The pre-login listener (macOS) or stopping SYSTEM service (Windows)
+        // may briefly hold port 49762 during handoff. Retry only on restore.
         let listener;
-        const retries=restore && firstLogin?.active()?16:0;
+        const retries=restore && (firstLogin?.active() || isWin) ? 16 : 0;
+        const retryDelayMs=isWin ? 250 : 300;
         for (let attempt=0;;attempt++) {
           if (disposed || epoch!==listenEpoch) return;
           try {
@@ -500,7 +571,7 @@ async function boot() {
             break;
           } catch (error) {
             if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;
-            await wait(300);
+            await wait(retryDelayMs);
           }
         }
         if (disposed || epoch!==listenEpoch) return listener.close();
@@ -544,20 +615,24 @@ async function boot() {
   }
   function checkEnvironment() {
     if (disposed) return;
-    const before=JSON.stringify([state.permissions,state.canPost,state.addresses]);
+    const before=JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr]);
     if (state.session?.role!=='viewer') {
       permissionEpoch++;
       state.permissions=permissions();
       state.canPost=access.canPost();
     }
+    state.nativeHdr=native?.hdrViewer===true;
     state.addresses=interfaces().map(i=>i.address);
     reconcileConsole();
     if (!enforceHostPermissions()) checkDisplayAndNetwork();
     else if (state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
-    if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses])) update();
+    if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr])) update();
   }
   function pollEnvironment() {
     if (disposed) return;
+    if (isWin && locked && typeof native?.winDesktopState==='function' && native.winDesktopState(null)===0) {
+      locked=false;
+    }
     const beforeAddresses=JSON.stringify(state.addresses);
     state.addresses=interfaces().map(i=>i.address);
     reconcileConsole();
@@ -607,7 +682,7 @@ async function boot() {
         controller.endLoginMedia();
       }
     } else if (state.session.role==='host' ? actual!=='desktop' : !available()) {
-      if (isMac) controller.active?.input?.freeze?.();
+      controller.active?.input?.freeze?.();
       controller.stop('系统锁定或睡眠，桌面共享已停止。');
     }
   }
@@ -636,6 +711,180 @@ async function boot() {
     }
     if (!disposed) {readStartup();update();}
   }
+  function applyWinServiceStatus(wsStatus,errorText) {
+    if (!state.winService) return;
+    const running=wsStatus?.running===true;
+    state.winService.supported=wsStatus?.supported===true;
+    state.winService.installed=wsStatus?.installed===true;
+    state.winService.running=running;
+    state.winService.mode=running ? 'service' : 'user';
+    if (errorText!==undefined) state.winService.error=errorText;
+    if (!running) {
+      const hadServiceSession=Boolean(serviceHostState?.session && !controller.active);
+      serviceHostState=null;
+      if (hadServiceSession) state.session=null;
+    }
+  }
+  function applyServiceHostSnapshot(snapshot) {
+    if (disposed || !snapshot || !serviceActive()) return;
+    const prevPairingId=serviceHostState?.session?.phase==='pairing' ? serviceHostState.session.id : null;
+    serviceHostState=snapshot;
+    if (state.winService) state.winService.error='';
+    if (snapshot.session?.phase==='pairing' && snapshot.session.id!==prevPairingId &&
+        available() && !win.isDestroyed() && !win.isVisible()) {
+      win.showInactive();
+    }
+    update();
+  }
+  function handleServicePipeDisconnect() {
+    if (disposed || !winService || !state.winService || state.winService.busy) return;
+    void winService.queryStatus().then(wsStatus=>{
+      if (disposed || !state.winService || state.winService.busy) return;
+      const wasService=serviceActive();
+      applyWinServiceStatus(wsStatus);
+      if (wasService && !serviceActive()) {
+        if (!controller.active) state.session=null;
+        state.enabled=false;
+        lan?.refresh();
+        update();
+      }
+    }).catch(()=>{});
+  }
+  async function reloadLocalPairing() {
+    if (controller.active || server) return;
+    try {
+      const fresh=await makePairing(options);
+      if (disposed || controller.active || server) return;
+      pairing=fresh;
+      controller.pairing=fresh;
+      state.trusted=pairing.trusted();
+    } catch {
+      warn('未能重新读取信任设备列表，请稍后刷新。');
+    }
+  }
+  async function handleWinServiceAction(action) {
+    if (!winService || !state.winService) return {ok:false,error:'当前系统不支持 Windows 系统服务模式。'};
+    if (state.winService.busy) return {ok:false,error:'正在切换运行模式，请稍候。'};
+    if (action==='refresh') {
+      state.winService.error='';
+      const wsStatus=await winService.queryStatus();
+      const wasService=serviceActive();
+      applyWinServiceStatus(wsStatus,wsStatus.error || '');
+      if (serviceActive()) {
+        try {
+          await winService.connectPipe({keepReconnecting:true});
+          const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
+          if (snap) serviceHostState=snap;
+        } catch {}
+      } else if (wasService) {
+        winService.disconnectPipe();
+        await reloadLocalPairing();
+      }
+      lan?.refresh();
+      update();
+      return {ok:true,winService:{...state.winService}};
+    }
+    const hasActiveSession=()=>Boolean(controller.active || serviceHostState?.session || state.session);
+    if (action==='install' || action==='start') {
+      if (hasActiveSession()) {
+        state.winService.error='当前有正在进行的连接，请先断开后再切换为系统服务模式。';
+        update();
+        return {ok:false,error:state.winService.error};
+      }
+      state.winService.busy=true;
+      state.winService.error='';
+      update();
+      const result=await winService.enableService({
+        userData:dir,
+        appDir:app.isPackaged ? '' : app.getAppPath(),
+        electronExe:process.execPath,
+        hasActiveSession,
+        stopLocalHost:async()=>{
+          const wasEnabled=state.enabled===true || Boolean(server);
+          if (wasEnabled) await enable(false,true);
+          return wasEnabled;
+        },
+        restoreLocalHost:async()=>{
+          if (!disposed) await enable(true,true);
+        }
+      });
+      if (disposed) return {ok:false,error:'窗口已关闭'};
+      state.winService.busy=false;
+      if (result.status) applyWinServiceStatus(result.status,result.ok ? '' : (result.error || ''));
+      else state.winService.error=result.ok ? '' : (result.error || '');
+      if (result.ok && result.hostStatus) serviceHostState=result.hostStatus;
+      lan?.refresh();
+      update();
+      return {ok:result.ok,error:result.error || '',winService:{...state.winService}};
+    }
+    if (action==='stop' || action==='uninstall') {
+      if (hasActiveSession()) {
+        state.winService.error='当前有正在进行的连接，请先断开后再切换运行模式。';
+        update();
+        return {ok:false,error:state.winService.error};
+      }
+      const wasRunning=serviceActive() || state.winService.running===true;
+      state.winService.busy=true;
+      state.winService.error='';
+      update();
+      const result=await winService.disableService({
+        userData:dir,
+        uninstall:action==='uninstall',
+        hasActiveSession,
+        reloadUserData:wasRunning ? reloadLocalPairing : undefined,
+        startLocalHost:wasRunning ? async()=>{
+          if (disposed) return;
+          // Service has already exited 0; transition out of service mode before
+          // calling enable(true, true) so enable()'s serviceActive() guard allows bind.
+          applyWinServiceStatus({
+            ...state.winService,
+            running:false,
+            installed:action==='uninstall' ? false : state.winService.installed
+          },'');
+          if (pref.read()) await enable(true,true);
+        } : undefined
+      });
+      if (disposed) return {ok:false,error:'窗口已关闭'};
+      state.winService.busy=false;
+      if (result.status) applyWinServiceStatus(result.status,result.ok ? '' : (result.error || ''));
+      else state.winService.error=result.ok ? '' : (result.error || '');
+      if (result.ok && wasRunning) {
+        serviceHostState=null;
+        if (!controller.active) state.session=null;
+        if (!server) state.enabled=false;
+      }
+      lan?.refresh();
+      update();
+      return {ok:result.ok,error:result.error || '',winService:{...state.winService}};
+    }
+    return {ok:false,error:'不支持的服务操作。'};
+  }
+  if (isWin && !viewerProfile) {
+    winService=createWinServiceClient({
+      platform,
+      packaged:app.isPackaged,
+      resourcesPath:process.resourcesPath,
+      nativeVideo:native,
+      onStatus:applyServiceHostSnapshot,
+      onDisconnect:handleServicePipeDisconnect
+    });
+    state.winService.supported=winService.supported;
+  }
+  const handleWinServiceIpc=async(event,payload)=>{
+    if (disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) {
+      return {ok:false,error:'无效的窗口请求。'};
+    }
+    if (!isWin || viewerProfile || !winService) {
+      return {ok:false,error:'当前系统不支持 Windows 系统服务模式。'};
+    }
+    const action=payload && typeof payload==='object' && !Array.isArray(payload) ? payload.action : null;
+    if (!['install','start','stop','uninstall','refresh'].includes(action)) {
+      return {ok:false,error:'不支持的服务操作。'};
+    }
+    return handleWinServiceAction(action);
+  };
+  ipcMain.handle('uni-remote:win-service',handleWinServiceIpc);
+
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame || selection?.busy) return;
     if (recovery && !recovery.ready() && action!=='stop') return;
@@ -646,6 +895,7 @@ async function boot() {
         case 'refresh':
           state.localNetworkDenied=false;
           state.error='';
+          if (winService) void handleWinServiceAction('refresh').catch(()=>{});
           readStartup();checkEnvironment();refreshWifi();lan?.refresh();return update();
         case 'loginItem':
           if (isMac && available() && win.isFocused() && !state.session && typeof payload==='boolean') {
@@ -660,7 +910,22 @@ async function boot() {
         case 'firstPermissions':
           if (id===undefined) void configureFirstLogin(action,payload);
           return;
-        case 'stop': controller.cancel(id); return;
+        case 'stop':
+          if (serviceActive() && !controller.active && serviceHostState?.session?.id===id) {
+            const cmd=serviceHostState.session.phase==='pairing' ? 'reject' : 'stopSession';
+            void winService.sendCommand(cmd,{id}).then(applyServiceHostSnapshot).catch(err=>warn(err.message || '停止服务会话失败'));
+            return;
+          }
+          controller.cancel(id); return;
+        case 'approve':
+          if (serviceActive() && !controller.active && serviceHostState?.session?.id===id &&
+              serviceHostState.session.phase==='pairing') {
+            const args={id,remember:payload===true};
+            if (typeof serviceHostState.session.code==='string') args.code=serviceHostState.session.code;
+            void winService.sendCommand('approve',args).then(applyServiceHostSnapshot).catch(err=>warn(err.message || '批准配对失败'));
+            return;
+          }
+          controller.command(id,action,payload); return;
         case 'confirmLoginSurface':
           if (payload===null && available() && win.isFocused() && win.isVisible() && !win.isMinimized() &&
               state.session?.id===id && state.session?.role==='viewer' && state.session.authentication &&
@@ -692,7 +957,14 @@ async function boot() {
           return;
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
-            state.error=''; void enable(payload).catch(()=>warn('无法保存接入设置'));
+            state.error='';
+            if (serviceActive()) {
+              void winService.sendCommand('setEnabled',{enabled:payload})
+                .then(applyServiceHostSnapshot)
+                .catch(err=>warn(err.message || '无法更新系统服务接入设置'));
+            } else {
+              void enable(payload).catch(()=>warn('无法保存接入设置'));
+            }
           }
           return;
         case 'permission':
@@ -700,6 +972,15 @@ async function boot() {
           return;
         case 'forget':
           if(typeof payload==='string') {
+            if (serviceActive()) {
+              void winService.sendCommand('forget',{id:payload})
+                .then(snap=>{
+                  try { pairing.forget(payload); } catch {}
+                  applyServiceHostSnapshot(snap);
+                })
+                .catch(err=>warn(err.message || '无法移除系统服务中的信任设备'));
+              return;
+            }
             try { pairing.forget(payload);firstLogin?.revoke(payload);readStartup();update(); }
             catch {
               void enable(false);
@@ -741,14 +1022,14 @@ async function boot() {
   const gate=setInterval(reconcileConsole,250);
   const powerEvents={
     'suspend':()=>{suspended=true;},
-    'resume':()=>{suspended=false;locked=locked || powerMonitor.getSystemIdleState(1)==='locked';},
+    'resume':()=>{suspended=false;locked=isWin ? (typeof native?.winDesktopState==='function' ? false : locked) : (locked || powerMonitor.getSystemIdleState(1)==='locked');},
     'lock-screen':()=>{locked=true;},
     'unlock-screen':()=>{locked=false;}
   };
   const handlers=Object.entries(powerEvents).map(([event,change])=>[event,()=>{
     change();
     if (event==='lock-screen' || event==='suspend') {
-      if (isMac) controller.active?.input?.freeze?.();
+      controller.active?.input?.freeze?.();
       controller.stop('系统锁定或睡眠，共享已停止。');
     }
     else checkEnvironment();
@@ -792,6 +1073,7 @@ async function boot() {
   nativeTheme?.on?.('updated',onThemeUpdated);
   const onBeforeQuit=()=>{
     stopBlocker();
+    if (platform==='win32') { try { native?.winVddSetHdr?.(false); } catch {} }
     try { primary?.release(); } catch {}
   };
   app.once('before-quit',onBeforeQuit);
@@ -803,6 +1085,8 @@ async function boot() {
     fullscreenTopMonitor?.destroy();
     endActivity();
     ipcMain.off('uni:cmd',handle);
+    ipcMain.removeHandler('uni-remote:win-service');
+    winService?.close();
     nativeTheme?.off?.('updated',onThemeUpdated);
     clearInterval(check);
     clearInterval(gate);
@@ -812,9 +1096,21 @@ async function boot() {
   });
   await win.loadFile(page);
   if (disposed) return;
-  lan=discover({identity:{name,platform,id:pairing.id},advertise:canHost,
+  if (winService) {
+    const wsStatus=await winService.queryStatus();
+    if (disposed) return;
+    applyWinServiceStatus(wsStatus,wsStatus.error || '');
+    if (serviceActive()) {
+      try {
+        await winService.connectPipe({keepReconnecting:true});
+        const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
+        if (!disposed && snap) serviceHostState=snap;
+      } catch {}
+    }
+  }
+  lan=discover({identity:{name,platform,id:pairing.id},advertise:()=>!serviceActive() && canHost(),
     update:devices=>{state.devices=devices;update();},warn});
-  if (!viewerProfile && pref.read()) await enable(true,true);
+  if (!viewerProfile && !serviceActive() && pref.read()) await enable(true,true);
   if (!disposed && selection) {
     Menu.setApplicationMenu(Menu.buildFromTemplate([{role:'appMenu'},selection.menu(pairing.id,warn),{role:'editMenu'},fullscreenMenu()]));
   }
@@ -848,8 +1144,393 @@ async function boot() {
   }
 }
 
+// Headless Windows NT AUTHORITY\SYSTEM Service Host runtime (--background-host --service-host).
+// Creates ZERO BrowserWindows, never opens dialogs/links/DevTools, binds outbound-only
+// UDP discovery on ephemeral port 0, routes input through InputWin in UniVideo.dll, and
+// serves sanitized host controls over an ACL-protected local named pipe.
+async function bootWinServiceHost() {
+  const dir=app.getPath('userData');
+  const pref=sharingPreference(dir);
+  const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
+  const native=nativeVideo(null,app.isPackaged);
+  const winDisplay=native ? createWinDisplay(app.isPackaged) : null;
+  const primary=native && winDisplay ? createVirtualDisplay({api:winDisplay,screen,
+    onRestoreError:message=>{if(!disposed) warn(message);}}) : null;
+  const options={dir,name,platform:'win32',nativeVideo:!!native,
+    nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,
+    independentDisplay:!!primary,classifyControl:native?.classifyControl,
+    lockScreen:false,displayHints:false};
+  const pairing=await makePairing(options);
+  const state={name,platform:'win32',version:app.getVersion(),nativeVideo:!!native,
+    nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,
+    addresses:interfaces().map(i=>i.address),port:PORT,enabled:false,devices:[],
+    trusted:pairing.trusted(),permissions:{screen:true,input:true},canPost:true,
+    session:null,error:''};
+
+  let controller,server,lan,blocker,activeDisplay,activeInput,ipcServer,stopWatcher;
+  let listenEpoch=0,disposed=false,shuttingDown=false,hostingChanges=0,previousPhase;
+  // Never latch locked=true at cold boot on Windows (WTS_SESSION_LOGON does not
+  // emit powerMonitor 'unlock-screen'); live winDesktopState()===2 gates boot lock.
+  let locked=false, suspended=false;
+
+  function mode() {
+    try {
+      const lockState=isWinSessionLocked(native,locked,controller?.active?.video ?? null);
+      return consoleMode({lockEvent:lockState,asleep:suspended,disposed,canAuthenticate:false,requiresSession:false});
+    } catch {return 'blocked';}
+  }
+  const canHost=()=>!disposed && state.enabled && mode()==='desktop';
+
+  function stopBlocker() {
+    if (blocker===undefined) return;
+    const id=blocker;
+    blocker=undefined;
+    try {powerSaveBlocker.stop(id);} catch {}
+  }
+  function startBlocker(type) {
+    stopBlocker();
+    if (!disposed) blocker=powerSaveBlocker.start(type);
+  }
+  function currentHostDisplay() {
+    const d=activeDisplay || currentPrimary(screen);
+    if (!d) return null;
+    const scale=d.scaleFactor || 1;
+    return {
+      id:d.id,
+      width:Math.round((d.bounds?.width || 0)*scale),
+      height:Math.round((d.bounds?.height || 0)*scale),
+      scaleFactor:scale,
+      hz:d.displayFrequency || 0,
+      virtual:Boolean(primary?.active)
+    };
+  }
+  function getStatusSnapshot() {
+    return {
+      mode:'service',
+      pid:process.pid,
+      enabled:state.enabled===true,
+      listening:Boolean(server),
+      addresses:state.addresses,
+      port:PORT,
+      name:state.name,
+      id:pairing.id,
+      error:state.error,
+      session:state.session,
+      trusted:pairing.trusted(),
+      hostDisplay:currentHostDisplay()
+    };
+  }
+  function update() {
+    state.trusted=pairing.trusted();
+    state.addresses=interfaces().map(i=>i.address);
+    const s=state.session;
+    const phase=!s ? (state.error ? 'failed' : 'idle')
+      : s.phase==='streaming' ? 'desktop'
+      : ['connecting','negotiating','pairing'].includes(s.phase) ? s.phase : 'blocked';
+    if (phase!==previousPhase) {previousPhase=phase;status(phase);}
+    ipcServer?.notifyStatus();
+  }
+  function warn(message) {
+    state.error=message;
+    update();
+  }
+  function shutdownActiveInput() {
+    const inp=activeInput;
+    activeInput=undefined;
+    if (inp) {
+      try { inp.shutdown?.(); } catch {}
+    }
+  }
+  const onEnd=()=>{
+    shutdownActiveInput();
+    activeDisplay=undefined;
+    try { native?.winVddSetHdr?.(false); } catch {}
+    try { primary?.release(); } catch {}
+    stopBlocker();
+  };
+
+  async function prepare(useNative,settings,authentication=false) {
+    if (useNative!==true) throw Error('仅支持原生视频链路，拒绝兼容回退连接。');
+    if (authentication===true) throw Error('Windows 系统服务模式不支持锁屏登录会话。');
+    const saved=controller.active;
+    const inSession=()=>saved===controller.active && state.enabled && mode()==='desktop';
+    const alive=()=>inSession();
+    if (!inSession()) throw Error('系统会话已改变，请重新连接。');
+    if (settings.virtual && !primary) throw Error('当前系统不能创建独立主屏。');
+    let display=await selectHostDisplay({screen,primary,settings,alive});
+    const hz=primary?.verifiedHz;
+    if (primary?.valid() && Number.isFinite(hz)) {
+      display={...display,displayFrequency:hz};
+    }
+    if (!alive()) throw Error('会话已结束');
+    if (currentPrimary(screen)?.id!==display.id) {
+      throw Error('未找到可共享的主屏，请检查显示器连接。');
+    }
+    if (!sameScreen(display,currentPrimary(screen))) {
+      throw Error('准备期间显示模式已改变。');
+    }
+    shutdownActiveInput();
+    const input=createInput(screen,{
+      displayId:display.id,
+      platform:'win32',
+      serviceHost:true,
+      nativeVideo:native,
+      authorize:turn=>{
+        const ok=inSession();
+        if (turn && ok) turn.consoleDesktop=true;
+        return ok;
+      },
+      outputReady:turn=>(turn?.consoleDesktop===true || mode()==='desktop') &&
+        sameScreen(display,turn?.display ?? currentPrimary(screen))
+    });
+    activeInput=input;
+    activeDisplay=display;
+    startBlocker('prevent-display-sleep');
+    return {input,display,virtual:settings.virtual===true};
+  }
+
+  controller=new Controller({
+    pairing,native,state,
+    emit:()=>{},
+    update,prepare,onEnd,
+    manualLoginConfirmation:false,
+    canResume:()=>false,
+    onPair:()=>update()
+  });
+
+  async function enable(value,restore=false) {
+    if (disposed) return;
+    ++hostingChanges;
+    try { await setHosting(value,restore); } finally { --hostingChanges; }
+  }
+  async function setHosting(value,restore) {
+    if (value && state.enabled && server) return;
+    const epoch=++listenEpoch;
+    if (!value) {
+      state.enabled=false;
+      const oldServer=server; server=undefined;
+      if (oldServer) {
+        await new Promise(resolve=>{
+          let done=false;
+          const finish=()=>{if(!done){done=true;resolve();}};
+          oldServer.once('close',finish);
+          try { oldServer.close(finish); } catch { finish(); }
+        });
+      }
+      if (state.session?.role==='host') controller.stop();
+    } else if (!server) {
+      try {
+        // Retry transient EADDRINUSE up to 16x250ms for clean GUI -> Service port 49762 handoff.
+        let listener;
+        const retries=16;
+        for (let attempt=0;;attempt++) {
+          if (disposed || epoch!==listenEpoch) return;
+          try {
+            listener=await pairing.listen({host:'0.0.0.0',port:PORT,
+              allowAddress:ip=>allowed(ip) && canHost(),
+              isLocked:()=>mode()!=='desktop',
+              onSession:(link,ip)=>canHost()?controller.incoming(link,ip):link.close()});
+            break;
+          } catch (error) {
+            if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;
+            await wait(250);
+          }
+        }
+        if (disposed || epoch!==listenEpoch) return listener.close();
+        server=listener;
+        listener.on('error',()=>{
+          if (server!==listener) return;
+          void enable(false);
+          warn('接入服务中断，已关闭允许被控。');
+        });
+        state.enabled=true;
+        state.error='';
+      } catch {
+        if (epoch===listenEpoch) warn('无法开启接入，请检查防火墙与端口 '+PORT+' 是否被占用。');
+        return;
+      }
+    }
+    if (disposed) return;
+    try { if (!restore) pref.save(state.enabled); }
+    catch { warn(state.enabled ? '允许被控已临时开启，无法保存设置。' : '当前接入已停止，设置保存失败。'); }
+    update();
+    lan?.refresh();
+  }
+
+  function checkDisplayAndNetwork() {
+    if (state.session?.role==='host' && activeDisplay &&
+        (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
+      controller.active?.input?.freeze?.();
+      controller.stop('主屏已更改，请重新检查并连接。');
+    }
+    if (state.session?.host && !allowed(state.session.host)) {
+      controller.stop('网络已变更，请重新连接。');
+    }
+  }
+  function reconcileConsole() {
+    if (disposed || !state.session) return;
+    if (mode()!=='desktop') {
+      controller.active?.input?.freeze?.();
+      controller.stop('系统锁定或睡眠，桌面共享已停止。');
+    }
+  }
+  function pollEnvironment() {
+    if (disposed) return;
+    if (locked && typeof native?.winDesktopState==='function' && native.winDesktopState(null)===0) {
+      locked=false;
+    }
+    const beforeAddresses=JSON.stringify(state.addresses);
+    state.addresses=interfaces().map(i=>i.address);
+    reconcileConsole();
+    checkDisplayAndNetwork();
+    if (!disposed && beforeAddresses!==JSON.stringify(state.addresses)) update();
+  }
+
+  const check=setInterval(pollEnvironment,2500);
+  const gate=setInterval(reconcileConsole,250);
+  const powerEvents={
+    'suspend':()=>{suspended=true;},
+    'resume':()=>{suspended=false;locked=typeof native?.winDesktopState==='function' ? false : locked;},
+    'lock-screen':()=>{locked=true;},
+    'unlock-screen':()=>{locked=false;}
+  };
+  const handlers=Object.entries(powerEvents).map(([event,change])=>[event,()=>{
+    change();
+    if (event==='lock-screen' || event==='suspend') {
+      controller.active?.input?.freeze?.();
+      controller.stop('系统锁定或睡眠，共享已停止。');
+    } else {
+      pollEnvironment();
+    }
+    lan?.refresh();
+  }]);
+  for (const [event,handlePower] of handlers) powerMonitor.on(event,handlePower);
+  const displayEvents=['display-removed','display-added','display-metrics-changed'];
+  for (const event of displayEvents) screen.on(event,pollEnvironment);
+
+  async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown=true;
+    disposed=true;
+    ++listenEpoch;
+    const failsafe=setTimeout(()=>app.exit(0),1800);
+    failsafe.unref?.();
+    clearInterval(check);
+    clearInterval(gate);
+    for (const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
+    for (const event of displayEvents) screen.off(event,pollEnvironment);
+    try { stopWatcher?.close(); } catch {}
+    try { controller.active?.input?.freeze?.(); } catch {}
+    try { controller.stop(); } catch {}
+    shutdownActiveInput();
+    try { native?.winInputShutdown?.(); } catch {}
+    try { native?.winVddSetHdr?.(false); } catch {}
+    try {
+      const released=primary?.release?.();
+      if (released && typeof released.then==='function') {
+        await Promise.race([released.catch(()=>{}),wait(1200)]);
+      }
+    } catch {}
+    try { lan?.close(); } catch {}
+    try {
+      if (server) {
+        const s=server; server=undefined;
+        await Promise.race([
+          new Promise(resolve=>{try{s.close(()=>resolve());}catch{resolve();}}),
+          wait(400)
+        ]);
+      }
+    } catch {}
+    try {
+      if (ipcServer) {
+        await Promise.race([ipcServer.close(),wait(400)]);
+      }
+    } catch {}
+    stopBlocker();
+    clearTimeout(failsafe);
+    app.exit(0);
+  }
+
+  const onSignal=()=>void shutdown();
+  process.on('SIGTERM',onSignal);
+  process.on('SIGINT',onSignal);
+  app.once('before-quit',()=>{
+    stopBlocker();
+    shutdownActiveInput();
+    try { native?.winInputShutdown?.(); } catch {}
+    try { native?.winVddSetHdr?.(false); } catch {}
+    try { primary?.release?.(); } catch {}
+  });
+
+  ipcServer=createServiceHostIpc({
+    getStatus:getStatusSnapshot,
+    setEnabled:async enabled=>{
+      state.error='';
+      await enable(enabled,false);
+    },
+    approve:async({id,code,remember})=>{
+      const s=state.session;
+      if (!s || s.phase!=='pairing') throw Error('当前没有待确认的配对请求');
+      if (id && s.id!==id) throw Error('配对会话已变化，请刷新重试');
+      if (code && s.code && s.code!==code) throw Error('配对码不匹配');
+      controller.command(s.id,'approve',remember===true);
+      update();
+    },
+    reject:async({id})=>{
+      const s=state.session;
+      if (s && s.phase==='pairing' && (!id || s.id===id)) {
+        controller.cancel(s.id);
+        update();
+      }
+    },
+    stopSession:async({id})=>{
+      const s=state.session;
+      if (s && (!id || s.id===id)) {
+        controller.stop('本次共享已停止。「允许被控」仍开启，可从已配对的电脑重新连接。');
+        update();
+      }
+    },
+    forget:async peerId=>{
+      pairing.forget(peerId);
+      update();
+    },
+    onError:err=>{
+      try { console.error('[win-service-host] ipc error:',err?.message || err); } catch {}
+    }
+  });
+  try { await ipcServer.ready; } catch {}
+
+  const stopEventName=parseStopEventName(process.argv,app.commandLine?.getSwitchValue?.('stop-event'));
+  stopWatcher=createStopEventWatcher({
+    eventName:stopEventName,
+    onStop:()=>void shutdown()
+  });
+
+  lan=discover({
+    identity:{name,platform:'win32',id:pairing.id},
+    advertise:canHost,
+    warn:()=>{},
+    outboundOnly:true
+  });
+  if (pref.read()) await enable(true,true);
+  update();
+  if (state.enabled) status('listening');
+}
+
 function launch() {
   app.setName('Uni Remote');
+  if (winServiceHost) {
+    // Disable Chromium GPU process under NT AUTHORITY\SYSTEM; UniVideo.dll uses
+    // direct D3D11/DXGI/NVENC and this process creates zero BrowserWindows.
+    app.disableHardwareAcceleration();
+    if (!app.requestSingleInstanceLock()) return app.exit(0);
+    app.on('window-all-closed',e=>e.preventDefault());
+    app.whenReady().then(()=>bootWinServiceHost()).catch(()=>{
+      status('boot-failed');
+      app.exit(70);
+    });
+    return;
+  }
   if (isMac && app.isPackaged && (process.argv.includes('--check-locked-source') ||
       process.argv.includes('--check-paired-window'))) {
     // Explicit short-lived diagnostics. Never create a browser window.
@@ -875,4 +1556,4 @@ function launch() {
     });
   }
 }
-module.exports={launch,buildWindow,page,installPermissions};
+module.exports={launch,buildWindow,page,installPermissions,isWinSessionLocked};

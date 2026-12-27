@@ -38,6 +38,9 @@ public:
     static uint64_t selectPreferredRenderGpuLuid();
 
     bool supported() const;
+    bool isHdrSupported(bool virtualDisplay, uint32_t displayId = 0) const;
+    void setNextVddHdr(bool enable);
+    bool isActiveVddHdr() const;
     uint64_t open(int width, int height, int fps, bool exclusive = false);
     uint32_t displayId(uint64_t handle) const;
     double refreshHz(uint64_t handle) const;
@@ -107,6 +110,9 @@ private:
         bool promoteSubmitted = false;
         bool promoted = false;
         bool retriedOnce = false;
+        bool hdrRequested = false;
+        bool hdrAttempted = false;
+        bool hdrActive = false;
         uint32_t unchangedPolls = 0;
         uint32_t dpiRetryCount = 0;
         double verifiedHz = 0.0;
@@ -163,6 +169,9 @@ private:
     static bool applyDesiredDpi(LUID sourceAdapterId, uint32_t sourceId, int desiredPercent);
     static bool verifyLiveMatchesSlot(
         const ActiveSlot &slot, int expectedW, int expectedH, int expectedFps, double &outHz);
+    static bool isWin11_24H2OrNewer() noexcept;
+    static bool queryTargetHdrActive(LUID adapterId, uint32_t targetId) noexcept;
+    static bool enableTargetHdr(LUID adapterId, uint32_t targetId) noexcept;
     static bool applyRestoreTopology(
         const TopologySnapshot &before, bool preferDatabaseFallback = false);
     static bool checkRestoredTopology(const RestoreRecord &rec, bool backendAlive);
@@ -175,10 +184,16 @@ private:
     std::unique_ptr<IVddBackend> backend_;
     uint64_t nextHandle_ = 1;
     uint64_t nextRestoreToken_ = 1;
+    bool nextVddHdr_ = false;
+    bool activeVddHdr_ = false;
     std::unordered_map<uint64_t, ActiveSlot> slots_;
     std::unordered_map<uint64_t, RestoreRecord> restores_;
 };
 
 DisplayManager &defaultDisplayManager();
+
+bool isHdrSupported(bool virtualDisplay, uint32_t displayId = 0);
+void setNextVddHdr(bool enable);
+bool isActiveVddHdr();
 
 } // namespace ur::win

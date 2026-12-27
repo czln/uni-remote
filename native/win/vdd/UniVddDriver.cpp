@@ -1,5 +1,5 @@
 // UniVddDriver.cpp
-// Clean-room Windows UMDF 2 + IddCx 1.4 Indirect Virtual Display Driver for Uni Remote.
+// Clean-room Windows UMDF 2 + IddCx 1.10 Indirect Virtual Display Driver for Uni Remote.
 //
 // Key design properties:
 //   - Zero virtual monitors at driver startup / when idle.
@@ -8,8 +8,14 @@
 //     handle (<50 ms crash cleanup on taskkill /F, zero ping thread, zero S3 hang).
 //   - Supports explicit GPU render binding via IddCxAdapterSetRenderAdapter before
 //     monitor arrival (with bounded re-assertion in EvtMonitorAssignSwapChain).
-//   - Dynamically generates spec-valid 128-byte EDID 1.4 blocks with natural integer
-//     DPI physical dimensions (100% for 1080p, 200% for >= 2560) and exact target modes.
+//   - Dynamically generates spec-valid EDID 1.4 blocks with natural integer DPI physical
+//     dimensions (100% for 1080p, 200% for >= 2560) and exact target modes:
+//       * Default SDR (flags == 0): exact 128-byte EDID (productCode 0x5501+slot, 8-bit)
+//         so Windows never exposes HDR or Auto Color Management in SDR sessions.
+//       * Opt-in HDR10 (flags & kUniVddMonitorFlagHdr10): 256-byte EDID (productCode
+//         0x5511+slot, 10-bit DP, BT.2020 chromaticity + 128-byte CTA-861 extension with
+//         BT.2020 Colorimetry & HDR Static Metadata EOTF SDR+PQ 1000/0.0001 nits) plus
+//         IDDCX 1.10 FP16/10-bit target & monitor modes.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -28,13 +34,13 @@
 #define UMDF_VERSION_MAJOR 2
 #endif
 #ifndef UMDF_VERSION_MINOR
-#define UMDF_VERSION_MINOR 31
+#define UMDF_VERSION_MINOR 33
 #endif
 #ifndef IDDCX_VERSION_MAJOR
 #define IDDCX_VERSION_MAJOR 1
 #endif
 #ifndef IDDCX_VERSION_MINOR
-#define IDDCX_VERSION_MINOR 4
+#define IDDCX_VERSION_MINOR 10
 #endif
 
 #define WIN32_NO_STATUS
@@ -107,6 +113,39 @@ constexpr bool luidEqual(LUID a, LUID b) noexcept {
 constexpr bool luidIsZero(LUID a) noexcept {
     return a.LowPart == 0 && a.HighPart == 0;
 }
+
+bool isIddCx110Available() noexcept {
+#if IDDCX_VERSION_MINOR >= 10
+    return IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterQueryTargetInfo) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxParseMonitorDescription2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorQueryTargetModes2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxAdapterCommitModes2) &&
+           IDD_IS_FIELD_AVAILABLE(IDD_CX_CLIENT_CONFIG, EvtIddCxMonitorSetDefaultHdrMetaData) &&
+           IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2);
+#else
+    return false;
+#endif
+}
+
+#if IDDCX_VERSION_MINOR >= 10
+IDDCX_HDR10_METADATA makeDefaultHdr10Metadata() noexcept {
+    IDDCX_HDR10_METADATA meta{};
+    // ITU-R BT.2020 primaries & D65 white point normalized to 50,000 (1 == 0.00002).
+    meta.RedPrimary[0] = 35400u;   // 0.708
+    meta.RedPrimary[1] = 14600u;   // 0.292
+    meta.GreenPrimary[0] = 8500u;  // 0.170
+    meta.GreenPrimary[1] = 39850u; // 0.797
+    meta.BluePrimary[0] = 6550u;   // 0.131
+    meta.BluePrimary[1] = 2300u;   // 0.046
+    meta.WhitePoint[0] = 15635u;   // 0.3127
+    meta.WhitePoint[1] = 16450u;   // 0.3290
+    meta.MaxMasteringLuminance = 1000u;    // 1000 nits
+    meta.MinMasteringLuminance = 1u;       // 0.0001 nits (1 == 0.0001)
+    meta.MaxContentLightLevel = 1000u;     // 1000 nits
+    meta.MaxFrameAverageLightLevel = 400u; // 400 nits
+    return meta;
+}
+#endif
 
 // ============================================================================
 // Dynamic Spec-Valid 128-Byte EDID 1.4 Generator + Mode Tag Parser
@@ -322,6 +361,112 @@ std::array<uint8_t, 128> buildEdid14(
     return edid;
 }
 
+uint8_t computeEdidBlockChecksum(const uint8_t *block) noexcept {
+    uint32_t sum = 0;
+    for (size_t i = 0; i < 127; ++i) {
+        sum += block[i];
+    }
+    return static_cast<uint8_t>((256u - (sum & 0xFFu)) & 0xFFu);
+}
+
+// Builds a spec-valid 256-byte HDR10 EDID (128B EDID 1.4 Block 0 + 128B CTA-861 Rev 3 Block 1).
+// Uses distinct productCode (0x5511 + slot) & serial so Windows MonitorDataStore isolates
+// HDR/WCG/SDRWhiteLevel settings completely from default SDR (0x5501 + slot).
+std::array<uint8_t, 256> buildEdid14Hdr10(
+    uint32_t width, uint32_t height, uint32_t fps, uint32_t connectorIndex) noexcept {
+    std::array<uint8_t, 256> edid{};
+    const std::array<uint8_t, 128> base = buildEdid14(width, height, fps, connectorIndex);
+    std::memcpy(edid.data(), base.data(), base.size());
+
+    // Block 0 HDR10 overrides:
+    // Bytes 10..11: Product code 0x5511 + slot (little-endian), distinct from SDR 0x5501 + slot.
+    const uint16_t productCode = static_cast<uint16_t>(0x5511u + (connectorIndex & 0x0Fu));
+    edid[10] = static_cast<uint8_t>(productCode & 0xFFu);
+    edid[11] = static_cast<uint8_t>((productCode >> 8) & 0xFFu);
+
+    // Bytes 12..15: Distinct serial number for HDR10 identity isolation.
+    const uint32_t serial = 0x55521001u + connectorIndex;
+    edid[12] = static_cast<uint8_t>(serial & 0xFFu);
+    edid[13] = static_cast<uint8_t>((serial >> 8) & 0xFFu);
+    edid[14] = static_cast<uint8_t>((serial >> 16) & 0xFFu);
+    edid[15] = static_cast<uint8_t>((serial >> 24) & 0xFFu);
+
+    // Byte 20: Digital input (bit 7), 10 bits/color (bits 6..4 = 011), DisplayPort (bits 3..0 = 0101).
+    edid[20] = 0xB5u;
+
+    // Byte 24: Feature support -> RGB 4:4:4, non-sRGB wide gamut (bit 2 = 0), preferred timing in DTD 1 (bit 1 = 1).
+    edid[24] = 0x02u;
+
+    // Bytes 25..34: ITU-R BT.2020 chromaticity coordinates + D65 white point:
+    //   R=(0.708, 0.292), G=(0.170, 0.797), B=(0.131, 0.046), W=(0.3127, 0.3290).
+    constexpr uint8_t kBt2020Chroma[10] = {
+        0x78u, 0xB1u, 0xB5u, 0x4Au, 0x2Bu, 0xCCu, 0x21u, 0x0Bu, 0x50u, 0x54u,
+    };
+    std::memcpy(&edid[25], kBt2020Chroma, sizeof(kBt2020Chroma));
+
+    // Byte 126: 1 extension block (CTA-861).
+    edid[126] = 0x01u;
+    edid[127] = computeEdidBlockChecksum(&edid[0]);
+
+    // Block 1 (bytes 128..255): CTA-861 Revision 3 Extension.
+    uint8_t *cta = &edid[128];
+    cta[0] = 0x02u; // CTA-861 Extension Tag
+    cta[1] = 0x03u; // Revision 3
+
+    size_t pos = 4u;
+
+    // 1. Minimal Video Data Block (Tag 2, len 2): VIC 16 (1080p60) & VIC 97 (2160p60).
+    cta[pos++] = 0x42u;
+    cta[pos++] = 0x10u; // VIC 16
+    cta[pos++] = 0x61u; // VIC 97
+
+    // 2. Minimal Audio Data Block (Tag 1, len 3): LPCM 2ch, 32/44.1/48 kHz, 16/20/24-bit.
+    cta[pos++] = 0x23u;
+    cta[pos++] = 0x09u;
+    cta[pos++] = 0x07u;
+    cta[pos++] = 0x07u;
+
+    // 3. Minimal HDMI Vendor-Specific Data Block (Tag 3, len 5): OUI 00-0C-03, phys addr 1.0.0.0.
+    cta[pos++] = 0x65u;
+    cta[pos++] = 0x03u;
+    cta[pos++] = 0x0Cu;
+    cta[pos++] = 0x00u;
+    cta[pos++] = 0x10u;
+    cta[pos++] = 0x00u;
+
+    // 4. Extended Tag 0x05 — Colorimetry Data Block (Tag 7, len 3): BT.2020 RGB + BT.2020 YCC.
+    cta[pos++] = 0xE3u;
+    cta[pos++] = 0x05u;
+    cta[pos++] = 0xC0u; // Bit 7 = BT2020RGB, Bit 6 = BT2020YCC
+    cta[pos++] = 0x00u;
+
+    // 5. Extended Tag 0x06 — HDR Static Metadata Data Block (Tag 7, len 6):
+    //    EOTF: Traditional SDR (bit 0) + SMPTE ST 2084 PQ (bit 2) = 0x05
+    //    Static Metadata Type 1 (bit 0) = 0x01
+    //    Desired Max Luminance: CV=0x8A (138 -> 50 * 2^(138/32) ~= 993.5 nits, ~1000 nits)
+    //    Desired Max Frame-Average Luminance: CV=0x60 (96 -> 50 * 2^(96/32) = 400 nits)
+    //    Desired Min Luminance: CV=0x01 (1 -> MaxLum * (1/255)^2 / 100 ~= 0.00015 nits)
+    cta[pos++] = 0xE6u;
+    cta[pos++] = 0x06u;
+    cta[pos++] = 0x05u;
+    cta[pos++] = 0x01u;
+    cta[pos++] = 0x8Au;
+    cta[pos++] = 0x60u;
+    cta[pos++] = 0x01u;
+
+    cta[2] = static_cast<uint8_t>(pos); // Offset where DTDs/padding start (28)
+    cta[3] = 0x00u;                     // 0 native DTDs in extension block
+    cta[127] = computeEdidBlockChecksum(cta);
+
+    return edid;
+}
+
+bool isHdr10Edid(const uint8_t *data, uint32_t dataSize) noexcept {
+    if (!data || dataSize < 256u) return false;
+    const uint8_t bpcCode = static_cast<uint8_t>((data[20] >> 4) & 0x07u);
+    return bpcCode >= 3u && data[126] >= 1u && data[128] == 0x02u;
+}
+
 bool parseUint(const char *&p, const char *end, uint32_t &out) noexcept {
     if (p >= end || *p < '0' || *p > '9') return false;
     uint32_t val = 0;
@@ -422,6 +567,40 @@ IDDCX_TARGET_MODE makeTargetMode(uint32_t width, uint32_t height, uint32_t fps) 
     fillVideoSignalInfo(mode.TargetVideoSignalInfo.targetVideoSignalInfo, width, height, fps, false);
     return mode;
 }
+
+#if IDDCX_VERSION_MINOR >= 10
+IDDCX_WIRE_BITS_PER_COMPONENT makeWireBitsPerComponent(bool hdr10) noexcept {
+    IDDCX_WIRE_BITS_PER_COMPONENT bpc{};
+    bpc.Rgb = hdr10
+                  ? static_cast<IDDCX_BITS_PER_COMPONENT>(
+                        IDDCX_BITS_PER_COMPONENT_8 | IDDCX_BITS_PER_COMPONENT_10)
+                  : IDDCX_BITS_PER_COMPONENT_8;
+    bpc.YCbCr444 = IDDCX_BITS_PER_COMPONENT_NONE;
+    bpc.YCbCr422 = IDDCX_BITS_PER_COMPONENT_NONE;
+    bpc.YCbCr420 = IDDCX_BITS_PER_COMPONENT_NONE;
+    return bpc;
+}
+
+IDDCX_MONITOR_MODE2 makeMonitorMode2(
+    uint32_t width, uint32_t height, uint32_t fps, bool hdr10) noexcept {
+    IDDCX_MONITOR_MODE2 mode{};
+    mode.Size = sizeof(mode);
+    mode.Origin = IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR;
+    fillVideoSignalInfo(mode.MonitorVideoSignalInfo, width, height, fps, true);
+    mode.BitsPerComponent = makeWireBitsPerComponent(hdr10);
+    return mode;
+}
+
+IDDCX_TARGET_MODE2 makeTargetMode2(
+    uint32_t width, uint32_t height, uint32_t fps, bool hdr10) noexcept {
+    IDDCX_TARGET_MODE2 mode{};
+    mode.Size = sizeof(mode);
+    mode.RequiredBandwidth = 0; // Uncapped so 4K@120Hz 10-bit HDR always validates cleanly.
+    fillVideoSignalInfo(mode.TargetVideoSignalInfo.targetVideoSignalInfo, width, height, fps, false);
+    mode.BitsPerComponent = makeWireBitsPerComponent(hdr10);
+    return mode;
+}
+#endif
 
 struct ModeList {
     std::array<ModeSpec, 2> items{};
@@ -609,7 +788,10 @@ private:
                 nullptr,
                 &outContext);
         }
-        if (FAILED(hr)) {
+        // Only fall back to default hardware adapter when no specific renderAdapterLuid_
+        // was matched; falling back to a different GPU than DWM's render adapter causes
+        // shared swapchain surface opens to fail and churn swapchains.
+        if (FAILED(hr) && (!adapter || luidIsZero(renderAdapterLuid_))) {
             hr = D3D11CreateDevice(
                 nullptr,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -649,25 +831,57 @@ private:
         ComPtr<ID3D11DeviceContext> d3dContext;
         ComPtr<IDXGIDevice> dxgiDevice;
 
-        HRESULT hr = createRenderDevice(d3dDevice, d3dContext, dxgiDevice);
-        if (SUCCEEDED(hr) && dxgiDevice) {
+        HRESULT hr = E_ABORT;
+        if (!stopRequested_.load(std::memory_order_acquire)) {
+            hr = createRenderDevice(d3dDevice, d3dContext, dxgiDevice);
+        }
+        if (SUCCEEDED(hr) && dxgiDevice &&
+            !stopRequested_.load(std::memory_order_acquire)) {
             IDARG_IN_SWAPCHAINSETDEVICE setDevice{};
             setDevice.pDevice = dxgiDevice.Get();
             hr = IddCxSwapChainSetDevice(swapChain_, &setDevice);
+        } else if (stopRequested_.load(std::memory_order_acquire)) {
+            hr = E_ABORT;
         }
 
         if (SUCCEEDED(hr)) {
+#if IDDCX_VERSION_MINOR >= 10
+            const bool useBuffer2 =
+                IDD_IS_FUNCTION_AVAILABLE(IddCxSwapChainReleaseAndAcquireBuffer2);
+#endif
             HANDLE waitHandles[2] = {availableEvent_, terminateEvent_};
             for (;;) {
                 if (stopRequested_.load(std::memory_order_acquire)) {
                     break;
                 }
 
-                IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
-                hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &buffer);
+                ComPtr<IDXGIResource> acquiredSurface;
+#if IDDCX_VERSION_MINOR >= 10
+                if (useBuffer2) {
+                    IDARG_IN_RELEASEANDACQUIREBUFFER2 inArgs{};
+                    inArgs.Size = sizeof(inArgs);
+                    inArgs.AcquireSystemMemoryBuffer = FALSE;
+
+                    IDARG_OUT_RELEASEANDACQUIREBUFFER2 outArgs{};
+                    outArgs.MetaData.Size = sizeof(outArgs.MetaData);
+
+                    hr = IddCxSwapChainReleaseAndAcquireBuffer2(swapChain_, &inArgs, &outArgs);
+                    if (SUCCEEDED(hr)) {
+                        acquiredSurface.Attach(outArgs.MetaData.pSurface);
+                    }
+                } else
+#endif
+                {
+                    IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
+                    buffer.MetaData.Size = sizeof(buffer.MetaData);
+                    hr = IddCxSwapChainReleaseAndAcquireBuffer(swapChain_, &buffer);
+                    if (SUCCEEDED(hr)) {
+                        acquiredSurface.Attach(buffer.MetaData.pSurface);
+                    }
+                }
 
                 if (hr == E_PENDING) {
-                    const DWORD waitRes = WaitForMultipleObjects(2u, waitHandles, FALSE, 250u);
+                    const DWORD waitRes = WaitForMultipleObjects(2u, waitHandles, FALSE, 1000u);
                     if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_TIMEOUT) {
                         continue;
                     }
@@ -680,11 +894,9 @@ private:
                     break;
                 }
 
-                // Take ownership of the COM reference returned by IddCx and release it
-                // immediately: DXGI DuplicateOutput1 captures DWM's composited desktop
+                // Release the COM reference returned by IddCx immediately:
+                // DXGI DuplicateOutput1 captures DWM's composited desktop (BGRA8 or FP16)
                 // directly, so draining frames here avoids stalling DWM or leaking VRAM.
-                ComPtr<IDXGIResource> acquiredSurface;
-                acquiredSurface.Attach(buffer.MetaData.pSurface);
                 acquiredSurface.Reset();
 
                 hr = IddCxSwapChainFinishedProcessingFrame(swapChain_);
@@ -868,13 +1080,20 @@ struct MonitorState {
     DeviceState *device = nullptr;
     ModeSpec mode{};
     uint32_t connectorIndex = 0;
-    std::array<uint8_t, 128> edid{};
+    bool hdr10 = false;
+    std::array<uint8_t, 256> edid{};
+    uint32_t edidSize = 128u;
 
     SrwLock swapChainMu;
     HANDLE cursorEvent = nullptr; // Auto-reset Win32 event for hardware cursor notifications.
     std::unique_ptr<HardwareCursorDrain> cursorDrain;
     std::unique_ptr<SwapChainProcessor> swapChain;
     uint32_t renderReassertCount = 0;
+#if IDDCX_VERSION_MINOR >= 10
+    IDDCX_COLOR_SPACE committedColorSpace = IDDCX_COLOR_SPACE_G22_P709;
+    IDDCX_BITS_PER_COMPONENT committedRgbBpc = IDDCX_BITS_PER_COMPONENT_8;
+    IDDCX_HDR10_METADATA defaultHdr10 = makeDefaultHdr10Metadata();
+#endif
 };
 
 enum class SlotPhase : uint8_t {
@@ -1187,6 +1406,155 @@ NTSTATUS EvtMonitorQueryTargetModes(
     return STATUS_SUCCESS;
 }
 
+#if IDDCX_VERSION_MINOR >= 10
+NTSTATUS EvtAdapterQueryTargetInfo(
+    _In_ IDDCX_ADAPTER AdapterObject,
+    _In_ IDARG_IN_QUERYTARGET_INFO *pInArgs,
+    _Out_ IDARG_OUT_QUERYTARGET_INFO *pOutArgs) {
+    UNREFERENCED_PARAMETER(AdapterObject);
+    if (!pInArgs || !pOutArgs) return STATUS_INVALID_PARAMETER;
+    *pOutArgs = {};
+
+    // Per IddCx 1.10 contract, HIGH_COLOR_SPACE (HDR) must be paired with WIDE_COLOR_SPACE.
+    // Default SDR monitors keep 128B sRGB EDID + 8-bit BitsPerComponent.Rgb so Windows does
+    // not activate HDR/ACM unless the opt-in 256B HDR10 EDID + 10-bit mode is requested.
+    pOutArgs->TargetCaps = static_cast<IDDCX_TARGET_CAPS>(
+        IDDCX_TARGET_CAPS_WIDE_COLOR_SPACE | IDDCX_TARGET_CAPS_HIGH_COLOR_SPACE);
+    pOutArgs->DitheringSupport.Rgb = IDDCX_BITS_PER_COMPONENT_NONE;
+    pOutArgs->DitheringSupport.YCbCr444 = IDDCX_BITS_PER_COMPONENT_NONE;
+    pOutArgs->DitheringSupport.YCbCr422 = IDDCX_BITS_PER_COMPONENT_NONE;
+    pOutArgs->DitheringSupport.YCbCr420 = IDDCX_BITS_PER_COMPONENT_NONE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS EvtParseMonitorDescription2(
+    _In_ const IDARG_IN_PARSEMONITORDESCRIPTION2 *pInArgs,
+    _Out_ IDARG_OUT_PARSEMONITORDESCRIPTION *pOutArgs) {
+    if (!pInArgs || !pOutArgs) return STATUS_INVALID_PARAMETER;
+    *pOutArgs = {};
+
+    const auto *edidBytes = static_cast<const uint8_t *>(pInArgs->MonitorDescription.pData);
+    const uint32_t edidSize = pInArgs->MonitorDescription.DataSize;
+    const bool hdr10 = isHdr10Edid(edidBytes, edidSize);
+
+    ModeSpec primary{};
+    if (!parseModeFromEdid(edidBytes, edidSize, primary)) {
+        primary = ModeSpec{1920u, 1080u, 60u};
+    }
+
+    const ModeList modes = buildModeList(primary);
+    pOutArgs->MonitorModeBufferOutputCount = modes.count;
+    pOutArgs->PreferredMonitorModeIdx = 0u;
+
+    if (pInArgs->MonitorModeBufferInputCount == 0u || pInArgs->pMonitorModes == nullptr) {
+        return STATUS_SUCCESS;
+    }
+    if (pInArgs->MonitorModeBufferInputCount < modes.count) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    for (UINT i = 0; i < modes.count; ++i) {
+        pInArgs->pMonitorModes[i] = makeMonitorMode2(
+            modes.items[i].width, modes.items[i].height, modes.items[i].fps, hdr10);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS EvtMonitorQueryTargetModes2(
+    _In_ IDDCX_MONITOR MonitorObject,
+    _In_ const IDARG_IN_QUERYTARGETMODES2 *pInArgs,
+    _Out_ IDARG_OUT_QUERYTARGETMODES *pOutArgs) {
+    if (!pInArgs || !pOutArgs) return STATUS_INVALID_PARAMETER;
+    *pOutArgs = {};
+
+    const auto *edidBytes = static_cast<const uint8_t *>(pInArgs->MonitorDescription.pData);
+    const uint32_t edidSize = pInArgs->MonitorDescription.DataSize;
+    ModeSpec primary{1920u, 1080u, 60u};
+    bool hdr10 = isHdr10Edid(edidBytes, edidSize);
+
+    auto *ctx = GetMonitorContext(MonitorObject);
+    if (ctx && ctx->state) {
+        primary = ctx->state->mode;
+        hdr10 = ctx->state->hdr10;
+    } else {
+        (void)parseModeFromEdid(edidBytes, edidSize, primary);
+    }
+
+    const ModeList modes = buildModeList(primary);
+    pOutArgs->TargetModeBufferOutputCount = modes.count;
+
+    if (pInArgs->TargetModeBufferInputCount == 0u || pInArgs->pTargetModes == nullptr) {
+        return STATUS_SUCCESS;
+    }
+    if (pInArgs->TargetModeBufferInputCount < modes.count) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    for (UINT i = 0; i < modes.count; ++i) {
+        pInArgs->pTargetModes[i] = makeTargetMode2(
+            modes.items[i].width, modes.items[i].height, modes.items[i].fps, hdr10);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS EvtAdapterCommitModes2(
+    _In_ IDDCX_ADAPTER AdapterObject,
+    _In_ const IDARG_IN_COMMITMODES2 *pInArgs) {
+    UNREFERENCED_PARAMETER(AdapterObject);
+    if (!pInArgs) return STATUS_INVALID_PARAMETER;
+
+    if (pInArgs->PathCount > 0u && pInArgs->pPaths != nullptr) {
+        for (UINT i = 0; i < pInArgs->PathCount; ++i) {
+            const IDDCX_PATH2 &path = pInArgs->pPaths[i];
+            if (path.MonitorObject == nullptr) continue;
+            auto *ctx = GetMonitorContext(path.MonitorObject);
+            if (ctx && ctx->state) {
+                SrwGuard lock(ctx->state->swapChainMu);
+                ctx->state->committedColorSpace = path.WireFormatInfo.ColorSpace;
+                ctx->state->committedRgbBpc = path.WireFormatInfo.BitsPerComponent.Rgb;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS EvtMonitorSetDefaultHdrMetaData(
+    _In_ IDDCX_MONITOR MonitorObject,
+    _In_ const IDARG_IN_MONITOR_SET_DEFAULT_HDR_METADATA *pInArgs) {
+    if (!pInArgs) return STATUS_INVALID_PARAMETER;
+
+    auto *ctx = GetMonitorContext(MonitorObject);
+    if (ctx && ctx->state) {
+        SrwGuard lock(ctx->state->swapChainMu);
+        if (pInArgs->Type == IDDCX_HDRMETADATA_TYPE_HDR10 &&
+            pInArgs->Data.pHdr10 != nullptr &&
+            pInArgs->Size >= sizeof(IDDCX_HDR10_METADATA)) {
+            ctx->state->defaultHdr10 = *pInArgs->Data.pHdr10;
+        } else {
+            ctx->state->defaultHdr10 = makeDefaultHdr10Metadata();
+        }
+    }
+    return STATUS_SUCCESS;
+}
+#endif
+
+NTSTATUS EvtMonitorSetGammaRamp(
+    _In_ IDDCX_MONITOR MonitorObject,
+    _In_ const IDARG_IN_SET_GAMMARAMP *pInArgs) {
+    UNREFERENCED_PARAMETER(MonitorObject);
+    if (!pInArgs) return STATUS_INVALID_PARAMETER;
+    switch (pInArgs->Type) {
+    case IDDCX_GAMMARAMP_TYPE_DEFAULT:
+    case IDDCX_GAMMARAMP_TYPE_RGB256x3x16:
+#if IDDCX_VERSION_MINOR >= 10
+    case IDDCX_GAMMARAMP_TYPE_3x4_COLORSPACE_TRANSFORM:
+#endif
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
 NTSTATUS EvtMonitorAssignSwapChain(
     _In_ IDDCX_MONITOR MonitorObject,
     _In_ const IDARG_IN_SETSWAPCHAIN *pInArgs) {
@@ -1203,10 +1571,12 @@ NTSTATUS EvtMonitorAssignSwapChain(
     // Re-assert preferred render adapter (bounded to avoid loops if OS refuses that GPU).
     if (ms->device != nullptr) {
         LUID preferred{};
+        LUID selfAdapterLuid{};
         IDDCX_ADAPTER adapter = nullptr;
         {
             SrwGuard lock(ms->device->monitorsMu);
             preferred = ms->device->preferredRenderLuid;
+            selfAdapterLuid = ms->device->lastAdapterLuid;
         }
         {
             SrwGuard gLock(gGlobalMu);
@@ -1214,6 +1584,7 @@ NTSTATUS EvtMonitorAssignSwapChain(
         }
         if (adapter != nullptr &&
             !luidIsZero(preferred) &&
+            (luidIsZero(selfAdapterLuid) || !luidEqual(preferred, selfAdapterLuid)) &&
             !luidEqual(pInArgs->RenderAdapterLuid, preferred)) {
             bool shouldReassert = false;
             {
@@ -1349,7 +1720,7 @@ void handleQueryInfo(DeviceState *state, WDFREQUEST Request) noexcept {
     UniVddQueryInfoOut info{};
     info.version = UNIVDD_PROTOCOL_VERSION;
     info.maxMonitors = UNIVDD_MAX_MONITORS;
-    info.reserved = 0u;
+    info.reserved = isIddCx110Available() ? kUniVddCapHdr10 : 0u;
     {
         SrwGuard lock(state->monitorsMu);
         uint32_t active = 0u;
@@ -1393,8 +1764,14 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
 
     UniVddAddMonitorIn req{};
     std::memcpy(&req, inBuf, sizeof(req));
-    if (req.flags != 0u || !uniVddIsValidMonitorSpec(req.width, req.height, req.fps)) {
+    if ((req.flags & ~kUniVddMonitorFlagMask) != 0u ||
+        !uniVddIsValidMonitorSpec(req.width, req.height, req.fps)) {
         WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        return;
+    }
+    const bool wantHdr10 = (req.flags & kUniVddMonitorFlagHdr10) != 0u;
+    if (wantHdr10 && !isIddCx110Available()) {
+        WdfRequestComplete(Request, STATUS_NOT_SUPPORTED);
         return;
     }
 
@@ -1413,6 +1790,7 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
     // Reserve a connector slot under lock, then execute all IddCx calls outside lock.
     uint32_t slotIdx = UNIVDD_MAX_MONITORS;
     uint64_t monitorId = 0;
+    LUID effectiveRenderLuid{};
     {
         SrwGuard lock(state->monitorsMu);
         for (uint32_t i = 0; i < UNIVDD_MAX_MONITORS; ++i) {
@@ -1427,8 +1805,12 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
                 slot.connectorIndex = i;
                 slot.ownerFile = ownerFile;
                 slot.spec = ModeSpec{req.width, req.height, req.fps};
-                if (!luidIsZero(req.renderLuid)) {
+                // Ignore req.renderLuid if caller passed this indirect adapter's own WDDM LUID.
+                if (!luidIsZero(req.renderLuid) &&
+                    (luidIsZero(state->lastAdapterLuid) ||
+                     !luidEqual(req.renderLuid, state->lastAdapterLuid))) {
                     state->preferredRenderLuid = req.renderLuid;
+                    effectiveRenderLuid = req.renderLuid;
                 }
                 break;
             }
@@ -1450,9 +1832,9 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
     };
 
     // Bind preferred render GPU BEFORE monitor arrival for zero-copy DXGI + NVENC.
-    if (!luidIsZero(req.renderLuid)) {
+    if (!luidIsZero(effectiveRenderLuid)) {
         IDARG_IN_ADAPTERSETRENDERADAPTER setRender{};
-        setRender.PreferredRenderAdapter = req.renderLuid;
+        setRender.PreferredRenderAdapter = effectiveRenderLuid;
         IddCxAdapterSetRenderAdapter(adapter, &setRender);
     }
 
@@ -1465,7 +1847,16 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
     monState->device = state;
     monState->mode = ModeSpec{req.width, req.height, req.fps};
     monState->connectorIndex = slotIdx;
-    monState->edid = buildEdid14(req.width, req.height, req.fps, slotIdx);
+    monState->hdr10 = wantHdr10;
+    if (wantHdr10) {
+        monState->edid = buildEdid14Hdr10(req.width, req.height, req.fps, slotIdx);
+        monState->edidSize = 256u;
+    } else {
+        const std::array<uint8_t, 128> sdrEdid =
+            buildEdid14(req.width, req.height, req.fps, slotIdx);
+        std::memcpy(monState->edid.data(), sdrEdid.data(), sdrEdid.size());
+        monState->edidSize = 128u;
+    }
     monState->cursorEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (monState->cursorEvent == nullptr) {
         releaseSlotOnError();
@@ -1482,7 +1873,7 @@ void handleAddMonitor(DeviceState *state, WDFREQUEST Request) noexcept {
     monInfo.ConnectorIndex = slotIdx;
     monInfo.MonitorDescription.Size = sizeof(monInfo.MonitorDescription);
     monInfo.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
-    monInfo.MonitorDescription.DataSize = static_cast<UINT>(monState->edid.size());
+    monInfo.MonitorDescription.DataSize = monState->edidSize;
     monInfo.MonitorDescription.pData = monState->edid.data();
     monInfo.MonitorContainerId = containerId;
 
@@ -1673,20 +2064,27 @@ NTSTATUS EvtDeviceD0Entry(
     version.Build = 0u;
     version.SKU = 0u;
 
+    const bool use110 = isIddCx110Available();
+
     IDDCX_ADAPTER_CAPS caps{};
     caps.Size = sizeof(caps);
+#if IDDCX_VERSION_MINOR >= 10
+    caps.Flags = use110 ? IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16 : IDDCX_ADAPTER_FLAGS_NONE;
+#else
     caps.Flags = IDDCX_ADAPTER_FLAGS_NONE;
+#endif
     caps.MaxDisplayPipelineRate = 0u;
     caps.MaxMonitorsSupported = UNIVDD_MAX_MONITORS;
 
     caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
     caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRED_OTHER;
     caps.EndPointDiagnostics.pEndPointFriendlyName = L"Uni Remote Virtual Display";
-    caps.EndPointDiagnostics.pEndPointModelName = L"UniVdd 1.4";
+    caps.EndPointDiagnostics.pEndPointModelName = use110 ? L"UniVdd 1.10" : L"UniVdd 1.4";
     caps.EndPointDiagnostics.pEndPointManufacturerName = L"Uni Remote";
     caps.EndPointDiagnostics.pHardwareVersion = &version;
     caps.EndPointDiagnostics.pFirmwareVersion = &version;
-    caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
+    caps.EndPointDiagnostics.GammaSupport =
+        use110 ? IDDCX_FEATURE_IMPLEMENTATION_SOFTWARE : IDDCX_FEATURE_IMPLEMENTATION_NONE;
 
     IDARG_IN_ADAPTER_INIT initIn{};
     initIn.WdfDevice = Device;
@@ -1735,7 +2133,18 @@ NTSTATUS EvtDriverDeviceAdd(
     iddConfig.EvtIddCxMonitorQueryTargetModes = EvtMonitorQueryTargetModes;
     iddConfig.EvtIddCxMonitorAssignSwapChain = EvtMonitorAssignSwapChain;
     iddConfig.EvtIddCxMonitorUnassignSwapChain = EvtMonitorUnassignSwapChain;
+    iddConfig.EvtIddCxMonitorSetGammaRamp = EvtMonitorSetGammaRamp;
     iddConfig.EvtIddCxDeviceIoControl = EvtDeviceIoControl;
+
+#if IDDCX_VERSION_MINOR >= 10
+    if (isIddCx110Available()) {
+        iddConfig.EvtIddCxAdapterQueryTargetInfo = EvtAdapterQueryTargetInfo;
+        iddConfig.EvtIddCxParseMonitorDescription2 = EvtParseMonitorDescription2;
+        iddConfig.EvtIddCxMonitorQueryTargetModes2 = EvtMonitorQueryTargetModes2;
+        iddConfig.EvtIddCxAdapterCommitModes2 = EvtAdapterCommitModes2;
+        iddConfig.EvtIddCxMonitorSetDefaultHdrMetaData = EvtMonitorSetDefaultHdrMetaData;
+    }
+#endif
 
     NTSTATUS status = IddCxDeviceInitConfig(DeviceInit, &iddConfig);
     if (!NT_SUCCESS(status)) {
