@@ -269,6 +269,25 @@ void HostWin::start() {
     captureThread_ = std::thread([this]() { runCaptureLoop(); });
 }
 
+void HostWin::teardownPipeline() {
+    {
+        std::lock_guard<std::mutex> lock(activeEncMu_);
+        activeEncoder_ = nullptr;
+    }
+    if (encoder_) {
+        encoder_->close();
+        encoder_.reset();
+    }
+    if (converter_) {
+        converter_->shutdown();
+        converter_.reset();
+    }
+    if (capture_) {
+        capture_->shutdown();
+        capture_.reset();
+    }
+}
+
 void HostWin::stop() {
     stopRequested_.store(true, std::memory_order_release);
     if (link_) link_->stop(stopped);
@@ -287,29 +306,15 @@ void HostWin::stop() {
     }
     writeCv_.notify_all();
 
-    // Always join captureThread_ BEFORE encodeOutThread_ so no new submissions
-    // arrive while async output drains/aborts.
+    // captureThread_ joins encodeOutThread_ and calls teardownPipeline() while
+    // MTA COM is still active; joining captureThread_ first guarantees all COM
+    // / Media Foundation / AMF objects shut down cleanly in MTA.
     if (captureThread_.joinable()) captureThread_.join();
     if (encodeOutThread_.joinable()) encodeOutThread_.join();
     if (feedbackThread_.joinable()) feedbackThread_.join();
     if (writerThread_.joinable()) writerThread_.join();
 
-    {
-        std::lock_guard<std::mutex> lock(activeEncMu_);
-        activeEncoder_ = nullptr;
-    }
-    if (encoder_) {
-        encoder_->close();
-        encoder_.reset();
-    }
-    if (converter_) {
-        converter_->shutdown();
-        converter_.reset();
-    }
-    if (capture_) {
-        capture_->shutdown();
-        capture_.reset();
-    }
+    teardownPipeline();
     if (wakeEvent_) {
         CloseHandle(wakeEvent_);
         wakeEvent_ = nullptr;
@@ -445,6 +450,14 @@ void HostWin::runFeedbackLoop() {
 
 void HostWin::runEncodeOutLoop() {
     ScopedMmcssThread mmcss(L"Pro Audio", THREAD_PRIORITY_HIGHEST);
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInit = SUCCEEDED(comHr);
+    struct ScopedComUninit {
+        bool active = false;
+        ~ScopedComUninit() {
+            if (active) CoUninitialize();
+        }
+    } comGuard{comInit};
 
     HevcParamSetCache psCache;
     if (encoder_) {
@@ -675,29 +688,8 @@ void HostWin::runCaptureLoop() {
         }
     }
 
-    auto cleanupSyncOnly = [&]() {
-        // When encodeOutThread_ was never started, tear down on this same thread
-        // (keeps Media Foundation MFStartup/MFShutdown apartment-aligned).
-        {
-            std::lock_guard<std::mutex> lock(activeEncMu_);
-            activeEncoder_ = nullptr;
-        }
-        if (encoder_) {
-            encoder_->close();
-            encoder_.reset();
-        }
-        if (converter_) {
-            converter_->shutdown();
-            converter_.reset();
-        }
-        if (capture_) {
-            capture_->shutdown();
-            capture_.reset();
-        }
-    };
-
     if (stopRequested_.load(std::memory_order_acquire) || !link_->alive()) {
-        cleanupSyncOnly();
+        teardownPipeline();
         uninitCom();
         return;
     }
@@ -709,7 +701,7 @@ void HostWin::runCaptureLoop() {
             encodeOutThread_ = std::thread([this]() { runEncodeOutLoop(); });
             encodeOutLaunched = true;
         } else {
-            cleanupSyncOnly();
+            teardownPipeline();
             uninitCom();
             return;
         }
@@ -843,17 +835,23 @@ void HostWin::runCaptureLoop() {
         return true;
     };
 
-    auto encodeAndSendSync = [&](const CapturedFrame &srcFrame, uint64_t srcIdx, bool forceIdr) -> bool {
+    enum class SyncEncodeResult : uint8_t {
+        Ok = 0,
+        CodecFailed = 1,
+        SendFailed = 2,
+    };
+
+    auto encodeAndSendSync = [&](const CapturedFrame &srcFrame, uint64_t srcIdx, bool forceIdr) -> SyncEncodeResult {
         const uint64_t captureUs = srcFrame.captureUs ? srcFrame.captureUs : nowUS();
         const uint64_t displayUs = (srcFrame.displayUs && srcFrame.displayUs <= captureUs) ? srcFrame.displayUs : 0;
         const uint64_t submitUs = std::max(nowUS(), captureUs);
 
         ID3D11Texture2D *nv12 = converter_->convert(srcFrame);
-        if (!nv12) return false;
+        if (!nv12) return SyncEncodeResult::CodecFailed;
 
         bool isKey = false;
         if (!encoder_->encode(nv12, submitUs, forceIdr, currentKbps, syncAnnexB, isKey)) {
-            return false;
+            return SyncEncodeResult::CodecFailed;
         }
         const uint64_t encodedUs = std::max(nowUS(), submitUs);
 
@@ -869,16 +867,16 @@ void HostWin::runCaptureLoop() {
         if (!annexBToHvccInto(syncAnnexB.data(), syncAnnexB.size(), syncPsCache,
                               sizeof(Packet), syncFramedBuf, sets, isSync) ||
             syncFramedBuf.size() < sizeof(Packet)) {
-            return false;
+            return SyncEncodeResult::CodecFailed;
         }
 
         const size_t hvccSize = syncFramedBuf.size() - sizeof(Packet);
         const uint64_t nextSeq = encoded_.load(std::memory_order_acquire) + 1ULL;
         if (nextSeq == 1ULL && (!isSync || !sets[0] || !sets[1] || !sets[2])) {
-            return false;
+            return SyncEncodeResult::CodecFailed;
         }
         if (hvccSize > static_cast<size_t>(sets[0]) + sets[1] + sets[2] + maxPayload) {
-            return false;
+            return SyncEncodeResult::CodecFailed;
         }
 
         Packet p{};
@@ -894,7 +892,7 @@ void HostWin::runCaptureLoop() {
         p.input = link_->stats.afterInput(captureUs);
 
         if (!p.validFrame(nextSeq, true)) {
-            return false;
+            return SyncEncodeResult::CodecFailed;
         }
 
         std::memcpy(syncFramedBuf.data(), &p, sizeof(p));
@@ -916,11 +914,11 @@ void HostWin::runCaptureLoop() {
         encoded_.store(nextSeq, std::memory_order_release);
 
         if (!link_->sendOwned(std::move(syncFramedBuf), false)) {
-            return false;
+            return SyncEncodeResult::SendFailed;
         }
         link_->stats.sent(p, nowUS());
         link_->ready();
-        return true;
+        return SyncEncodeResult::Ok;
     };
 
     const uint32_t idleTimeoutMs = fmt.fps >= 120 ? 4u : (fmt.fps >= 60 ? 8u : 12u);
@@ -1043,13 +1041,17 @@ void HostWin::runCaptureLoop() {
                         const bool wantIdr = (submittedFrames == 0ULL) ||
                                              forceNextIdr_.exchange(false, std::memory_order_acq_rel);
                         bool ok = false;
+                        bool sendFailed = false;
                         if (isAsync) {
                             ok = submitFrameAsync(pendingFrame, pendingSourceId, wantIdr, timedAdmission);
                             if (!ok && timedAdmission) {
                                 (void)admissionTiming_.complete(pendingSourceId, nowUS());
                             }
                         } else {
-                            ok = encodeAndSendSync(pendingFrame, pendingSourceId, wantIdr);
+                            const SyncEncodeResult syncRes =
+                                encodeAndSendSync(pendingFrame, pendingSourceId, wantIdr);
+                            ok = (syncRes == SyncEncodeResult::Ok);
+                            sendFailed = (syncRes == SyncEncodeResult::SendFailed);
                         }
 
                         if (ok) {
@@ -1062,6 +1064,11 @@ void HostWin::runCaptureLoop() {
                             if (!isAsync) {
                                 consecutiveCodecFailures_.store(0u, std::memory_order_release);
                             }
+                        } else if (sendFailed) {
+                            // Frame encoded cleanly; transport send failed (do not count as codec drop).
+                            hasPending = false;
+                            pendingFrame = {};
+                            break;
                         } else {
                             forceNextIdr_.store(true, std::memory_order_release);
                             link_->stats.skip(SkipCause::codec);
@@ -1089,9 +1096,16 @@ void HostWin::runCaptureLoop() {
                         admissionPressure_.reset();
                     }
                     const uint64_t refreshIdx = ++sourceId;
-                    const bool ok = isAsync
-                        ? submitFrameAsync(refreshFrame, refreshIdx, true, false)
-                        : encodeAndSendSync(refreshFrame, refreshIdx, true);
+                    bool ok = false;
+                    bool sendFailed = false;
+                    if (isAsync) {
+                        ok = submitFrameAsync(refreshFrame, refreshIdx, true, false);
+                    } else {
+                        const SyncEncodeResult syncRes =
+                            encodeAndSendSync(refreshFrame, refreshIdx, true);
+                        ok = (syncRes == SyncEncodeResult::Ok);
+                        sendFailed = (syncRes == SyncEncodeResult::SendFailed);
+                    }
                     if (ok) {
                         if (link_->freshness) link_->freshness->accepted();
                         ++submittedFrames;
@@ -1100,6 +1114,8 @@ void HostWin::runCaptureLoop() {
                         if (!isAsync) {
                             consecutiveCodecFailures_.store(0u, std::memory_order_release);
                         }
+                    } else if (sendFailed) {
+                        break;
                     } else {
                         link_->stats.skip(SkipCause::codec);
                     }
@@ -1114,12 +1130,14 @@ void HostWin::runCaptureLoop() {
 
     pendingFrame = {};
     if (encodeOutLaunched) {
-        // Wake encodeOutThread_ immediately; HostWin::stop() will join captureThread_
-        // then encodeOutThread_ and release encoder_/converter_/capture_ cleanly.
+        // Wake encodeOutThread_ and join it on captureThread_ BEFORE closing the
+        // encoder and calling CoUninitialize(), keeping COM/MF/AMF teardown MTA-aligned.
         if (encoder_) encoder_->abortAsync();
-    } else {
-        cleanupSyncOnly();
+        if (encodeOutThread_.joinable()) {
+            encodeOutThread_.join();
+        }
     }
+    teardownPipeline();
     uninitCom();
 }
 

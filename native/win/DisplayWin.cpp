@@ -1,4 +1,5 @@
 #include "DisplayWin.hpp"
+#include "GpuSelectWin.hpp"
 #include "TimeWin.hpp"
 
 #include <dxgi1_6.h>
@@ -237,13 +238,6 @@ bool containsSourceKey(const std::vector<SourceKey> &keys, LUID adapterId, uint3
     return false;
 }
 
-int vendorPriority(UINT vendorId, SIZE_T dedicatedVideoMemory) noexcept {
-    if (vendorId == 0x10DEu) return 3; // NVIDIA (e.g. RTX 3080 Ti)
-    if (vendorId == 0x1002u || vendorId == 0x1022u) return 2; // AMD
-    if (vendorId == 0x8086u) return 1; // Intel
-    return dedicatedVideoMemory > 0 ? 0 : -1;
-}
-
 #ifndef UR_WIN_VDD_BACKEND_IMPL
 class NullVddBackend final : public IVddBackend {
 public:
@@ -330,6 +324,7 @@ uint64_t DisplayManager::selectPreferredRenderGpuLuid() {
         return 0;
     }
 
+    const GpuVendorPref vendorPref = preferredGpuVendorFromEnv();
     bool found = false;
     int bestRank = -1;
     SIZE_T bestVram = 0;
@@ -343,10 +338,7 @@ uint64_t DisplayManager::selectPreferredRenderGpuLuid() {
 
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(adapter->GetDesc1(&desc))) continue;
-        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
-        if (desc.VendorId == 0x1414u) continue; // Microsoft Basic Render Driver
-
-        const int rank = vendorPriority(desc.VendorId, desc.DedicatedVideoMemory);
+        const int rank = hardwareGpuPriority(desc, vendorPref);
         if (rank < 0) continue;
 
         if (!found || rank > bestRank ||

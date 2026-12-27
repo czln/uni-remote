@@ -58,6 +58,7 @@ private:
     void runEncodeOutLoop();
     void runFeedbackLoop();
     void runWriterLoop();
+    void teardownPipeline();
     void enqueueWrite(QueuedWrite &&item);
     void pushFeedbackEvent(FeedbackEvent &&ev);
     void signalWake() noexcept;

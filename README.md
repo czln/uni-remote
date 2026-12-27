@@ -16,7 +16,7 @@
 
 - **全链路原生零拷贝硬件加速**：
   - **macOS**：`ScreenCaptureKit → VideoToolbox HEVC → Direct TLS 1.3 → Metal Direct-to-Display`
-  - **Windows 被控端**：`DXGI Desktop Duplication → D3D11 GPU 色彩转换（支持 HDR 自动色调映射）→ NVENC / Media Foundation HEVC 硬件编码 → Direct TLS 1.3`
+  - **Windows 被控端**：`DXGI Desktop Duplication → D3D11 GPU 色彩转换（支持 HDR 自动色调映射）→ 异步 HEVC 硬件编码 → Direct TLS 1.3`，支持 **NVIDIA（原生异步 NVENC）· AMD（原生异步 AMF，动态加载驱动自带 `amfrt64.dll`）· Intel（异步 Media Foundation 硬编）**，零额外 SDK 或静态依赖。
   - 画面像素全程在原生媒体与图形管线流转，不经过 JavaScript、浏览器视频或 Canvas。
 - **最高 4K 120Hz 满帧与多档位规格**：内置 `1080p`、`2560 × 1600`、`3024 × 1964`、近 4K（`3520 × 1980`）与 `4K`（`3840 × 2160`）分辨率，支持 `30 / 60 / 120 FPS` 目标帧率，按设备编解码能力与局域网条件输出。
 - **真全屏硬件直出（Direct-to-Display）**：macOS 主控进入原生全屏后自动隐藏顶部工具栏并绕过系统窗口合成，直接扫描输出物理像素；开启实时性能 HUD 时在同一 Metal 渲染通道内直接合成，保持硬件直出。
@@ -29,12 +29,12 @@
 ## 核心架构与特点
 
 ```text
-被控 Windows (x64 原生被控端)                             主控 Mac (Apple Silicon)
-┌───────────────────────────────────────────┐           ┌──────────────────────────────────────────┐
-│ DXGI 桌面采集 (原主屏 HDR / UniVdd 独立屏) │           │ Direct TLS 1.3 (原生 C++/ObjC 接收)      │
-│   → D3D11 GPU 色调映射 + NVENC / MF HEVC  │ ══ 局域网 ══▶│   → VideoToolbox HEVC 硬件解码           │
-│   → Direct TLS 1.3 (进程内原生直连)       │  TLS 1.3  │   → Metal Direct-to-Display 硬件直出      │
-└───────────────────────────────────────────┘           └──────────────────────────────────────────┘
+被控 Windows (x64 原生被控端)                               主控 Mac (Apple Silicon)
+┌─────────────────────────────────────────────┐           ┌──────────────────────────────────────────┐
+│ DXGI 桌面采集 (原主屏 HDR / UniVdd 独立屏)  │           │ Direct TLS 1.3 (原生 C++/ObjC 接收)      │
+│   → D3D11 GPU 色调映射 + NVENC/AMF/MF HEVC  │ ══ 局域网 ══▶│   → VideoToolbox HEVC 硬件解码           │
+│   → Direct TLS 1.3 (进程内原生直连)         │  TLS 1.3  │   → Metal Direct-to-Display 硬件直出      │
+└─────────────────────────────────────────────┘           └──────────────────────────────────────────┘
                                                              ▲
 被控 Mac (Apple Silicon)                                     │
 ┌───────────────────────────────────────────┐                │
@@ -45,7 +45,7 @@
 
 - **全屏 Direct-to-Display 独占输出**：进入 macOS 原生全屏后绕过 WindowServer 二次合成并自动隐藏工具栏（鼠标移至屏顶唤出）；实时性能 HUD 在同一 Metal 通道直接合成，不退回窗口合成。
 - **进程内原生 TLS 1.3 直连**：视频帧在两端原生动态库中完成 P-256 双向证书认证加密与局域网直连收发，不经过 Electron 主线程中继，兼顾传输安全与低 CPU 占用。
-- **Windows 原生 HDR 与 `UniVdd` 独立主屏**：原主屏支持 Windows HDR 自动色调映射；启用内置 `UniVdd` 虚拟显示器后可按需创建最高 4K 120Hz 独立主屏，并在连接期间临时关闭物理显示器、断开自动恢复原显示布局。
+- **Windows 多厂商 GPU 异步硬编、HDR 与 `UniVdd` 独立主屏**：内置 NVIDIA 原生异步 NVENC、AMD 原生异步 AMF（动态加载驱动自带 `amfrt64.dll`）与 Intel 异步 Media Foundation 硬件编码路径，零额外 SDK 或静态依赖；原主屏支持 Windows HDR 自动色调映射；启用内置 `UniVdd` 虚拟显示器后可按需创建最高 4K 120Hz 独立主屏，并在连接期间临时关闭物理显示器、断开自动恢复原显示布局。
 - **双模式编码流水**：在底栏 **「高级设置」** 中一键切换 **2 帧流水 · 追帧率** 或 **1 帧零排队 · 追延迟**。
 - **长会话硬件保活与实时诊断**：长时会话自动维持硬件编码器最佳状态；按 `⌘ + ⇧ + S` 查看采集、编码、传输、解码与呈现全链路耗时，并自动识别非 149 信道引起的 macOS Wi-Fi 切频抖动。
 
@@ -58,7 +58,8 @@
 >
 > | 实测方向 | 被控端（Host） | 主控端（Viewer） | 显示与传输 |
 > | :--- | :--- | :--- | :--- |
-> | **Mac → Windows** | Windows 11（NVIDIA RTX 3080 Ti，有线千兆） | MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz） | 全屏 Direct-to-Display · Direct TLS 1.3 |
+> | **Mac → Windows（NVIDIA NVENC）** | Windows 11（NVIDIA RTX 3080 Ti，有线千兆） | MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz） | 全屏 Direct-to-Display · Direct TLS 1.3 |
+> | **Mac → Windows（AMD AMF 核显）** | Windows 11（AMD Radeon(TM) Graphics，Ryzen 9 9950X 核显 · VCN 3.0，有线千兆） | MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 6） | `UniVdd` 独立主屏 · Direct TLS 1.3 |
 > | **Mac → Mac** | Mac mini（Apple M4，有线千兆，无外接屏独立主屏） | MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz） | 全屏 Direct-to-Display · Direct TLS 1.3 |
 >
 > Mac 端原始采样 CSV 与复现脚本详见 [端到端延迟测试记录](docs/mac-latency.md) 与 [同机对照报告](docs/mac-comparison.md)。
@@ -67,11 +68,23 @@
 
 ![Mac → Windows 实测性能概览](docs/assets/perf-win.svg)
 
+**NVIDIA 原生异步 NVENC**（独显平台 · 全屏 Direct-to-Display）
+
 | 实测档位 | 显示模式 | 实测稳态帧率 | 丢帧表现 | 端到端帧龄（中位 / P95） |
 | :--- | :--- | :---: | :---: | :---: |
 | **2560 × 1600 · 120 FPS** | 独立主屏（`UniVdd`） | **120.0 FPS** | 100 s 丢帧率 `0.04%` | **11.0 ms** / **13.4 ms** |
 | **4K · 120 FPS**（`3840 × 2160`） | 原主屏 HDR / 独立主屏（`UniVdd`） | **120.0 FPS** | **0 丢帧** | **15.0–15.1 ms** / **18.5–18.9 ms** |
 | **4K · 60 FPS**（`3840 × 2160`） | 独立主屏（`UniVdd`） | **60.0 FPS** | **0 丢帧** | **16.9 ms** / **20.7 ms** |
+
+**AMD 原生异步 AMF**（核显平台 · 2 帧流水）
+
+| 实测档位 | 显示模式 | 实测稳态帧率 | 丢帧表现 | 编码耗时 `encodeMs` | 采集 → 解码 / 编码吞吐 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **1920 × 1080 · 120 FPS** | 独立主屏（`UniVdd`） | **120.0 FPS** | **0 丢帧** | **4.5–4.8 ms** | 采集→解码 **~10 ms** |
+| **2560 × 1600 · 120 FPS** | 独立主屏（`UniVdd`） | **120.0 FPS** | **0 丢帧** | **8.2–8.4 ms** | 采集→解码 **~13.5 ms** |
+| **4K · 60 FPS**（`3840 × 2160`） | 单编码器基准 | — | — | **11.5 ms** | 2-slot 吞吐上限 **96.5 FPS** |
+
+> 注：AMD 核显实测来自上表 `AMD Radeon(TM) Graphics (Ryzen 9 9950X 核显, VCN 3.0)` 平台；`1080p 120Hz` 与 `2560×1600 120Hz` 为真实 MacBook Pro → Windows 局域网串流数据（主机 CPU 占用 `4.2–6.9%`），`4K 60Hz` 为独立硬件编码基准数据。
 
 ### Mac → Windows 竞品对比
 
@@ -126,7 +139,7 @@
 ### 系统要求
 
 - **macOS（主控 / 被控）**：**Apple Silicon Mac（macOS 14 及以上）**，全程采用原生 Metal 零拷贝视频链路。
-- **Windows（被控端）**：**Windows 10 / 11（64 位 x64）**，支持 NVIDIA NVENC 或 Media Foundation HEVC 硬件编码；Windows 控制端开发中。
+- **Windows（被控端）**：**Windows 10 / 11（64 位 x64）**，支持 **NVIDIA（原生异步 NVENC）· AMD（原生异步 AMF，动态加载驱动自带 `amfrt64.dll`）· Intel（异步 Media Foundation 硬编）**，零额外 SDK 或静态依赖；Windows 控制端开发中。
 
 ### Windows 被控端使用说明
 
@@ -169,7 +182,7 @@
 
 | 使用场景 | 推荐设置 | 说明 |
 | :--- | :--- | :--- |
-| **Mac → Windows 4K 高刷 / 游戏与日常** | `3840 × 2160` · `120 FPS`（或 `2560 × 1600` · `120 FPS`） | 原主屏 HDR 与 `UniVdd` 独立主屏均可满帧 120 FPS、超低帧龄 |
+| **Mac → Windows 4K 高刷 / 游戏与日常** | `3840 × 2160` · `120 FPS`（或 `2560 × 1600` · `120 FPS`） | 独显在原主屏 HDR 与 `UniVdd` 独立主屏均可满帧 4K 120 FPS；核显推荐 `1080p / 2560 × 1600 · 120 FPS` 或 `4K · 60 FPS` |
 | **Mac → Mac 文字办公 / 4K 清晰度优先** | `3840 × 2160` · `60 FPS` | 清晰锐利，适合代码与高分文档，负载与带宽均衡 |
 | **Mac → Mac 近 4K 120Hz 高刷** | `3520 × 1980` · `120 FPS` | 保留 4K 约 84% 像素面积，显著降低高刷编码压力，滚动与拖动更顺滑 |
 | **极限跟手低延迟** | 底栏 **高级设置 → 1 帧零排队 · 追延迟** + 开启 **本机指针** | 消除编码排队等待，鼠标与画面响应更直接 |

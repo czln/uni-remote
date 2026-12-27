@@ -1,4 +1,5 @@
 #include "CaptureWin.hpp"
+#include "GpuSelectWin.hpp"
 #include "NvidiaPerfBoostWin.hpp"
 #include "TimeWin.hpp"
 
@@ -13,26 +14,8 @@ namespace ur::win {
 
 namespace {
 
-constexpr uint32_t kVendorNvidia = 0x10DEu;
-constexpr uint32_t kVendorIntel  = 0x8086u;
-constexpr uint32_t kVendorAmd    = 0x1002u;
-constexpr uint32_t kVendorMsft   = 0x1414u;
-
-bool isKnownHardwareGpuVendor(uint32_t vendorId) noexcept {
-    return vendorId == kVendorNvidia || vendorId == kVendorIntel || vendorId == kVendorAmd;
-}
-
-int encodeVendorPriority(uint32_t vendorId) noexcept {
-    switch (vendorId) {
-        case kVendorNvidia: return 3;
-        case kVendorIntel:  return 2;
-        case kVendorAmd:    return 1;
-        default:            return 0;
-    }
-}
-
 bool isSoftwareOrRemoteAdapter(const DXGI_ADAPTER_DESC1 &desc) noexcept {
-    return (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)) != 0;
+    return isSoftwareOrRemoteAdapterDesc(desc);
 }
 
 bool isIndirectAdapterDesc(const DXGI_ADAPTER_DESC1 &desc) noexcept {
@@ -93,6 +76,7 @@ std::vector<RankedEncodeAdapter> enumerateHardwareEncodeAdapters(IDXGIFactory1 *
         factory = ownedFactory.Get();
     }
 
+    const GpuVendorPref vendorPref = preferredGpuVendorFromEnv();
     for (UINT aIdx = 0;; ++aIdx) {
         ComPtr<IDXGIAdapter1> adapter;
         const HRESULT hr = factory->EnumAdapters1(aIdx, &adapter);
@@ -101,14 +85,14 @@ std::vector<RankedEncodeAdapter> enumerateHardwareEncodeAdapters(IDXGIFactory1 *
 
         DXGI_ADAPTER_DESC1 desc{};
         if (FAILED(adapter->GetDesc1(&desc))) continue;
-        if (isSoftwareOrRemoteAdapter(desc)) continue;
-        if (desc.VendorId == kVendorMsft) continue;
+        const int prio = hardwareGpuPriority(desc, vendorPref);
+        if (prio < 0) continue;
 
         RankedEncodeAdapter cand{};
         cand.adapter = std::move(adapter);
         cand.desc = desc;
         cand.adapterIndex = aIdx;
-        cand.vendorPriority = encodeVendorPriority(desc.VendorId);
+        cand.vendorPriority = prio;
         result.push_back(std::move(cand));
     }
 
@@ -382,8 +366,10 @@ bool CaptureWin::init(bool localCursor) {
         // D3D11 device creation (reverted immediately before init() returns) so
         // the capture/encode devices hold P0 during active sessions without
         // leaving DRS mutated on disk or affecting sibling Electron GPU processes.
+        const GpuVendorPref vendorPref = preferredGpuVendorFromEnv();
         const bool wantNvidiaBoost =
-            info_.vendorId == kVendorNvidia || hasHardwareNvidiaAdapter(factory_.Get());
+            (vendorPref == GpuVendorPref::Auto || vendorPref == GpuVendorPref::Nvidia) &&
+            (isNvidiaVendor(info_.vendorId) || hasHardwareNvidiaAdapter(factory_.Get()));
         ScopedNvidiaPerfBoost gpuBoost(wantNvidiaBoost);
         if (!createD3D11Device()) {
             shutdown();
@@ -668,15 +654,37 @@ bool CaptureWin::initEncodeDevice() {
         return true;
     };
 
+    const GpuVendorPref vendorPref = preferredGpuVendorFromEnv();
     const bool captureIsHardwareWithVideo =
         !info_.isIndirect &&
         captureHasVideoSupport_ &&
         isKnownHardwareGpuVendor(info_.vendorId);
 
+    // Explicit UR_WIN_GPU_VENDOR override (e.g. "amd", "intel", "nvidia"):
+    // cleanly direct encodeDevice_ to the requested vendor while leaving default
+    // Auto behavior untouched.
+    if (vendorPref != GpuVendorPref::Auto) {
+        if (captureIsHardwareWithVideo && vendorMatchesPref(info_.vendorId, vendorPref)) {
+            if (tryCreateDedicatedEncodeDevice(adapter_, info_.vendorId, info_.adapterLuid, info_.adapterName)) {
+                return true;
+            }
+            useSingleDevice();
+            return true;
+        }
+        const auto ranked = enumerateHardwareEncodeAdapters(factory_.Get());
+        for (const auto &cand : ranked) {
+            if (!vendorMatchesPref(cand.desc.VendorId, vendorPref)) continue;
+            if (tryCreateDedicatedEncodeDevice(cand.adapter, cand.desc.VendorId,
+                                               cand.desc.AdapterLuid, cand.desc.Description)) {
+                return true;
+            }
+        }
+    }
+
     // Hardware NVIDIA capture adapter: create a dedicated same-adapter encodeDevice_
     // (both devices keep SetMultithreadProtected(TRUE)) so AcquireNextFrame() on device_
     // never stalls async nvEncLockBitstream()/nvEncUnlockBitstream() on encodeDevice_.
-    if (captureIsHardwareWithVideo && info_.vendorId == kVendorNvidia) {
+    if (captureIsHardwareWithVideo && isNvidiaVendor(info_.vendorId)) {
         if (tryCreateDedicatedEncodeDevice(adapter_, info_.vendorId, info_.adapterLuid, info_.adapterName)) {
             return true;
         }
@@ -690,7 +698,7 @@ bool CaptureWin::initEncodeDevice() {
         ComPtr<IDXGIAdapter1> preferred;
         DXGI_ADAPTER_DESC1 prefDesc{};
         if (findPreferredEncodeAdapter(preferred, prefDesc) &&
-            prefDesc.VendorId == kVendorNvidia &&
+            isNvidiaVendor(prefDesc.VendorId) &&
             !luidEqual(prefDesc.AdapterLuid, info_.adapterLuid)) {
             if (tryCreateDedicatedEncodeDevice(preferred, prefDesc.VendorId,
                                                prefDesc.AdapterLuid, prefDesc.Description)) {
@@ -705,7 +713,7 @@ bool CaptureWin::initEncodeDevice() {
     }
 
     // Capture adapter is indirect / software / Microsoft Basic / lacks video support:
-    // select the best hardware encode GPU (preferring NVIDIA -> Intel -> AMD) with VIDEO_SUPPORT.
+    // select the best hardware encode GPU using unified ranking (NVIDIA > dGPU(VRAM) > iGPU).
     const auto ranked = enumerateHardwareEncodeAdapters(factory_.Get());
     for (const auto &cand : ranked) {
         if (tryCreateDedicatedEncodeDevice(cand.adapter, cand.desc.VendorId,

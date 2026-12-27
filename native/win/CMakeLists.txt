@@ -55,6 +55,7 @@ set(UR_GPU_SOURCES
     CaptureWin.cpp
     ColorConvertWin.cpp
     EncoderNvenc.cpp
+    EncoderAmf.cpp
     EncoderMf.cpp
 )
 

@@ -1,11 +1,13 @@
 #include "CaptureWin.hpp"
 #include "ColorConvertWin.hpp"
 #include "EncoderWin.hpp"
+#include "GpuSelectWin.hpp"
 #include "HevcBitstream.hpp"
 #include "Packet.hpp"
 #include "TimeWin.hpp"
 
 #include <objbase.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +34,7 @@ int main(int argc, char **argv) {
     uint32_t fps = 60;
     uint32_t kbps = 60000;
     uint32_t numFrames = 5;
+    int asyncSlots = 0;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--width") == 0) dstW = static_cast<uint32_t>(std::atoi(argv[i + 1]));
@@ -39,7 +42,13 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--fps") == 0) fps = static_cast<uint32_t>(std::atoi(argv[i + 1]));
         else if (std::strcmp(argv[i], "--kbps") == 0) kbps = static_cast<uint32_t>(std::atoi(argv[i + 1]));
         else if (std::strcmp(argv[i], "--frames") == 0) numFrames = static_cast<uint32_t>(std::atoi(argv[i + 1]));
+        else if (std::strcmp(argv[i], "--async") == 0) asyncSlots = std::atoi(argv[i + 1]);
     }
+
+    std::printf("Env overrides: UR_WIN_GPU_VENDOR=%s UR_WIN_ENCODER=%s asyncSlots=%d\n",
+                ur::win::gpuVendorPrefName(ur::win::preferredGpuVendorFromEnv()),
+                ur::win::encoderPrefName(ur::win::preferredEncoderFromEnv()),
+                asyncSlots);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -67,8 +76,11 @@ int main(int argc, char **argv) {
     if (dstW == 0) dstW = info.width & ~1u;
     if (dstH == 0) dstH = info.height & ~1u;
 
+    const uint32_t poolSize = asyncSlots > 0
+        ? static_cast<uint32_t>(std::clamp(asyncSlots, 1, 2) + 2)
+        : 3u;
     ur::win::ColorConvertWin converter;
-    if (!converter.init(capture.encodeDevice(), capture.encodeContext(), dstW, dstH, 3)) {
+    if (!converter.init(capture.encodeDevice(), capture.encodeContext(), dstW, dstH, poolSize)) {
         std::fprintf(stderr, "FAIL: ColorConvertWin::init(%ux%u) failed\n", dstW, dstH);
         capture.shutdown();
         if (SUCCEEDED(comHr)) CoUninitialize();
@@ -82,6 +94,7 @@ int main(int argc, char **argv) {
     encCfg.bitrateKbps = kbps;
     encCfg.hevc = true;
     encCfg.vendorId = capture.encodeAdapterVendorId();
+    encCfg.asyncSlots = asyncSlots;
 
     auto encoder = ur::win::createEncoderWin(capture.encodeDevice(), encCfg);
     if (!encoder) {
@@ -92,8 +105,10 @@ int main(int argc, char **argv) {
         if (SUCCEEDED(comHr)) CoUninitialize();
         return 1;
     }
-    std::printf("Encoder backend: %s (%ux%u @ %u fps, %u kbps)\n",
-                encoder->backendName(), dstW, dstH, fps, kbps);
+    std::printf("Encoder backend: %s (vendorId=0x%04X, isAsync=%d, maxInflight=%d, %ux%u @ %u fps, %u kbps)\n",
+                encoder->backendName(), encCfg.vendorId,
+                encoder->isAsync() ? 1 : 0, encoder->maxInflight(),
+                dstW, dstH, fps, kbps);
 
     // Acquire at least 1 real desktop frame (retry up to 3s for initial frame).
     ur::win::CapturedFrame frame{};
@@ -119,9 +134,13 @@ int main(int argc, char **argv) {
     }
 
     ur::HevcParamSetCache psCache;
+    if (const auto &seqHdr = encoder->sequenceHeaderAnnexB(); !seqHdr.empty()) {
+        (void)psCache.updateFromAnnexB(seqHdr.data(), seqHdr.size());
+    }
     std::vector<uint8_t> annexB;
     std::vector<uint8_t> hvcc;
 
+    uint32_t lastKbps = kbps;
     for (uint32_t i = 1; i <= numFrames; ++i) {
         ur::win::CapturedFrame next{};
         if (i > 1 && capture.acquire(16, next) == ur::win::AcquireResult::Frame) {
@@ -136,19 +155,70 @@ int main(int argc, char **argv) {
         const uint32_t frameKbps = (i == 3) ? (kbps * 3 / 4) : kbps; // Test dynamic bitrate change on frame 3!
 
         const uint64_t t0 = ur::win::nowUS();
-        ID3D11Texture2D *nv12 = converter.convert(frame);
-        if (!nv12) {
-            std::fprintf(stderr, "FAIL: ColorConvertWin::convert failed on frame %u\n", i);
-            return 1;
-        }
-        const uint64_t t1 = ur::win::nowUS();
-
+        uint64_t t1 = t0;
+        uint64_t t2 = t0;
         bool isKey = false;
-        if (!encoder->encode(nv12, t1, forceIdr, frameKbps, annexB, isKey)) {
-            std::fprintf(stderr, "FAIL: encoder->encode failed on frame %u\n", i);
-            return 1;
+
+        if (encoder->isAsync()) {
+            if (frameKbps != lastKbps) {
+                if (!encoder->setBitrate(frameKbps)) {
+                    std::fprintf(stderr, "FAIL: encoder->setBitrate(%u) failed on frame %u\n", frameKbps, i);
+                    return 1;
+                }
+                lastKbps = frameKbps;
+            }
+            const auto surf = converter.convertAcquire(frame);
+            if (!surf.texture || surf.slot < 0) {
+                std::fprintf(stderr, "FAIL: ColorConvertWin::convertAcquire failed on frame %u\n", i);
+                return 1;
+            }
+            t1 = ur::win::nowUS();
+
+            ur::win::FrameMeta meta{};
+            meta.sourceIndex = i;
+            meta.displayUs = frame.displayUs;
+            meta.captureUs = frame.captureUs;
+            meta.submitUs = t1;
+            meta.forceIdr = forceIdr;
+            if (!encoder->submitAsync(surf.texture, surf.slot, t1, forceIdr, meta)) {
+                converter.releaseSlot(surf.slot);
+                std::fprintf(stderr, "FAIL: encoder->submitAsync failed on frame %u\n", i);
+                return 1;
+            }
+
+            ur::win::EncodedFrame encoded{};
+            int releasedSlot = -1;
+            ur::win::FrameMeta outMeta{};
+            bool popped = false;
+            for (int waitIter = 0; waitIter < 20 && !popped; ++waitIter) {
+                popped = encoder->popEncoded(encoded, releasedSlot, outMeta, 50u);
+                if (releasedSlot >= 0) {
+                    converter.releaseSlot(releasedSlot);
+                    releasedSlot = -1;
+                }
+            }
+            if (!popped) {
+                std::fprintf(stderr, "FAIL: encoder->popEncoded failed on frame %u\n", i);
+                return 1;
+            }
+            t2 = ur::win::nowUS();
+            annexB = std::move(encoded.annexB);
+            isKey = encoded.isKey;
+        } else {
+            ID3D11Texture2D *nv12 = converter.convert(frame);
+            if (!nv12) {
+                std::fprintf(stderr, "FAIL: ColorConvertWin::convert failed on frame %u\n", i);
+                return 1;
+            }
+            t1 = ur::win::nowUS();
+
+            if (!encoder->encode(nv12, t1, forceIdr, frameKbps, annexB, isKey)) {
+                std::fprintf(stderr, "FAIL: encoder->encode failed on frame %u\n", i);
+                return 1;
+            }
+            t2 = ur::win::nowUS();
         }
-        const uint64_t t2 = ur::win::nowUS();
+        (void)isKey;
 
         std::array<uint32_t, 3> sets{};
         bool isSync = false;
@@ -180,7 +250,9 @@ int main(int argc, char **argv) {
 
         std::printf("Frame %u: sync=%d sets={%u,%u,%u} bytes=%zu convert=%.2fms encode=%.2fms total=%.2fms\n",
                     i, isSync ? 1 : 0, sets[0], sets[1], sets[2], hvcc.size(),
-                    (t1 - t0) / 1000.0, (t2 - t1) / 1000.0, (t2 - t0) / 1000.0);
+                    static_cast<double>(t1 - t0) / 1000.0,
+                    static_cast<double>(t2 - t1) / 1000.0,
+                    static_cast<double>(t2 - t0) / 1000.0);
     }
 
     encoder->close();
