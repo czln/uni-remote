@@ -1,6 +1,10 @@
 'use strict';
 
+const fs = require('node:fs');
 const net = require('node:net');
+const path = require('node:path');
+const { LOCALES } = require('../shared/i18n.mjs');
+const { t, setLocale: setActiveLocale, resolveLocale } = require('../shared/i18n-main.mjs');
 
 const PIPE_NAME = '\\\\.\\pipe\\UniRemoteHostIpc';
 const MAX_IPC_LINE_BYTES = 65536;
@@ -324,21 +328,54 @@ function sanitizeHostStatus(raw) {
 const CMD_SCHEMAS = {
   status: [],
   setEnabled: ['enabled'],
+  setLocale: ['locale'],
   approve: ['id', 'code', 'remember'],
   reject: ['id'],
   stopSession: ['id'],
   forget: ['id'],
 };
 
+function readServiceLocale(dir, systemTag) {
+  if (typeof dir !== 'string' || !dir) return null;
+  const file = path.join(dir, 'locale.json');
+  const valid = stat => stat?.isFile() && stat.nlink === 1 && stat.size <= 64 &&
+    (process.platform === 'win32' || (stat.uid === process.getuid() && !(stat.mode & 0o077)));
+  try {
+    const original = fs.lstatSync(file);
+    if (!valid(original)) return null;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!valid(opened) || opened.dev !== original.dev || opened.ino !== original.ino) return null;
+      const data = Buffer.alloc(65);
+      const n = fs.readSync(fd, data, 0, data.length, 0);
+      if (n !== opened.size) return null;
+      const parsed = JSON.parse(data.toString('utf8', 0, n));
+      if (typeof parsed?.locale !== 'string' || !LOCALES.includes(parsed.locale)) return null;
+      return resolveLocale(parsed.locale, systemTag);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function applyServiceLocale(dir, systemTag) {
+  const resolved = readServiceLocale(dir, systemTag);
+  if (resolved) setActiveLocale(resolved);
+  return resolved;
+}
+
 function validateIpcRequest(msg) {
-  if (!isPlainObject(msg)) return { ok: false, error: '请求格式无效' };
+  if (!isPlainObject(msg)) return { ok: false, error: t('main.winServiceHost.invalidFormat') };
   const keys = Object.keys(msg);
   for (const k of keys) {
-    if (FORBIDDEN_KEYS.has(k)) return { ok: false, error: '请求包含非法字段' };
+    if (FORBIDDEN_KEYS.has(k)) return { ok: false, error: t('main.winServiceHost.forbiddenField') };
   }
   const cmd = msg.cmd;
   if (typeof cmd !== 'string' || !Object.hasOwn(CMD_SCHEMAS, cmd)) {
-    return { ok: false, error: '不支持的指令' };
+    return { ok: false, error: t('main.winServiceHost.unsupportedCmd') };
   }
   let reqId;
   if (msg.reqId !== undefined) {
@@ -346,33 +383,38 @@ function validateIpcRequest(msg) {
         (typeof msg.reqId === 'string' && msg.reqId.length > 0 && msg.reqId.length <= 64)) {
       reqId = msg.reqId;
     } else {
-      return { ok: false, error: '请求编号无效' };
+      return { ok: false, error: t('main.winServiceHost.invalidReqId') };
     }
   }
   const allowedFields = new Set(['cmd', 'reqId', ...CMD_SCHEMAS[cmd]]);
   for (const k of keys) {
-    if (!allowedFields.has(k)) return { ok: false, error: '请求包含未授权字段' };
+    if (!allowedFields.has(k)) return { ok: false, error: t('main.winServiceHost.unauthorizedField') };
   }
   switch (cmd) {
     case 'status':
       return { ok: true, reqId, cmd, args: {} };
     case 'setEnabled':
-      if (typeof msg.enabled !== 'boolean') return { ok: false, error: 'enabled 必须为布尔值' };
+      if (typeof msg.enabled !== 'boolean') return { ok: false, error: t('main.winServiceHost.enabledMustBeBool') };
       return { ok: true, reqId, cmd, args: { enabled: msg.enabled } };
+    case 'setLocale':
+      if (typeof msg.locale !== 'string' || !LOCALES.includes(msg.locale)) {
+        return { ok: false, error: t('main.winServiceHost.invalidLocale') };
+      }
+      return { ok: true, reqId, cmd, args: { locale: msg.locale } };
     case 'approve': {
       const args = { remember: msg.remember === true };
       if (msg.remember !== undefined && typeof msg.remember !== 'boolean') {
-        return { ok: false, error: 'remember 必须为布尔值' };
+        return { ok: false, error: t('main.winServiceHost.rememberMustBeBool') };
       }
       if (msg.id !== undefined) {
         if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 128) {
-          return { ok: false, error: '会话编号无效' };
+          return { ok: false, error: t('main.winServiceHost.invalidSessionId') };
         }
         args.id = msg.id;
       }
       if (msg.code !== undefined) {
         if (typeof msg.code !== 'string' || !PAIR_CODE_RE.test(msg.code)) {
-          return { ok: false, error: '配对码无效' };
+          return { ok: false, error: t('main.winServiceHost.invalidPairCode') };
         }
         args.code = msg.code;
       }
@@ -383,7 +425,7 @@ function validateIpcRequest(msg) {
       const args = {};
       if (msg.id !== undefined) {
         if (typeof msg.id !== 'string' || !msg.id || msg.id.length > 128) {
-          return { ok: false, error: '会话编号无效' };
+          return { ok: false, error: t('main.winServiceHost.invalidSessionId') };
         }
         args.id = msg.id;
       }
@@ -391,11 +433,11 @@ function validateIpcRequest(msg) {
     }
     case 'forget':
       if (typeof msg.id !== 'string' || !PEER_ID_RE.test(msg.id)) {
-        return { ok: false, error: '设备标识无效' };
+        return { ok: false, error: t('main.winServiceHost.invalidPeerId') };
       }
       return { ok: true, reqId, cmd, args: { id: msg.id } };
     default:
-      return { ok: false, error: '不支持的指令' };
+      return { ok: false, error: t('main.winServiceHost.unsupportedCmd') };
   }
 }
 
@@ -403,8 +445,11 @@ function createServiceHostIpc({
   pipePath = PIPE_NAME,
   platform = process.platform,
   ffi,
+  dataDir,
+  systemLocale,
   getStatus,
   setEnabled,
+  setLocale,
   approve,
   reject,
   stopSession,
@@ -414,6 +459,9 @@ function createServiceHostIpc({
   sidRefreshMs = 3000,
   onError,
 } = {}) {
+  if (typeof dataDir === 'string' && dataDir) {
+    applyServiceLocale(dataDir, systemLocale);
+  }
   const clients = new Set();
   let closed = false;
   let sidTimer = null;
@@ -437,27 +485,34 @@ function createServiceHostIpc({
       case 'status':
         return readSnapshot();
       case 'setEnabled':
-        if (typeof setEnabled !== 'function') throw Error('当前不支持修改接入状态');
+        if (typeof setEnabled !== 'function') throw Error(t('main.winServiceHost.unsupportedSetEnabled'));
         await setEnabled(req.args.enabled);
         return readSnapshot();
+      case 'setLocale':
+        if (typeof setLocale === 'function') {
+          await setLocale(req.args.locale);
+        } else {
+          setActiveLocale(resolveLocale(req.args.locale, systemLocale));
+        }
+        return readSnapshot();
       case 'approve':
-        if (typeof approve !== 'function') throw Error('当前不支持批准配对');
+        if (typeof approve !== 'function') throw Error(t('main.winServiceHost.unsupportedApprove'));
         await approve(req.args);
         return readSnapshot();
       case 'reject':
-        if (typeof reject !== 'function') throw Error('当前不支持拒绝配对');
+        if (typeof reject !== 'function') throw Error(t('main.winServiceHost.unsupportedReject'));
         await reject(req.args);
         return readSnapshot();
       case 'stopSession':
-        if (typeof stopSession !== 'function') throw Error('当前不支持断开会话');
+        if (typeof stopSession !== 'function') throw Error(t('main.winServiceHost.unsupportedStopSession'));
         await stopSession(req.args);
         return readSnapshot();
       case 'forget':
-        if (typeof forget !== 'function') throw Error('当前不支持移除信任设备');
+        if (typeof forget !== 'function') throw Error(t('main.winServiceHost.unsupportedForget'));
         await forget(req.args.id);
         return readSnapshot();
       default:
-        throw Error('不支持的指令');
+        throw Error(t('main.winServiceHost.unsupportedCmd'));
     }
   }
 
@@ -515,7 +570,7 @@ function createServiceHostIpc({
         try {
           parsed = JSON.parse(line);
         } catch {
-          writeLine(socket, { ok: false, error: '无效的 JSON 格式' });
+          writeLine(socket, { ok: false, error: t('main.winServiceHost.invalidJson') });
           continue;
         }
         const validated = validateIpcRequest(parsed);
@@ -538,7 +593,7 @@ function createServiceHostIpc({
           .catch(error => {
             const resp = {
               ok: false,
-              error: typeof error?.message === 'string' && error.message ? error.message.slice(0, 200) : '执行失败',
+              error: typeof error?.message === 'string' && error.message ? error.message.slice(0, 200) : t('main.winServiceHost.execFailed'),
             };
             if (validated.reqId !== undefined) resp.reqId = validated.reqId;
             writeLine(socket, resp);
@@ -686,6 +741,8 @@ module.exports = {
   getActiveConsoleUserSid,
   applyPipeDacl,
   sanitizeHostStatus,
+  readServiceLocale,
+  applyServiceLocale,
   validateIpcRequest,
   createServiceHostIpc,
   createStopEventWatcher,

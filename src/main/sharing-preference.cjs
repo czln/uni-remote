@@ -2,6 +2,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
+const {t}=require('../shared/i18n-main.mjs');
 
 // Only the separate first-login enrollment operation may add firstLogin.
 // A normal user action writes a whole new record, never a partial update.
@@ -26,7 +27,7 @@ function sharingPreference(dir) {
     } catch {return false;}
   }
   function save(enabled) {
-    if (typeof enabled!=='boolean') throw Error('接入设置无效。');
+    if (typeof enabled!=='boolean') throw Error(t('main.sharingPreference.invalid'));
     const temp=file+'.'+randomUUID();
     const fd=fs.openSync(temp,'wx',0o600);
     let published=false;

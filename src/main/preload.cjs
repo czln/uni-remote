@@ -21,6 +21,9 @@ contextBridge.exposeInMainWorld('uni',{
     if (action==='theme') {
       if (id!==undefined || !['system','dark','light'].includes(payload)) return;
     }
+    if (action==='locale') {
+      if (id!==undefined || !['system','zh-CN','en'].includes(payload)) return;
+    }
     if (action==='hudFrame') {
       if (typeof id!=='string' || !payload || typeof payload!=='object' ||
           !ArrayBuffer.isView(payload.bitmap) || payload.bitmap.BYTES_PER_ELEMENT!==1 ||

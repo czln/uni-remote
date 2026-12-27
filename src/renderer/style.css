@@ -441,8 +441,8 @@ button[role=switch]:disabled { opacity: 0.45; }
 #permissions-trigger.needs-grant .perm-dot { background: var(--amber-dot); }
 #permissions-trigger.needs-grant:hover { filter: brightness(1.06); }
 
-/* Theme Selector Pill */
-.theme-picker {
+/* Theme & Language Selector Pills */
+.theme-picker, .lang-picker {
   position: relative;
   height: 28px;
   display: inline-flex;
@@ -453,12 +453,12 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--soft);
   transition: background-color 0.14s ease, border-color 0.14s ease;
 }
-.theme-picker:hover {
+.theme-picker:hover, .lang-picker:hover {
   background: var(--btn-hover);
   border-color: var(--border-strong);
   color: var(--ink);
 }
-.theme-picker .icon:first-child {
+.theme-picker .icon:first-child, .lang-picker .icon:first-child {
   position: absolute;
   left: 8px;
   width: 13px;
@@ -466,7 +466,7 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--muted);
   pointer-events: none;
 }
-.theme-picker .chevron {
+.theme-picker .chevron, .lang-picker .chevron {
   position: absolute;
   right: 6px;
   width: 12px;
@@ -474,7 +474,7 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--muted);
   pointer-events: none;
 }
-#theme-mode {
+#theme-mode, #lang-mode {
   appearance: none;
   -webkit-appearance: none;
   height: 100%;
@@ -1187,7 +1187,7 @@ dialog p { margin-top: 7px; }
 }
 #trust:has(#first-login-row:not([hidden])) #trusted { max-height: clamp(72px, 20vh, 172px); margin-top: 10px; }
 #trust:has(#first-login-row:not([hidden])) :is(#login-item-row, #first-login-row) { padding-top: 11px; margin-top: 11px; }
-#first-login-label span {
+#first-login-label .exp-badge {
   font-size: 11px;
   color: var(--soft);
   background: var(--seg-bg);
@@ -1502,6 +1502,13 @@ video {
 }
 @media (max-width: 920px) {
   .topbar-sep, .local-chip { display: none; }
+  .topbar { gap: 8px; padding-right: 10px; }
+  .topbar-right { gap: 5px; }
+  .topbar-btn, .address { padding: 0 7px; }
+  .access-pill { padding: 0 6px 0 7px; gap: 5px; }
+  .theme-picker .icon:first-child, .lang-picker .icon:first-child { left: 7px; }
+  .theme-picker .chevron, .lang-picker .chevron { right: 5px; }
+  #theme-mode, #lang-mode { padding: 0 18px 0 23px; }
 }
 @media (max-width: 760px) {
   #stage.authentication .bar { padding: 0 9px; gap: 7px; }

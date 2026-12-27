@@ -9,6 +9,7 @@ const tls = require('node:tls');
 const selfsigned = require('selfsigned');
 
 const {mediaTransport,VIDEO_ALPN} = require('./media-tls.cjs');
+const {t} = require('../shared/i18n-main.mjs');
 const ALPN = 'uni-remote/1';
 const DIRECT_MEDIA_EXPORTER = 'EXPORTER-UniRemote-DirectMedia-v1';
 const MAX_FRAME = 256 * 1024;
@@ -79,17 +80,15 @@ function extractP256DirectIdentity(certPem, keyPem) {
 function dialFailure(code, platform) {
   switch (code) {
     case 'ECONNREFUSED':
-      return '对方拒绝了连接。请核对端口，并确认对方已开启「允许被控」。';
+      return t('main.pairing.dialRefused');
     case 'ETIMEDOUT':
-      return '连接超时。请核对地址，确认对方已唤醒且与你在同一局域网。';
+      return t('main.pairing.dialTimeout');
     case 'EACCES': case 'EPERM': case 'EHOSTUNREACH': case 'ENETUNREACH': case 'EHOSTDOWN':
-      return (platform==='darwin'
-        ? '无法访问目标。请检查网络，并在本机「隐私与安全性 → 本地网络」中确认已允许 Uni Remote。'
-        : '无法访问目标。请检查局域网连接及防火墙设置。') + '（'+code+'）';
+      return t(platform==='darwin' ? 'main.pairing.dialUnreachableMac' : 'main.pairing.dialUnreachableOther', { code });
     case 'ECONNRESET':
-      return '连接在建立时被重置。请核对对方地址与端口，再重新连接。';
+      return t('main.pairing.dialReset');
     default:
-      return '未能建立网络连接。请检查目标地址、端口和本机网络设置。';
+      return t('main.pairing.dialGeneric');
   }
 }
 const label = value => typeof value === 'string' && value.length <= 128 &&
@@ -98,7 +97,7 @@ const label = value => typeof value === 'string' && value.length <= 128 &&
 function fingerprint(cert) {
   if (!cert || cert.subject !== cert.issuer || !cert.verify(cert.publicKey) ||
       !(Date.parse(cert.validFrom) <= Date.now() && Date.now() <= Date.parse(cert.validTo))) {
-    throw new Error('设备证书无效，请检查两端时间');
+    throw new Error(t('main.pairing.invalidCert'));
   }
   return createHash('sha256').update(cert.raw).digest('hex');
 }
@@ -108,7 +107,7 @@ function read(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;
-    throw Error('设备身份或信任记录无法读取，请检查数据文件及访问权限。');
+    throw Error(t('main.pairing.unreadableStorage'));
   }
 }
 
@@ -146,12 +145,12 @@ async function identity(dir) {
 
 function verifyIdentity({ cert, key }) {
   const certificate = new X509Certificate(cert);
-  if (!certificate.checkPrivateKey(createPrivateKey(key))) throw new Error('本机身份文件不匹配');
+  if (!certificate.checkPrivateKey(createPrivateKey(key))) throw new Error(t('main.pairing.keyMismatch'));
   return { cert, key, id: fingerprint(certificate) };
 }
 
-const PROFILE_ERROR='无法核实已有主控资料，请重新选择原来的配对资料。';
-const PROFILE_ONLY='这些主控资料只能连接双方已记住的设备。';
+const profileError = () => t('main.pairing.profileError');
+const profileOnly = () => t('main.pairing.profileOnly');
 
 // A local selection supplies a single, read-only snapshot. Do not open its
 // directory as an ordinary profile, even when validation or a later check fails.
@@ -187,20 +186,20 @@ function readOnlyViewer(options) {
     }
     if (!valid()) throw Error();
     return {local,pins,valid};
-  } catch { throw Error(PROFILE_ERROR); }
+  } catch { throw Error(profileError()); }
 }
 
 async function makePairing(config) {
   const { dir, name, platform = process.platform, timeoutMs = 60_000,
     heartbeatMs = 3000, nativeVideo = false, nativeAudio = false, nativeHdr = false, independentDisplay = false, lockScreen = false, displayHints = false }=config;
-  if (!label(name) || !platformSupported(platform)) throw new Error('本机名称或平台无效');
+  if (!label(name) || !platformSupported(platform)) throw new Error(t('main.pairing.invalidNameOrPlatform'));
   const viewer=readOnlyViewer(config);
   if (!viewer) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // Native key decoders and JSON parsers can include fragments of their
   // input in error text. Never forward that text to a startup dialog.
   let localIdentity;
   try {localIdentity=viewer ? viewer.local : await identity(dir);} catch {
-    throw Error('无法核实本机设备身份，请检查身份文件、系统时间和访问权限。');
+    throw Error(t('main.pairing.identityUnverified'));
   }
   const { cert, key, id }=localIdentity;
   const trustFile = viewer ? null : path.join(dir, 'trusted.json');
@@ -217,7 +216,7 @@ async function makePairing(config) {
   }
 
   function updatePin(peerId, peer) {
-    if (viewer) throw Error(PROFILE_ONLY);
+    if (viewer) throw Error(profileOnly());
     const next = new Map(pins);
     if (peer) next.set(peerId, peer);
     else {
@@ -237,7 +236,7 @@ async function makePairing(config) {
   };
 
   const media = platformSupported(platform) && nativeVideo ? mediaTransport(options,certificate=>{
-    if (viewer && !viewer.valid()) throw Error(PROFILE_ERROR);
+    if (viewer && !viewer.valid()) throw Error(profileError());
     return fingerprint(certificate);
   }) : null;
 
@@ -285,7 +284,7 @@ async function makePairing(config) {
       try { line = JSON.stringify(packet); } catch { return false; }
       if (Buffer.byteLength(line) > MAX_FRAME) return false;
       if (socket.writableLength > MAX_FRAME * 4) {
-        stop('网络阻塞，已停止会话', false);
+        stop(t('main.pairing.networkCongested'), false);
         return false;
       }
       socket.write(line + '\n');
@@ -300,8 +299,8 @@ async function makePairing(config) {
     }
 
     function sendHello() {
-      if (viewer && !viewer.valid()) { stop(PROFILE_ERROR,false); return false; }
-      if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
+      if (viewer && !viewer.valid()) { stop(profileError(),false); return false; }
+      if (!sameConsole()) { stop(t('main.pairing.systemStateChanged'),false); return false; }
       return write({ type: 'hello', name, platform, known: pinnedAtStart,
         video:media ? VIDEO_ALPN : undefined,
         // Older first-login services require the viewer hello's exact fields.
@@ -321,7 +320,7 @@ async function makePairing(config) {
     function ping() {
       if (state!=='ready') return;
       if (pendingPing !== undefined) {
-        if (performance.now() - pendingPing >= heartbeatMs * 3) stop('连接心跳超时', false);
+        if (performance.now() - pendingPing >= heartbeatMs * 3) stop(t('main.pairing.heartbeatTimeout'), false);
         return;
       }
       if (write({ type: 'ping' })) pendingPing = performance.now();
@@ -347,21 +346,21 @@ async function makePairing(config) {
     }
 
     function receive(msg) {
-      if (!object(msg)) return stop('无效数据', false);
-      if (state !== 'ready' && !sameConsole()) return stop('系统状态已更改，请重新连接。',false);
+      if (!object(msg)) return stop(t('main.pairing.invalidData'), false);
+      if (state !== 'ready' && !sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
       // The pre-login service can describe itself only in its first host
       // hello. Lock support, both existing pins and native mode are checked
       // below before the flag becomes visible to any consumer.
       if (Object.hasOwn(msg,'firstLogin') && (incoming || state!=='hello' || msg.type!=='hello' ||
-          msg.firstLogin!==true || msg.loginRequired!==true)) return stop('首次登录标记无效。',false);
+          msg.firstLogin!==true || msg.loginRequired!==true)) return stop(t('main.pairing.invalidFirstLoginFlag'),false);
       if (msg.type==='message' && object(msg.payload) && Object.hasOwn(msg.payload,'firstLogin'))
-        return stop('首次登录标记无效。',false);
-      if (msg.type === 'bye') return stop(state === 'ready' ? '对方结束了会话' : '对方拒绝或取消了配对', false);
+        return stop(t('main.pairing.invalidFirstLoginFlag'),false);
+      if (msg.type === 'bye') return stop(state === 'ready' ? t('main.pairing.peerEndedSession') : t('main.pairing.peerRejectedPair'), false);
       if (state === 'hello' && msg.type === 'hello' && label(msg.name) && platformSupported(msg.platform) &&
           typeof msg.known === 'boolean') {
-        if (viewer && !viewer.valid()) return stop(PROFILE_ERROR,false);
+        if (viewer && !viewer.valid()) return stop(profileError(),false);
         const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
-        if (viewer && !remembered) return stop(PROFILE_ONLY,false);
+        if (viewer && !remembered) return stop(profileOnly(),false);
         negotiated=!!media && platformSupported(msg.platform) && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
         display=negotiated && offersDisplay && platformSupported(msg.platform) && msg.independentDisplay===true;
@@ -369,11 +368,11 @@ async function makePairing(config) {
         // Only the host can require login. A locked host waits for a matching
         // pinned hello before publishing its name, state or a session object.
         if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {
-          return stop('会话模式无效',false);
+          return stop(t('main.pairing.invalidSessionMode'),false);
         }
         const requiresLogin=incoming ? lockedAtStart : msg.loginRequired===true;
         if (requiresLogin && (!login || !remembered)) {
-          return stop('系统登录需要双方预先记住设备，并支持原生登录。',false);
+          return stop(t('main.pairing.loginNeedsTrust'),false);
         }
         trustedReconnect=remembered;
         loginRequired=requiresLogin;
@@ -401,7 +400,7 @@ async function makePairing(config) {
       }
       if (state === 'confirm' && msg.type === 'confirmed') {
         if (localConsent.remember && remoteConsent.remember) {
-          try { updatePin(peerId, peer); } catch { return stop('无法保存设备信任，配对已中止'); }
+          try { updatePin(peerId, peer); } catch { return stop(t('main.pairing.saveTrustFailed')); }
         }
         return authorize();
       }
@@ -414,7 +413,7 @@ async function makePairing(config) {
           return session.emit('latency', elapsed);
         }
       }
-      stop('收到不符合当前授权状态的数据', false);
+      stop(t('main.pairing.unexpectedAuthState'), false);
     }
 
     // Newline-delimited UTF-8 JSON. Limit the partial frame before parsing, including
@@ -425,12 +424,12 @@ async function makePairing(config) {
         const end = chunk.indexOf(10, offset);
         const part = chunk.subarray(offset, end === -1 ? chunk.length : end);
         frameSize += part.length;
-        if (frameSize > MAX_FRAME || frame.length > 4096) return stop('收到超长数据', false);
+        if (frameSize > MAX_FRAME || frame.length > 4096) return stop(t('main.pairing.oversizedFrame'), false);
         frame.push(part);
         if (end === -1) return;
         let msg;
         try { msg = JSON.parse(decoder.decode(Buffer.concat(frame, frameSize))); }
-        catch { return stop('无效的消息格式', false); }
+        catch { return stop(t('main.pairing.invalidMessageFormat'), false); }
         frame = [];
         frameSize = 0;
         offset = end + 1;
@@ -444,15 +443,15 @@ async function makePairing(config) {
       try {
         if (socket.alpnProtocol !== ALPN || socket.isSessionReused()) throw new Error();
         peerId = fingerprint(socket.getPeerX509Certificate());
-      } catch { return stop('无法验证对方设备证书', false); }
-      if (peerId === id) return stop('不能连接本机身份', false);
-      if (expectedId && expectedId !== peerId) return stop('设备身份已发生变化，请重新核对', false);
+      } catch { return stop(t('main.pairing.peerCertFailed'), false); }
+      if (peerId === id) return stop(t('main.pairing.cannotConnectSelf'), false);
+      if (expectedId && expectedId !== peerId) return stop(t('main.pairing.identityChanged'), false);
       pinnedAtStart=pins.has(peerId);
       // Manual addresses may have no discovery ID. Verify the actual TLS
       // identity before exposing any application hello or pairing prompt.
-      if (viewer && !pinnedAtStart) return stop(PROFILE_ONLY,false);
-      if (!sameConsole()) return stop('系统状态已更改，请重新连接。',false);
-      if (incoming && lockedAtStart && !(offersLogin && pinnedAtStart)) return stop('无法接入',false);
+      if (viewer && !pinnedAtStart) return stop(profileOnly(),false);
+      if (!sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
+      if (incoming && lockedAtStart && !(offersLogin && pinnedAtStart)) return stop(t('main.pairing.cannotAccept'),false);
       state = 'hello';
       socket.on('data', onData);
       if (incoming && lockedAtStart) return;
@@ -486,21 +485,21 @@ async function makePairing(config) {
       session.openVideo=use=>typeof use==='function' && current() && reserve(video=>{
         if (!current()) {
           video.destroy();
-          return stop(viewer ? PROFILE_ERROR : '系统状态已更改，请重新连接。');
+          return stop(viewer ? profileError() : t('main.pairing.systemStateChanged'));
         }
         use(video);
       });
     }
     session.approve = (remember = false) => {
       if (viewer || state !== 'pair' || localConsent || typeof remember !== 'boolean') return false;
-      if (!sameConsole()) { stop('系统状态已更改，请重新连接。',false); return false; }
+      if (!sameConsole()) { stop(t('main.pairing.systemStateChanged'),false); return false; }
       localConsent = { remember };
       if (!write({ type: 'approve', remember })) return false;
       finishPairing();
       return true;
     };
     session.send = payload => state === 'ready' && object(payload) && write({ type: 'message', payload });
-    session.close = reason => stop(typeof reason === 'string' && reason ? reason : '已结束连接');
+    session.close = reason => stop(typeof reason === 'string' && reason ? reason : t('main.pairing.connectionEnded'));
     session.directMediaMaterial = () => {
       if (state !== 'ready' || loginRequired || firstLogin || !peerId || !ID.test(peerId) || peerId === id) {
         return null;
@@ -539,7 +538,7 @@ async function makePairing(config) {
       };
     };
     sessions.add(session);
-    timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : '连接或配对超时'), timeoutMs);
+    timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : t('main.pairing.connectOrPairTimeout')), timeoutMs);
     socket.setNoDelay(true);
     if (incoming) applyControlQos();
     else socket.once('connect',()=>{connected=true;applyControlQos();});
@@ -547,7 +546,7 @@ async function makePairing(config) {
       // A missing hello does not tell us whether the peer is locked. Offer
       // local troubleshooting only after TLS, without signalling back.
       const checkIdentity=!incoming && offersLogin && state==='hello';
-      stop(checkIdentity?'对方未回应。请核对当前主控身份，锁屏登录需双方都记住对方。':reason,false);
+      stop(checkIdentity?t('main.pairing.noResponseCheckIdentity'):reason,false);
     }
     socket.on('error',error=>{
       if (state==='closed' || state==='checkingPath') return;
@@ -556,7 +555,7 @@ async function makePairing(config) {
       if (state==='tls' && !connected && error?.code==='ECONNREFUSED' && error.syscall==='connect')
         connectionRefused=true;
       if (!incoming && state==='tls') {
-        if (connected) return disconnected('已连到目标端口，但安全连接未建立。请核对端口、两端版本及系统时间。');
+        if (connected) return disconnected(t('main.pairing.tlsHandshakeFailed'));
         const code=error?.syscall==='connect' ? error.code : null;
         const fallback=dialFailure(code,platform);
         if (!config.localPath || platform!=='darwin' || !['EACCES','EPERM','EHOSTUNREACH','ENETUNREACH','EHOSTDOWN'].includes(code))
@@ -569,16 +568,16 @@ async function makePairing(config) {
         Promise.resolve().then(()=>state==='checkingPath' ? config.localPath(host,port) : 0).then(result=>{
           if (state!=='checkingPath') return;
           if (result===2) config.onLocalNetworkDenied?.();
-          const reason=result===2 ? 'macOS 阻止了本地网络访问。请在「系统设置 → 隐私与安全性 → 本地网络」允许 Uni Remote 后重试。'
-            : result===3 ? '系统要求的 VPN 未连接。请检查本机网络设置后重试。'
-            : result===1 ? '本地网络路径可用，但无法连接目标。请检查对方地址和防火墙。' : fallback;
+          const reason=result===2 ? t('main.pairing.macLocalNetworkDenied')
+            : result===3 ? t('main.pairing.vpnDisconnected')
+            : result===1 ? t('main.pairing.localPathBlocked') : fallback;
           disconnected(reason);
         }).catch(()=>disconnected(fallback));
         return;
       }
-      disconnected('无法连接或安全连接已中断');
+      disconnected(t('main.pairing.connectOrTlsBroken'));
     });
-    socket.once('close', () => { if (state!=='checkingPath') disconnected('对方已断开连接'); });
+    socket.once('close', () => { if (state!=='checkingPath') disconnected(t('main.pairing.peerDisconnected')); });
     if (incoming) start();
     else socket.once('secureConnect', start);
     return session;
@@ -588,16 +587,16 @@ async function makePairing(config) {
     id,
     trusted: () => viewer && !viewer.valid() ? [] : [...pins.values()],
     forget(peerId) {
-      if (viewer) throw Error(PROFILE_ONLY);
+      if (viewer) throw Error(profileOnly());
       for (const session of sessions) {
-        if (session.peerId === peerId) session.close('已撤销设备信任');
+        if (session.peerId === peerId) session.close(t('main.pairing.trustRevoked'));
       }
       if (!pins.has(peerId)) return false;
       updatePin(peerId, null);
       return true;
     },
     listen(config) {
-      if (viewer) return Promise.reject(Error(PROFILE_ONLY));
+      if (viewer) return Promise.reject(Error(profileOnly()));
       const { host, port, allowAddress, onSession, isLocked = () => false }=config;
       return new Promise((resolve, reject) => {
         const server = tls.createServer({ ...options, ALPNProtocols:media ? [ALPN,VIDEO_ALPN] : [ALPN], requestCert: true, handshakeTimeout: Math.min(timeoutMs, 10_000) }, socket => {
@@ -631,8 +630,8 @@ async function makePairing(config) {
     },
     dial({ host, port, expectedId }) {
       if (viewer) {
-        if (!viewer.valid()) throw Error(PROFILE_ERROR);
-        if (expectedId!==undefined && !pins.has(expectedId)) throw Error(PROFILE_ONLY);
+        if (!viewer.valid()) throw Error(profileError());
+        if (expectedId!==undefined && !pins.has(expectedId)) throw Error(profileOnly());
       }
       return makeSession(tls.connect({ ...options, host, port }),{incoming:false,expectedId,host,port});
     },

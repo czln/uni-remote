@@ -1,72 +1,72 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 368" width="860" height="368" role="img" aria-labelledby="title desc">
-  <title id="title">Mac → Mac 实测性能概览</title>
-  <desc id="desc">Uni Remote 在 Mac mini M4（有线千兆）与 MacBook Pro M5 Pro（5 GHz Wi-Fi 149 信道 / 80 MHz）下的实测帧率与端到端帧龄柱状图。</desc>
+  <title id="title">Mac → Mac Measured Performance</title>
+  <desc id="desc">Bar charts of Uni Remote measured frame rate and end-to-end frame age between Mac mini (Apple M4, Gigabit Ethernet) and MacBook Pro (Apple M5 Pro, 5 GHz Wi-Fi Ch 149 / 80 MHz).</desc>
   <style>
     text {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
     }
     .title { font-size: 17px; font-weight: 600; fill: #111827; }
     .subtitle { font-size: 13px; font-weight: 600; fill: #374151; }
     .tick { font-size: 11px; fill: #6b7280; font-variant-numeric: tabular-nums; }
     .val { font-size: 12.5px; font-weight: 600; fill: #111827; font-variant-numeric: tabular-nums; }
     .cat { font-size: 11.5px; font-weight: 500; fill: #374151; }
-    .cat-sub { font-size: 10.5px; fill: #6b7280; }
+    .cat-sub { font-size: 10px; fill: #6b7280; }
     .footnote { font-size: 10.5px; fill: #6b7280; }
   </style>
 
   <rect width="860" height="368" fill="#ffffff"/>
 
-  <text x="36" y="40" class="title">Mac → Mac 实测性能概览</text>
+  <text x="36" y="40" class="title">Mac → Mac Measured Performance</text>
 
   <!-- Left chart: Measured FPS -->
-  <text x="36" y="78" class="subtitle">实测帧率（FPS，越高越好）</text>
+  <text x="36" y="78" class="subtitle">Measured Frame Rate (FPS, higher is better)</text>
 
   <g stroke="#e5e7eb" stroke-width="1">
-    <line x1="72" y1="116" x2="440" y2="116"/>
-    <line x1="72" y1="156" x2="440" y2="156"/>
-    <line x1="72" y1="196" x2="440" y2="196"/>
-    <line x1="72" y1="236" x2="440" y2="236"/>
+    <line x1="68" y1="116" x2="454" y2="116"/>
+    <line x1="68" y1="156" x2="454" y2="156"/>
+    <line x1="68" y1="196" x2="454" y2="196"/>
+    <line x1="68" y1="236" x2="454" y2="236"/>
   </g>
-  <line x1="72" y1="276" x2="440" y2="276" stroke="#9ca3af" stroke-width="1"/>
+  <line x1="68" y1="276" x2="454" y2="276" stroke="#9ca3af" stroke-width="1"/>
 
   <g class="tick" text-anchor="end">
-    <text x="64" y="120">120</text>
-    <text x="64" y="160">90</text>
-    <text x="64" y="200">60</text>
-    <text x="64" y="240">30</text>
-    <text x="64" y="280">0</text>
+    <text x="60" y="120">120</text>
+    <text x="60" y="160">90</text>
+    <text x="60" y="200">60</text>
+    <text x="60" y="240">30</text>
+    <text x="60" y="280">0</text>
   </g>
 
   <g fill="#1e293b">
     <!-- 4K 60: 60.0 FPS (y=196.0, h=80.0) -->
-    <path d="M96,276 V198.5 Q96,196 98.5,196 H137.5 Q140,196 140,198.5 V276 Z"/>
-    <!-- 近 4K 120 (3520x1980): 120.0 FPS (y=116.0, h=160.0) -->
+    <path d="M90,276 V198.5 Q90,196 92.5,196 H131.5 Q134,196 134,198.5 V276 Z"/>
+    <!-- Near-4K 120 (3520x1980): 120.0 FPS (y=116.0, h=160.0) -->
     <path d="M188,276 V118.5 Q188,116 190.5,116 H229.5 Q232,116 232,118.5 V276 Z"/>
-    <!-- 4K 120 (2帧流水): 106.9 FPS (y=133.47, h=142.53) -->
-    <path d="M280,276 V135.97 Q280,133.47 282.5,133.47 H321.5 Q324,133.47 324,135.97 V276 Z"/>
-    <!-- 4K 120 (1帧零排队): 79.9 FPS (y=169.47, h=106.53) -->
-    <path d="M372,276 V171.97 Q372,169.47 374.5,169.47 H413.5 Q416,169.47 416,171.97 V276 Z"/>
+    <!-- 4K 120 (2-frame pipeline): 106.9 FPS (y=133.47, h=142.53) -->
+    <path d="M286,276 V135.97 Q286,133.47 288.5,133.47 H327.5 Q330,133.47 330,135.97 V276 Z"/>
+    <!-- 4K 120 (1-frame zero-queue): 79.9 FPS (y=169.47, h=106.53) -->
+    <path d="M384,276 V171.97 Q384,169.47 386.5,169.47 H425.5 Q428,169.47 428,171.97 V276 Z"/>
   </g>
 
   <g class="val" text-anchor="middle">
-    <text x="118" y="187">60.0</text>
+    <text x="112" y="187">60.0</text>
     <text x="210" y="107">120.0</text>
-    <text x="302" y="124.5">106.9</text>
-    <text x="394" y="160.5">79.9</text>
+    <text x="308" y="124.5">106.9</text>
+    <text x="406" y="160.5">79.9</text>
   </g>
 
   <g text-anchor="middle">
-    <text x="118" y="296" class="cat">4K 60</text>
-    <text x="210" y="296" class="cat">近 4K 120</text>
+    <text x="112" y="296" class="cat">4K 60</text>
+    <text x="210" y="296" class="cat">Near-4K 120</text>
     <text x="210" y="311" class="cat-sub">3520×1980</text>
-    <text x="302" y="296" class="cat">4K 120</text>
-    <text x="302" y="311" class="cat-sub">2帧流水</text>
-    <text x="394" y="296" class="cat">4K 120</text>
-    <text x="394" y="311" class="cat-sub">1帧零排队</text>
+    <text x="308" y="296" class="cat">4K 120</text>
+    <text x="308" y="311" class="cat-sub">2-frame pipeline</text>
+    <text x="406" y="296" class="cat">4K 120</text>
+    <text x="406" y="311" class="cat-sub">1-frame zero-queue</text>
   </g>
 
   <!-- Right chart: End-to-End Frame Age -->
-  <text x="496" y="78" class="subtitle">端到端帧龄（ms，越低越好）</text>
+  <text x="496" y="78" class="subtitle">End-to-End Frame Age (ms, lower is better)</text>
 
   <g stroke="#e5e7eb" stroke-width="1">
     <line x1="526" y1="116" x2="824" y2="116"/>
@@ -85,11 +85,11 @@
   </g>
 
   <g fill="#1e293b">
-    <!-- 4K 60 (全屏): 22.6 ms (y=185.6, h=90.4) -->
+    <!-- 4K 60 (Fullscreen): 22.6 ms (y=185.6, h=90.4) -->
     <path d="M554,276 V188.1 Q554,185.6 556.5,185.6 H595.5 Q598,185.6 598,188.1 V276 Z"/>
-    <!-- 4K 120 (1帧零排队): 25.2 ms (y=175.2, h=100.8) -->
+    <!-- 4K 120 (1-frame zero-queue): 25.2 ms (y=175.2, h=100.8) -->
     <path d="M653,276 V177.7 Q653,175.2 655.5,175.2 H694.5 Q697,175.2 697,177.7 V276 Z"/>
-    <!-- 4K 120 (2帧流水): 31.2 ms (y=151.2, h=124.8) -->
+    <!-- 4K 120 (2-frame pipeline): 31.2 ms (y=151.2, h=124.8) -->
     <path d="M752,276 V153.7 Q752,151.2 754.5,151.2 H793.5 Q796,151.2 796,153.7 V276 Z"/>
   </g>
 
@@ -101,12 +101,12 @@
 
   <g text-anchor="middle">
     <text x="576" y="296" class="cat">4K 60</text>
-    <text x="576" y="311" class="cat-sub">全屏</text>
+    <text x="576" y="311" class="cat-sub">Fullscreen</text>
     <text x="675" y="296" class="cat">4K 120</text>
-    <text x="675" y="311" class="cat-sub">1帧零排队</text>
+    <text x="675" y="311" class="cat-sub">1-frame zero-queue</text>
     <text x="774" y="296" class="cat">4K 120</text>
-    <text x="774" y="311" class="cat-sub">2帧流水</text>
+    <text x="774" y="311" class="cat-sub">2-frame pipeline</text>
   </g>
 
-  <text x="36" y="348" class="footnote">测试平台：Mac mini (Apple M4，有线千兆) ↔ MacBook Pro (Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz) · 数据源 docs/mac-latency.md</text>
+  <text x="36" y="348" class="footnote">Testbed: Mac mini (Apple M4, Gigabit Ethernet) ↔ MacBook Pro (Apple M5 Pro, 5 GHz Wi-Fi Ch 149 / 80 MHz) · Source: docs/mac-latency.md</text>
 </svg>

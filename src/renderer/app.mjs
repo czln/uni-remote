@@ -4,6 +4,8 @@ import {createPerformancePanel} from './performance.mjs';
 import {createHudCanvasRenderer} from './hud-canvas.mjs';
 import {createHistory} from './history.mjs';
 import {createExportSender} from './export-chunks.mjs';
+import {t} from '../shared/i18n.mjs';
+import '../shared/i18n-ui.mjs';
 
 export function computeFullscreenTopInset(win, platform, measuredInset) {
   if (platform !== 'darwin') return 0;
@@ -326,7 +328,7 @@ export function createFullscreenBar({
 
 export function bootApp() {
   const {command,listen,winServiceAction}=window.uni;
-  let session,media,history,loginRequest,exportChunks,platform,hudOverlaySupported;
+  let session,media,history,loginRequest,exportChunks,platform,hudOverlaySupported,panel;
   let latestStatsRow,statsDirty=false;
   const ui=createUI({
     connect:(host,port,quality)=>command('connect',{host,port,quality}),
@@ -359,6 +361,8 @@ export function bootApp() {
     refresh:()=>command('refresh'),
     permission:kind=>command('permission',kind),
     setTheme:mode=>command('theme',mode),
+    setLocale:mode=>command('locale',mode),
+    onLocaleChange:()=>panel?.refreshLocale?.(),
     winServiceAction:payload=>{if (!session) return winServiceAction?.(payload);},
     onNoticeToggle:()=>media?.layout?.()
   });
@@ -509,7 +513,7 @@ export function bootApp() {
       if (myEpoch===hudRenderEpoch) renderAndSendHudFrame(targetId);
     });
   };
-  const panel=createPerformancePanel({
+  panel=createPerformancePanel({
     video:ui.video, onResetInput:()=>{if (diagnostics()) reset();},
     onSync:enabled=>{if (diagnostics()) command('displaySync',enabled,session.id);},
     onHudDirty:notifyHudDirty,
@@ -672,13 +676,13 @@ export function bootApp() {
         media=nativeView(session.id);
         media.layout();
       } catch {
-        command('failure','无法显示系统登录窗口，请重新连接。',session.id);
+        command('failure',t('ui.app.loginViewFailed'),session.id);
       }
       return;
     }
     if(type==='begin') {
       if (payload.native!==true) {
-        command('failure','当前会话未启用原生视频链路，已断开。',payload.id);
+        command('failure',t('ui.app.nativeRequired'),payload.id);
         return;
       }
       try {
@@ -688,7 +692,7 @@ export function bootApp() {
         }
         media=nativeView(payload.id);
       }
-      catch { command('failure','无法创建本地视频连接，请重启。',session.id); }
+      catch { command('failure',t('ui.app.videoCreateFailed'),session.id); }
     }
     if(type==='nativeStats' && session.video) sampleRow(payload.id,payload.sample);
     if(type==='controlRtt') history?.ping(payload.ms);

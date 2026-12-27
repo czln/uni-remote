@@ -3,6 +3,9 @@
 // Chromium/Skia rasterizes strictly on CPU with zero GPU readback, zero NSWindow compositor
 // touch, and zero Apple DCP ASync -> Sync transitions.
 
+import '../shared/i18n-perf.mjs';
+import { t } from '../shared/i18n.mjs';
+
 export const MAX_HUD_TEX_DIM = 4096;
 
 const FONT_UI = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif';
@@ -229,15 +232,25 @@ function wrapLines(ctx, text, maxWidth, maxLines = 4) {
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
     if (ch === '\n') {
-      lines.push(line);
+      lines.push(line.trimEnd());
       line = '';
       if (lines.length >= maxLines) break;
       continue;
     }
     const candidate = line + ch;
     if (line && measureWidth(ctx, candidate) > maxWidth) {
-      lines.push(line);
-      line = ch === ' ' ? '' : ch;
+      let breakAt = -1;
+      if (ch !== ' ' && /[A-Za-z0-9]/.test(ch)) {
+        const lastSpace = line.lastIndexOf(' ');
+        if (lastSpace > 0) breakAt = lastSpace;
+      }
+      if (breakAt > 0) {
+        lines.push(line.slice(0, breakAt).trimEnd());
+        line = line.slice(breakAt + 1) + ch;
+      } else {
+        lines.push(line.trimEnd());
+        line = ch === ' ' ? '' : ch;
+      }
       if (lines.length >= maxLines - 1) {
         const rest = (line + str.slice(i + 1)).trim();
         if (rest) lines.push(fitText(ctx, rest, maxWidth));
@@ -247,7 +260,7 @@ function wrapLines(ctx, text, maxWidth, maxLines = 4) {
       line = candidate;
     }
   }
-  if (line && lines.length < maxLines) lines.push(line);
+  if (line.trim() && lines.length < maxLines) lines.push(line.trimEnd());
   return lines;
 }
 
@@ -312,7 +325,7 @@ function drawHeader(ctx, snapshot, box, padX, innerW, controlsHints, hovered, co
     ? controlsHints.close
     : { x: padX + innerW - 26, y: midY - 13, w: 26, h: 26 };
 
-  const exportLabel = snapshot.controls?.export?.label || '导出 CSV';
+  const exportLabel = snapshot.controls?.export?.label || t('perf.exportCsv');
   const exportDisabled = snapshot.controls?.export?.disabled === true;
   setFont(ctx, 11.5, 500);
   const estExportW = Math.ceil(measureWidth(ctx, exportLabel) + 34);
@@ -322,8 +335,11 @@ function drawHeader(ctx, snapshot, box, padX, innerW, controlsHints, hovered, co
 
   const sync = snapshot.controls?.sync;
   let syncRect = null;
+  const syncVal = sync?.valueText || '—';
+  const syncFullLabel = t('perf.vsyncCanvasFull', { value: syncVal });
+  const syncShortLabel = t('perf.vsyncCanvasShort', { value: syncVal });
   if (sync?.visible) {
-    const syncText = (innerW < 390 ? '同步 ' : '垂直同步 ') + (sync.valueText || '—');
+    const syncText = innerW < 390 ? syncShortLabel : syncFullLabel;
     const estSyncW = Math.ceil(measureWidth(ctx, syncText) + 18);
     syncRect = validCtrl(controlsHints?.vsync)
       ? controlsHints.vsync
@@ -337,11 +353,11 @@ function drawHeader(ctx, snapshot, box, padX, innerW, controlsHints, hovered, co
   ctx.textAlign = 'left';
   setFont(ctx, 13, 600);
   ctx.fillStyle = COLORS.title;
-  const titleText = '性能调试';
+  const titleText = snapshot.title || t('perf.title');
   ctx.fillText(titleText, padX, midY);
   const titleW = measureWidth(ctx, titleText);
 
-  const status = snapshot.status || { text: '等待统计', tone: '' };
+  const status = snapshot.status || { text: t('perf.status.waiting'), tone: '' };
   const pillX = padX + titleW + 7;
   const maxPillW = Math.max(0, actionsLeft - pillX - 6);
   if (maxPillW >= 24) {
@@ -374,7 +390,9 @@ function drawHeader(ctx, snapshot, box, padX, innerW, controlsHints, hovered, co
     setFont(ctx, 11.5, 500);
     ctx.fillStyle = fg;
     ctx.textAlign = 'center';
-    const fullLabel = (syncRect.w < 68 ? '同步 ' : '垂直同步 ') + (sync.valueText || '—');
+    const fullLabel = (syncRect.w < 68 && measureWidth(ctx, syncFullLabel) > syncRect.w - 8)
+      ? syncShortLabel
+      : syncFullLabel;
     ctx.fillText(fitText(ctx, fullLabel, syncRect.w - 8), syncRect.x + syncRect.w * 0.5, syncRect.y + syncRect.h * 0.5 + 0.3);
   }
 
@@ -461,18 +479,18 @@ function drawMetaStrip(ctx, snapshot, box, padX, innerW, compact) {
 
   pushChip(m.res?.text || '—', { strong: !m.res?.missing, missing: m.res?.missing });
   pushSep();
-  pushChip(m.codec?.text || '编码 —', { missing: m.codec?.missing });
+  pushChip(m.codec?.text || t('perf.meta.codecPlaceholder'), { missing: m.codec?.missing });
   pushSep();
-  pushChip(m.hw?.text || '编码能效 —', { missing: m.hw?.missing });
+  pushChip(m.hw?.text || t('perf.meta.hwPlaceholder'), { missing: m.hw?.missing });
   pushSep();
-  pushChip(m.decEff?.text || '解码 —', { missing: m.decEff?.missing });
+  pushChip(m.decEff?.text || t('perf.meta.decPlaceholder'), { missing: m.decEff?.missing });
   pushSep();
-  pushChip(m.limit?.text || '限流 —', { missing: m.limit?.missing, tone: m.limit?.tone });
+  pushChip(m.limit?.text || t('perf.meta.limitPlaceholder'), { missing: m.limit?.missing, tone: m.limit?.tone });
   if (m.latest?.visible && m.latest.text) pushChip(m.latest.text, { tone: m.latest.tone });
   if (m.slots?.visible && m.slots.text) pushChip(m.slots.text, { tone: m.slots.tone });
   if (m.wifi?.visible && m.wifi.text) pushChip(m.wifi.text, { pill: true, tone: m.wifi.tone });
 
-  const rightText = m.sessionMeta?.text || '— · — 帧';
+  const rightText = m.sessionMeta?.text || t('perf.meta.sessionMetaEmpty');
   const rightMissing = m.sessionMeta?.missing === true;
 
   // Measure and lay out into wrapped lines
@@ -540,7 +558,7 @@ function drawMetaStrip(ctx, snapshot, box, padX, innerW, compact) {
   ctx.restore();
 }
 
-const WIFI_HINT_MAX_LINES = 3;
+const WIFI_HINT_MAX_LINES = 5;
 
 function measureWifiHintHeight(ctx, hint, innerW, compact) {
   const px = compact ? 7 : 8;
@@ -843,7 +861,7 @@ function drawSectionHead(ctx, title, rightText, x, y, w, h) {
 
 function drawPipeline(ctx, pipe, box, padX, innerW, compact) {
   const headH = 16;
-  drawSectionHead(ctx, '各阶段帧率 · FPS', pipe.targetText || '', padX, box.y, innerW, headH);
+  drawSectionHead(ctx, pipe.title || t('perf.pipeline.title'), pipe.targetText || '', padX, box.y, innerW, headH);
   const gridY = box.y + headH + 2;
   const cellH = Math.max(26, box.h - headH - 2);
   const items = pipe.stages || [];
@@ -961,7 +979,7 @@ function drawFlow(ctx, flow, box, padX, innerW, summaryHint, hovered, compact) {
   ctx.fillStyle = flow.open ? COLORS.flowOpen : COLORS.flowText;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(fitText(ctx, flow.summaryText || '本期跳帧与传输明细', sumRect.w - 16), sumRect.x + 14, midY + 0.3);
+  ctx.fillText(fitText(ctx, flow.summaryText || t('perf.flow.summary'), sumRect.w - 16), sumRect.x + 14, midY + 0.3);
 
   if (flow.open && flow.cells?.length) {
     const gridY = sumRect.y + sumRect.h + 4;
@@ -1147,15 +1165,15 @@ export function createHudCanvasRenderer({ createCanvas } = {}) {
     drawCharts(c, snapshot.charts || { fps: {}, latency: {} }, boxOfBelow('charts'), padX, innerW, compact);
     drawPipeline(c, snapshot.pipeline || {}, boxOfBelow('pipeline'), padX, innerW, compact);
     drawGridSection(c, {
-      title: '阶段耗时与缓冲',
-      subtitle: '接收至解码含缓冲与解码',
+      title: snapshot.delays?.title || t('perf.delays.title'),
+      subtitle: snapshot.delays?.subtitle || t('perf.delays.subtitle'),
       cells: snapshot.delays?.cells || []
     }, boxOfBelow('delays'), padX, innerW, compact);
 
     if (snapshot.visibleAge?.visible && boxOfBelow('visibleAge')) {
       drawGridSection(c, {
-        title: '可见帧龄 · 按时间加权',
-        subtitle: '近 10 秒 · 估算',
+        title: snapshot.visibleAge.title || t('perf.visible.title'),
+        subtitle: snapshot.visibleAge.subtitle || t('perf.visible.subtitle'),
         cells: snapshot.visibleAge.cells || []
       }, boxOfBelow('visibleAge'), padX, innerW, compact);
     }

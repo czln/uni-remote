@@ -2,6 +2,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
+const {t}=require('../shared/i18n-main.mjs');
 
 const MODES=new Set(['system','dark','light']);
 const normalizeTheme=value=>MODES.has(value)?value:'system';
@@ -28,7 +29,7 @@ function themePreference(dir) {
     } catch {return 'system';}
   }
   function save(theme) {
-    if (!MODES.has(theme)) throw Error('主题设置无效。');
+    if (!MODES.has(theme)) throw Error(t('main.themePreference.invalid'));
     const temp=file+'.'+randomUUID();
     const fd=fs.openSync(temp,'wx',0o600);
     let published=false;

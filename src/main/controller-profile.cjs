@@ -2,10 +2,11 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
+const {t}=require('../shared/i18n-main.mjs');
 
 const noLinks=process.platform==='darwin' ? 0x20000000 : fs.constants.O_NOFOLLOW; // O_NOFOLLOW_ANY
 const {O_RDONLY,O_WRONLY,O_EXCL,O_CREAT,O_NONBLOCK}=fs.constants;
-const denied=()=>Error('无法安全使用主控资料，请检查资料位置、文件及访问权限。');
+const denied=()=>Error(t('main.controllerProfile.denied'));
 const check=ok=>{if (!ok) throw denied();};
 const safe=fn=>{
   try {return fn();} catch {throw denied();}

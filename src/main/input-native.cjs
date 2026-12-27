@@ -1,4 +1,5 @@
 'use strict';
+const { t } = require('../shared/i18n-main.mjs');
 
 // Only called in the main process for validated events from the active peer.
 function createMac(ffi,loginOwner,outputReady) {
@@ -19,17 +20,17 @@ function createMac(ffi,loginOwner,outputReady) {
   const release = cf.func('CFRelease', 'void', [pointer]);
 
   function emit(event, flags, field, value) {
-    if (!event) throw new Error('无法创建 macOS 输入事件');
+    if (!event) throw new Error(t('main.inputNative.macCreateFailed'));
     try {
       setFlags(event, flags);
       if (field !== undefined) setField(event, field, value);
       if (loginOwner) {
         const pid=loginOwner();
         if (!Number.isSafeInteger(pid) || pid<2 || pid>0x7fffffff) return;
-        if (outputReady?.()!==true) throw Error('显示输出已暂停，已停止键鼠输入。');
+        if (outputReady?.()!==true) throw Error(t('main.inputNative.outputPaused'));
         post(pid,event);
       } else {
-        if (outputReady?.()!==true) throw Error('显示输出已暂停，已停止键鼠输入。');
+        if (outputReady?.()!==true) throw Error(t('main.inputNative.outputPaused'));
         post(0,event); // kCGHIDEventTap
       }
     } finally {
@@ -143,11 +144,11 @@ function createWindowsService(nativeVideo) {
   let closed = false;
   const buttons = [[2, 4], [32, 64], [8, 16]];
   function send(kind, p1, p2, p3, flags) {
-    if (closed) throw new Error('Windows 未接受输入，请检查桌面状态和应用权限');
+    if (closed) throw new Error(t('main.inputNative.winRejected'));
     const res = nativeVideo.winInputSend(kind, p1 | 0, p2 | 0, p3 | 0, flags >>> 0);
     if (res === 1) return true;
     if (res === 0) return false;
-    throw new Error('Windows 未接受输入，请检查桌面状态和应用权限');
+    throw new Error(t('main.inputNative.winRejected'));
   }
   function mouse(flags, data, p) {
     let dx = 0;
@@ -503,7 +504,7 @@ function createWindows(ffi, {
       try { err = getLastError(); } catch { err = -1; }
       if (err === ERROR_SUCCESS || err === ERROR_ACCESS_DENIED) return false;
     }
-    throw new Error('Windows 未接受输入，请检查桌面状态和应用权限');
+    throw new Error(t('main.inputNative.winRejected'));
   }
   function mouse(flags, data, p) {
     const input = Buffer.alloc(size);

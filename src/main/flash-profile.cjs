@@ -1,4 +1,5 @@
 'use strict';
+const {t}=require('../shared/i18n-main.mjs');
 
 // There is no user-supplied timing or action program on the wire. Both
 // sides rebuild the same finite schedule and compare its digest. Full and
@@ -14,7 +15,7 @@ const groups=Object.freeze({
   network:['base','tcp','quic']
 });
 function profile(name) {
-  if (typeof name!=='string' || !Object.hasOwn(groups,name)) throw Error('对照方案无效。');
+  if (typeof name!=='string' || !Object.hasOwn(groups,name)) throw Error(t('main.flashProfile.invalidProfile'));
   const plan=[];
   const quick=name==='pilot';
   const choices=groups[name];
@@ -47,7 +48,7 @@ function openTrials({native,role,profileName,options,onPhase,onComplete,authoriz
   const server=role==='host';
   if ((!server && role!=='viewer') || options.authentication!==false || !authorized() ||
       !native?.trialLib || options.format?.width!==3840 || options.format?.height!==2160 ||
-      options.format.fps!==120 || options.format.codec!=='H265') throw Error('无屏对照条件已变化。');
+      options.format.fps!==120 || options.format.codec!=='H265') throw Error(t('main.flashProfile.conditionsChanged'));
   const plan=profile(profileName);
   const {runTrials}=require('./flash-run.cjs');
   let active=true,tag;
@@ -55,22 +56,22 @@ function openTrials({native,role,profileName,options,onPhase,onComplete,authoriz
     control:options.socket,server,lib:native.trialLib,plan,sourceHz:options.sourceHz,displayId:options.displayId>>>0,
     authentication:false,
     openVideo({socket,mode,fps,ready,error}) {
-      if (!authorized()) throw Error('实验会话已取消。');
+      if (!authorized()) throw Error(t('main.flashProfile.cancelled'));
       const format={width:3840,height:2160,codec:'H265',fps,kbps:fps===120?100000:60000};
       return native({...options,format,socket,trialMode:mode,onReady:ready,onError:error,
         ...(server?{localCursor:true}:{})});
     },
     onReady:options.onReady,
     onRetry(details,runTag) {
-      if (!authorized()) throw Error('实验已结束。');
+      if (!authorized()) throw Error(t('main.flashProfile.ended'));
       const {trial,phase,reason,attempt}=details;
       if (!Number.isInteger(trial) || trial<1 || trial>plan.length || !Number.isInteger(phase) ||
           phase<1 || phase>4 || !['hidden','changed','noPresent'].includes(reason) ||
-          ![1,2].includes(attempt)) throw Error('重测信息无效。');
+          ![1,2].includes(attempt)) throw Error(t('main.flashProfile.invalidRetry'));
       log({trialRetry:{trial,phase,reason,attempt},runTag,profile:profileName});
     },
     onPhase(stage,runTag) {
-      if (!authorized()) throw Error('实验环境已变化。');
+      if (!authorized()) throw Error(t('main.flashProfile.envChanged'));
       tag=runTag;
       log({trialStage:stage,runTag,profile:profileName});
       onPhase(stage);
@@ -78,18 +79,25 @@ function openTrials({native,role,profileName,options,onPhase,onComplete,authoriz
     onResult:(sample)=>{if (authorized()) log({trialResult:sample});},
     onError(error,runTag) {
       active=false;
-      const code=/^无屏性能对照已停止（(\d{1,4})）。$/.exec(error?.message)?.[1];
+      const code=error?.code==='FLASH_TRIAL_STOPPED' &&
+        Number.isInteger(error.reason) && error.reason>=0 && error.reason<=9999
+        ? String(error.reason)
+        : (/^无屏性能对照已停止（(\d{1,4})）。$/.exec(error?.message)?.[1] ||
+           /^Headless performance benchmark stopped \((\d{1,4})\)\.$/.exec(error?.message)?.[1]);
       log({trialFailure:Number(code||0),runTag,profile:profileName});
-      const reason={
-        4:'被控端不再满足无屏或测试窗口可见条件。',
-        13:'未能创建无屏测试面板。',
-        14:'被控端的测试面板未能显示。',
-        16:'等待真实呈现超时，请保持主控窗口可见。',
-        17:'主控窗口长时间不可见，已停止对照。',
-        18:'同一场景连续重测仍未能有效显示。',
-        19:'无法核实主控窗口的可见状态。'
+      const reasonKey={
+        4:'main.flashProfile.reason.4',
+        13:'main.flashProfile.reason.13',
+        14:'main.flashProfile.reason.14',
+        16:'main.flashProfile.reason.16',
+        17:'main.flashProfile.reason.17',
+        18:'main.flashProfile.reason.18',
+        19:'main.flashProfile.reason.19'
       }[code];
-      options.onError(Error(reason || '无屏性能对照已停止（'+(code||0)+'）。'));
+      const out=Error(reasonKey ? t(reasonKey) : t('main.flashRun.stopped',{code:code||0}));
+      out.code='FLASH_TRIAL_STOPPED';
+      out.reason=Number(code||0);
+      options.onError(out);
     },
     onEnd(_,runTag) {
       active=false;

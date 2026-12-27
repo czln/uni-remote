@@ -2,6 +2,7 @@
 const os = require('node:os');
 const net = require('node:net');
 const dgram = require('node:dgram');
+const {t} = require('../shared/i18n-main.mjs');
 const PORT = 49762;
 const SERVICE = 'uni-remote/1';
 const TTL = 10500;
@@ -132,7 +133,7 @@ function discover({identity, advertise, update, warn, outboundOnly = false}) {
         sock = null;
         bound = false;
         sending = false;
-        warn?.('局域网发现不可用，可手动输入 IP 连接。');
+        warn?.(t('main.discovery.unavailable'));
       });
       if (!emitOnly) {
         socket.on('message', (msg,remote) => {

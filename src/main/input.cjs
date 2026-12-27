@@ -1,6 +1,7 @@
 'use strict';
 
 const { createMac, createWindows } = require('./input-native.cjs');
+const { t } = require('../shared/i18n-main.mjs');
 
 // DOM KeyboardEvent.code => macOS virtual key, Windows Set 1 scan code (E0 for
 // extended keys), optional CGEvent modifier mask. Never accept raw OS codes.
@@ -57,9 +58,9 @@ function valid(event) {
 }
 
 function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, outputReady, ownWindow, serviceHost = false, nativeVideo } = {}) {
-  if (platform==='darwin' && typeof outputReady!=='function') throw Error('无法核实显示状态，已禁止键鼠输入。');
+  if (platform==='darwin' && typeof outputReady!=='function') throw Error(t('main.input.cannotVerifyDisplay'));
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
-      displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error('登录窗口不可用。');
+      displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error(t('main.input.loginWindowUnavailable'));
   let frozen=false;
   let turn;
   // Latch the first unsafe sample for this session. A later disconnect
@@ -76,7 +77,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
     : platform === 'win32'
       ? createWindows(ffi, { ownWindow, serviceHost, nativeVideo })
       : null;
-  if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
+  if (!native) throw new Error(t('main.input.unsupportedPlatform'));
   const held = new Set();
   const buttons = new Set();
   let point;
@@ -144,16 +145,16 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
   function handle(event) {
     if (!valid(event)) return false;
     if (event.type === 'reset') return releaseAll();
-    if (frozen) throw Error('显示输出已暂停，已停止键鼠输入。');
+    if (frozen) throw Error(t('main.inputNative.outputPaused'));
     const currentTurn = {};
     turn = currentTurn;
     try {
-      if (authorize && !authorize(currentTurn)) throw Error('系统状态已改变，输入已停止。');
+      if (authorize && !authorize(currentTurn)) throw Error(t('main.input.systemStateChanged'));
       if (loginOwner) {
         if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
         if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert|CapsLock|PrintScreen|Pause|ContextMenu)/.test(event.code)) return false;
         if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
-        if (!(loginOwner()>1)) throw Error('系统登录界面已失效。');
+        if (!(loginOwner()>1)) throw Error(t('main.input.loginUiExpired'));
       }
       // A hot-plug may change the primary monitor between environment checks.
       // Only reset/release is still safe before a new capture is negotiated.
@@ -161,10 +162,10 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
       // The owner is checked again at the point of event delivery.
       const display = loginSurface || screen.getPrimaryDisplay();
       if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
-        throw new Error('主显示器不可用，请重新连接显示器后重试');
+        throw new Error(t('main.input.primaryUnavailable'));
       }
       if (displayId !== undefined && display.id !== displayId) {
-        throw new Error('主显示器已更换，已停止控制。请确认主屏后重新连接。');
+        throw new Error(t('main.input.primaryChanged'));
       }
       currentTurn.display = display;
       if (event.type === 'key') {

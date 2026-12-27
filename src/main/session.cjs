@@ -3,13 +3,12 @@
 const {randomUUID} = require('node:crypto');
 const {allowed,PORT} = require('./discovery.cjs');
 const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
-const {resolveFormat,validateFormat,LOGIN_FRAME_UNAVAILABLE}=require('./native-video.cjs');
+const {resolveFormat,validateFormat,loginFrameUnavailableMessage,isLoginFrameUnavailable}=require('./native-video.cjs');
+const {t,translateKnownMessage}=require('../shared/i18n-main.mjs');
 const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
 const DESKTOP_START_MS=30000, DESKTOP_ATTEMPTS=16, MAX_REDIAL_MS=2000;
 const NEAR_4K=[3520,1980];
-const NEAR_4K_ERROR='3520 × 1980 需要两端都支持该原生档位，请更新 Uni Remote 或选择其他分辨率。';
-const HDR_NOTICE_MAC_VIRTUAL='macOS 独立主屏不支持 HDR，已自动回退为 SDR';
-const HDR_NOTICE_HOST_SDR='对端当前显示模式不支持 HDR，已自动回退为 SDR';
+const near4kError=()=>t('main.session.near4kUnsupported');
 const HDR_FALLBACK_REASONS=new Set(['mac-virtual','host-sdr']);
 // Append only. The original display-mode codes 1–8 are already on the wire.
 const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160],NEAR_4K];
@@ -48,23 +47,23 @@ function displayChoices(codes,request) {
 }
 
 function quality(q,native=true) {
-  if (native!==true) throw Error('仅支持原生视频链路。');
+  if (native!==true) throw Error(t('main.session.nativeOnly'));
   if (!q || !SIZES.some(([w,h]) => w === q.width && h === q.height) ||
-      ![30,60,120].includes(q.fps)) throw Error('请选择支持的画质和帧率');
+      ![30,60,120].includes(q.fps)) throw Error(t('main.session.invalidQuality'));
   if (q.virtual!==undefined && q.virtual!==true)
-    throw Error('独立主屏需要双方使用支持该功能的原生版本。');
+    throw Error(t('main.session.virtualNeedsNative'));
   if (q.virtualExclusive!==undefined && typeof q.virtualExclusive!=='boolean')
-    throw Error('独立主屏物理屏设置无效。');
+    throw Error(t('main.session.invalidVirtualExclusive'));
   if (q.cursorMode!==undefined && !['local','remote'].includes(q.cursorMode))
-    throw Error('鼠标显示模式无效。');
+    throw Error(t('main.session.invalidCursorMode'));
   if (q.latestFrame!==undefined && typeof q.latestFrame!=='boolean')
-    throw Error('最新帧策略设置无效。');
+    throw Error(t('main.session.invalidLatestFrame'));
   if (q.encoderSlots!==undefined && q.encoderSlots!==1 && q.encoderSlots!==2)
-    throw Error('编码流水模式设置无效。');
+    throw Error(t('main.session.invalidEncoderSlots'));
   if (q.audio!==undefined && typeof q.audio!=='boolean')
-    throw Error('音频传输设置无效。');
+    throw Error(t('main.session.invalidAudio'));
   if (q.hdr!==undefined && typeof q.hdr!=='boolean')
-    throw Error('HDR 视频设置无效。');
+    throw Error(t('main.session.invalidHdr'));
   return {width:q.width,height:q.height,fps:q.fps,
     ...(q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
     ...(q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
@@ -99,31 +98,31 @@ class Controller {
     this.pendingResume=null;
   }
   connect(host,port,q,profileName) {
-    if (this.active) throw Error('已有连接，请先断开');
-    if (!this.native) throw Error('当前设备缺少原生视频组件，无法发起连接。');
+    if (this.active) throw Error(t('main.session.alreadyConnected'));
+    if (!this.native) throw Error(t('main.session.missingNativeVideo'));
     if (!this.isLocal(host) || !Number.isInteger(port) || port<1024 || port>65535) {
-      throw Error('仅可连接同一局域网内的其他电脑，请检查 IP 和端口');
+      throw Error(t('main.session.lanOnly'));
     }
     const settings = quality(q,true);
     if (q.audio===false) settings.audio=false;
     if (q.hdr===true) settings.hdr=true;
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
-      if (settings.latestFrame) throw Error('性能对照不能混用连接偏好的最新帧策略。');
-      if (settings.encoderSlots===1) throw Error('性能对照不能混用连接偏好的单帧零排队编码。');
-      if (!this.trialAllowed || !this.native?.trialLib) throw Error('未开启无屏对照。');
+      if (settings.latestFrame) throw Error(t('main.session.trialNoLatestFrame'));
+      if (settings.encoderSlots===1) throw Error(t('main.session.trialNoSingleSlot'));
+      if (!this.trialAllowed || !this.native?.trialLib) throw Error(t('main.session.trialDisabled'));
       require('./flash-profile.cjs').profile(profileName);
       const pins=this.pairing.trusted();
       if (pins.length!==1 || pins[0].platform!=='darwin' || !pins[0].id ||
           (expectedId && expectedId!==pins[0].id))
-        throw Error('无屏对照仅可连接已配对的目标 Mac。');
+        throw Error(t('main.session.trialPairedMacOnly'));
       expectedId=pins[0].id;
       settings.trial=profileName;
     }
     this.attach(this.pairing.dial({host,port,expectedId}), 'viewer', host, settings,port);
   }
   incoming(session,host) {
-    if (!this.state.enabled || this.active || !this.isLocal(host)) return session.close('当前无法接入');
+    if (!this.state.enabled || this.active || !this.isLocal(host)) return session.close(t('main.session.cannotAcceptNow'));
     this.attach(session,'host',host);
   }
   // One authenticated connection owns this permission. Recheck both clocks
@@ -164,8 +163,8 @@ class Controller {
     handoff.expires=this.now()+ms;
     handoff.deadline=setTimeout(()=>{
       if (this.active?.handoff!==handoff) return;
-      this.stop(this.active.loginFrameLost ? LOGIN_FRAME_UNAVAILABLE :
-        handoff.firstLogin ? '等待桌面服务启动超时，请重新连接。' : '系统登录状态未确认或交接超时，请重新连接。');
+      this.stop(this.active.loginFrameLost ? loginFrameUnavailableMessage() :
+        handoff.firstLogin ? t('main.session.desktopStartTimeout') : t('main.session.loginHandoffTimeout'));
     },ms);
   }
   finish(current,message) {
@@ -216,16 +215,16 @@ class Controller {
       if (role==='viewer' && view.authentication && current.video?.loginBlank?.()) current.loginFrameLost=true;
       current.video?.stop();
       resetWinVddHdr();
-      if (!released) return this.finish(current,'共享已停止，部分键鼠按键未能释放。请在本机按下并松开相关按键，检查系统权限。');
+      if (!released) return this.finish(current,t('main.session.releaseInputFailed'));
       const handoff=current.handoff;
       const initial=current.resume && role==='viewer' && link.peerId && handoff;
       const retry=resume?.firstLogin && handoff===resume && !current.cancelled &&
         !link.peerId && link.connectionRefused===true;
       if (!initial && !retry)
-        return this.finish(current,current.loginFrameLost && !current.localStop ? LOGIN_FRAME_UNAVAILABLE :
+        return this.finish(current,current.loginFrameLost && !current.localStop ? loginFrameUnavailableMessage() :
           current.remoteError || (current.localStop ? '' : reason));
       if (retry && handoff.attempts>=DESKTOP_ATTEMPTS)
-        return this.finish(current,'等待桌面服务启动超时，请重新连接。');
+        return this.finish(current,t('main.session.desktopStartTimeout'));
 
       // No media or credentials cross this boundary. Keep one cancellable
       // handoff and one deadline even if the desktop service is still starting.
@@ -242,19 +241,19 @@ class Controller {
       handoff.redial=setTimeout(()=>{
         if (this.active!==pending) return;
         if (!this.mayResume(host,handoff))
-          return this.finish(pending,'已取消自动重连，请核对设备信任与本机状态。');
+          return this.finish(pending,t('main.session.autoReconnectCancelled'));
         try {
           handoff.attempts++;
           const next=this.pairing.dial({host,port,expectedId:handoff.target});
           if (this.active!==pending) return next.close();
           this.attach(next,role,host,requested,port,handoff);
-        } catch {this.finish(pending,'系统已解锁，请重新连接。');}
+        } catch {this.finish(pending,t('main.session.unlockedReconnect'));}
       },backoff);
     });
     link.on('pair',({code,peer})=>{
-      if (requested?.trial) return link.close('无屏对照不能建立新配对。');
-      if (resume) return link.close('信任已更改，已取消自动重连。');
-      if (unsupported()) return link.close(NEAR_4K_ERROR);
+      if (requested?.trial) return link.close(t('main.session.trialNoNewPair'));
+      if (resume) return link.close(t('main.session.trustChangedCancelResume'));
+      if (unsupported()) return link.close(near4kError());
       show('pairing',peer,code);
       this.onPair(role);
     });
@@ -268,20 +267,20 @@ class Controller {
       clearTimeout(current.timeout);
       current.timeout=setTimeout(()=>{
         const received=role==='viewer' && current.gotDescription;
-        if (view.authentication) return link.close(role==='viewer' && received ? LOGIN_FRAME_UNAVAILABLE : '系统登录窗口暂不可用，已停止连接。');
-        if (current.trial) return link.close('对照未能呈现首帧，请保持窗口可见后重试。');
-        link.close('原生视频未能呈现首帧，请检查主屏、授权和硬件编解码。');
+        if (view.authentication) return link.close(role==='viewer' && received ? loginFrameUnavailableMessage() : t('main.session.loginWindowUnavailable'));
+        if (current.trial) return link.close(t('main.session.trialNoFirstFrame'));
+        link.close(t('main.session.noFirstFrame'));
       },current.trial && !view.authentication ? 85000 : 25000);
     };
     const startViewer=()=>{
       if (this.active!==current || !link.ready || role!=='viewer' || current.requested) return;
       if (!this.native || link.nativeVideo!==true)
-        return link.close('对方未启用原生视频链路，无法建立连接。');
+        return link.close(t('main.session.peerNoNativeVideo'));
       current.native=true;
-      if (view.authentication && !authorizeLogin()) return link.close('设备信任已失效。');
-      if (unsupported()) return link.close(NEAR_4K_ERROR);
+      if (view.authentication && !authorizeLogin()) return link.close(t('main.session.trustExpired'));
+      if (unsupported()) return link.close(near4kError());
       if (requested.virtual && !link.independentDisplay)
-        return link.close('对方不支持独立主屏，请更新应用或选择原主屏。');
+        return link.close(t('main.session.peerNoVirtual'));
       current.requested=true;
       if (!view.authentication && requested.latestFrame===true && !requested.trial)
         view.latestFrameRequested=true;
@@ -303,7 +302,7 @@ class Controller {
       }
       if (!view.authentication && requested.trial!==undefined) {
         if (!canTrial(requested.trial,settings))
-          return link.close('仅已配对 Mac 的 4K120 独立主屏支持本次性能对照。');
+          return link.close(t('main.session.trialMac4k120Only'));
         current.trial=requested.trial;
         startDeadline();
       }
@@ -331,13 +330,13 @@ class Controller {
       if (this.active!==current) return;
       if (requested?.trial && (link.firstLogin || !link.trustedReconnect ||
           !link.independentDisplay || !link.nativeVideo || link.peer?.platform!=='darwin'))
-        return link.close('无屏对照只支持已配对 Mac 的桌面和锁屏重连。');
+        return link.close(t('main.session.trialMacDesktopOnly'));
       if (link.firstLogin && (role!=='viewer' || !link.loginRequired || !authorizeLogin()))
-        return link.close('首次登录需要双方已记住的设备。');
+        return link.close(t('main.session.firstLoginNeedsTrust'));
       if (resume) {
         if (link.peerId!==resume.target || !link.trustedReconnect || !link.nativeVideo ||
             link.loginRequired || !this.mayResume(host,resume))
-          return link.close('未能核实会话状态，已取消自动重连。');
+          return link.close(t('main.session.sessionUnverifiedCancelResume'));
         clearTimeout(resume.deadline);
         current.handoff=null;
         this.pendingResume=null;
@@ -345,11 +344,11 @@ class Controller {
         delete view.firstLogin;
       }
       if (!this.native || link.nativeVideo!==true)
-        return link.close('对方未启用原生视频链路，无法建立连接。');
+        return link.close(t('main.session.peerNoNativeVideo'));
       current.native=true;
       if (link.loginRequired) {
-        if (!authorizeLogin()) return link.close('锁屏连接需要双方已记住的设备。');
-        if (unsupported()) return link.close(NEAR_4K_ERROR);
+        if (!authorizeLogin()) return link.close(t('main.session.lockScreenNeedsTrust'));
+        if (unsupported()) return link.close(near4kError());
         view.authentication=true;
         if (link.firstLogin===true) {
           view.firstLogin=true;
@@ -362,12 +361,12 @@ class Controller {
           current.loginExpires=this.now()+LOGIN_MS;
           view.loginControl=false;
         }
-        current.authDeadline=setTimeout(()=>link.close('系统登录已超时。'),LOGIN_MS);
+        current.authDeadline=setTimeout(()=>link.close(t('main.session.loginTimeout')),LOGIN_MS);
         if (role==='viewer') current.openLogin=code=>{
           if (code!=null) {
             const option=current.choices?.find(r=>r.code===code);
             if (requested.trial || !option || !canSuggest() || !requested.virtual || link.near4k!==true)
-              return link.close('所选独立主屏已失效，请重新连接。');
+              return link.close(t('main.session.virtualDisplayExpired'));
             requested={...requested,width:option.width,height:option.height,fps:option.fps};
           }
           delete view.displayOptions;
@@ -398,7 +397,7 @@ class Controller {
     link.on('loginMediaEnded',()=>{
       if (this.active!==current) return;
       if (role==='viewer' && view.authentication && !current.mediaReady && current.gotDescription)
-        return this.stop(LOGIN_FRAME_UNAVAILABLE);
+        return this.stop(loginFrameUnavailableMessage());
       this.endLoginMedia(role==='viewer' && current.video?.loginBlank?.()===true);
     });
     link.on('message',msg=>{
@@ -409,8 +408,8 @@ class Controller {
         link.close(error.message);
       };
       if (msg.trial!==undefined && (view.authentication || link.loginRequired ||
-          !['start','videoReady'].includes(msg.type))) return fail(Error('对照请求无效。'));
-      if (current.trial && msg.type==='input') return link.close('性能对照不接受外部输入。');
+          !['start','videoReady'].includes(msg.type))) return fail(Error(t('main.session.invalidTrialRequest')));
+      if (current.trial && msg.type==='input') return link.close(t('main.session.trialNoInput'));
       // Only the desktop host changes capture policy. Older hosts ignore
       // the optional request and leave the confirmation out of videoReady.
       if ((msg.settings?.latestFrame!==undefined && (role!=='host' || msg.type!=='start' ||
@@ -420,7 +419,7 @@ class Controller {
             !current.native || !current.requested || current.gotDescription || current.trial ||
             view.authentication || link.loginRequired || settings?.latestFrame!==true ||
             msg.latestFrame!==true || ![60,120].includes(msg.format?.fps))))
-        return fail(Error('未协商最新帧策略。'));
+        return fail(Error(t('main.session.unnegotiatedLatestFrame')));
       if ((msg.settings?.encoderSlots!==undefined && (role!=='host' || msg.type!=='start' ||
             msg.video!=='metal' || view.authentication || link.loginRequired || msg.trial!==undefined ||
             msg.settings.encoderSlots!==1 || ![60,120].includes(msg.settings.fps))) ||
@@ -428,7 +427,7 @@ class Controller {
             !current.native || !current.requested || current.gotDescription || current.trial ||
             view.authentication || link.loginRequired || settings?.encoderSlots!==1 ||
             msg.encoderSlots!==1 || ![60,120].includes(msg.format?.fps))))
-        return fail(Error('未协商编码流水模式。'));
+        return fail(Error(t('main.session.unnegotiatedEncoderSlots')));
       if ((msg.directTls!==undefined && (role!=='host' || msg.type!=='start' ||
             msg.video!=='metal' || view.authentication || link.loginRequired ||
             msg.trial!==undefined || msg.directTls!==true)) ||
@@ -436,7 +435,7 @@ class Controller {
             !current.native || !current.requested || current.gotDescription || current.trial ||
             view.authentication || link.loginRequired || current.directTlsRequested!==true ||
             !Number.isInteger(msg.directPort) || msg.directPort<1024 || msg.directPort>65535)))
-        return fail(Error('未协商原生直连传输。'));
+        return fail(Error(t('main.session.unnegotiatedDirectTls')));
       if (msg.settings?.audio!==undefined ||
           (msg.audio!==undefined && (
             role==='host'
@@ -445,7 +444,7 @@ class Controller {
               : (msg.type!=='videoReady' || !current.native || !current.requested ||
                  current.gotDescription || current.trial || view.authentication ||
                  link.loginRequired || current.audioRequested!==true || msg.audio!==true))))
-        return fail(Error('未协商音频传输。'));
+        return fail(Error(t('main.session.unnegotiatedAudio')));
       if (msg.settings?.hdr!==undefined || msg.settings?.hdrFallback!==undefined ||
           (msg.hdr!==undefined && (
             role==='host'
@@ -459,13 +458,13 @@ class Controller {
             current.gotDescription || current.trial || view.authentication ||
             link.loginRequired || current.hdrRequested!==true || msg.hdr===true ||
             !HDR_FALLBACK_REASONS.has(msg.hdrFallback))))
-        return fail(Error('未协商 HDR 视频模式。'));
+        return fail(Error(t('main.session.unnegotiatedHdr')));
       if (msg.settings?.desktopState!==undefined ||
           (msg.desktopState!==undefined && (
             role!=='host' || msg.type!=='start' || msg.video!=='metal' ||
             view.authentication || link.loginRequired || msg.trial!==undefined ||
             msg.desktopState!==true)))
-        return fail(Error('未协商桌面状态通知。'));
+        return fail(Error(t('main.session.unnegotiatedDesktopState')));
       // Login always has a local pointer. A separate desktop exchange must
       // explicitly confirm which end draws it, including after a handoff.
       if ((msg.settings?.cursorMode!==undefined && (view.authentication || role!=='host' ||
@@ -473,15 +472,15 @@ class Controller {
           (msg.cursorMode!==undefined && (view.authentication || role!=='viewer' ||
             msg.type!=='videoReady' || !current.native || !current.requested ||
             !['local','remote'].includes(msg.cursorMode) || msg.cursorMode!==settings?.cursorMode)))
-        return fail(Error('未协商鼠标显示模式。'));
+        return fail(Error(t('main.session.unnegotiatedCursorMode')));
       const hasLoginDisplayOptions=msg.loginDisplay!==undefined || msg.loginMode!==undefined;
       if ((hasLoginDisplayOptions && (role!=='host' || msg.type!=='start' || !view.authentication || view.phase!=='login' ||
           msg.loginDisplay!==true || link.independentDisplay!==true)) ||
           msg.settings?.loginMode!==undefined || msg.settings?.loginDisplay!==undefined)
-        return fail(Error('未获准创建登录主屏。'));
+        return fail(Error(t('main.session.loginDisplayNotAllowed')));
       if (msg.type==='queryDisplays') {
         if (Object.keys(msg).length!==1 || role!=='host' || !canSuggest() || view.phase!=='login' ||
-            current.queried || current.starting) return link.close('独立主屏查询无效。');
+            current.queried || current.starting) return link.close(t('main.session.invalidDisplayQuery'));
         current.queried=true;
         const pending=()=>canSuggest() && view.phase==='login' && !current.starting;
         void Promise.resolve().then(()=>pending()?this.inspectDisplays?.():null)
@@ -492,14 +491,14 @@ class Controller {
       }
       if (msg.type==='displayChoices') {
         if (role!=='viewer' || !canSuggest() || !current.queryPending || !requested.virtual ||
-            Object.keys(msg).length!==2) return link.close('独立主屏建议无效。');
+            Object.keys(msg).length!==2) return link.close(t('main.session.invalidDisplayChoices'));
         current.queryPending=false;
         // A quick confirmation can race the single host reply. Do not
         // change the chosen mode, restart the deadline or touch the stream.
         if (current.requested || view.phase!=='login') return;
         let options;
         try { options=displayChoices(msg.modes,requested); }
-        catch { return link.close('独立主屏建议无效。'); }
+        catch { return link.close(t('main.session.invalidDisplayChoices')); }
         if (options) {
           current.choices=options.alternatives.map(item=>({...item}));
           view.displayOptions=options;
@@ -508,12 +507,15 @@ class Controller {
         return;
       }
       if (msg.type==='failure') {
-        if (typeof msg.message==='string') current.remoteError='对方提示：'+msg.message.slice(0,160);
-        return link.close('对方无法建立会话');
+        if (typeof msg.message==='string') {
+          const raw=msg.message.slice(0,160);
+          current.remoteError=t('session.peerErrorPrefix')+translateKnownMessage(raw);
+        }
+        return link.close(t('main.session.peerCannotEstablish'));
       }
       if (role==='viewer' && view.authentication && msg.type==='consoleReady' &&
           current.mediaReady && (view.phase==='streaming' || view.phase==='handoff') && authorizeLogin()) {
-        if (!this.confirmedLogin(current)) return this.stop('登录画面尚未确认。');
+        if (!this.confirmedLogin(current)) return this.stop(t('main.session.loginUnconfirmed'));
         current.loginFrameLost=false;
         this.endLoginMedia();
         if (this.active!==current || !link.ready) return;
@@ -524,10 +526,10 @@ class Controller {
           handoff.firstLogin=true;
           handoff.port=port;
           handoff.addresses=current.addresses;
-          if (!this.mayResume(host,handoff)) return link.close('无法核实桌面接入状态。');
+          if (!this.mayResume(host,handoff)) return link.close(t('main.session.cannotVerifyDesktopResume'));
           this.limitHandoff(handoff,DESKTOP_START_MS);
         }
-        if (link.send({type:'consoleConfirmed'})===false) return link.close('无法确认系统登录状态。');
+        if (link.send({type:'consoleConfirmed'})===false) return link.close(t('main.session.cannotConfirmLoginState'));
         current.resume=true;
         current.localStop=true;
         return link.close();
@@ -564,8 +566,8 @@ class Controller {
           ...extra,
           onError:error=>{
             if (!alive()) return;
-            if (role==='viewer' && view.authentication && error?.message===LOGIN_FRAME_UNAVAILABLE) {
-              if (!current.mediaReady) return this.stop(LOGIN_FRAME_UNAVAILABLE);
+            if (role==='viewer' && view.authentication && isLoginFrameUnavailable(error)) {
+              if (!current.mediaReady) return this.stop(loginFrameUnavailableMessage());
               return this.endLoginMedia(true);
             }
             if (view.authentication && current.mediaReady) this.endLoginMedia();
@@ -574,11 +576,11 @@ class Controller {
           onReady:()=>{
             if (!alive() || current.mediaReady || view.phase!=='negotiating') return;
             if (view.authentication && !loginVisible(current.video))
-              return this.stop(LOGIN_FRAME_UNAVAILABLE);
+              return this.stop(loginFrameUnavailableMessage());
             current.mediaReady=true;
             if (role==='viewer' && !view.authentication && !current.trial) link.sampleDesktopRtt?.();
             if (current.manualLogin) {
-              if (!this.liveLogin(current)) return this.stop('登录授权已失效。');
+              if (!this.liveLogin(current)) return this.stop(t('main.session.loginAuthExpired'));
               // The preview is ready. Keep the original two-minute limit,
               // but do not use the first-frame deadline for user consent.
               clearTimeout(current.timeout);
@@ -618,37 +620,37 @@ class Controller {
             } else current.video=this.native(options);
           } catch (error) { fail(error); }
         });
-        if (!opened) throw Error('无法建立原生视频连接。');
+        if (!opened) throw Error(t('main.session.cannotOpenNativeVideo'));
       };
       if (role==='viewer' && current.native && current.requested && msg.type==='videoReady' && !current.gotDescription) {
         try {
           if (msg.trial!==current.trial || (current.trial && (!canTrial(current.trial,settings) ||
-              msg.cursorMode!=='local'))) throw Error('双方未确认同一对照方案。');
+              msg.cursorMode!=='local'))) throw Error(t('main.session.trialProfileMismatch'));
           if ((msg.authentication===true)!==!!view.authentication || (msg.virtual===true)!==!!settings.virtual)
-            throw Error('对方的屏幕类型与请求不一致。');
+            throw Error(t('main.session.displayTypeMismatch'));
           const format=validateFormat(settings,msg.format);
           if (settings.virtual && (format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps))
-            throw Error('独立主屏没有达到请求的显示模式。');
+            throw Error(t('main.session.virtualModeNotAppliedViewer'));
           current.gotDescription=true;
           const directPort=msg.directPort;
           let directMaterial;
           if (directPort!==undefined) {
             directMaterial=link.directMediaMaterial?.();
-            if (!directMaterial) throw Error('无法获取原生直连凭证。');
+            if (!directMaterial) throw Error(t('main.session.missingDirectCredentials'));
           }
           const audio=msg.audio===true && current.audioRequested===true &&
             !view.authentication && !current.trial;
           const hdr=msg.hdr===true && current.hdrRequested===true &&
             !view.authentication && !current.trial;
-          let hdrNotice='';
+          let hdrNoticeCode='';
           if (!view.authentication && !current.trial && requested.hdr===true && !hdr) {
             if (msg.hdrFallback==='mac-virtual' ||
                 (link.peer?.platform==='darwin' && settings.virtual===true)) {
-              hdrNotice=HDR_NOTICE_MAC_VIRTUAL;
+              hdrNoticeCode='mac-virtual';
             } else if (msg.hdrFallback==='host-sdr' ||
                 (this.native?.hdrViewer===true && !link.nativeHdr) ||
                 current.hdrRequested===true) {
-              hdrNotice=HDR_NOTICE_HOST_SDR;
+              hdrNoticeCode='host-sdr';
             }
           }
           view.video={width:format.width,height:format.height,fps:format.fps,
@@ -659,8 +661,15 @@ class Controller {
             ...(audio?{audio:true}:{}),
             ...(hdr?{hdr:true}:{}),
             ...(msg.cursorMode?{cursorMode:msg.cursorMode}:{})};
-          if (hdrNotice) view.hdrNotice=hdrNotice;
-          else delete view.hdrNotice;
+          if (hdrNoticeCode) {
+            view.hdrNoticeCode=hdrNoticeCode;
+            view.hdrNotice=hdrNoticeCode==='mac-virtual'
+              ? t('main.session.hdrNoticeMacVirtual')
+              : t('main.session.hdrNoticeHostSdr');
+          } else {
+            delete view.hdrNoticeCode;
+            delete view.hdrNotice;
+          }
           if (audio) {
             view.audioMuted=false;
             view.audioVolume=1;
@@ -672,35 +681,35 @@ class Controller {
       if (role==='host' && msg.type==='start' && !current.starting) {
         current.starting=true;
         current.statsRequested=!view.authentication && msg.stats===true;
-        if (!!view.authentication!==(msg.authentication===true)) return fail(Error('需要重新核对当前系统状态。'));
+        if (!!view.authentication!==(msg.authentication===true)) return fail(Error(t('main.session.recheckSystemState')));
         let loginMode;
         if (hasLoginDisplayOptions) {
           const code=msg.loginMode===undefined ? 1 : msg.loginMode;
           if (!Number.isInteger(code) || code<1 || code>LOGIN_MODES.length)
-            return fail(Error('登录主屏显示模式无效。'));
+            return fail(Error(t('main.session.invalidLoginDisplayMode')));
           loginMode={...LOGIN_MODES[code-1]};
         }
         if (view.authentication) {
           if (!authorizeLogin() || msg.video!=='metal' || msg.settings?.virtual ||
               msg.settings?.width!==1920 || msg.settings?.height!==1080 || msg.settings?.fps!==30) {
-            return fail(Error('无法建立独立的系统登录会话。'));
+            return fail(Error(t('main.session.cannotCreateLoginSession')));
           }
           show('negotiating');
           startDeadline();
         }
         if (msg.video!=='metal' || link.nativeVideo!==true || !this.native)
-          return fail(Error('仅支持原生视频链路，拒绝兼容回退连接。'));
+          return fail(Error(t('main.session.nativeOnlyRejectFallback')));
         Promise.resolve().then(async()=>{
           current.native=true;
           const settings=quality(msg.settings,true);
           if (this.active!==current) return;
           if (msg.trial!==undefined) {
             if (!canTrial(msg.trial,settings) || this.native.localCursor!==true)
-              throw Error('当前会话不能参与无屏对照。');
+              throw Error(t('main.session.cannotJoinTrial'));
             current.trial=msg.trial;
             startDeadline();
           }
-          if (settings.virtual && !link.independentDisplay) throw Error('双方未协商独立主屏。');
+          if (settings.virtual && !link.independentDisplay) throw Error(t('main.session.virtualNotNegotiated'));
           current.desktopStateNegotiated=msg.desktopState===true && !view.authentication && !current.trial;
           current.hostDesktopStateSent='normal';
           current.hostDesktopStateDesired='normal';
@@ -732,7 +741,7 @@ class Controller {
           const format=resolveFormat(settings,source.display);
           if (settings.virtual) {
             if (!source.virtual || format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps)
-              throw Error('系统没有应用请求的独立主屏模式。');
+              throw Error(t('main.session.virtualModeNotAppliedHost'));
           }
           if (wantHostHdr && !hdrFallback) {
             if (hostPlatform==='darwin') {
@@ -768,7 +777,7 @@ class Controller {
             !view.authentication && !current.trial;
           const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial,undefined,audio,useHdr);
           if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
-            throw Error('原生直连端口无效。');
+            throw Error(t('main.session.invalidDirectPort'));
           if (this.active!==current || !link.ready) return;
           link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
             ...(latestFrame?{latestFrame:true}:{}),
@@ -784,16 +793,16 @@ class Controller {
         return;
       }
       if (role==='host' && view.phase==='negotiating' && msg.type==='watching' && current.input && current.gotDescription && current.offered) {
-        if (current.watching) return link.close('重复的就绪消息');
+        if (current.watching) return link.close(t('main.session.duplicateReady'));
         if (current.manualLogin) {
           if (current.confirming || Object.keys(msg).length!==2 || msg.loginControl!==true ||
               !this.liveLogin(current) || !loginVisible(current.video))
-            return link.close('未确认当前系统登录画面。');
+            return link.close(t('main.session.loginSurfaceUnconfirmed'));
           current.confirming=true;
           let confirmed=false;
           try {confirmed=current.video.confirmLoginSurface()===true;} catch {}
           if (!confirmed || view.phase!=='negotiating' || !this.liveLogin(current) || !loginVisible(current.video))
-            return link.close('系统登录画面已失效。');
+            return link.close(t('main.session.loginSurfaceInvalid'));
           view.loginControl=true;
         }
         current.watching=true;
@@ -802,7 +811,7 @@ class Controller {
       }
       if (role==='host' && msg.type==='input' && current.manualLogin) {
         if (!current.watching || view.loginControl!==true) return;
-        if (!this.liveLogin(current)) return this.stop('登录授权已失效。');
+        if (!this.liveLogin(current)) return this.stop(t('main.session.loginAuthExpired'));
       }
       if (role==='host' && msg.type==='input' && current.watching && !current.mediaReady) return;
       if (role==='host' && msg.type==='input' && view.phase==='streaming' && current.input && this.state.enabled) {
@@ -817,7 +826,7 @@ class Controller {
           }
           if (accepted === false && msg.event?.type === 'reset') {
             current.resetFailed = true;
-            fail(Error('重置键鼠失败，共享已停止。请检查被控端的输入权限。'));
+            fail(Error(t('main.session.resetInputFailed')));
           }
         } catch (err) {
           if (view.authentication) this.endLoginMedia();
@@ -830,7 +839,7 @@ class Controller {
             !current.desktopStateNegotiated || view.phase!=='streaming' ||
             Object.keys(msg).length!==2 ||
             (msg.state!=='uacBlocked' && msg.state!=='normal')) {
-          return link.close('会话消息无效');
+          return link.close(t('main.session.invalidMessage'));
         }
         if (msg.state==='uacBlocked') view.hostDesktopState='uacBlocked';
         else delete view.hostDesktopState;
@@ -847,7 +856,7 @@ class Controller {
         this.emit('hostStats',{id,sample});
         return;
       }
-      link.close('会话消息无效');
+      link.close(t('main.session.invalidMessage'));
     });
     this.update();
   }
@@ -865,13 +874,13 @@ class Controller {
     if (action==='confirmLoginSurface') {
       if (!c.manualLogin || payload!==null || view.role!=='viewer' || view.phase!=='streaming' ||
           c.confirming || view.loginControl===true) return;
-      if (!this.liveLogin(c) || !loginVisible(c.video)) return this.stop(LOGIN_FRAME_UNAVAILABLE);
+      if (!this.liveLogin(c) || !loginVisible(c.video)) return this.stop(loginFrameUnavailableMessage());
       c.confirming=true;
       let sent=false;
       try {sent=link.send({type:'watching',loginControl:true})!==false;} catch {}
       if (this.active!==c) return;
       if (!sent || view.phase!=='streaming' || !this.liveLogin(c) || !loginVisible(c.video))
-        return this.stop('系统登录画面未能确认。');
+        return this.stop(t('main.session.loginSurfaceConfirmFailed'));
       view.loginControl=true;
       this.update();
       return;
@@ -912,7 +921,7 @@ class Controller {
       if (c.trial) return;
       if (view.authentication) {
         if (c.manualLogin && view.loginControl!==true) return;
-        if (c.manualLogin && !this.liveLogin(c)) return this.stop('登录授权已失效。');
+        if (c.manualLogin && !this.liveLogin(c)) return this.stop(t('main.session.loginAuthExpired'));
         // A reset contains no user data and may be needed after focus loss.
         // Never forward renderer-supplied fields on this privileged path.
         if (payload?.type==='reset') return link.send({type:'input',event:{type:'reset'}});
@@ -926,8 +935,8 @@ class Controller {
   endLoginMedia(frameLost=false) {
     const c=this.active;
     if (!c?.view.authentication || c.view.phase==='handoff') return;
-    if (c.view.phase!=='streaming') return this.stop('系统登录窗口已关闭。');
-    if (!this.confirmedLogin(c)) return this.stop(frameLost ? LOGIN_FRAME_UNAVAILABLE : '登录画面尚未确认。');
+    if (c.view.phase!=='streaming') return this.stop(t('main.session.loginWindowClosed'));
+    if (!this.confirmedLogin(c)) return this.stop(frameLost ? loginFrameUnavailableMessage() : t('main.session.loginUnconfirmed'));
     delete c.view.loginControl;
     c.view.phase='handoff';
     if (frameLost && c.view.role==='viewer') {
@@ -937,12 +946,12 @@ class Controller {
       let released=false;
       try {released=c.link.ready && c.link.send({type:'input',event:{type:'reset'}})!==false;} catch {}
       if (this.active!==c) return;
-      if (!released) return this.stop(LOGIN_FRAME_UNAVAILABLE);
+      if (!released) return this.stop(loginFrameUnavailableMessage());
     }
     delete c.view.video;
     delete c.view.loginDeadlineMs;
     clearTimeout(c.authDeadline);
-    if (!releaseOnClose(c.input,c.resetFailed)) return this.stop('登录会话输入释放失败。');
+    if (!releaseOnClose(c.input,c.resetFailed)) return this.stop(t('main.session.loginInputReleaseFailed'));
     c.input=null;
     const video=c.video;
     c.video=null;

@@ -1,15 +1,21 @@
 'use strict';
 const {setTimeout:delay}=require('node:timers/promises');
 const {DISPLAY_SIZES,supportedSize,displayFailure}=require('./host-display.cjs');
+const {t}=require('../shared/i18n-main.mjs');
 
-const CANCEL='虚拟显示器启动已取消';
-const TIMEOUT='等待虚拟显示器生效超时';
-const INIT='虚拟显示器初始化失败';
-const UNCONFIRMED='尚未确认主屏和显示器排列已恢复，请检查显示器设置。';
-const RETIRING='系统仍保留独立主屏，请沿用当前模式或稍后再试。';
-const LAYOUT_CHANGED='显示器排列已变化，已保留当前设置。';
-const RESTORE_FAILED='系统未能还原原来的主屏，请检查显示器设置。';
-class DisplayError extends Error {}
+const CANCEL=()=>t('main.virtualDisplay.cancelled');
+const TIMEOUT=()=>t('main.virtualDisplay.timeout');
+const INIT=()=>t('main.virtualDisplay.initFailed');
+const UNCONFIRMED=()=>t('main.virtualDisplay.restoreUnconfirmed');
+const RETIRING=()=>t('main.virtualDisplay.retiring');
+const LAYOUT_CHANGED=()=>t('main.virtualDisplay.layoutChanged');
+const RESTORE_FAILED=()=>t('main.virtualDisplay.restoreFailed');
+class DisplayError extends Error {
+  constructor(message,options) {
+    super(message,options);
+    if (options?.code) this.code=options.code;
+  }
+}
 
 // CGDirectDisplayID is unsigned, whereas Chromium can expose a signed int.
 function unsignedId(id) {
@@ -54,17 +60,17 @@ function safeAllDisplays(screen) {
     return Array.isArray(list) ? list : [];
   } catch {return [];}
 }
-function call(reason,fn) {
+function call(reason,fn,code) {
   try {return fn();}
-  catch (cause) {throw new DisplayError(reason,{cause});}
+  catch (cause) {throw new DisplayError(reason,code ? {cause,code} : {cause});}
 }
 
 function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,timeoutMs=6000,
   restoreTimeoutMs=3000,onRestoreError=()=>{}}={}) {
-  if (!api || !screen) throw new DisplayError('虚拟显示器组件未就绪');
+  if (!api || !screen) throw new DisplayError(t('main.virtualDisplay.notReady'));
   if (typeof now!=='function' || typeof wait!=='function' || typeof onRestoreError!=='function' ||
       !Number.isFinite(timeoutMs) || timeoutMs<0 || !Number.isFinite(restoreTimeoutMs) || restoreTimeoutMs<0)
-    throw new DisplayError('虚拟显示器参数无效');
+    throw new DisplayError(t('main.virtualDisplay.invalidParams'));
   let current=null,restoring=null,reservation=null;
   const isWin=api.platform==='win32';
   const failure=displayFailure(api.platform);
@@ -78,18 +84,18 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     return false;
   }
   async function observe(token) {
-    if (!validToken(token,isWin)) return warn(UNCONFIRMED);
+    if (!validToken(token,isWin)) return warn(UNCONFIRMED());
     const end=now()+restoreTimeoutMs;
     for (;;) {
       const state=api.restored(token);
       if (state===1) return true;
-      if (state===-1) return warn(isWin ? RESTORE_FAILED : LAYOUT_CHANGED);
-      if (state===-2) return warn(RESTORE_FAILED);
-      if (state!==0 && state!==2 && state!==3 && state!==4) return warn(UNCONFIRMED);
+      if (state===-1) return warn(isWin ? RESTORE_FAILED() : LAYOUT_CHANGED());
+      if (state===-2) return warn(RESTORE_FAILED());
+      if (state!==0 && state!==2 && state!==3 && state!==4) return warn(UNCONFIRMED());
       const remaining=end-now();
       if (!Number.isFinite(remaining) || remaining<=0) {
-        if (state===3 || state===4) return warn('系统仍保留独立主屏。'+(state===3?LAYOUT_CHANGED:RESTORE_FAILED));
-        return warn(state===2?RETIRING:UNCONFIRMED);
+        if (state===3 || state===4) return warn(t('main.virtualDisplay.stillKeeping',{detail:state===3?LAYOUT_CHANGED():RESTORE_FAILED()}));
+        return warn(state===2?RETIRING():UNCONFIRMED());
       }
       await wait(Math.min(80,remaining));
     }
@@ -107,27 +113,33 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       // Never retry a potentially freed handle. Verification is read-only
       // and uses a generation token, never a pointer to the released object.
       let token;
-      try {token=api.close(pointer);} catch {return Promise.resolve(warn(UNCONFIRMED));}
+      try {token=api.close(pointer);} catch {return Promise.resolve(warn(UNCONFIRMED()));}
       if (typeof api.restored==='function') {
-        const pending=Promise.resolve().then(()=>observe(token)).catch(()=>warn(UNCONFIRMED))
+        const pending=Promise.resolve().then(()=>observe(token)).catch(()=>warn(UNCONFIRMED()))
           .finally(()=>{if (pending===restoring) restoring=null;});
         restoring=pending;
       }
     }
     return restoring;
   }
+  function makeTimeoutError(slot) {
+    if (slot.timeoutReason) {
+      return new DisplayError(slot.timeoutReason,slot.timeoutCode ? {code:slot.timeoutCode} : undefined);
+    }
+    return new DisplayError(TIMEOUT(),{code:'VDD_TIMEOUT'});
+  }
   function remaining(slot) {
-    if (slot!==current) throw new DisplayError(CANCEL);
-    if (!slot.alive() || slot!==current) throw new DisplayError(CANCEL);
+    if (slot!==current) throw new DisplayError(CANCEL());
+    if (!slot.alive() || slot!==current) throw new DisplayError(CANCEL());
     const ms=slot.deadline-now();
-    if (!Number.isFinite(ms) || ms<=0) throw new DisplayError(slot.timeoutReason || TIMEOUT);
+    if (!Number.isFinite(ms) || ms<=0) throw makeTimeoutError(slot);
     return ms;
   }
   function read(slot) {
-    const invalid='虚拟显示器已失效';
+    const invalid=t('main.virtualDisplay.expired');
     if (!call(invalid,()=>api.valid(slot.pointer))) throw new DisplayError(invalid);
-    if (slot!==current) throw new DisplayError(CANCEL);
-    const display=call('无法读取主显示器状态',()=>screen.getPrimaryDisplay());
+    if (slot!==current) throw new DisplayError(CANCEL());
+    const display=call(t('main.virtualDisplay.readPrimaryFailed'),()=>screen.getPrimaryDisplay());
     return slot===current && matches(display,slot,isWin) ? display : null;
   }
 
@@ -137,8 +149,8 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     const ms=remaining(slot);
     let timer;
     const interrupted=new Promise((_,reject)=>{
-      slot.cancel=()=>reject(new DisplayError(CANCEL));
-      timer=setTimeout(()=>reject(new DisplayError(slot.timeoutReason || TIMEOUT)),Math.ceil(ms));
+      slot.cancel=()=>reject(new DisplayError(CANCEL()));
+      timer=setTimeout(()=>reject(makeTimeoutError(slot)),Math.ceil(ms));
     });
     try {
       const probe=Promise.resolve().then(()=>{
@@ -155,7 +167,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     const expected=unsignedId(id);
     return !!expected && expected!==0xffffffff && !current && !restoring && !reservation &&
       typeof api.openSleeping==='function' &&
-      call(INIT,()=>api.sleepingPrimary?.(expected))===true && !current && !restoring && !reservation;
+      call(INIT(),()=>api.sleepingPrimary?.(expected))===true && !current && !restoring && !reservation;
   }
 
   function ownsSleepLease(lease,id) {
@@ -180,7 +192,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       try {
         if (current?.reservation===r && !current.ready) close(current);
         if (r.handle) dispose.call(api,r.handle);
-      } catch {warn(UNCONFIRMED);}
+      } catch {warn(UNCONFIRMED());}
       finally {
         r.handle=null;
         reservation=null;
@@ -192,7 +204,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       r.handle=api.sleepSnapshot(expected);
       if (!r.handle || r.released || current || restoring) return null;
       r.lease=Object.freeze({id,release,async acquire(settings,alive) {
-        if (!ownsSleepLease(r.lease,id)) throw new DisplayError(CANCEL);
+        if (!ownsSleepLease(r.lease,id)) throw new DisplayError(CANCEL());
         r.used=true;
         return acquireSlot(settings,alive,expected,r);
       }});
@@ -205,25 +217,25 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
   }
 
   async function acquireSleeping(id,settings,alive) {
-    if (typeof alive!=='function' || !call(INIT,alive)) throw new DisplayError(CANCEL);
-    if (!sleepingPrimary(id)) throw new DisplayError('休眠主屏状态已改变');
+    if (typeof alive!=='function' || !call(INIT(),alive)) throw new DisplayError(CANCEL());
+    if (!sleepingPrimary(id)) throw new DisplayError(t('main.virtualDisplay.sleepingChanged'));
     return acquireSlot(settings,alive,unsignedId(id));
   }
 
   async function acquireSlot(settings,alive,expected,grant=null,options=null) {
     const {width,height,fps}=settings??{};
     if (!supportedSize(width,height) || ![30,60,120].includes(fps) || typeof alive!=='function')
-      throw new DisplayError('虚拟显示器参数无效');
-    if (!call(INIT,alive)) throw new DisplayError(CANCEL);
+      throw new DisplayError(t('main.virtualDisplay.invalidParams'));
+    if (!call(INIT(),alive)) throw new DisplayError(CANCEL());
     const wantExclusive=options?.exclusive!==undefined
       ? options.exclusive===true
       : settings?.virtualExclusive===true;
     const exclusive=isWin && wantExclusive;
     const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,reservation:grant,
-      deadline:call(INIT,now)+timeoutMs};
+      deadline:call(INIT(),now)+timeoutMs};
     // Only a regular desktop request may retire a previous lease. An
     // independent login must leave new or still-retiring owners untouched.
-    if (grant!==reservation || (expected && (current || restoring))) throw new DisplayError(CANCEL);
+    if (grant!==reservation || (expected && (current || restoring))) throw new DisplayError(CANCEL());
     const previous=current;
     current=slot;
     close(previous);
@@ -231,17 +243,19 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       const previousRelease=restoring;
       if (previousRelease) {
         slot.timeoutReason=failure.restore;
+        slot.timeoutCode='DISPLAY_FAILURE_restore';
         await withinDeadline(slot,()=>previousRelease);
         slot.timeoutReason=undefined;
+        slot.timeoutCode=undefined;
       }
       remaining(slot);
       const beforeId=isWin ? safePrimaryId(screen) : 0;
-      const create='无法创建虚拟显示器';
+      const create=t('main.virtualDisplay.createFailed');
       if (grant) {
-        if (now()>=grant.deadline || grant.released || grant!==reservation) throw new DisplayError(CANCEL);
+        if (now()>=grant.deadline || grant.released || grant!==reservation) throw new DisplayError(CANCEL());
         // A re-entrant cancellation must not free an in-use snapshot.
         grant.busy=true;
-        try {slot.pointer=call(create,()=>api.openChecked(grant.handle,width,height,slot.hz));}
+        try {slot.pointer=call(create,()=>api.openChecked(grant.handle,width,height,slot.hz),'VDD_CREATE_FAILED');}
         finally {
           grant.busy=false;
           if (grant.released) grant.lease.release();
@@ -251,11 +265,12 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
           ? api.openSleeping(expected,width,height,slot.hz)
           : (exclusive
             ? api.open(width,height,slot.hz,true)
-            : api.open(width,height,slot.hz)));
+            : api.open(width,height,slot.hz)),'VDD_CREATE_FAILED');
       }
       remaining(slot);
       if (!slot.pointer) {
-        if (expected || !call(create,()=>api.waiting?.())) throw new DisplayError(create);
+        if (expected || !call(create,()=>api.waiting?.(),'VDD_CREATE_FAILED'))
+          throw new DisplayError(create,{code:'VDD_CREATE_FAILED'});
         let modes;
         if (api.reusable) {
           try {modes=await withinDeadline(slot,()=>api.reusable());} catch {}
@@ -264,11 +279,13 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
         const hints=[];
         for (const [w,h] of DISPLAY_SIZES) {
           const found=Array.isArray(modes) && modes.find(m=>m?.width===w && m.height===h && [60,120].includes(m.hz));
-          if (found) hints.push(w+' × '+h+'（最高 '+found.hz+' FPS）');
+          if (found) hints.push(t('main.virtualDisplay.modeHintItem',{width:w,height:h,hz:found.hz}));
         }
-        throw new DisplayError(hints.length?'系统仍保留独立主屏，可尝试 '+hints.join('、')+'。':RETIRING);
+        throw new DisplayError(hints.length
+          ? t('main.virtualDisplay.retiringHints',{hints:hints.join(t('main.virtualDisplay.hintSep'))})
+          : RETIRING());
       }
-      const identity='无法获取虚拟显示器标识';
+      const identity=t('main.virtualDisplay.identityFailed');
       const rawId=unsignedId(call(identity,()=>api.id(slot.pointer)));
       remaining(slot);
       if (isWin) {
@@ -283,7 +300,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       // The host may borrow an existing 120 Hz monitor for a 30/60 FPS
       // stream. Never accept a peer-provided refresh override or downgrade.
       if (api.hz!==undefined) {
-        const error='无法确认独立主屏刷新率';
+        const error=t('main.virtualDisplay.hzFailed');
         const selected=call(error,()=>api.hz(slot.pointer));
         remaining(slot);
         if (![60,120].includes(selected) || selected<slot.hz ||
@@ -292,19 +309,21 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       }
       let promoted=false,lastScale=0,lastId=0,promotedAt=0;
       slot.timeoutReason=failure.promote;
+      slot.timeoutCode='DISPLAY_FAILURE_promote';
       while (true) {
         remaining(slot);
         if (!promoted) {
-          const reason='无法将虚拟显示器设为主显示器';
-          const result=call(reason,()=>api.promote(slot.pointer));
+          const reason=t('main.virtualDisplay.promoteFailed');
+          const result=call(reason,()=>api.promote(slot.pointer),'VDD_PRIMARY_FAILED');
           remaining(slot);
-          if (result===-2) throw new DisplayError(failure.unchanged);
-          if (result!==0 && result!==1) throw new DisplayError(reason);
+          if (result===-2) throw new DisplayError(failure.unchanged,{code:'DISPLAY_FAILURE_unchanged'});
+          if (result!==0 && result!==1) throw new DisplayError(reason,{code:'VDD_PRIMARY_FAILED'});
           const wasPromoted=promoted;
           promoted=result===1;
           if (promoted) {
             promotedAt=now();
             slot.timeoutReason=failure.readback;
+            slot.timeoutCode='DISPLAY_FAILURE_readback';
             if (isWin && !wasPromoted) {
               await wait(Math.min(50,remaining(slot)));
               continue;
@@ -320,7 +339,10 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
             const anotherExists=displays.some(d=>unsignedId(d?.id) && unsignedId(d.id)!==beforeId);
             if (anotherExists || now()-promotedAt<settleMs) primary=null;
           }
-          if (!primary) slot.timeoutReason=failure.readback;
+          if (!primary) {
+            slot.timeoutReason=failure.readback;
+            slot.timeoutCode='DISPLAY_FAILURE_readback';
+          }
           remaining(slot);
           const scale=primary?.scaleFactor??0;
           const readId=primary ? unsignedId(primary.id) : 0;
@@ -329,6 +351,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
             // primary can change during that await, even if the ID is reused.
             if (api.verify!==undefined) {
               slot.timeoutReason=failure.verify;
+              slot.timeoutCode='DISPLAY_FAILURE_verify';
               const verifyId=slot.id || readId;
               const result=await withinDeadline(slot,()=>api.verify(verifyId,primary,slot.settings,slot.hz,slot.pointer));
               remaining(slot);
@@ -337,6 +360,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
               const hz=result===true ? slot.hz : result?.hz;
               if (Number.isFinite(hz) && Math.abs(hz-slot.hz)<1) {
                 slot.timeoutReason=failure.readback;
+                slot.timeoutCode='DISPLAY_FAILURE_readback';
                 primary=read(slot);
                 if (isWin && primary && unsignedId(primary.id)!==readId) primary=null;
               } else primary=null;
@@ -364,9 +388,9 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     } catch (cause) {
       const stale=slot!==current;
       close(slot);
-      if (stale) throw new DisplayError(CANCEL);
+      if (stale) throw new DisplayError(CANCEL());
       if (cause instanceof DisplayError) throw cause;
-      throw new DisplayError(INIT,{cause});
+      throw new DisplayError(INIT(),{cause});
     }
   }
   function valid() {

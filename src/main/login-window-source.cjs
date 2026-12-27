@@ -2,6 +2,7 @@
 
 const {setTimeout:wait}=require('node:timers/promises');
 const {files}=require('./mac-console.cjs');
+const {t}=require('../shared/i18n-main.mjs');
 
 // The native selector has a single process-wide slot. Keep its owner until
 // cleanup finishes, including when a synchronous native call re-enters JS.
@@ -12,7 +13,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
   const rect=Buffer.alloc(16);
   const abort=new AbortController();
   let started=false,closed=false,inCall=false,selected=false,windowSource,deadline,displayToken=0;
-  let failure='系统登录窗口暂不可用，请稍后重连。';
+  let failure=t('main.loginWindowSource.unavailable');
 
   function cleanup() {
     if (owner!==token) return;
@@ -31,7 +32,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
     if (!closed && owner===token && performance.now()<deadline) {
       try {if (authorized()===true && !closed && owner===token) return;} catch {}
     }
-    failure='登录准备已取消、超时或授权已变化。';
+    failure=t('main.loginWindowSource.cancelledOrChanged');
     throw Error(failure);
   }
   function call(operation) {
@@ -63,7 +64,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
     return status;
   }
   async function prepare() {
-    if (started || closed || owner) throw Error('登录窗口准备已结束或正在进行。');
+    if (started || closed || owner) throw Error(t('main.loginWindowSource.busyOrDone'));
     started=true;
     owner=token;
     deadline=performance.now()+12500;
@@ -72,7 +73,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
       const lib=require('koffi').load(files(true).video);
       windowSource=lib.func('int ur_prepare_window(int, void *)');
       if (mode) {
-        failure='无法安全建立临时登录屏，已停止连接。';
+        failure=t('main.loginWindowSource.tempDisplayFailed');
         if (!loginOutput || !call(()=>loginOutput.eligible())) throw Error(failure);
         call(()=>{displayToken=loginOutput.open(mode.width,mode.height,mode.fps);});
         trace('opening',displayToken?1:0);
@@ -85,7 +86,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
           await pause(50);
         }
       }
-      failure='未能确认可用的 macOS 登录窗口，已停止连接。';
+      failure=t('main.loginWindowSource.unverified');
       let status=await select(mode ? 2 : 4);
       // Only "no usable main output" permits a second selection. Strategy
       // 2 still requires exactly one verified, unobscured loginwindow match.
@@ -106,7 +107,7 @@ function createWindowLease({authorized,loginOutput,mode,outputBound,trace=()=>{}
           width>16384 || height>16384) throw Error(failure);
       return {id:0,bounds:{x,y,width,height},scaleFactor:1,displayFrequency:30};
     } catch {
-      const message=closed?'登录准备已取消。':failure;
+      const message=closed?t('main.loginWindowSource.cancelled'):failure;
       release();
       throw Error(message);
     }

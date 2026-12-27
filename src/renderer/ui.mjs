@@ -1,11 +1,22 @@
 import {mapPoint} from './pointer.mjs';
+import {
+  getCatalogs,
+  getLocale,
+  normalizePreference,
+  resolveLocale,
+  setLocale,
+  t,
+  translateKnownMessage
+} from '../shared/i18n.mjs';
+import '../shared/i18n-ui.mjs';
 
 const $ = id => document.getElementById(id);
-const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || '电脑';
+const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || t('ui.os.unknown');
 const osIcon = os => ({darwin: 'mac', win32: 'windows'})[os] || 'display';
 const trustedMac = peer => peer?.platform==='darwin' && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
 const validTheme = value => value === 'system' || value === 'dark' || value === 'light';
 const normalizeTheme = value => validTheme(value) ? value : 'system';
+const validLocale = value => value === 'system' || value === 'zh-CN' || value === 'en';
 const insideNode = (target, node, selector) => {
   if (!target || !node) return false;
   if (target === node) return true;
@@ -13,6 +24,75 @@ const insideNode = (target, node, selector) => {
   if (selector && typeof target.closest === 'function' && target.closest(selector)) return true;
   return false;
 };
+
+// Resolve renderer system language strictly from state.systemLocale -> real browser/Electron
+// window.navigator.language (excluding Node.js built-in navigator) -> fallback 'zh-CN'.
+export function detectRendererSystemLocale(currentState) {
+  if (typeof currentState?.systemLocale === 'string' && currentState.systemLocale.trim()) {
+    return currentState.systemLocale;
+  }
+  const win = typeof window !== 'undefined' ? window : null;
+  const nav = win?.navigator;
+  if (nav && typeof nav.language === 'string' && nav.language.trim() &&
+      !/^Node\.js\b/i.test(typeof nav.userAgent === 'string' ? nav.userAgent : '')) {
+    return nav.language;
+  }
+  return 'zh-CN';
+}
+
+export function applyTranslations(root = typeof document !== 'undefined' ? document : null, localeOverride) {
+  if (!root) return;
+  const loc = localeOverride === 'en' || localeOverride === 'zh-CN' ? localeOverride : getLocale();
+  const docEl = root === (typeof document !== 'undefined' ? document : null)
+    ? root.documentElement
+    : root.ownerDocument?.documentElement || (root.nodeType === 9 ? root.documentElement : null);
+  if (docEl) {
+    if (docEl.lang !== loc) docEl.lang = loc;
+    if (typeof docEl.setAttribute === 'function' && docEl.getAttribute?.('lang') !== loc) {
+      docEl.setAttribute('lang', loc);
+    }
+  }
+  if (typeof root.querySelectorAll !== 'function') return;
+  for (const node of root.querySelectorAll('[data-i18n]')) {
+    const key = node.getAttribute?.('data-i18n');
+    if (!key) continue;
+    const next = t(key, undefined, loc);
+    if (node.textContent !== next) node.textContent = next;
+  }
+  for (const node of root.querySelectorAll('[data-i18n-placeholder]')) {
+    const key = node.getAttribute?.('data-i18n-placeholder');
+    if (!key) continue;
+    const next = t(key, undefined, loc);
+    if (node.getAttribute?.('placeholder') !== next) node.setAttribute?.('placeholder', next);
+    if ('placeholder' in node && node.placeholder !== next) node.placeholder = next;
+  }
+  for (const node of root.querySelectorAll('[data-i18n-title]')) {
+    const key = node.getAttribute?.('data-i18n-title');
+    if (!key) continue;
+    const next = t(key, undefined, loc);
+    if (node.title !== next) node.title = next;
+    if (node.getAttribute?.('title') !== next) node.setAttribute?.('title', next);
+  }
+  for (const node of root.querySelectorAll('[data-i18n-aria]')) {
+    const key = node.getAttribute?.('data-i18n-aria');
+    if (!key) continue;
+    const next = t(key, undefined, loc);
+    if (node.getAttribute?.('aria-label') !== next) node.setAttribute?.('aria-label', next);
+  }
+  for (const node of root.querySelectorAll('[data-i18n-aria-desc]')) {
+    const key = node.getAttribute?.('data-i18n-aria-desc');
+    if (!key) continue;
+    const next = t(key, undefined, loc);
+    if (node.getAttribute?.('aria-description') !== next) node.setAttribute?.('aria-description', next);
+  }
+  for (const node of root.querySelectorAll('[data-i18n-span]')) {
+    const key = node.getAttribute?.('data-i18n-span');
+    const span = key ? node.querySelector?.('span:not([id])') : null;
+    if (!span) continue;
+    const next = t(key, undefined, loc);
+    if (span.textContent !== next) span.textContent = next;
+  }
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -30,6 +110,25 @@ function icon(name) {
   svg.classList.add('icon');
   svg.setAttribute('aria-hidden', 'true');
   return svg;
+}
+
+function joinSentences(parts) {
+  return parts.filter(Boolean).join(getLocale() === 'zh-CN' ? '' : ' ');
+}
+
+function isConnectInterruptedError(error, code) {
+  if (code === 'CONNECT_INTERRUPTED' || code === 'PAIRING_DISCONNECTED') return true;
+  if (typeof error !== 'string' || !error) return false;
+  const zhText = t('ui.error.connectInterrupted', undefined, 'zh-CN');
+  if (error === zhText) return true;
+  if (error === t('ui.error.connectInterrupted', undefined, 'en')) return true;
+  const translated = translateKnownMessage(zhText, 'en');
+  if (error === translated) return true;
+  const catalogs = getCatalogs();
+  for (const [key, zhVal] of Object.entries(catalogs['zh-CN'])) {
+    if (zhVal === zhText && catalogs.en[key] === error) return true;
+  }
+  return false;
 }
 
 export function createUI(actions) {
@@ -76,6 +175,15 @@ export function createUI(actions) {
   try { themeMode = normalizeTheme(window.localStorage.getItem(themeKey)); }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
   let lastServerTheme;
+  const langSelect = $('lang-mode');
+  const localeKey = 'uni-remote.locale';
+  let localeMode = 'system';
+  try { localeMode = normalizePreference(window.localStorage.getItem(localeKey)); }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  let lastServerLocale;
+  let appliedDomLocale = null;
+  let uiReady = false;
+  let lastStats;
   let permsPopoverOpen = false;
   let permsInlineMode = false;
   let advancedPopoverOpen = false;
@@ -92,13 +200,21 @@ export function createUI(actions) {
   function connectionBlock(host,port,source) {
     if (!viewerOnly()) return '';
     const matches=(state.devices || []).filter(d=>d.host===host && d.port===port);
-    if (matches.length>1) return '地址冲突';
-    if (!state.trusted?.length) return '未记住';
-    if (!matches.length) return source ? '设备已离线' : '';
+    if (matches.length>1) return 'conflict';
+    if (!state.trusted?.length) return 'unpaired';
+    if (!matches.length) return source ? 'offline' : '';
     const id=matches[0].id;
-    if (source && source.id!==id) return '设备已更换';
+    if (source && source.id!==id) return 'changed';
     return typeof id==='string' && /^[0-9a-f]{64}$/.test(id) &&
-      state.trusted.some(peer=>peer.id===id) ? '' : '未记住';
+      state.trusted.some(peer=>peer.id===id) ? '' : 'unpaired';
+  }
+
+  function blockLabel(code) {
+    if (code === 'conflict') return t('ui.block.conflict');
+    if (code === 'unpaired') return t('ui.block.unpaired');
+    if (code === 'offline') return t('ui.block.offline');
+    if (code === 'changed') return t('ui.block.changed');
+    return '';
   }
 
   // Only the negotiated desktop stream can supply the cursor. Use the
@@ -159,11 +275,13 @@ export function createUI(actions) {
     }
     const label=m=>m.width+' × '+m.height+' · '+m.fps+' FPS';
     const owner=JSON.stringify([s.id,s.peer.id,label(request)]);
-    const key=JSON.stringify([owner,choices.map(m=>[m.code,label(m)])]);
+    const key=JSON.stringify([getLocale(),owner,choices.map(m=>[m.code,label(m)])]);
     if (key!==displayKey) {
       const prior=owner===displayOwner && selectedDisplay();
-      select.replaceChildren(new Option('保留原设置 · '+label(request),''),
-        ...choices.map(m=>new Option('尝试复用 · '+label(m),String(m.code))));
+      select.replaceChildren(
+        new Option(t('ui.session.loginDisplayKeep',{spec:label(request)}),''),
+        ...choices.map(m=>new Option(t('ui.session.loginDisplayReuse',{spec:label(m)}),String(m.code)))
+      );
       select.value=prior && choices.some(m=>m.code===prior.code && label(m)===label(prior)) ? String(prior.code) : '';
       displayOwner=owner;
       displayKey=key;
@@ -188,20 +306,23 @@ export function createUI(actions) {
       const remaining = Number.isSafeInteger(deadline) ? deadline - Date.now() : NaN;
       if (!Number.isFinite(remaining) || deadline<=0 || remaining>120000) {
         target.classList.remove('urgent');
-        target.textContent = '登录剩余时间暂不可用';
+        target.textContent = t('ui.loginTimer.unavailable');
         return;
       }
       const seconds = Math.max(0, Math.ceil(remaining/1000));
       target.classList.toggle('urgent', seconds<=15);
       if (!seconds) {
-        target.textContent = '登录已超时，请重新连接';
+        target.textContent = t('ui.loginTimer.expired');
         $('open-login').disabled = true;
         $('confirm-login-surface').disabled = true;
         $('login-display-choice').disabled = true;
         return;
       }
       const pad = value => String(value).padStart(2,'0');
-      target.textContent = '登录剩余 ' + pad(Math.floor(seconds/60)) + ':' + pad(seconds%60);
+      target.textContent = t('ui.loginTimer.remaining', {
+        mm: pad(Math.floor(seconds/60)),
+        ss: pad(seconds%60)
+      });
       loginTimer = setTimeout(tick, remaining - (seconds-1)*1000 + 5);
     }
     tick();
@@ -218,6 +339,16 @@ export function createUI(actions) {
   function notifyNoticeToggle() {
     if (typeof actions?.onNoticeToggle === 'function') actions.onNoticeToggle();
     else actions?.onHdrNoticeToggle?.();
+  }
+
+  function resolveHdrNotice(s) {
+    if (!s) return { code: '', raw: '', text: '' };
+    const code = typeof s.hdrNoticeCode === 'string' ? s.hdrNoticeCode : '';
+    const raw = typeof s.hdrNotice === 'string' ? s.hdrNotice : '';
+    if (code === 'mac-virtual') return { code, raw, text: t('ui.stage.hdrFallbackMacVirtual') };
+    if (code === 'host-sdr') return { code, raw, text: t('ui.stage.hdrFallbackHostSdr') };
+    if (!raw) return { code: '', raw: '', text: '' };
+    return { code: '', raw, text: translateKnownMessage(raw) };
   }
 
   function setHdrNotice(text, key = '') {
@@ -270,13 +401,50 @@ export function createUI(actions) {
     else root?.removeAttribute?.('data-theme');
     if (persist) {
       try { window.localStorage.setItem(themeKey, next); }
-      catch { if (!silentPersist) notify('无法保存外观主题，当前窗口内仍可使用。'); }
+      catch { if (!silentPersist) notify(t('ui.storage.themeFailed')); }
     }
     if (notifyMain) {
       try {
         const result = actions?.setTheme?.(next);
         if (result && typeof result.catch === 'function') result.catch(() => {});
       } catch { /* Keep the local theme active even if main-process IPC fails. */ }
+    }
+  }
+
+  function applyLocale(mode, {persist = false, notifyMain = false, silentPersist = false, rerender = true} = {}) {
+    const nextPref = normalizePreference(mode);
+    localeMode = nextPref;
+    if (langSelect) langSelect.value = nextPref;
+    const resolved = resolveLocale(nextPref, detectRendererSystemLocale(state));
+    const localeChanged = resolved !== getLocale();
+    const domChanged = resolved !== appliedDomLocale;
+    if (localeChanged) setLocale(resolved);
+    if (localeChanged || domChanged) {
+      appliedDomLocale = resolved;
+      addressesKey = devicesKey = trustKey = firstOptionsKey = displayKey = undefined;
+      applyTranslations(document, resolved);
+      if (rerender) {
+        updateFrameLimit();
+        if (state) {
+          renderHome(state);
+          renderSession(state.session);
+        }
+      }
+      if (uiReady) stats(lastStats);
+    }
+    if (persist) {
+      try { window.localStorage.setItem(localeKey, nextPref); }
+      catch { if (!silentPersist) notify(t('ui.storage.localeFailed')); }
+    }
+    if (notifyMain) {
+      try {
+        const result = actions?.setLocale?.(nextPref);
+        if (result && typeof result.catch === 'function') result.catch(() => {});
+      } catch { /* Keep the local locale active even if main-process IPC fails. */ }
+    }
+    if (localeChanged && uiReady) {
+      try { actions?.onLocaleChange?.(resolved); }
+      catch { /* Keep renderer responsive even if a listener fails. */ }
     }
   }
 
@@ -316,11 +484,13 @@ export function createUI(actions) {
   function updateAdvancedSummary() {
     const summary = $('advanced-summary');
     if (!summary) return;
-    const slots = encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1' ? '1帧' : '2帧';
+    const slots = encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1'
+      ? t('ui.advanced.slots1Short')
+      : t('ui.advanced.slots2Short');
     const parts = [slots];
-    if (!latestFrame.disabled && latestFrame.checked) parts.push('最新');
-    if (state?.nativeAudio === true && audioStream && !audioStream.checked) parts.push('静音');
-    if (state?.nativeHdr === true && hdrStream && !hdrStream.disabled && hdrStream.checked) parts.push('HDR');
+    if (!latestFrame.disabled && latestFrame.checked) parts.push(t('ui.advanced.latestShort'));
+    if (state?.nativeAudio === true && audioStream && !audioStream.checked) parts.push(t('ui.advanced.mutedShort'));
+    if (state?.nativeHdr === true && hdrStream && !hdrStream.disabled && hdrStream.checked) parts.push(t('ui.advanced.hdrShort'));
     summary.textContent = parts.join(' · ');
   }
 
@@ -334,14 +504,14 @@ export function createUI(actions) {
     if (invalid) $('host').focus();
   }
 
-  const MISSING_NATIVE_ERROR = '当前设备缺少原生视频组件，无法连接。';
+  const missingNativeError = () => t('ui.error.missingNative');
 
   async function call(action, ...args) {
     if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface','setAudio'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
     if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
     if (action==='connect' && state?.nativeVideo!==true) {
-      connectionError(MISSING_NATIVE_ERROR);
+      connectionError(missingNativeError());
       return;
     }
     let attempt;
@@ -353,10 +523,10 @@ export function createUI(actions) {
       await actions[action](...args);
     } catch (err) {
       if (attempt) {
-        if (pendingDial===attempt) connectionError('未能发起连接，请重试或重新打开 Uni Remote。');
+        if (pendingDial===attempt) connectionError(t('ui.error.connectFailed'));
         return;
       }
-      notify(err?.message || '操作失败，请重试');
+      notify(err?.message ? translateKnownMessage(err.message) : t('ui.error.actionFailed'));
     }
   }
 
@@ -399,20 +569,19 @@ export function createUI(actions) {
   function manual(event) {
     event.preventDefault();
     if (state?.session) return;
-    if (state?.nativeVideo !== true) return connectionError(MISSING_NATIVE_ERROR);
+    if (state?.nativeVideo !== true) return connectionError(missingNativeError());
     const match = $('host').value.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
     const port = Number(match?.[2] || state?.port);
     if (!match || match[1].split('.').some(x => Number(x) > 255 || String(Number(x)) !== x) ||
         !Number.isInteger(port) || port < 1024 || port > 65535) {
-      return connectionError('请填写目标电脑的局域网 IPv4 地址，端口可选，范围 1024–65535。',true);
+      return connectionError(t('ui.error.invalidIpv4'),true);
     }
     if (state?.addresses?.includes(match[1])) {
-      return connectionError('这是本机地址。请输入另一台电脑上 Uni Remote 显示的局域网地址。',true);
+      return connectionError(t('ui.error.selfAddress'),true);
     }
     const blocked=connectionBlock(match[1],port);
     if (blocked) {
-      return connectionError(blocked==='地址冲突' ? '多台设备使用了这个地址。请刷新列表后再连接。' :
-        '此设备不在当前资料的信任列表中。请连接双方都已记住的设备。',true);
+      return connectionError(blocked==='conflict' ? t('ui.error.addressConflict') : t('ui.error.notInTrustList'),true);
     }
     call('connect', match[1], port, quality());
   }
@@ -421,16 +590,16 @@ export function createUI(actions) {
     const address = ip + ':' + port;
     const btn = el('button', 'address');
     btn.type = 'button';
-    btn.title = '复制 ' + address;
+    btn.title = t('ui.address.copyTitle', { address });
     btn.setAttribute('aria-label', btn.title);
     btn.append(el('span', 'truncate', address), icon('copy'));
     btn.onclick = async () => {
       if (state.session || viewerOnly()) return;
       try {
         await navigator.clipboard.writeText(address);
-        notify('已复制本机地址');
+        notify(t('ui.address.copied'));
       } catch {
-        notify('复制不可用，本机地址为 ' + address);
+        notify(t('ui.address.copyUnavailable', { address }));
       }
     };
     return btn;
@@ -444,17 +613,17 @@ export function createUI(actions) {
     const name = el('strong', 'truncate', device.name);
     name.title = device.name;
     const detail = el('p', 'truncate', osName(device.platform) + '  ·  ' +
-      (trustedList ? '身份 ' + device.id.slice(0, 12) : device.host));
+      (trustedList ? t('ui.device.identity', { id: device.id.slice(0, 12) }) : device.host));
     if (trustedList) detail.title = device.id;
     desc.append(name, detail);
     wrap.append(glyph, desc);
     if (trustedList && viewerOnly()) return wrap;
     const blocked=!trustedList && connectionBlock(device.host,device.port,device);
     if (blocked) {
-      wrap.append(el('span', 'unpaired', blocked));
+      wrap.append(el('span', 'unpaired', blockLabel(blocked)));
       return wrap;
     }
-    const btn = el('button', '', trustedList ? '撤销信任' : '连接');
+    const btn = el('button', '', trustedList ? t('ui.device.revokeTrust') : t('ui.action.connect'));
     btn.type = 'button';
     if (trustedList) {
       btn.onclick = () => call('forget', device.id);
@@ -462,7 +631,7 @@ export function createUI(actions) {
       btn.disabled = state?.nativeVideo !== true;
       btn.append(icon('right'));
       btn.onclick = () => {
-        if (state?.nativeVideo !== true) return connectionError(MISSING_NATIVE_ERROR);
+        if (state?.nativeVideo !== true) return connectionError(missingNativeError());
         if (!connectionBlock(device.host,device.port,device)) call('connect', device.host, device.port, quality());
       };
     }
@@ -472,14 +641,20 @@ export function createUI(actions) {
 
   function describePreLogin(probe) {
     if (!probe || probe.status==='missing') return '';
-    if (probe.status==='stale') return '开机预检记录来自上次启动，现已过期。';
-    if (probe.status!=='current') return '开机预检结果无法核实。';
+    if (probe.status==='stale') return t('ui.preLogin.stale');
+    if (probe.status!=='current') return t('ui.preLogin.unverified');
     if (!probe.available || !probe.console || probe.loginDone)
-      return '开机预检没有确认首次登录窗口。';
-    const items=[['显示器','display'],['录屏','screen'],['辅助功能','accessibility'],['输入投递','canPost']];
+      return t('ui.preLogin.noWindow');
+    const items=[
+      [t('ui.preLogin.itemDisplay'),'display'],
+      [t('ui.preLogin.itemScreen'),'screen'],
+      [t('ui.preLogin.itemAccessibility'),'accessibility'],
+      [t('ui.preLogin.itemCanPost'),'canPost']
+    ];
     const missing=items.filter(([,key])=>probe[key]!==true).map(([label])=>label);
-    return (missing.length?'开机预检未就绪的项目有'+missing.join('、')+'。':'开机预检已通过权限检查。')+
-      '实际登录和控制仍需验证。';
+    return missing.length
+      ? t('ui.preLogin.missing', { items: missing.join(t('ui.preLogin.listSep')) })
+      : t('ui.preLogin.passed');
   }
 
   function selectedMac() {
@@ -497,10 +672,10 @@ export function createUI(actions) {
     $('first-login-row').hidden=!visible;
     $('first-permissions').hidden=!installed;
     $('first-permissions').disabled=!installed || !!s.session || permissionsOpened;
-    $('first-permissions').textContent=permissionsOpened ? '已请求授权窗口' : '打开组件授权窗口';
+    $('first-permissions').textContent=permissionsOpened ? t('ui.trust.firstPermissionsOpened') : t('ui.trust.firstPermissionsBtn');
     const peers=visible ? (s.trusted || []).filter(trustedMac) : [];
     const owner=assigned && peers.find(peer=>peer.id===entry.enabledPeer);
-    const name=owner ? owner.name+' · '+owner.id.slice(0,12) : '原授权设备已不在信任列表中';
+    const name=owner ? owner.name+' · '+owner.id.slice(0,12) : t('ui.trust.firstLoginOwnerMissing');
     $('first-login-name').hidden=!assigned;
     $('first-login-name').textContent=$('first-login-name').title=assigned ? name : '';
     $('first-login-revoke').hidden=!assigned;
@@ -508,16 +683,16 @@ export function createUI(actions) {
     $('first-login-choice').hidden=$('first-login-grant').hidden=assigned;
     const select=$('first-login-peer');
     const choices=assigned ? [] : peers;
-    const key=JSON.stringify(choices.map(peer=>[peer.id,peer.name]));
+    const key=JSON.stringify([getLocale(),choices.map(peer=>[peer.id,peer.name])]);
     if (key!==firstOptionsKey) {
       firstOptionsKey=key;
-      select.replaceChildren(new Option(choices.length?'选择已信任的 Mac':'请先配对并记住一台 Mac',''),
+      select.replaceChildren(new Option(choices.length ? t('ui.trust.firstLoginSelectMac') : t('ui.trust.firstLoginNeedMac'),''),
         ...choices.map(peer=>new Option(peer.name+' · '+peer.id.slice(0,12),peer.id)));
     }
     select.disabled=!choices.length || entry?.eligible!==true || !!s.session;
     if (select.disabled) select.value='';
     $('first-login-grant').disabled=!selectedMac();
-    const message=visible ? entry.message || '' : '';
+    const message=visible ? translateKnownMessage(entry.message || '') : '';
     if ($('first-login-state').textContent!==message) $('first-login-state').textContent=message;
     return visible;
   }
@@ -532,7 +707,7 @@ export function createUI(actions) {
     const running = ws?.running === true;
     const supported = ws ? ws.supported !== false : false;
     const busy = ws?.busy === true;
-    const errText = messageText(ws?.error || '');
+    const errText = messageText(translateKnownMessage(ws?.error || ''));
 
     if (notice) {
       notice.hidden = !visible;
@@ -544,8 +719,8 @@ export function createUI(actions) {
         const text = $('win-mode-text');
         if (text) {
           text.textContent = inService
-            ? '系统服务模式运行中 · 支持 UAC 安全桌面'
-            : '当前为非系统服务模式：遇到 UAC 安全桌面弹窗时无法远程查看或点击，将自动暂停画面并提示控制端。';
+            ? t('ui.winMode.serviceNotice')
+            : t('ui.winMode.userNotice');
         }
         const switchBtn = $('win-mode-switch');
         if (switchBtn) {
@@ -562,15 +737,15 @@ export function createUI(actions) {
         const modeEl = $('win-service-mode');
         if (modeEl) {
           modeEl.textContent = inService
-            ? '当前模式：系统服务模式（SYSTEM，支持 UAC 安全桌面）'
-            : '当前模式：普通/管理员模式（非系统服务，不支持 UAC 安全桌面）';
+            ? t('ui.trust.winServiceModeService')
+            : t('ui.trust.winServiceModeUser');
         }
         const statusEl = $('win-service-status');
         if (statusEl) {
-          statusEl.textContent = busy ? '正在切换…'
-            : !ws || !supported ? '不可用'
-            : inService || running ? '服务运行中'
-            : installed ? '已安装 · 未运行' : '未安装';
+          statusEl.textContent = busy ? t('ui.trust.winServiceStatusBusy')
+            : !ws || !supported ? t('ui.trust.winServiceStatusUnavailable')
+            : inService || running ? t('ui.trust.winServiceStatusRunning')
+            : installed ? t('ui.trust.winServiceStatusStopped') : t('ui.trust.winServiceStatusNotInstalled');
           statusEl.classList?.toggle?.('online', !busy && supported && (inService || running));
           statusEl.classList?.toggle?.('busy', busy);
         }
@@ -579,13 +754,13 @@ export function createUI(actions) {
         if (enableBtn) {
           enableBtn.hidden = inService;
           enableBtn.disabled = disabled;
-          enableBtn.textContent = busy ? '正在切换…' : '切换为系统服务模式';
+          enableBtn.textContent = busy ? t('ui.trust.winServiceStatusBusy') : t('ui.trust.winServiceEnable');
         }
         const stopBtn = $('win-service-stop');
         if (stopBtn) {
           stopBtn.hidden = !inService;
           stopBtn.disabled = disabled;
-          stopBtn.textContent = busy ? '正在切换…' : '切回普通模式';
+          stopBtn.textContent = busy ? t('ui.trust.winServiceStatusBusy') : t('ui.trust.winServiceStop');
         }
         const uninstallBtn = $('win-service-uninstall');
         if (uninstallBtn) {
@@ -596,7 +771,7 @@ export function createUI(actions) {
         if (refreshBtn) refreshBtn.disabled = disabled;
         const stateEl = $('win-service-state');
         if (stateEl) {
-          const statusMsg = busy ? '正在处理服务切换，请在系统管理员授权弹窗中确认…' : '';
+          const statusMsg = busy ? t('ui.trust.winServiceBusyMsg') : '';
           if (stateEl.textContent !== statusMsg) stateEl.textContent = statusMsg;
         }
         const errEl = $('win-service-error');
@@ -609,7 +784,6 @@ export function createUI(actions) {
     return visible;
   }
 
-  const permissionHelp=$('permission-tip').textContent;
   function renderHome(s) {
     const nativeReady=s.nativeVideo===true;
     const lab=nativeReady && s.flashAvailable===true && !s.enabled && !!s.reviewTarget;
@@ -621,7 +795,7 @@ export function createUI(actions) {
     document.body?.classList?.toggle?.('is-fullscreen', fullscreen);
     $('home-exit-fullscreen').hidden=!fullscreen || !!s.session;
     $('fullscreen-icon').setAttribute('href',fullscreen?'#i-contract':'#i-expand');
-    const label=fullscreen?'退出全屏':'进入全屏';
+    const label=fullscreen ? t('ui.topbar.exitFullscreen') : t('ui.topbar.enterFullscreen');
     $('fullscreen').title=label;
     $('fullscreen').setAttribute('aria-label',label);
     $('local-name').textContent = s.name;
@@ -639,31 +813,31 @@ export function createUI(actions) {
     $('trust-hint').hidden=readonly;
     $('trust-readonly').hidden=!readonly;
     const hasAddress = addresses.length > 0;
-    const status=restricted ? '本地网络访问受限' : hasAddress ? '已获取局域网地址' : '未连接局域网';
+    const status=restricted ? t('ui.lan.restricted') : hasAddress ? t('ui.lan.online') : t('ui.lan.offline');
     if ($('lan-status').textContent!==status) $('lan-status').textContent=status;
     $('lan').classList.toggle('online', hasAddress && !restricted);
     $('lan').classList.toggle('restricted', restricted);
-    const key = readonly ? 'hidden' : JSON.stringify([addresses, s.port]);
+    const key = readonly ? 'hidden' : JSON.stringify([getLocale(), addresses, s.port]);
     if (addressesKey !== key) {
       addressesKey = key;
       $('addresses').replaceChildren(...(readonly ? [] : hasAddress ? addresses.map(ip => addressRow(ip, s.port)) :
-        [el('p', '', '未找到局域网地址')]));
+        [el('p', '', t('ui.address.none'))]));
     }
     $('allow').disabled = readonly;
     $('allow').setAttribute('aria-checked', String(!readonly && Boolean(s.enabled)));
     const item = !readonly && s.platform==='darwin' && s.loginItem;
     const first=renderFirstLogin(s);
     const winServiceVisible = renderWinService(s, readonly);
-    $('manage-label').textContent = $('trust-title').textContent = readonly ? '已记住的设备' :
-      winServiceVisible ? '信任与服务' :
-      item || first ? '信任与启动' : '信任管理';
+    $('manage-label').textContent = $('trust-title').textContent = readonly ? t('ui.topbar.rememberedDevices') :
+      winServiceVisible ? t('ui.topbar.trustAndService') :
+      item || first ? t('ui.topbar.trustAndStartup') : t('ui.topbar.trustManage');
     $('login-item-row').hidden = !item;
     const missingStartup=!!item && !first && s.firstLogin===null && s.standardProfile===true && s.enabled===true;
     $('first-login-missing').hidden=!missingStartup;
     $('login-item').setAttribute('aria-describedby','login-item-hint login-item-state'+(missingStartup?' first-login-missing':''));
     $('login-item').disabled = !!s.session || item?.available!==true;
     $('login-item').setAttribute('aria-checked', String(item?.enabled===true));
-    const message = item?.message || '';
+    const message = translateKnownMessage(item?.message || '');
     if ($('login-item-state').textContent!==message) $('login-item-state').textContent = message;
     const readiness=item ? describePreLogin(s.preLogin) : '';
     $('startup-probe').hidden=!readiness;
@@ -679,11 +853,11 @@ export function createUI(actions) {
     const inputMissing=s.platform==='darwin' && (!s.permissions?.input || postingDenied);
     const missingCount=(screenMissing ? 1 : 0) + (inputMissing ? 1 : 0);
     const missing=missingCount > 0;
-    $('access-hint').textContent = !s.enabled ? '关闭时仍可连接其他电脑。' : missing
-      ? '接入已开启，补全下方权限后才能共享。' : '已开启。新设备连接时需核对配对码。';
+    $('access-hint').textContent = !s.enabled ? t('ui.permissions.hintOff') : missing
+      ? t('ui.permissions.hintMissing') : t('ui.permissions.hintReady');
     $('permission-tip').hidden=readonly || !(s.enabled && missing);
     $('permission-tip').textContent=postingDenied
-      ?'辅助功能已允许，系统仍拒绝键鼠投递。请核对授权的应用路径，退出后重开。':permissionHelp;
+      ? t('ui.permissions.tipPostingDenied') : t('ui.permissions.tipDefault');
     const permsAvailable = !readonly && s.platform === 'darwin';
     permsInlineMode = permsAvailable && Boolean(s.enabled) && missingCount > 0;
     if (!permsAvailable || permsInlineMode) permsPopoverOpen = false;
@@ -695,7 +869,9 @@ export function createUI(actions) {
     }
     const permsTriggerLabel = $('permissions-trigger-label');
     if (permsTriggerLabel) {
-      permsTriggerLabel.textContent = missingCount > 0 ? `待授权 (${missingCount})` : '权限';
+      permsTriggerLabel.textContent = missingCount > 0
+        ? t('ui.topbar.permissionsNeeded', { count: missingCount })
+        : t('ui.topbar.permissions');
     }
     syncPermissionsPanel();
     for (const kind of ['screen', 'input']) {
@@ -703,47 +879,50 @@ export function createUI(actions) {
       const blocked = kind==='input' && postingDenied;
       const granted = !!s.permissions?.[kind] && !blocked;
       btn.disabled = readonly || granted;
-      btn.querySelector('.grant span').textContent = granted ? '已授权' : blocked ? '待核对' : '去授权';
+      btn.querySelector('.grant span').textContent = granted ? t('ui.permissions.granted')
+        : blocked ? t('ui.permissions.check') : t('ui.permissions.grant');
       btn.querySelector('.grant use').setAttribute('href', granted ? '#i-check' : '#i-north');
     }
     $('device-count').textContent = devices.length;
     $('empty').hidden = devices.length > 0;
     $('devices').hidden = !devices.length;
     $('empty').classList.toggle('restricted', restricted);
-    $('empty-title').textContent = restricted ? '请允许 Uni Remote 访问本地网络' :
-      hasAddress ? '正在寻找附近的设备' : '请先连接局域网';
-    $('empty-desc').textContent = restricted ?
-      '在这台电脑的「系统设置 → 隐私与安全性 → 本地网络」中打开 Uni Remote 的开关，然后返回此处点「刷新」或重新连接。' :
-      hasAddress ? '在同一局域网的其他电脑上打开 Uni Remote 并开启「允许被控」。' :
-        '接入 Wi-Fi 或网线后，设备列表会自动更新。';
-    const newDevices = JSON.stringify([nativeReady, ...(readonly ? [devices,trusted.map(peer=>peer.id)] : [devices])]);
+    $('empty-title').textContent = restricted ? t('ui.empty.restrictedTitle') :
+      hasAddress ? t('ui.empty.searchingTitle') : t('ui.empty.offlineTitle');
+    $('empty-desc').textContent = restricted ? t('ui.empty.restrictedDesc') :
+      hasAddress ? t('ui.empty.searchingDesc') : t('ui.empty.offlineDesc');
+    const newDevices = JSON.stringify([getLocale(), nativeReady, ...(readonly ? [devices,trusted.map(peer=>peer.id)] : [devices])]);
     if (devicesKey !== newDevices) {
       devicesKey = newDevices;
       $('devices').replaceChildren(...devices.map(device => row(device, false)));
     }
-    const newTrust = JSON.stringify([readonly,trusted]);
+    const newTrust = JSON.stringify([getLocale(), readonly, trusted]);
     if (trustKey !== newTrust) {
       trustKey = newTrust;
       $('trust-count').textContent = trusted.length;
       $('trusted').replaceChildren(...(trusted.length ? trusted.map(device => row(device, true)) :
-        [el('p', '', readonly ? '此资料没有已记住的设备。' : '还没有信任的设备。配对时可勾选「记住此设备」。')]));
+        [el('p', '', readonly ? t('ui.trust.emptyReadonly') : t('ui.trust.empty'))]));
     }
   }
 
-  function stats({width, height, presentFps, mbps, rtt, frameAgeMs, transport} = {}) {
+  function stats(data = {}) {
+    lastStats = data;
+    const {width, height, presentFps, mbps, rtt, frameAgeMs, transport} = data || {};
     const format = (v, decimals = 0) => Number.isFinite(v) ? v.toFixed(decimals) : '—';
     const backend = transport === 'd3d11' ? 'D3D11'
       : transport === 'metal' ? 'Metal'
       : state?.platform === 'win32' ? 'D3D11' : 'Metal';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
     $('fps-stat').textContent = format(presentFps) + ' FPS';
-    $('fps-stat').title = `${backend} 实际呈现帧率`;
-    $('age-stat').textContent = Number.isFinite(frameAgeMs) ? '延迟 ≈ ' + format(frameAgeMs) + ' ms' : '延迟 —';
-    $('age-stat').title = `最近 10 秒采集回调至 ${backend} 呈现的估算中位数`;
+    $('fps-stat').title = t('ui.stage.statFpsTitle', { backend });
+    $('age-stat').textContent = Number.isFinite(frameAgeMs)
+      ? t('ui.stage.statAgeValue', { ms: format(frameAgeMs) })
+      : t('ui.stage.statAgeEmpty');
+    $('age-stat').title = t('ui.stage.statAgeTitle', { backend });
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
     $('rtt-stat').textContent = 'RTT ' + format(rtt, rtt < 10 ? 1 : 0) + ' ms';
     $('loss-stat').textContent = backend;
-    $('loss-stat').title = '原生视频通过 TLS 传输，无法从应用获取底层丢包率';
+    $('loss-stat').title = t('ui.stage.statLossTitle');
   }
 
   function renderSession(s) {
@@ -772,10 +951,10 @@ export function createUI(actions) {
     $('overlay').hidden = !s || watching || (authentication && !viewer);
     $('stage').hidden = !watching;
     $('stage').classList.toggle('authentication', authentication);
-    const loginKind = first ? 'macOS 首次登录' : 'macOS 系统登录';
+    const loginKind = first ? t('ui.stage.loginKindFirst') : t('ui.stage.loginKindSystem');
     $('login-kind').textContent = loginKind;
-    $('stage').setAttribute('aria-label', authentication ? loginKind : '远程桌面');
-    video.setAttribute('aria-label', authentication ? '远程 Mac 的系统登录窗口，仅显示本机指针' : '远程桌面，点按以输入');
+    $('stage').setAttribute('aria-label', authentication ? loginKind : t('ui.stage.remoteDesktop'));
+    video.setAttribute('aria-label', authentication ? t('ui.stage.videoLoginAria') : t('ui.stage.videoAria'));
     $('session-metrics').hidden = authentication;
     $('perf-toggle').hidden = authentication;
     $('perf-toggle').disabled = authentication;
@@ -799,29 +978,38 @@ export function createUI(actions) {
       audioBtn.disabled=!hasAudio;
       audioBtn.setAttribute('aria-pressed',String(audioMuted));
       audioBtn.classList?.toggle?.('muted',audioMuted);
-      const audioLabel=audioMuted ? '取消静音' : '静音';
+      const audioLabel=audioMuted ? t('ui.stage.unmute') : t('ui.stage.mute');
       audioBtn.title=audioLabel;
       audioBtn.setAttribute('aria-label',audioLabel);
     }
     if (audioIcon) audioIcon.setAttribute('href',audioMuted ? '#i-volume-off' : '#i-volume');
     $('flash-progress').hidden=!trial;
     $('flash-progress').textContent=!trial ? '' : trial.paused
-      ? '已暂停 · 等待窗口可见'
-      : [trial.trial+'/'+trial.total,['','文字','拖动','滚动','动态'][trial.phase],trial.fps+' FPS 档'].join(' · ');
+      ? t('ui.flash.paused')
+      : [
+          trial.trial+'/'+trial.total,
+          ['', t('ui.flash.phaseText'), t('ui.flash.phaseDrag'), t('ui.flash.phaseScroll'), t('ui.flash.phaseMotion')][trial.phase],
+          t('ui.flash.fpsTier', { fps: trial.fps })
+        ].join(' · ');
     video.inert = !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
     const viewerHdrBadge = $('viewer-hdr');
     if (viewerHdrBadge) viewerHdrBadge.hidden = !(watching && !authentication && !trial && s?.video?.hdr === true);
-    const hdrNoticeText = watching && !authentication && !trial && typeof s?.hdrNotice === 'string'
-      ? s.hdrNotice : '';
-    if (!hdrNoticeText) {
+    const hdrNotice = watching && !authentication && !trial ? resolveHdrNotice(s) : { code: '', raw: '', text: '' };
+    if (!hdrNotice.text) {
       if (!s) hdrNoticeDismissedKey = '';
       if (hdrNoticeKey) setHdrNotice('');
       else if ($('hdr-notice')) $('hdr-notice').hidden = true;
     } else {
-      const nextNoticeKey = s.id + ':' + hdrNoticeText;
-      if (nextNoticeKey !== hdrNoticeDismissedKey && nextNoticeKey !== hdrNoticeKey) {
-        setHdrNotice(hdrNoticeText, nextNoticeKey);
+      const nextNoticeKey = s.id + ':' + (hdrNotice.code || hdrNotice.raw);
+      if (nextNoticeKey !== hdrNoticeDismissedKey) {
+        if (nextNoticeKey !== hdrNoticeKey) {
+          setHdrNotice(hdrNotice.text, nextNoticeKey);
+        } else {
+          const label = $('hdr-notice-text');
+          const clean = messageText(hdrNotice.text);
+          if (label && label.textContent !== clean) label.textContent = clean;
+        }
       }
     }
     const uacBlocked = watching && !authentication && !trial && s?.hostDesktopState === 'uacBlocked';
@@ -849,29 +1037,28 @@ export function createUI(actions) {
       return;
     }
     const shortcutHint = s.shortcut
-      ? '可按 ' + (state.platform === 'darwin' ? '⌘ + ⌥ + ⇧ + Esc' : 'Ctrl + Alt + Shift + Esc') + ' 停止共享。'
-      : '可随时点击下方按钮停止共享。';
+      ? t('ui.session.shortcutHint', { keys: state.platform === 'darwin' ? '⌘ + ⌥ + ⇧ + Esc' : 'Ctrl + Alt + Shift + Esc' })
+      : t('ui.session.buttonHint');
     const labels = authentication ? {
-      handoff: ['正在确认系统状态', '已停止登录画面和输入，等待系统确认。'],
-      login: !known ? ['设备信任未确认', '系统登录已停用，请重新核对设备。']
-        : first ? ['Mac 等待首次登录', '请核对设备名称和地址，再在 Apple 系统登录窗口中亲自认证。若系统未接收输入，请停止并断开连接。']
-        : ['Mac 已锁定', '请核对已信任的设备名称和地址。确认后只显示这台 Mac 的系统登录窗口，请在该窗口中完成认证。'],
-      negotiating: ['正在连接系统登录窗口', '正在核对 Apple 系统登录窗口。认证前不会显示远程桌面。'],
-      connecting: ['正在核对设备', '正在建立加密连接…']
+      handoff: [t('ui.session.authHandoffTitle'), t('ui.session.authHandoffHint')],
+      login: !known ? [t('ui.session.authUntrustedTitle'), t('ui.session.authUntrustedHint')]
+        : first ? [t('ui.session.authFirstTitle'), t('ui.session.authFirstHint')]
+        : [t('ui.session.authLockedTitle'), t('ui.session.authLockedHint')],
+      negotiating: [t('ui.session.authNegotiatingTitle'), t('ui.session.authNegotiatingHint')],
+      connecting: [t('ui.session.authConnectingTitle'), t('ui.session.connectingHint')]
     } : {
-      connecting: ['正在连接', '正在建立加密连接…'],
-      pairing: [viewer ? '核对配对码' : '有设备请求控制这台电脑',
-        '请核对两台电脑显示的配对码。仅在一致且确认设备可信时继续，60 秒内有效。'],
-      waiting: ['等待对方确认', '请在另一台电脑上核对配对码并确认。配对请求有效期为 60 秒。'],
-      negotiating: ['正在准备桌面', viewer ? '等待对方共享主屏幕…' : '正在获取本机主屏幕…'],
-      streaming: ['这台电脑正在被控制', (virtual
-        ? '对方可以查看并操作独立主屏。断开后会请求系统恢复原布局。'
-        : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint +
-          (state.platform==='darwin' || state.platform==='win32' ? '最小化可移开窗口。关闭会断开本次连接。' : '') +
-          (state.platform==='win32' && state.winService?.mode!=='service'
-            ? '非系统服务模式遇到 UAC 安全桌面时画面将暂停，需在本机确认。' : '')]
+      connecting: [t('ui.session.connectingTitle'), t('ui.session.connectingHint')],
+      pairing: [viewer ? t('ui.session.pairingViewerTitle') : t('ui.session.pairingHostTitle'), t('ui.session.pairingHint')],
+      waiting: [t('ui.session.waitingTitle'), t('ui.session.waitingHint')],
+      negotiating: [t('ui.session.negotiatingTitle'), viewer ? t('ui.session.negotiatingViewerHint') : t('ui.session.negotiatingHostHint')],
+      streaming: [t('ui.session.streamingHostTitle'), joinSentences([
+        virtual ? t('ui.session.streamingHostVirtual') : t('ui.session.streamingHostPhysical'),
+        shortcutHint,
+        (state.platform==='darwin' || state.platform==='win32') ? t('ui.session.minimizeHint') : '',
+        (state.platform==='win32' && state.winService?.mode!=='service') ? t('ui.session.winUacHint') : ''
+      ])]
     };
-    const [title, hint] = blocked ? ['无法建立新配对','当前资料只读。请取消连接，选择双方都已记住的设备。']
+    const [title, hint] = blocked ? [t('ui.session.blockedTitle'), t('ui.session.blockedHint')]
       : labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);
     $('phase-icon').setAttribute('href', streaming ? '#i-display' : '#i-shield');
@@ -886,8 +1073,8 @@ export function createUI(actions) {
     $('code').textContent = code.length === 8 ? code.slice(0,4) + ' ' + code.slice(4) : code;
     $('approve').hidden = !pairing;
     $('approve').disabled = !pairing || !code;
-    $('approve').textContent = viewer ? '一致，连接' : '一致，允许控制';
-    $('cancel').textContent = streaming ? '停止共享' : pairing ? '拒绝' : '取消连接';
+    $('approve').textContent = viewer ? t('ui.session.approveViewer') : t('ui.session.approveHost');
+    $('cancel').textContent = streaming ? t('ui.session.stopSharing') : pairing ? t('ui.session.reject') : t('ui.session.cancelConnect');
     $('cancel').className = streaming ? 'danger' : 'secondary';
     // Focus the heading first. A held Return or Space from the preceding
     // screen must never activate Cancel when the session changes phase.
@@ -904,6 +1091,7 @@ export function createUI(actions) {
       $('display-virtual').checked=true;
     }
     const previousError = state?.error;
+    const prevSystemLocale = state?.systemLocale;
     const wasViewer = state?.session?.role==='viewer';
     const switched = state && viewerOnly()!==(next.viewerProfile===true);
     if (switched && $('trust').open) $('trust').close();
@@ -916,15 +1104,29 @@ export function createUI(actions) {
       lastServerTheme = next.theme;
       applyTheme(next.theme, {persist: true, notifyMain: false, silentPersist: true});
     }
+    if (validLocale(next.locale) && next.locale !== lastServerLocale) {
+      lastServerLocale = next.locale;
+      applyLocale(next.locale, {persist: true, notifyMain: false, silentPersist: true, rerender: false});
+    } else if (localeMode === 'system' && next.systemLocale !== prevSystemLocale) {
+      applyLocale('system', {persist: false, notifyMain: false, rerender: false});
+    }
     updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
     if (switched && !next.session) $('host').focus({preventScroll:true});
     if (next.error && (next.error !== previousError || pendingDial)) {
-      const hint=next.localNetworkDenied!==true && next.error==='无法连接或安全连接已中断' ?
-        '。请确认对方保持清醒且已开启「允许被控」。锁屏登录需双方已记住对方。':'';
-      if (!next.session && !switched && (pendingDial || wasViewer)) connectionError(next.error+hint);
-      else notify(next.error+hint);
+      const displayError = translateKnownMessage(next.error);
+      let fullError = displayError;
+      if (next.localNetworkDenied !== true && isConnectInterruptedError(next.error, next.errorCode)) {
+        if (getLocale() === 'zh-CN') {
+          fullError = displayError + t('ui.error.connectAwakeHint');
+        } else {
+          const sep = /[.!?]$/.test(displayError) ? ' ' : '. ';
+          fullError = displayError + sep + t('ui.error.connectAwakeHint');
+        }
+      }
+      if (!next.session && !switched && (pendingDial || wasViewer)) connectionError(fullError);
+      else notify(fullError);
     }
     if (previousError && !next.error) notify('');
   }
@@ -935,7 +1137,7 @@ export function createUI(actions) {
     preferLatest = latestFrame.checked;
     updateAdvancedSummary();
     try { window.localStorage.setItem(latestKey, preferLatest ? '1' : '0'); }
-    catch { notify('无法保存最新帧策略，当前窗口内仍可使用。'); }
+    catch { notify(t('ui.storage.latestFrameFailed')); }
   };
   if (encoderSlots) {
     encoderSlots.onchange = () => {
@@ -944,7 +1146,7 @@ export function createUI(actions) {
       encoderSlots.value = preferSlots;
       updateAdvancedSummary();
       try { window.localStorage.setItem(slotsKey, preferSlots); }
-      catch { notify('无法保存编码流水模式，当前窗口内仍可使用。'); }
+      catch { notify(t('ui.storage.encoderSlotsFailed')); }
     };
   }
   if (virtualExclusive) {
@@ -952,7 +1154,7 @@ export function createUI(actions) {
       if (virtualExclusive.disabled || state?.session) return;
       preferVirtualExclusive = virtualExclusive.checked;
       try { window.localStorage.setItem(virtualExclusiveKey, preferVirtualExclusive ? '1' : '0'); }
-      catch { notify('无法保存独立主屏关闭物理屏设置，当前窗口内仍可使用。'); }
+      catch { notify(t('ui.storage.virtualExclusiveFailed')); }
     };
   }
   if (audioStream) {
@@ -961,7 +1163,7 @@ export function createUI(actions) {
       preferAudio = audioStream.checked;
       updateAdvancedSummary();
       try { window.localStorage.setItem(audioKey, preferAudio ? '1' : '0'); }
-      catch { notify('无法保存声音传输设置，当前窗口内仍可使用。'); }
+      catch { notify(t('ui.storage.audioFailed')); }
     };
   }
   if (hdrStream) {
@@ -970,13 +1172,19 @@ export function createUI(actions) {
       preferHdr = hdrStream.checked;
       updateAdvancedSummary();
       try { window.localStorage.setItem(hdrKey, preferHdr ? '1' : '0'); }
-      catch { notify('无法保存 HDR 设置，当前窗口内仍可使用。'); }
+      catch { notify(t('ui.storage.hdrFailed')); }
     };
   }
   applyTheme(themeMode);
   if (themeSelect) {
     themeSelect.onchange = () => {
       applyTheme(themeSelect.value, {persist: true, notifyMain: true});
+    };
+  }
+  applyLocale(localeMode, {rerender: false});
+  if (langSelect) {
+    langSelect.onchange = () => {
+      applyLocale(langSelect.value, {persist: true, notifyMain: true, rerender: true});
     };
   }
   const permsTrigger = $('permissions-trigger');
@@ -1224,5 +1432,6 @@ export function createUI(actions) {
   };
   $('dismiss').onclick = () => notify('');
   stats();
-  return {render, stats, video, notify};
+  uiReady = true;
+  return {render, stats, video, notify, applyTranslations: (root) => applyTranslations(root)};
 }

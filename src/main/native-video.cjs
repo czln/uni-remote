@@ -2,25 +2,68 @@
 const net=require('node:net');
 const os=require('node:os');
 const path=require('node:path');
+let translate;
+try { ({t:translate}=require('../shared/i18n-main.mjs')); } catch {}
+const FALLBACK_ZH={
+  'main.nativeVideo.loginFrameUnavailable':'未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。',
+  'main.nativeVideo.err.connectionLost':'视频连接中断，请检查网络后重新连接。',
+  'main.nativeVideo.err.captureFailed':'无法持续采集主屏，请检查录屏权限和当前显示器。',
+  'main.nativeVideo.err.encodeFailed':'硬件编码失败，请降低分辨率或帧率。',
+  'main.nativeVideo.err.decodeFailed':'无法用硬件解码当前视频。',
+  'main.nativeVideo.err.d3d11Failed':'D3D11 显示失败，请检查显示器后重新连接。',
+  'main.nativeVideo.err.metalFailed':'Metal 显示失败，请检查显示器后重新连接。',
+  'main.nativeVideo.err.protocolError':'收到不符合约定的视频数据，已停止会话。',
+  'main.nativeVideo.err.timeout':'视频传输超时，已停止会话。',
+  'main.nativeVideo.invalidFormat':'对方的视频参数无效，请检查显示器和画质设置。',
+  'main.nativeVideo.versionMismatch':'原生视频组件版本不匹配。',
+  'main.nativeVideo.missingEntry':'原生视频组件缺少入口函数。',
+  'main.nativeVideo.noDirectTls':'当前视频会话不支持进程内原生直连传输。',
+  'main.nativeVideo.winDirectTlsOnly':'Windows 原生视频仅支持进程内直连传输（directTls）。',
+  'main.nativeVideo.directTlsOnly':'当前原生视频组件仅支持进程内直连传输（directTls）。',
+  'main.nativeVideo.noLatestFrame':'当前视频会话不支持最新帧策略。',
+  'main.nativeVideo.unsupportedEncoderSlots':'当前视频会话不支持此编码流水模式。',
+  'main.nativeVideo.noSingleSlotEncoder':'当前视频会话不支持单帧零排队编码。',
+  'main.nativeVideo.noTrial':'当前端点不能参与桌面对照。',
+  'main.nativeVideo.noLocalCursor':'此原生组件不支持本机指针。',
+  'main.nativeVideo.noIsolatedLogin':'原生组件不支持隔离的登录视频，请更新 Uni Remote。',
+  'main.nativeVideo.cannotVerifyLogin':'原生组件不能验证登录画面，请更新 Uni Remote。请勿盲输密码。',
+  'main.nativeVideo.invalidLoginParams':'系统登录视频参数无效。',
+  'main.nativeVideo.startFailed':'原生视频组件无法启动，请检查显示器。',
+  'main.nativeVideo.enableTrialFailed':'当前端点未能启用对照。',
+  'main.nativeVideo.enableLatestFrameFailed':'无法启用最新帧策略，请关闭该选项后重新连接。',
+  'main.nativeVideo.enableSingleSlotFailed':'无法启用 1 帧零排队编码，请切换回 2 帧流水后重新连接。',
+  'main.nativeVideo.enableLocalCursorFailed':'无法启用本机指针，请重新连接。',
+  'main.nativeVideo.enableHdrFailed':'无法启用 HDR10 视频模式，请关闭 HDR 后重新连接。',
+  'main.nativeVideo.trialReportUnavailable':'对照采样不可用。'
+};
+const t=(key,vars,loc)=>translate ? translate(key,vars,loc) : (FALLBACK_ZH[key] || key);
 
-const LOGIN_FRAME_UNAVAILABLE='未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。';
+const LOGIN_FRAME_UNAVAILABLE=t('main.nativeVideo.loginFrameUnavailable',null,'zh-CN');
+const loginFrameUnavailableMessage=()=>t('main.nativeVideo.loginFrameUnavailable');
+const isLoginFrameUnavailable=error=>
+  error?.code==='LOGIN_FRAME_UNAVAILABLE' ||
+  error?.message===LOGIN_FRAME_UNAVAILABLE ||
+  error?.message===loginFrameUnavailableMessage();
 const MEDIA_HIGH_WATER_MARK=262144;
 const hostPlatform=()=>typeof process==='object' && process?.platform ? process.platform
   : typeof os?.platform==='function' ? os.platform() : 'darwin';
 const hostArch=()=>typeof process==='object' && process?.arch ? process.arch
   : typeof os?.arch==='function' ? os.arch() : '';
-const errors={
-  '-1':'视频连接中断，请检查网络后重新连接。',
-  '-2':'无法持续采集主屏，请检查录屏权限和当前显示器。',
-  '-3':'硬件编码失败，请降低分辨率或帧率。',
-  '-4':'无法用硬件解码当前视频。',
-  '-5':hostPlatform()==='win32'
-    ? 'D3D11 显示失败，请检查显示器后重新连接。'
-    : 'Metal 显示失败，请检查显示器后重新连接。',
-  '-6':'收到不符合约定的视频数据，已停止会话。',
-  '-7':'视频传输超时，已停止会话。',
-  '-9':LOGIN_FRAME_UNAVAILABLE
-};
+const NATIVE_STATUS_CODES=new Set([-1,-2,-3,-4,-5,-6,-7,-9]);
+function nativeError(code,platform=hostPlatform()) {
+  switch (code) {
+    case -2: return t('main.nativeVideo.err.captureFailed');
+    case -3: return t('main.nativeVideo.err.encodeFailed');
+    case -4: return t('main.nativeVideo.err.decodeFailed');
+    case -5: return platform==='win32'
+      ? t('main.nativeVideo.err.d3d11Failed')
+      : t('main.nativeVideo.err.metalFailed');
+    case -6: return t('main.nativeVideo.err.protocolError');
+    case -7: return t('main.nativeVideo.err.timeout');
+    case -9: return t('main.nativeVideo.loginFrameUnavailable');
+    default: return t('main.nativeVideo.err.connectionLost');
+  }
+}
 function resolveFormat(settings,display) {
   const scale=display?.scaleFactor ?? 1;
   const w=Math.round(display.bounds.width*scale);
@@ -38,7 +81,7 @@ function validateFormat(settings,f) {
       f.width>settings.width || f.height>settings.height ||
       ![30,60,120].includes(f.fps) || f.fps>settings.fps ||
       ![40000,60000,100000].includes(f.kbps) || f.codec!=='H265') {
-    throw Error('对方的视频参数无效，请检查显示器和画质设置。');
+    throw Error(t('main.nativeVideo.invalidFormat'));
   }
   const {width,height,kbps,fps,codec}=f;
   return {width,height,kbps,fps,codec};
@@ -72,7 +115,7 @@ function toU64(value) {
 
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
-  if (lib.func('uint32_t ur_version()')()!==version) throw Error('原生视频组件版本不匹配。');
+  if (lib.func('uint32_t ur_version()')()!==version) throw Error(t('main.nativeVideo.versionMismatch'));
   let open,tcp;
   try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
@@ -109,7 +152,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   }
   const hasDirectHost=typeof openDirectHost==='function';
   const hasDirectViewer=typeof openDirectViewer==='function';
-  if (!open && !hasDirectHost && !hasDirectViewer) throw Error('原生视频组件缺少入口函数。');
+  if (!open && !hasDirectHost && !hasDirectViewer) throw Error(t('main.nativeVideo.missingEntry'));
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
     try {classify=lib.func('bool ur_responsive_media(int)');} catch {}
@@ -151,36 +194,36 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
           (role!=='host' && role!=='viewer') || socket!==undefined ||
           (viewer && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))) {
         wipeDirect();
-        throw Error('当前视频会话不支持进程内原生直连传输。');
+        throw Error(t('main.nativeVideo.noDirectTls'));
       }
     } else if (platform==='win32') {
-      throw Error('Windows 原生视频仅支持进程内直连传输（directTls）。');
+      throw Error(t('main.nativeVideo.winDirectTlsOnly'));
     } else if (!authentication && !open) {
-      throw Error('当前原生视频组件仅支持进程内直连传输（directTls）。');
+      throw Error(t('main.nativeVideo.directTlsOnly'));
     }
     if (latestFrame===true && (role!=='host' || authentication!==false || !launch.latestFrame ||
         trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265')) {
       wipeDirect();
-      throw Error('当前视频会话不支持最新帧策略。');
+      throw Error(t('main.nativeVideo.noLatestFrame'));
     }
     if (encoderSlots!==undefined && encoderSlots!==1 && encoderSlots!==2) {
       wipeDirect();
-      throw Error('当前视频会话不支持此编码流水模式。');
+      throw Error(t('main.nativeVideo.unsupportedEncoderSlots'));
     }
     if (encoderSlots===1 && (role!=='host' || authentication!==false || !launch.singleSlotEncoder ||
         trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265')) {
       wipeDirect();
-      throw Error('当前视频会话不支持单帧零排队编码。');
+      throw Error(t('main.nativeVideo.noSingleSlotEncoder'));
     }
     if (trialMode!==undefined && (authentication!==false || !enableTrial ||
         !Number.isInteger(trialMode) || trialMode<0 || trialMode>3)) {
       wipeDirect();
-      throw Error('当前端点不能参与桌面对照。');
+      throw Error(t('main.nativeVideo.noTrial'));
     }
     const requestCursor=role==='host' && authentication===false && localCursor===true;
     if (requestCursor && !launch.localCursor) {
       wipeDirect();
-      throw Error('此原生组件不支持本机指针。');
+      throw Error(t('main.nativeVideo.noLocalCursor'));
     }
     const handle=viewer ? win.getNativeWindowHandle() : null;
     const view=!viewer ? 0n : handle.length>=8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
@@ -190,13 +233,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     // An old library opens the viewer as an ordinary desktop. Do not
     // permit a login session on either end without native isolation.
     if (authentication && (version!==1 || !openLoginViewer))
-      throw Error('原生组件不支持隔离的登录视频，请更新 Uni Remote。');
+      throw Error(t('main.nativeVideo.noIsolatedLogin'));
     if (authentication && !(viewer ? loginVisible : loginSourceReady))
-      throw Error('原生组件不能验证登录画面，请更新 Uni Remote。请勿盲输密码。');
+      throw Error(t('main.nativeVideo.cannotVerifyLogin'));
     if (authentication && (authentication!==true || (!viewer && role!=='host') ||
         fps!==30 || kbps!==40000 || codec!=='H265' || !Number.isInteger(width) ||
         !Number.isInteger(height) || width<16 || height<16 || width%2 || height%2 ||
-        width>1920 || height>1080)) throw Error('系统登录视频参数无效。');
+        width>1920 || height>1080)) throw Error(t('main.nativeVideo.invalidLoginParams'));
     const owner=login && lib.func('int ur_login_owner(void *)');
     const confirm=login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
     let pointer, boundPort=0;
@@ -228,7 +271,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         : authentication ? openLoginViewer(view,width,height,fd)
         : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
     }
-    if (!pointer) throw Error('原生视频组件无法启动，请检查显示器。');
+    if (!pointer) throw Error(t('main.nativeVideo.startFailed'));
     let pipe,poll,timer,pendingReport,relay,ready=false,lastDesktopState=0;
     const loginViewer=viewer && authentication===true;
     function visible() {
@@ -276,9 +319,12 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (result<0 || ended) {
         // The session must release held input while it still owns the
         // verified login target. close() remains idempotent on re-entry.
-        const message=loginViewer && !ready && (ended || result===-1)
-          ? LOGIN_FRAME_UNAVAILABLE : errors[result] || errors[-1];
-        try {return onError(Error(message));} finally {stop();}
+        const statusCode=loginViewer && !ready && (ended || result===-1)
+          ? -9 : (NATIVE_STATUS_CODES.has(result) ? result : -1);
+        const err=Error(nativeError(statusCode,platform));
+        err.nativeStatus=statusCode;
+        if (statusCode===-9) err.code='LOGIN_FRAME_UNAVAILABLE';
+        try {return onError(err);} finally {stop();}
       }
       if (result===1 && !ready) {
         // A drawable may have been occluded before the main thread's poll.
@@ -299,18 +345,18 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         pipe.once('close',()=>check(true));
       }
       if (trialMode!==undefined && !enableTrial(pointer,trialMode))
-        throw Error('当前端点未能启用对照。');
+        throw Error(t('main.nativeVideo.enableTrialFailed'));
       if (latestFrame===true && useLatestFrame(pointer)!==true)
-        throw Error('无法启用最新帧策略，请关闭该选项后重新连接。');
+        throw Error(t('main.nativeVideo.enableLatestFrameFailed'));
       if (encoderSlots===1) {
         let enabled=false;
         try {enabled=useSingleSlotEncoder(pointer)===true;} catch {}
-        if (!enabled) throw Error('无法启用 1 帧零排队编码，请切换回 2 帧流水后重新连接。');
+        if (!enabled) throw Error(t('main.nativeVideo.enableSingleSlotFailed'));
       }
       if (requestCursor) {
         let enabled=false;
         try {enabled=useLocalCursor(pointer)===true;} catch {}
-        if (!enabled) throw Error('无法启用本机指针，请重新连接。');
+        if (!enabled) throw Error(t('main.nativeVideo.enableLocalCursorFailed'));
       }
       let counters=null;
       function readBuffered() {
@@ -353,7 +399,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         if (enableHdr) {
           try { enabled=enableHdr(pointer)===true; } catch {}
         }
-        if (!enabled) throw Error('无法启用 HDR10 视频模式，请关闭 HDR 后重新连接。');
+        if (!enabled) throw Error(t('main.nativeVideo.enableHdrFailed'));
       }
       start(pointer);
       poll=setInterval(()=>check(),20);
@@ -403,7 +449,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         report() {
           const out=Buffer.alloc(65536);
           const size=pointer?reportTrial(pointer,out,out.length):0;
-          if (!(size>0 && size<=out.length)) throw Error('对照采样不可用。');
+          if (!(size>0 && size<=out.length)) throw Error(t('main.nativeVideo.trialReportUnavailable'));
           return JSON.parse(out.toString('utf8',0,size));
         }
       }),
@@ -598,4 +644,4 @@ function nativeVideo(win,packaged) {
   try { return loadVideo(file,win,1,{flashLab}); }
   catch { return null; }
 }
-module.exports={nativeVideo,nativeVideoPath,loadVideo,resolveFormat,validateFormat,validLayout,LOGIN_FRAME_UNAVAILABLE};
+module.exports={nativeVideo,nativeVideoPath,loadVideo,resolveFormat,validateFormat,validLayout,LOGIN_FRAME_UNAVAILABLE,loginFrameUnavailableMessage,isLoginFrameUnavailable};

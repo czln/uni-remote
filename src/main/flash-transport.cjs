@@ -10,10 +10,17 @@ const {createHash,createHmac,createPrivateKey,X509Certificate,timingSafeEqual,co
 const {generate}=require('selfsigned');
 const {privateIP,allowed}=require('./discovery.cjs');
 const {VIDEO_ALPN}=require('./media-tls.cjs');
+let translate;
+try { ({t:translate}=require('../shared/i18n-main.mjs')); } catch {}
 
 const ALPN='uni-remote/flash-1';
 const TIMEOUT=8000;
-const failure=code=>Error('实验视频通道不可用（'+code+'）。');
+const failure=code=>{
+  const err=Error(translate ? translate('main.flashTransport.unavailable',{code}) : '实验视频通道不可用（'+code+'）。');
+  err.code='FLASH_TRANSPORT_UNAVAILABLE';
+  err.reason=code;
+  return err;
+};
 const portOK=n=>Number.isSafeInteger(n) && n>=1024 && n<=65535;
 const hash=der=>createHash('sha256').update(der).digest('hex');
 const nonzero=b=>Buffer.isBuffer(b) && b.length===32 && b.some(v=>v!==0);

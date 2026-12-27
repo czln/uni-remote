@@ -1,4 +1,5 @@
 'use strict';
+const {t}=require('../shared/i18n-main.mjs');
 
 // This registers only the packaged app in the current user's login items.
 // Never take a service type, path, arguments, or service name from IPC.
@@ -10,25 +11,25 @@ function createLoginItem({app, platform=process.platform, busy, standardProfile=
     // mainAppService starts the app without --user-data-dir. A test profile
     // must neither register a different identity nor unregister the real one.
     if (standardProfile!==true)
-      return unavailable('当前使用独立的配对资料。登录后启动会使用默认身份，请用默认身份打开应用后设置。');
+      return unavailable(t('main.loginItem.separateProfile'));
     try {
       const {status,openAtLogin}=app.getLoginItemSettings({type:'mainAppService'});
       if (status==='requires-approval') {
         registrationFailed=false;
-        return unavailable('请在「系统设置 → 通用 → 登录项与扩展」中批准或移除 Uni Remote。');
+        return unavailable(t('main.loginItem.requiresApproval'));
       }
       if (status==='not-found' && openAtLogin===false)
         return {enabled:false,available:typeof app.setLoginItemSettings==='function',
-          message:registrationFailed?'注册尚未生效。请打开「系统设置 → 通用 → 登录项与扩展」核对当前应用。'
-            :'macOS 找不到此登录项。可点开关注册，或在系统设置的「登录项与扩展」中添加当前应用。'};
+          message:registrationFailed?t('main.loginItem.regPendingCheckApp')
+            :t('main.loginItem.notFound')};
       if ((status==='enabled' && openAtLogin===true) || (status==='not-registered' && openAtLogin===false)) {
         const available=typeof app.setLoginItemSettings==='function';
         if (openAtLogin) registrationFailed=false;
-        return {enabled:openAtLogin,available,message:!available?'当前版本无法更改登录项。':
-          registrationFailed?'注册尚未生效。请检查「系统设置 → 通用 → 登录项与扩展」。':''};
+        return {enabled:openAtLogin,available,message:!available?t('main.loginItem.cannotChange'):
+          registrationFailed?t('main.loginItem.regPending'):''};
       }
     } catch {}
-    return unavailable('无法确认登录项状态。请检查系统设置后返回。');
+    return unavailable(t('main.loginItem.cannotVerify'));
   }
 
   function set(value) {
@@ -39,7 +40,7 @@ function createLoginItem({app, platform=process.platform, busy, standardProfile=
     catch {} // Even a failed call can change the OS state. Always read it back.
     const after=read();
     if (after?.available && !after.message && after.enabled!==value)
-      after.message='更改尚未生效。请检查「系统设置 → 通用 → 登录项与扩展」。';
+      after.message=t('main.loginItem.changePending');
     return after;
   }
   return Object.freeze({read,set});

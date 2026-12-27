@@ -2,6 +2,7 @@
 
 const {createHash}=require('node:crypto');
 const {createTrialTransport}=require('./flash-transport.cjs');
+const {t}=require('../shared/i18n-main.mjs');
 
 // Both ends explicitly enable a paired desktop experiment. The already
 // authenticated media TLS socket carries only this finite protocol. No
@@ -15,12 +16,22 @@ const SCENE_WAIT=1000, SCENE_POLL=50;
 const pulseWindow=(ms,measuring)=>measuring && ms>=500 ? ms-200 : ms;
 const pulseSlots=(ms,measuring)=>Math.ceil(pulseWindow(ms,measuring)/PERIOD);
 const PIN=/^[0-9a-f]{64}$/;
-const failure=code=>Error('无屏性能对照已停止（'+code+'）。');
+const failure=code=>{
+  const err=Error(t('main.flashRun.stopped',{code}));
+  err.code='FLASH_TRIAL_STOPPED';
+  err.reason=code;
+  return err;
+};
 // Preserve only the transport's own enumerated codes. In particular, a
 // socket error string can contain a LAN address or other private metadata.
 function transportCode(error,fallback) {
+  if (error?.code==='FLASH_TRANSPORT_UNAVAILABLE' && Number.isInteger(error.reason) &&
+      ((error.reason>=1 && error.reason<=31) || (error.reason>=100 && error.reason<=129))) {
+    return 1000+error.reason;
+  }
   const match=typeof error?.message==='string' &&
-    /^实验视频通道不可用（([1-9]|[12][0-9]|3[01]|1[0-2][0-9])）。$/.exec(error.message);
+    (/^实验视频通道不可用（([1-9]|[12][0-9]|3[01]|1[0-2][0-9])）。$/.exec(error.message) ||
+     /^Experimental video channel unavailable \(([1-9]|[12][0-9]|3[01]|1[0-2][0-9])\)\.$/.exec(error.message));
   return match ? 1000+Number(match[1]) : fallback;
 }
 function check(ok) {if (!ok) throw failure(1);}

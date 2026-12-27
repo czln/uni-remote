@@ -1,3 +1,6 @@
+import { t } from '../shared/i18n.mjs';
+import '../shared/i18n-ui.mjs';
+
 // history.snapshot() returns a shallow slice of immutable records. Holding
 // it here preserves the click-time sample set while the dialog is open.
 export function createExportSender(command,notify) {
@@ -33,7 +36,7 @@ export function createExportSender(command,notify) {
       try {command('exportChunk',{token,offset,rows},id);return;} catch {}
     }
     cancel();
-    notify('采样导出中断，请重试。');
+    notify(t('ui.export.interrupted'));
   }
   function result({id,token,message}) {
     if (!pending || pending.id!==id || pending.token!==token) return;

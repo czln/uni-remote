@@ -1,5 +1,8 @@
 // Describe concurrent observations only. A gap between stages does not
 // identify a cause or a packet loss percentage. No samples leave the viewer.
+import '../shared/i18n-perf.mjs';
+import { t } from '../shared/i18n.mjs';
+
 const valid=n=>Number.isFinite(n) && n>=0;
 const capped=fps=>[30,60,120].some(limit=>Math.abs(limit-fps)<=limit*.08);
 const rates=['captureFps','encodeFps','sendFps','receiveFps','fps','presentFps'];
@@ -71,30 +74,30 @@ export function pressureHint(history) {
   const skips=(key,rate)=>s=>valid(s[key]) && (s[key]>=2 ||
     (s[key]>0 && valid(s[rate]) && s[rate]>0 && s[key]>=s[rate]*.05));
   if (sustained(s=>valid(s.fps) && s.fps>=5 && valid(s.presentFps) && s.presentFps<=.5))
-    return '已解码但持续未呈现';
+    return t('perf.pressure.decodedNotPresented');
   // Count replaced images, never wakeups or stale cumulative TCP totals.
   // The final gate identifies where each frame was held, not why the
   // downstream connection slowed down.
   const dominant=key=>s=>valid(s.hostSampleAgeMs) && s.hostSampleAgeMs<=500 &&
     valid(s.captureDropped) && s.captureDropped>=2 && Number.isSafeInteger(s[key]) &&
     s[key]<=s.captureDropped && s[key]*2>s.captureDropped;
-  if (sustained(dominant('skipCredit'))) return '多数跳帧发生在等待整帧确认时';
-  if (sustained(dominant('skipLatest'))) return '多数跳帧来自最新帧策略限流';
-  if (sustained(dominant('skipEncoder'))) return '多数跳帧发生在等待编码空位时';
-  if (sustained(dominant('skipAdmission'))) return '多数跳帧发生在延后提交时';
-  if (retries(samples)) return '近期多次重传且帧确认耗时偏高';
-  if (slowPath(samples)) return '传输与帧确认 P95 多次达到 40 ms';
-  if (sustained(skips('captureDropped','captureFps'))) return '采集到编码持续丢帧';
-  if (sustained(short('fps','presentFps'))) return '呈现帧率持续低于解码帧率';
-  if (sustained(short('sendFps','receiveFps',false))) return '接收帧率持续低于发送帧率';
-  if (sustained(short('receiveFps','fps'))) return '解码帧率持续低于接收帧率';
-  if (sustained(short('encodeFps','sendFps'))) return '发送帧率持续低于编码帧率';
-  if (sustained(skips('dropped','fps'))) return '接收端持续丢帧';
+  if (sustained(dominant('skipCredit'))) return t('perf.pressure.skipCredit');
+  if (sustained(dominant('skipLatest'))) return t('perf.pressure.skipLatest');
+  if (sustained(dominant('skipEncoder'))) return t('perf.pressure.skipEncoder');
+  if (sustained(dominant('skipAdmission'))) return t('perf.pressure.skipAdmission');
+  if (retries(samples)) return t('perf.pressure.retriesAck');
+  if (slowPath(samples)) return t('perf.pressure.slowPath');
+  if (sustained(skips('captureDropped','captureFps'))) return t('perf.pressure.captureDrops');
+  if (sustained(short('fps','presentFps'))) return t('perf.pressure.presentBelowDecode');
+  if (sustained(short('sendFps','receiveFps',false))) return t('perf.pressure.recvBelowSend');
+  if (sustained(short('receiveFps','fps'))) return t('perf.pressure.decodeBelowRecv');
+  if (sustained(short('encodeFps','sendFps'))) return t('perf.pressure.sendBelowEncode');
+  if (sustained(skips('dropped','fps'))) return t('perf.pressure.recvDrops');
   if (sustained(s=>valid(s.controlRtt) && valid(s.mediaAckP95Ms) &&
-      s.mediaAckP95Ms>=Math.max(100,s.controlRtt*2+40))) return '帧确认耗时持续高于控制 RTT';
+      s.mediaAckP95Ms>=Math.max(100,s.controlRtt*2+40))) return t('perf.pressure.ackAboveRtt');
   if (sustained(s=>valid(s.controlRtt) && valid(s.transitP95Ms) &&
-      s.transitP95Ms>=Math.max(80,s.controlRtt*1.5+30))) return '传输耗时持续高于控制 RTT';
+      s.transitP95Ms>=Math.max(80,s.controlRtt*1.5+30))) return t('perf.pressure.transitAboveRtt');
   if (sustained(s=>valid(s.presentFps) && s.presentFps>=15 && valid(s.presentIntervalP95Ms) &&
-      s.presentIntervalP95Ms>=Math.max(50,2500/s.presentFps))) return '呈现间隔 P95 持续偏高';
+      s.presentIntervalP95Ms>=Math.max(50,2500/s.presentFps))) return t('perf.pressure.presentIntervalHigh');
   return '';
 }

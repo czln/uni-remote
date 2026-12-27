@@ -1,3 +1,6 @@
+import '../shared/i18n-perf.mjs';
+import { t } from '../shared/i18n.mjs';
+
 const WARMUP_MAX_ELAPSED_MS = 2500;
 const WINDOW_SIZE = 8;
 const FULL_SCAN_WINDOW = 4;
@@ -35,16 +38,16 @@ function formatWifiChip(wifiInfo) {
 function regionLabel(wifiInfo) {
   const code = wifiInfo?.countryCode ||
     (wifiInfo?.region && wifiInfo.region !== 'DEFAULT' ? wifiInfo.region : null);
-  return code ? `${code} 区` : '当前区域';
+  return code ? t('perf.wifi.regionCode', { code }) : t('perf.wifi.regionCurrent');
 }
 
 function channelGuidance(wifiInfo) {
   const recChannel = num(wifiInfo?.recommendedChannel);
   const recWidth = num(wifiInfo?.recommendedWidthMHz) ?? 80;
   if (recChannel != null) {
-    return `信道 ${recChannel}（${recWidth} MHz）`;
+    return t('perf.wifi.channelGuidanceExact', { channel: recChannel, width: recWidth });
   }
-  return '信道 149（80 MHz，欧洲区为 44）';
+  return t('perf.wifi.channelGuidanceDefault');
 }
 
 function selectSteadyWindow(samples) {
@@ -91,8 +94,8 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
       warnBadge: true,
       chipText,
       chipState: chipText ? 'warn' : '',
-      title: '检测到 Wi-Fi 全信道扫描卡顿',
-      detail: `基础延迟正常，但出现约 ${Math.round(scanPeakMs)} ms 的瞬时断流，常见于 macOS 定位服务「网络和无线」触发的 Wi-Fi 全信道扫描。可在「系统设置 → 隐私与安全性 → 定位服务 → 系统服务 → 详细信息」中关闭「网络和无线」，或改用有线以太网。`
+      title: t('perf.wifi.fullScan.title'),
+      detail: t('perf.wifi.fullScan.detail', { peakMs: Math.round(scanPeakMs) })
     };
   }
 
@@ -131,7 +134,7 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
   if (awdlSpikes >= AWDL_MIN_SPIKES) {
     const recChannel = num(info?.recommendedChannel) ?? 149;
     const recWidth = num(info?.recommendedWidthMHz) ?? 80;
-    const widthNote = num(info?.widthMHz) ? `（${info.widthMHz} MHz）` : '';
+    const widthNote = num(info?.widthMHz) ? t('perf.wifi.widthNote', { width: info.widthMHz }) : '';
 
     if (info?.status === 'off_channel' && num(info.channel) != null) {
       return {
@@ -140,8 +143,14 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
         warnBadge: true,
         chipText,
         chipState: chipText ? 'warn' : '',
-        title: `检测到 AWDL 离信道卡顿（当前信道 ${info.channel}）`,
-        detail: `当前 5 GHz 信道 ${info.channel}${widthNote}，${regionLabel(info)} AWDL 固定信道为 ${recChannel}。仅关闭 AirDrop 不够，隔空播放接收器/接力仍会唤醒 awdl0 并引发周期性 55–85 ms 断流。建议将路由器 5 GHz 固定为信道 ${recChannel}（${recWidth} MHz），或改用有线以太网。`
+        title: t('perf.wifi.awdlOffChannel.title', { channel: info.channel }),
+        detail: t('perf.wifi.awdlOffChannel.detail', {
+          channel: info.channel,
+          widthNote,
+          region: regionLabel(info),
+          recChannel,
+          recWidth
+        })
       };
     }
 
@@ -152,8 +161,13 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
         warnBadge: true,
         chipText,
         chipState: chipText ? 'warn' : '',
-        title: `检测到 2.4 GHz / AWDL 周期性卡顿（信道 ${info.channel}）`,
-        detail: `当前位于 2.4 GHz 信道 ${info.channel}${widthNote}，易受干扰且会因 AWDL 跨频段切频卡顿。仅关闭 AirDrop 不够，隔空播放接收器/接力仍会唤醒 awdl0。建议改连 5 GHz 并将路由器固定为信道 ${recChannel}（${recWidth} MHz），或改用有线以太网。`
+        title: t('perf.wifi.awdlBand24.title', { channel: info.channel }),
+        detail: t('perf.wifi.awdlBand24.detail', {
+          channel: info.channel,
+          widthNote,
+          recChannel,
+          recWidth
+        })
       };
     }
 
@@ -164,8 +178,13 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
         warnBadge: true,
         chipText,
         chipState: chipText ? 'warn' : '',
-        title: '检测到周期性 Wi-Fi / AWDL 离信道卡顿',
-        detail: `本机已处于 5 GHz 信道 ${info.channel}${widthNote}，但仍出现周期性 55–85 ms 断流，可能是对端 Mac 处于非 AWDL 信道。仅关闭 AirDrop 不够，隔空播放接收器/接力仍会唤醒 awdl0。请检查对端路由器 5 GHz 是否固定为信道 ${recChannel}（${recWidth} MHz），或改用有线以太网。`
+        title: t('perf.wifi.awdlOptimalRemote.title'),
+        detail: t('perf.wifi.awdlOptimalRemote.detail', {
+          channel: info.channel,
+          widthNote,
+          recChannel,
+          recWidth
+        })
       };
     }
 
@@ -175,8 +194,8 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
       warnBadge: true,
       chipText,
       chipState: chipText ? 'warn' : '',
-      title: '检测到周期性 Wi-Fi / AWDL 离信道卡顿',
-      detail: `基础延迟较低但持续出现周期性 55–85 ms 断流，常见于 Mac 处于非 AWDL 5 GHz 信道时的射频离信道扫描。仅关闭 AirDrop 不够，隔空播放接收器/接力仍会唤醒 awdl0。建议将路由器 5 GHz 固定为${channelGuidance(info)}，或改用有线以太网。`
+      title: t('perf.wifi.awdlOptimalRemote.title'),
+      detail: t('perf.wifi.awdlGeneric.detail', { guidance: channelGuidance(info) })
     };
   }
 
@@ -184,15 +203,21 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
   if (info?.status === 'off_channel' && num(info.channel) != null) {
     const recChannel = num(info.recommendedChannel) ?? 149;
     const recWidth = num(info.recommendedWidthMHz) ?? 80;
-    const widthNote = num(info.widthMHz) ? `（${info.widthMHz} MHz）` : '';
+    const widthNote = num(info.widthMHz) ? t('perf.wifi.widthNote', { width: info.widthMHz }) : '';
     return {
       kind: 'channel_advisory',
       severity: 'info',
       warnBadge: false,
       chipText,
       chipState: chipText ? 'info' : '',
-      title: `Wi-Fi 信道提示：当前 5 GHz 信道 ${info.channel}`,
-      detail: `当前 5 GHz 信道 ${info.channel}${widthNote}，${regionLabel(info)} AWDL 固定信道为 ${recChannel}。若后续出现周期性掉帧，仅关闭 AirDrop 不够，建议将路由器 5 GHz 固定为信道 ${recChannel}（${recWidth} MHz）或改用有线以太网。`
+      title: t('perf.wifi.advisoryOffChannel.title', { channel: info.channel }),
+      detail: t('perf.wifi.advisoryOffChannel.detail', {
+        channel: info.channel,
+        widthNote,
+        region: regionLabel(info),
+        recChannel,
+        recWidth
+      })
     };
   }
 
@@ -205,8 +230,8 @@ export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
       warnBadge: false,
       chipText,
       chipState: chipText ? 'info' : '',
-      title: `Wi-Fi 频段提示：当前为 2.4 GHz 信道 ${info.channel}`,
-      detail: `2.4 GHz 频段易拥堵且与 AWDL 不在同信道，建议改连 5 GHz 并固定为信道 ${recChannel}（${recWidth} MHz），或改用有线以太网。`
+      title: t('perf.wifi.advisoryBand24.title', { channel: info.channel }),
+      detail: t('perf.wifi.advisoryBand24.detail', { recChannel, recWidth })
     };
   }
 

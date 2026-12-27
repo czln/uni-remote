@@ -2,6 +2,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const {randomUUID}=require('node:crypto');
+const {t}=require('../shared/i18n-main.mjs');
 
 // This is a second, explicit opt-in for one previously paired Mac. A saved
 // enrollment is not by itself permission to serve a screen or accept input.
@@ -10,8 +11,8 @@ const encode=(owner,peer)=>Buffer.from(JSON.stringify({version:1,owner,peer}));
 const shared=Buffer.from('{"enabled":true}');
 const closed=Buffer.from('{"enabled":false}');
 const authorized=Buffer.from('{"enabled":true,"firstLogin":true}');
-const error=()=>Error('首次登录授权记录不可用，请检查应用数据目录的所有者、权限和文件。');
-const denied=()=>Error('无法启用首次登录，请确认本机已就绪且对方是已记住的 Mac。');
+const error=()=>Error(t('main.loginEnrollment.recordUnavailable'));
+const denied=()=>Error(t('main.loginEnrollment.cannotEnable'));
 const sameFile=(a,b)=>a.dev===b.dev && a.ino===b.ino && a.ctimeNs===b.ctimeNs &&
     a.size===b.size && a.mtimeNs===b.mtimeNs && a.mode===b.mode && a.nlink===b.nlink && a.uid===b.uid;
 const noLinks=process.platform==='darwin' ? 0x20000000 : fs.constants.O_NOFOLLOW; // O_NOFOLLOW_ANY
@@ -125,7 +126,7 @@ function createEnrollment({dir,pairing,eligible}) {
     let stored,gate;
     try { stored=load();gate=sharing(); } catch {throw error();}
     if (!gate) throw denied();
-    if (stored && (stored.owner!==owner || stored.peer!==peer)) throw Error('请先撤销现有的首次登录授权。');
+    if (stored && (stored.owner!==owner || stored.peer!==peer)) throw Error(t('main.loginEnrollment.revokeExistingFirst'));
     if (stored && gate.active) return peer;
     let created,committed;
     try {

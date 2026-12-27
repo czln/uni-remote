@@ -3,6 +3,8 @@ const {app,BrowserWindow,Menu,ipcMain,screen,systemPreferences,shell,
   powerSaveBlocker,powerMonitor,dialog,globalShortcut,nativeTheme} = require('electron');
 const {sharingPreference}=require('./sharing-preference.cjs');
 const {themePreference,normalizeTheme,windowBackground}=require('./theme-preference.cjs');
+const {localePreference,normalizeLocale}=require('./locale-preference.cjs');
+const {LOCALES,normalizeLanguage,resolveLocale,getLocale,setLocale,t,translateKnownMessage}=require('../shared/i18n.mjs');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 const os=require('node:os');
@@ -83,6 +85,54 @@ function buildWindow({show=true,partition}={}) {
   wc.session.setPermissionCheckHandler(()=>false);
   return win;
 }
+function detectSystemLocale() {
+  try {
+    const preferred=typeof app.getPreferredSystemLanguages==='function'
+      ? app.getPreferredSystemLanguages() : null;
+    const tag=(Array.isArray(preferred) && preferred.find(v=>typeof v==='string' && v.trim())) ||
+      (typeof app.getLocale==='function' ? app.getLocale() : '');
+    return normalizeLanguage(tag,'zh-CN');
+  } catch {
+    return 'zh-CN';
+  }
+}
+function buildApplicationMenu(connectMenu=null) {
+  if (!isMac) return null;
+  return Menu.buildFromTemplate([
+    {
+      label:'Uni Remote',
+      submenu:[
+        {role:'about',label:t('menu.about')},
+        {type:'separator'},
+        {role:'services',label:t('menu.services')},
+        {type:'separator'},
+        {role:'hide',label:t('menu.hide')},
+        {role:'hideOthers',label:t('menu.hideOthers')},
+        {role:'unhide',label:t('menu.unhide')},
+        {type:'separator'},
+        {role:'quit',label:t('menu.quit')}
+      ]
+    },
+    ...(connectMenu ? [connectMenu] : []),
+    {
+      label:t('menu.edit'),
+      submenu:[
+        {role:'undo',label:t('menu.undo')},
+        {role:'redo',label:t('menu.redo')},
+        {type:'separator'},
+        {role:'cut',label:t('menu.cut')},
+        {role:'copy',label:t('menu.copy')},
+        {role:'paste',label:t('menu.paste')},
+        {role:'delete',label:t('menu.delete')},
+        {role:'selectAll',label:t('menu.selectAll')}
+      ]
+    },
+    fullscreenMenu()
+  ]);
+}
+function applyApplicationMenu(connectMenu=null) {
+  Menu.setApplicationMenu(buildApplicationMenu(connectMenu));
+}
 const access=makePermissions({platform:process.platform,systemPreferences});
 const permissions=access.check;
 
@@ -98,7 +148,7 @@ async function diagnostic() {
       height:Math.round(primary.bounds.height*primary.scaleFactor),hz:primary.displayFrequency}:null,
     privateInterfaces:interfaces().length};
   const ready=new Promise((resolve,reject)=>{
-    const guard=setTimeout(()=>reject(Error('UI 启动超时')),8000);
+    const guard=setTimeout(()=>reject(Error(t('core.app.uiBootTimeout'))),8000);
     ipcMain.on('uni:cmd',(event,action)=>{
       if(event.sender!==win.webContents || action!=='initial') return;
       clearTimeout(guard);resolve();
@@ -140,7 +190,11 @@ async function boot() {
   const themePref=themePreference(dir);
   let themeMode=themePref.read();
   if (nativeTheme) nativeTheme.themeSource=themeMode;
-  const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
+  const localePref=localePreference(dir);
+  const systemLocale=detectSystemLocale();
+  let localeMode=localePref.read();
+  setLocale(resolveLocale(localeMode,systemLocale));
+  const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||t('core.app.defaultDeviceName')).slice(0,64);
   const platform=process.platform;
   const machine=macConsole(app.isPackaged);
   const output=outputPolicy(machine);
@@ -167,7 +221,7 @@ async function boot() {
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
-  const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,
+  const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,nativeVideo:!!native,
     nativeAudio:native?.audioViewer===true,
     nativeHdr:native?.hdrViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
@@ -302,6 +356,18 @@ async function boot() {
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
+  function rebuildMenu() {
+    if (disposed) return;
+    applyApplicationMenu(selection ? selection.menu(pairing.id,warn) : null);
+  }
+  function syncWindowTitle() {
+    if (disposed || win.isDestroyed()) return;
+    if (state.session?.role==='host' && activeDisplay) {
+      win.setTitle(state.session.authentication ? t('core.app.titleSystemLogin') : t('core.app.titleSharingPrimary'));
+    } else {
+      win.setTitle('Uni Remote');
+    }
+  }
   function refreshWifi() {
     void wifiProbe.refresh(info=>{
       if (disposed) return;
@@ -379,7 +445,7 @@ async function boot() {
     }
   };
   async function prepare(useNative,settings,authentication=false,mayCreateLoginDisplay=false,loginMode) {
-    if (useNative!==true) throw Error('仅支持原生视频链路，拒绝兼容回退连接。');
+    if (useNative!==true) throw Error(t('core.app.nativeVideoOnly'));
     const saved=controller.active;
     const inSession=()=>saved===controller.active && state.enabled && mode()===(authentication?'login':'desktop');
     const needsLayout=!authentication && settings.virtual===true;
@@ -387,28 +453,28 @@ async function boot() {
     // Native code checks ownership and every mutation while registering it.
     // No capture or input is granted until an independent final read below.
     const alive=()=>inSession() && (needsLayout || output.ready());
-    if (!inSession()) throw Error('系统会话已改变，请重新连接。');
+    if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     if (authentication && (!saved.link.loginRequired || !saved.link.trustedReconnect))
-      throw Error('系统登录仅向双方已记住的设备开放。');
+      throw Error(t('core.app.loginTrustedOnly'));
     const independentLogin=authentication && mayCreateLoginDisplay===true && !!loginMode && !!primary;
     // A missing output is distinct from a sleeping physical display. The
     // privileged and Aqua agents both revalidate the hardware before creation.
     if (detachedHost && machine?.physicallyDetached?.()!==true)
-      throw Error('被控 Mac 已接入显示器或状态未知，已停止本次无屏测试。');
+      throw Error(t('core.app.detachedDisplayConnected'));
     const detachedLogin=detachedHost && independentLogin;
     let provision=independentLogin && !output.ready() && machine?.loginOutput?.eligible()===true;
     if (!provision && !detachedLogin) output.requireReady(needsLayout || independentLogin);
     permissionEpoch++;
     state.permissions=permissions();
-    if (!state.permissions.screen) throw Error('请在被控 Mac 上允许屏幕录制，再退出并重新打开应用。');
-    if (!state.permissions.input) throw Error('请在被控 Mac 的辅助功能中授权 Uni Remote。');
+    if (!state.permissions.screen) throw Error(t('core.app.needScreenPermission'));
+    if (!state.permissions.input) throw Error(t('core.app.needInputPermission'));
     state.canPost=access.canPost();
-    if (state.canPost===false) throw Error('macOS 未允许 Uni Remote 投递键鼠事件。请检查辅助功能权限后重开应用。');
+    if (state.canPost===false) throw Error(t('core.app.cannotPostInput'));
     if (settings.virtual && (authentication || !primary))
-      throw Error('当前系统不能创建独立主屏。');
+      throw Error(t('core.app.noVirtualPrimary'));
     let display;
     if (authentication) {
-      if (loginWindow) throw Error('登录画面已在准备中。');
+      if (loginWindow) throw Error(t('core.app.loginAlreadyPreparing'));
       const authorized=()=>{
         if (!inSession() || (detachedLogin && machine.physicallyDetached()!==true) ||
             !saved.link.ready || !saved.link.trustedReconnect || !saved.link.loginRequired ||
@@ -421,7 +487,7 @@ async function boot() {
       };
       if (detachedLogin) {
         provision=await prepareDetachedLogin({machine,authorized,mode:loginMode,trace})!==null;
-        if (!authorized() || loginWindow) throw Error('无屏会话已失效。');
+        if (!authorized() || loginWindow) throw Error(t('core.app.detachedSessionExpired'));
       }
       // Desktop quality is negotiated on the new TLS connection after login.
       loginWindow=createWindowLease({authorized,loginOutput:machine?.loginOutput,
@@ -429,7 +495,7 @@ async function boot() {
         mode:provision?loginMode:null,trace});
       display=await loginWindow.prepare();
       if (!authorized() || display.id!==0 || !loginWindow?.bound() || !output.ready())
-        throw Error('系统登录窗口已失效。');
+        throw Error(t('core.app.loginWindowExpired'));
       const bound=loginWindow;
       const input=createInput(screen,{displayId:0,loginSurface:display,
         outputReady:turn=>loginWindow===bound && (turn?.consoleLogin===true || mode()==='login') && bound.bound() && output.ready(),
@@ -442,7 +508,7 @@ async function boot() {
         },
         loginOwner:()=>saved.video?.loginOwner?.()??0});
       activeDisplay=display;
-      win.setTitle('系统登录 · Uni Remote');
+      win.setTitle(t('core.app.titleSystemLogin'));
       return {input,display,virtual:false};
     }
     if (settings.virtual && !win.isDestroyed() && !win.isMinimized()) {
@@ -451,7 +517,7 @@ async function boot() {
     display=await selectHostDisplay({screen,primary,settings,alive});
     const hz=primary?.verifiedHz;
     if (saved.trial && (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())) {
-      throw Error('未能独立确认 4K 120 Hz 主屏。');
+      throw Error(t('core.app.trial4k120Failed'));
     }
     if (primary?.valid() && Number.isFinite(hz)) {
       // Chromium may round 119.88 to 119. Apply the independently verified
@@ -460,12 +526,12 @@ async function boot() {
     }
     output.requireReady();
     if (needsLayout) output.requireReady(true);
-    if (!alive()) throw Error('会话已结束');
+    if (!alive()) throw Error(t('core.app.sessionEnded'));
     if (currentPrimary(screen)?.id!==display.id) {
-      throw Error('未找到可共享的主屏，请检查录屏权限和显示器连接。');
+      throw Error(t('core.app.noShareablePrimaryMac'));
     }
     if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
-      throw Error('准备期间权限或显示模式已改变。');
+      throw Error(t('core.app.permOrDisplayChanged'));
     const ownWindow=!isMac && !win.isDestroyed() ? {
       hwnd:win.getNativeWindowHandle(),
       isDestroyed:()=>win.isDestroyed(),
@@ -490,7 +556,7 @@ async function boot() {
         sameScreen(display,turn?.display ?? currentPrimary(screen)) && output.ready()});
     activeDisplay=display;
     if (!authentication) startBlocker('prevent-display-sleep');
-    win.setTitle(authentication?'系统登录 · Uni Remote':'正在共享主屏 · Uni Remote');
+    win.setTitle(authentication?t('core.app.titleSystemLogin'):t('core.app.titleSharingPrimary'));
     if (!authentication) {
       if (!backgroundHost && !win.isVisible() && output.ready()) win.showInactive();
       if (settings.virtual && output.ready() && !win.isDestroyed() && !win.isMinimized()) {
@@ -550,10 +616,10 @@ async function boot() {
         });
       }
       if(state.session?.role==='host') controller.stop();
-      try {firstLogin?.revoke();} catch {warn('首次登录授权清除失败，请检查此应用的数据目录。');}
+      try {firstLogin?.revoke();} catch {warn(t('core.app.firstLoginRevokeFailed'));}
     } else if (!server) {
       if (isMac && !machine) {
-        warn('无法核实 macOS 登录状态，已禁止被控。请更新原生组件。');
+        warn(t('core.app.macLoginStateUnverified'));
         return;
       }
       try {
@@ -579,11 +645,11 @@ async function boot() {
         listener.on('error',()=>{
           if (server!==listener) return;
           void enable(false);
-          warn('接入服务中断，已关闭允许被控。');
+          warn(t('core.app.listenerInterrupted'));
         });
         state.enabled=true;
       } catch {
-        if (epoch===listenEpoch) warn('无法开启接入，请检查防火墙与端口 '+PORT+' 是否被占用。');
+        if (epoch===listenEpoch) warn(t('core.app.listenerStartFailed',{port:PORT}));
         return;
       }
     }
@@ -592,7 +658,7 @@ async function boot() {
     // authorization snapshot while it is confirming the handoff.
     try { if (!restore) pref.save(state.enabled); }
     catch {
-      warn(state.enabled?'允许被控已临时开启，无法保存设置。':'当前接入已停止，设置保存失败。重启可能恢复旧授权，请检查应用数据目录。');
+      warn(state.enabled?t('core.app.sharingSaveFailedEnabled'):t('core.app.sharingSaveFailedDisabled'));
     }
     readStartup();update();lan?.refresh();
   }
@@ -600,7 +666,7 @@ async function boot() {
     if (state.session?.role==='host' && activeDisplay &&
         (!state.permissions.screen || !state.permissions.input || state.canPost===false)) {
       if (isMac) controller.active?.input?.freeze?.();
-      controller.stop('系统权限已更改，请重新检查并连接。');
+      controller.stop(t('core.app.permissionsChanged'));
       return true;
     }
     return false;
@@ -609,9 +675,9 @@ async function boot() {
     if (state.session?.role==='host' && activeDisplay && !state.session.authentication &&
         (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
       if (isMac) controller.active?.input?.freeze?.();
-      controller.stop('主屏已更改，请重新检查并连接。');
+      controller.stop(t('core.app.primaryDisplayChanged'));
     }
-    if (state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
+    if (state.session?.host && !allowed(state.session.host)) controller.stop(t('core.app.networkChanged'));
   }
   function checkEnvironment() {
     if (disposed) return;
@@ -625,7 +691,7 @@ async function boot() {
     state.addresses=interfaces().map(i=>i.address);
     reconcileConsole();
     if (!enforceHostPermissions()) checkDisplayAndNetwork();
-    else if (state.session?.host && !allowed(state.session.host)) controller.stop('网络已变更，请重新连接。');
+    else if (state.session?.host && !allowed(state.session.host)) controller.stop(t('core.app.networkChanged'));
     if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr])) update();
   }
   function pollEnvironment() {
@@ -655,11 +721,11 @@ async function boot() {
     if (disposed || !state.session) return;
     if (controller.active?.trial && !trialAllowed?.(state.session.role,controller.active.link)) {
       controller.active.input?.freeze?.();
-      controller.stop('性能对照授权或环境已变化。');
+      controller.stop(t('core.app.trialChanged'));
       return;
     }
     if (viewerProfile && !valid()) {
-      controller.stop('主控资料或信任记录已改变，连接已停止。请重新打开应用。');
+      controller.stop(t('core.app.profileChangedStopped'));
       return;
     }
     const actual=mode();
@@ -673,7 +739,7 @@ async function boot() {
     if (state.session.role==='host' && activeDisplay &&
         (!output.ready() || (state.session.authentication && actual==='login' && !loginWindow?.bound()))) {
       controller.active?.input?.freeze?.();
-      controller.stop(SLEEP_MESSAGE);
+      controller.stop(translateKnownMessage(SLEEP_MESSAGE));
       return;
     }
     if (state.session.role==='host' && state.session.authentication) {
@@ -683,7 +749,7 @@ async function boot() {
       }
     } else if (state.session.role==='host' ? actual!=='desktop' : !available()) {
       controller.active?.input?.freeze?.();
-      controller.stop('系统锁定或睡眠，桌面共享已停止。');
+      controller.stop(t('core.app.lockedOrSleepDesktop'));
     }
   }
   async function showPermission(which) {
@@ -696,7 +762,7 @@ async function boot() {
   }
   function failedRevocation() {
     void enable(false);
-    warn('接入已停止。首次登录授权未能完整清除，重启前请检查设置并重新撤销。');
+    warn(t('core.app.firstLoginPartialRevoke'));
   }
   async function configureFirstLogin(action,payload) {
     if (!firstLogin || firstLogin.busy || state.session || !available() || !win.isFocused()) return;
@@ -707,7 +773,7 @@ async function boot() {
       await operation;
     } catch {
       if (action==='firstLogin' && payload===null) failedRevocation();
-      else warn('更新首次登录设置失败，请检查已安装的组件及授权。');
+      else warn(t('core.app.firstLoginUpdateFailed'));
     }
     if (!disposed) {readStartup();update();}
   }
@@ -759,12 +825,12 @@ async function boot() {
       controller.pairing=fresh;
       state.trusted=pairing.trusted();
     } catch {
-      warn('未能重新读取信任设备列表，请稍后刷新。');
+      warn(t('core.app.reloadTrustedFailed'));
     }
   }
   async function handleWinServiceAction(action) {
-    if (!winService || !state.winService) return {ok:false,error:'当前系统不支持 Windows 系统服务模式。'};
-    if (state.winService.busy) return {ok:false,error:'正在切换运行模式，请稍候。'};
+    if (!winService || !state.winService) return {ok:false,error:t('core.app.winServiceUnsupported')};
+    if (state.winService.busy) return {ok:false,error:t('core.app.winServiceBusy')};
     if (action==='refresh') {
       state.winService.error='';
       const wsStatus=await winService.queryStatus();
@@ -773,6 +839,7 @@ async function boot() {
       if (serviceActive()) {
         try {
           await winService.connectPipe({keepReconnecting:true});
+          void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
           const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
           if (snap) serviceHostState=snap;
         } catch {}
@@ -787,7 +854,7 @@ async function boot() {
     const hasActiveSession=()=>Boolean(controller.active || serviceHostState?.session || state.session);
     if (action==='install' || action==='start') {
       if (hasActiveSession()) {
-        state.winService.error='当前有正在进行的连接，请先断开后再切换为系统服务模式。';
+        state.winService.error=t('core.app.winServiceActiveSessionEnable');
         update();
         return {ok:false,error:state.winService.error};
       }
@@ -808,18 +875,21 @@ async function boot() {
           if (!disposed) await enable(true,true);
         }
       });
-      if (disposed) return {ok:false,error:'窗口已关闭'};
+      if (disposed) return {ok:false,error:t('core.app.windowClosed')};
       state.winService.busy=false;
       if (result.status) applyWinServiceStatus(result.status,result.ok ? '' : (result.error || ''));
       else state.winService.error=result.ok ? '' : (result.error || '');
       if (result.ok && result.hostStatus) serviceHostState=result.hostStatus;
+      if (result.ok && serviceActive()) {
+        void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
+      }
       lan?.refresh();
       update();
       return {ok:result.ok,error:result.error || '',winService:{...state.winService}};
     }
     if (action==='stop' || action==='uninstall') {
       if (hasActiveSession()) {
-        state.winService.error='当前有正在进行的连接，请先断开后再切换运行模式。';
+        state.winService.error=t('core.app.winServiceActiveSessionDisable');
         update();
         return {ok:false,error:state.winService.error};
       }
@@ -844,7 +914,7 @@ async function boot() {
           if (pref.read()) await enable(true,true);
         } : undefined
       });
-      if (disposed) return {ok:false,error:'窗口已关闭'};
+      if (disposed) return {ok:false,error:t('core.app.windowClosed')};
       state.winService.busy=false;
       if (result.status) applyWinServiceStatus(result.status,result.ok ? '' : (result.error || ''));
       else state.winService.error=result.ok ? '' : (result.error || '');
@@ -857,7 +927,7 @@ async function boot() {
       update();
       return {ok:result.ok,error:result.error || '',winService:{...state.winService}};
     }
-    return {ok:false,error:'不支持的服务操作。'};
+    return {ok:false,error:t('core.app.winServiceUnsupportedAction')};
   }
   if (isWin && !viewerProfile) {
     winService=createWinServiceClient({
@@ -872,14 +942,14 @@ async function boot() {
   }
   const handleWinServiceIpc=async(event,payload)=>{
     if (disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) {
-      return {ok:false,error:'无效的窗口请求。'};
+      return {ok:false,error:t('core.app.invalidWindowRequest')};
     }
     if (!isWin || viewerProfile || !winService) {
-      return {ok:false,error:'当前系统不支持 Windows 系统服务模式。'};
+      return {ok:false,error:t('core.app.winServiceUnsupported')};
     }
     const action=payload && typeof payload==='object' && !Array.isArray(payload) ? payload.action : null;
     if (!['install','start','stop','uninstall','refresh'].includes(action)) {
-      return {ok:false,error:'不支持的服务操作。'};
+      return {ok:false,error:t('core.app.winServiceUnsupportedAction')};
     }
     return handleWinServiceAction(action);
   };
@@ -913,7 +983,7 @@ async function boot() {
         case 'stop':
           if (serviceActive() && !controller.active && serviceHostState?.session?.id===id) {
             const cmd=serviceHostState.session.phase==='pairing' ? 'reject' : 'stopSession';
-            void winService.sendCommand(cmd,{id}).then(applyServiceHostSnapshot).catch(err=>warn(err.message || '停止服务会话失败'));
+            void winService.sendCommand(cmd,{id}).then(applyServiceHostSnapshot).catch(err=>warn(err.message || t('core.app.winServiceStopSessionFailed')));
             return;
           }
           controller.cancel(id); return;
@@ -922,7 +992,7 @@ async function boot() {
               serviceHostState.session.phase==='pairing') {
             const args={id,remember:payload===true};
             if (typeof serviceHostState.session.code==='string') args.code=serviceHostState.session.code;
-            void winService.sendCommand('approve',args).then(applyServiceHostSnapshot).catch(err=>warn(err.message || '批准配对失败'));
+            void winService.sendCommand('approve',args).then(applyServiceHostSnapshot).catch(err=>warn(err.message || t('core.app.winServiceApproveFailed')));
             return;
           }
           controller.command(id,action,payload); return;
@@ -955,20 +1025,38 @@ async function boot() {
             update();
           }
           return;
+        case 'locale':
+          if (id===undefined && LOCALES.includes(payload)) {
+            localeMode=normalizeLocale(payload);
+            state.locale=localeMode;
+            const resolved=resolveLocale(localeMode,systemLocale);
+            setLocale(resolved);
+            try { localePref.save(localeMode); } catch {}
+            rebuildMenu();
+            syncWindowTitle();
+            readStartup();
+            if (state.error) state.error=translateKnownMessage(state.error,resolved);
+            if (state.winService?.error) state.winService.error=translateKnownMessage(state.winService.error,resolved);
+            if (serviceActive() && winService) {
+              void winService.sendCommand('setLocale',{locale:resolved}).catch(()=>{});
+            }
+            update();
+          }
+          return;
         case 'allow':
           if(typeof payload==='boolean' && (!state.session || !payload)) {
             state.error='';
             if (serviceActive()) {
               void winService.sendCommand('setEnabled',{enabled:payload})
                 .then(applyServiceHostSnapshot)
-                .catch(err=>warn(err.message || '无法更新系统服务接入设置'));
+                .catch(err=>warn(err.message || t('core.app.winServiceSetEnabledFailed')));
             } else {
-              void enable(payload).catch(()=>warn('无法保存接入设置'));
+              void enable(payload).catch(()=>warn(t('core.app.saveAccessSettingFailed')));
             }
           }
           return;
         case 'permission':
-          if(['input','screen'].includes(payload)) void showPermission(payload).catch(()=>warn('请打开系统设置，手动授权。'));
+          if(['input','screen'].includes(payload)) void showPermission(payload).catch(()=>warn(t('core.app.openSystemSettingsManual')));
           return;
         case 'forget':
           if(typeof payload==='string') {
@@ -978,13 +1066,13 @@ async function boot() {
                   try { pairing.forget(payload); } catch {}
                   applyServiceHostSnapshot(snap);
                 })
-                .catch(err=>warn(err.message || '无法移除系统服务中的信任设备'));
+                .catch(err=>warn(err.message || t('core.app.winServiceForgetFailed')));
               return;
             }
             try { pairing.forget(payload);firstLogin?.revoke(payload);readStartup();update(); }
             catch {
               void enable(false);
-              warn('当前已撤销并关闭接入，但无法保存撤销记录。重启可能恢复旧信任，请检查存储后重新撤销。');
+              warn(t('core.app.forgetSaveFailed'));
             }
           }
           return;
@@ -1005,9 +1093,9 @@ async function boot() {
           if (state.error || state.localNetworkDenied) {
             state.error='';state.localNetworkDenied=false;update();
           }
-          if (viewerProfile && !valid()) return warn('主控资料或信任记录已改变，请重新打开应用。');
+          if (viewerProfile && !valid()) return warn(t('core.app.profileChangedReopen'));
           if (!available()) {
-            warn('无法确认本机桌面已解锁。若解锁后仍无法连接，请退出并重新打开 Uni Remote。');
+            warn(t('core.app.cannotVerifyUnlocked'));
             return;
           }
           refreshWifi();
@@ -1015,7 +1103,7 @@ async function boot() {
           return;
         default: controller.command(id,action,payload);
       }
-    } catch(error) {warn(error.message || '操作失败，请重试。');}
+    } catch(error) {warn(error.message || t('core.app.actionFailedRetry'));}
   }
   ipcMain.on('uni:cmd',handle);
   const check=setInterval(pollEnvironment,2500);
@@ -1030,7 +1118,7 @@ async function boot() {
     change();
     if (event==='lock-screen' || event==='suspend') {
       controller.active?.input?.freeze?.();
-      controller.stop('系统锁定或睡眠，共享已停止。');
+      controller.stop(t('core.app.lockedOrSleepSharing'));
     }
     else checkEnvironment();
     lan?.refresh();
@@ -1046,7 +1134,7 @@ async function boot() {
   installHostWindow({app,win,dialog,powerMonitor,platform,state,available:()=>available() && (review || !machine || output.ready()),busy:()=>firstLogin?.busy===true,
     stopHosting:session=>{
       if (controller.active?.view!==session) return;
-      controller.stop('本次共享已停止。「允许被控」仍开启，可从已配对的电脑重新连接。');
+      controller.stop(t('core.app.sharingStoppedKeepEnabled'));
     }});
   if (review) {
     win.once('focus',()=>status('ui-window-active'));
@@ -1055,13 +1143,13 @@ async function boot() {
   }
   recovery=installUIRecovery({app,win,powerMonitor,trace:status,
     stop:()=>{
-      controller.stop('界面未响应，已停止连接。');
+      controller.stop(t('core.app.uiUnresponsiveStopped'));
       exportStats.cancel();
     },
     reload:()=>win.loadFile(page),
     restored:()=>{
       if (disposed) return;
-      state.error='界面已恢复，请重新连接。';
+      state.error=t('core.app.uiRestoredReconnect');
       checkEnvironment();
       update();
     }
@@ -1103,6 +1191,7 @@ async function boot() {
     if (serviceActive()) {
       try {
         await winService.connectPipe({keepReconnecting:true});
+        void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
         const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
         if (!disposed && snap) serviceHostState=snap;
       } catch {}
@@ -1111,9 +1200,7 @@ async function boot() {
   lan=discover({identity:{name,platform,id:pairing.id},advertise:()=>!serviceActive() && canHost(),
     update:devices=>{state.devices=devices;update();},warn});
   if (!viewerProfile && !serviceActive() && pref.read()) await enable(true,true);
-  if (!disposed && selection) {
-    Menu.setApplicationMenu(Menu.buildFromTemplate([{role:'appMenu'},selection.menu(pairing.id,warn),{role:'editMenu'},fullscreenMenu()]));
-  }
+  if (!disposed) rebuildMenu();
   update();
   if (backgroundHost && state.enabled) status('listening');
   if (review) {
@@ -1127,15 +1214,15 @@ async function boot() {
       if (pins.length!==1 || pins[0].platform!=='darwin') return;
       try {
         const link=pairing.dial({host,port:PORT,expectedId:pins[0].id});
-        link.on('pair',()=>link.close('请核对已有设备信任。'));
+        link.on('pair',()=>link.close(t('core.app.verifyExistingTrust')));
         link.on('ready',()=>{
           if (!link.loginRequired || !link.nativeVideo || !link.trustedReconnect ||
-              link.peerId!==pins[0].id) link.close('目标不是已受信的系统登录窗口。');
+              link.peerId!==pins[0].id) link.close(t('core.app.notTrustedLoginWindow'));
         });
         const independent=app.commandLine.hasSwitch('review-headless');
         controller.attach(link,'viewer',host,{width:3840,height:2160,fps:120,cursorMode:'local',
           ...(independent?{virtual:true}:{})},PORT);
-      } catch {warn('无法启动登录预览，请重新连接。');}
+      } catch {warn(t('core.app.loginPreviewStartFailed'));}
     });
     // Launching the review process in the background must not alter the
     // current Space or keyboard focus. The owner opens it from the Dock.
@@ -1151,7 +1238,10 @@ async function boot() {
 async function bootWinServiceHost() {
   const dir=app.getPath('userData');
   const pref=sharingPreference(dir);
-  const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||'电脑').slice(0,64);
+  const systemLocale=detectSystemLocale();
+  const localePref=localePreference(dir);
+  setLocale(resolveLocale(localePref.read(),systemLocale));
+  const name=(os.hostname().replace(/\.local$/i,'').replace(/[\p{Cc}\p{Cf}]/gu,'').trim()||t('core.app.defaultDeviceName')).slice(0,64);
   const native=nativeVideo(null,app.isPackaged);
   const winDisplay=native ? createWinDisplay(app.isPackaged) : null;
   const primary=native && winDisplay ? createVirtualDisplay({api:winDisplay,screen,
@@ -1250,24 +1340,24 @@ async function bootWinServiceHost() {
   };
 
   async function prepare(useNative,settings,authentication=false) {
-    if (useNative!==true) throw Error('仅支持原生视频链路，拒绝兼容回退连接。');
-    if (authentication===true) throw Error('Windows 系统服务模式不支持锁屏登录会话。');
+    if (useNative!==true) throw Error(t('core.app.nativeVideoOnly'));
+    if (authentication===true) throw Error(t('core.app.winServiceNoLockLogin'));
     const saved=controller.active;
     const inSession=()=>saved===controller.active && state.enabled && mode()==='desktop';
     const alive=()=>inSession();
-    if (!inSession()) throw Error('系统会话已改变，请重新连接。');
-    if (settings.virtual && !primary) throw Error('当前系统不能创建独立主屏。');
+    if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
+    if (settings.virtual && !primary) throw Error(t('core.app.noVirtualPrimary'));
     let display=await selectHostDisplay({screen,primary,settings,alive});
     const hz=primary?.verifiedHz;
     if (primary?.valid() && Number.isFinite(hz)) {
       display={...display,displayFrequency:hz};
     }
-    if (!alive()) throw Error('会话已结束');
+    if (!alive()) throw Error(t('core.app.sessionEnded'));
     if (currentPrimary(screen)?.id!==display.id) {
-      throw Error('未找到可共享的主屏，请检查显示器连接。');
+      throw Error(t('core.app.noShareablePrimaryWin'));
     }
     if (!sameScreen(display,currentPrimary(screen))) {
-      throw Error('准备期间显示模式已改变。');
+      throw Error(t('core.app.displayModeChanged'));
     }
     shutdownActiveInput();
     const input=createInput(screen,{
@@ -1341,18 +1431,18 @@ async function bootWinServiceHost() {
         listener.on('error',()=>{
           if (server!==listener) return;
           void enable(false);
-          warn('接入服务中断，已关闭允许被控。');
+          warn(t('core.app.listenerInterrupted'));
         });
         state.enabled=true;
         state.error='';
       } catch {
-        if (epoch===listenEpoch) warn('无法开启接入，请检查防火墙与端口 '+PORT+' 是否被占用。');
+        if (epoch===listenEpoch) warn(t('core.app.listenerStartFailed',{port:PORT}));
         return;
       }
     }
     if (disposed) return;
     try { if (!restore) pref.save(state.enabled); }
-    catch { warn(state.enabled ? '允许被控已临时开启，无法保存设置。' : '当前接入已停止，设置保存失败。'); }
+    catch { warn(state.enabled ? t('core.app.sharingSaveFailedEnabled') : t('core.app.serviceSharingSaveFailedDisabled')); }
     update();
     lan?.refresh();
   }
@@ -1361,17 +1451,17 @@ async function bootWinServiceHost() {
     if (state.session?.role==='host' && activeDisplay &&
         (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
       controller.active?.input?.freeze?.();
-      controller.stop('主屏已更改，请重新检查并连接。');
+      controller.stop(t('core.app.primaryDisplayChanged'));
     }
     if (state.session?.host && !allowed(state.session.host)) {
-      controller.stop('网络已变更，请重新连接。');
+      controller.stop(t('core.app.networkChanged'));
     }
   }
   function reconcileConsole() {
     if (disposed || !state.session) return;
     if (mode()!=='desktop') {
       controller.active?.input?.freeze?.();
-      controller.stop('系统锁定或睡眠，桌面共享已停止。');
+      controller.stop(t('core.app.lockedOrSleepDesktop'));
     }
   }
   function pollEnvironment() {
@@ -1398,7 +1488,7 @@ async function bootWinServiceHost() {
     change();
     if (event==='lock-screen' || event==='suspend') {
       controller.active?.input?.freeze?.();
-      controller.stop('系统锁定或睡眠，共享已停止。');
+      controller.stop(t('core.app.lockedOrSleepSharing'));
     } else {
       pollEnvironment();
     }
@@ -1468,11 +1558,15 @@ async function bootWinServiceHost() {
       state.error='';
       await enable(enabled,false);
     },
+    setLocale:async nextLocale=>{
+      setLocale(resolveLocale(normalizeLocale(nextLocale),systemLocale));
+      update();
+    },
     approve:async({id,code,remember})=>{
       const s=state.session;
-      if (!s || s.phase!=='pairing') throw Error('当前没有待确认的配对请求');
-      if (id && s.id!==id) throw Error('配对会话已变化，请刷新重试');
-      if (code && s.code && s.code!==code) throw Error('配对码不匹配');
+      if (!s || s.phase!=='pairing') throw Error(t('core.app.noPendingPairing'));
+      if (id && s.id!==id) throw Error(t('core.app.pairingSessionChanged'));
+      if (code && s.code && s.code!==code) throw Error(t('core.app.pairingCodeMismatch'));
       controller.command(s.id,'approve',remember===true);
       update();
     },
@@ -1486,7 +1580,7 @@ async function bootWinServiceHost() {
     stopSession:async({id})=>{
       const s=state.session;
       if (s && (!id || s.id===id)) {
-        controller.stop('本次共享已停止。「允许被控」仍开启，可从已配对的电脑重新连接。');
+        controller.stop(t('core.app.sharingStoppedKeepEnabled'));
         update();
       }
     },
@@ -1547,13 +1641,17 @@ function launch() {
   else {
     app.on('window-all-closed',()=>app.quit());
     app.whenReady().then(()=>{
-      Menu.setApplicationMenu(isMac ? Menu.buildFromTemplate([{role:'appMenu'},{role:'editMenu'},fullscreenMenu()]) : null);
+      const systemLocale=detectSystemLocale();
+      let initialPref='system';
+      try { initialPref=localePreference(app.getPath('userData')).read(); } catch {}
+      setLocale(resolveLocale(initialPref,systemLocale));
+      applyApplicationMenu(null);
       return boot();
     }).catch(error=>{
       if (background) {status('boot-failed');return app.exit(70);}
-      dialog.showErrorBox('Uni Remote 启动失败',error.message);
+      dialog.showErrorBox(t('core.app.launchFailedTitle'),error.message);
       app.quit();
     });
   }
 }
-module.exports={launch,buildWindow,page,installPermissions,isWinSessionLocked};
+module.exports={launch,buildWindow,buildApplicationMenu,detectSystemLocale,page,installPermissions,isWinSessionLocked};

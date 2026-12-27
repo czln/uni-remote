@@ -1,6 +1,7 @@
 'use strict';
 const tls = require('node:tls');
 const {timingSafeEqual} = require('node:crypto');
+const {t} = require('../shared/i18n-main.mjs');
 
 const VIDEO_ALPN = 'uni-remote/video-2';
 const MEDIA_HIGH_WATER_MARK = 262144;
@@ -23,7 +24,7 @@ function mediaTransport(options, fingerprint) {
   const waiting = new Map();
   const channel = {...options, ALPNProtocols:[VIDEO_ALPN]};
   function verify(socket) {
-    if (socket.alpnProtocol !== VIDEO_ALPN || socket.isSessionReused()) throw Error('视频协商失败');
+    if (socket.alpnProtocol !== VIDEO_ALPN || socket.isSessionReused()) throw Error(t('main.mediaTls.negotiationFailed'));
     return fingerprint(socket.getPeerX509Certificate());
   }
   function accept(socket) {
@@ -60,7 +61,7 @@ function mediaTransport(options, fingerprint) {
         // An OS login surface can disappear just before the authenticated
         // control peer reports the transition. Hold only the control link.
         if (session.loginRequired && session.emit('loginMediaEnded')) return;
-        session.close('视频连接已中断，请重新连接。');
+        session.close(t('main.mediaTls.interrupted'));
       });
     }
     session.once('close',()=>{

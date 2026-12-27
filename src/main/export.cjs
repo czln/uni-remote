@@ -2,6 +2,7 @@
 const {writeFile}=require('node:fs/promises');
 const {serializeCsvAsync,serializeCsvChunks,MAX_ROWS}=require('./report.cjs');
 const {validRequest,createPulls,TransferError}=require('./export-chunks.cjs');
+const {t}=require('../shared/i18n-main.mjs');
 
 function viewing(s,id) {
   return typeof id==='string' && !!id && s && !s.authentication &&
@@ -22,7 +23,7 @@ function createExporter({getSession,pick,notify,request}) {
     const token=request ? payload.token : undefined;
     const reply=message=>request ? notify(id,message,token) : notify(id,message);
     if (current) {
-      if (current.id!==id || current.token!==token) reply('上一份采样仍在保存，请稍后重试。');
+      if (current.id!==id || current.token!==token) reply(t('main.export.busy'));
       return;
     }
     const tx=current={id,token,canceled:false};
@@ -33,23 +34,23 @@ function createExporter({getSession,pick,notify,request}) {
     if (request) tx.pulls=createPulls(id,payload,request,active);
     try {
       const {filePath,canceled}=await pick({
-        title:'导出本次会话性能数据',
+        title:t('main.export.dialogTitle'),
         defaultPath:'Uni-Remote-'+new Date().toISOString().replace(/[:.]/g,'-')+'.csv',
-        filters:[{name:'性能采样 CSV',extensions:['csv']}]
+        filters:[{name:t('main.export.filterName'),extensions:['csv']}]
       });
       if (!active()) return;
       if (canceled || !filePath) return reply('');
-      if (!/\.csv$/i.test(filePath)) return reply('请选择 .csv 文件名。');
+      if (!/\.csv$/i.test(filePath)) return reply(t('main.export.needCsv'));
       const csv=request ? await serializeCsvChunks(tx.pulls.read(),active)
         : await serializeCsvAsync(payload,active);
       if (csv===null || !active()) return;
       await writeFile(filePath,csv,{encoding:'utf8',mode:0o600,flag:'wx'});
-      if (active()) reply('已导出本次会话的性能采样。');
+      if (active()) reply(t('main.export.done'));
     } catch(error) {
       if (!active()) return;
-      if (error instanceof TransferError) return reply('采样传输中断或超时，请重新导出。');
+      if (error instanceof TransferError) return reply(t('main.export.transferFailed'));
       reply(error?.code==='EEXIST' ?
-        '文件已存在，请改用新文件名导出。' : '无法保存采样，请检查位置和写入权限。');
+        t('main.export.fileExists') : t('main.export.writeFailed'));
     } finally {current=undefined;}
   }
   exportStats.chunk=(id,payload)=>current?.pulls?.chunk(id,payload);

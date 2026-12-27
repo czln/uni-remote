@@ -2,12 +2,13 @@
 const {createControllerProfile}=require('./controller-profile.cjs');
 const {sharingPreference}=require('./sharing-preference.cjs');
 const {makePairing}=require('./pairing.cjs');
+const {t}=require('../shared/i18n.mjs');
 
 // Native local actions only. Never pass a locator, directory name, certificate
 // or command-line switch through a renderer, URL, discovery packet or IPC.
-const unavailable='原主控资料不可用。请检查资料位置、权限和原配对。';
-const busy='请先结束会话并在本机关闭「允许被控」和「登录后启动」，再切换主控资料。';
-const switched='主控资料选择已变更，请退出并重新打开 Uni Remote。';
+const unavailable=()=>t('core.controller.unavailable');
+const busy=()=>t('core.controller.busy');
+const switched=()=>t('core.controller.switched');
 function safeToSwitch(app,defaultDir) {
   try {
     const setting=app.getLoginItemSettings({type:'mainAppService'});
@@ -15,9 +16,9 @@ function safeToSwitch(app,defaultDir) {
       !sharingPreference(defaultDir).read();
   } catch {return false;}
 }
-const requireState=ok=>{if(!ok) throw Error(unavailable);};
+const requireState=ok=>{if(!ok) throw Error(unavailable());};
 const prompt=(message,detail,accept)=>({type:'question',message,detail,
-  buttons:['取消',accept],cancelId:0,defaultId:0,noLink:true});
+  buttons:[t('core.common.cancel'),accept],cancelId:0,defaultId:0,noLink:true});
 
 function controllerMenu({app,win,dialog,dir,defaultDir,options,local,canChoose=()=>true,
     store=createControllerProfile({home:app.getPath('home'),defaultDir}),create=makePairing,
@@ -38,7 +39,12 @@ function controllerMenu({app,win,dialog,dir,defaultDir,options,local,canChoose=(
     // supplied by a second instance to the regular application.
     committed=true;
     try {app.relaunch({args:[]});app.quit();}
-    catch {committed=false;throw Error(switched);}
+    catch {
+      committed=false;
+      const err=Error(switched());
+      err.code='PROFILE_SWITCHED';
+      throw err;
+    }
   }
   async function createViewer(entry,unchanged) {
     const {valid,credentials,saved}=store.inspect(entry.dir);
@@ -96,22 +102,21 @@ function controllerMenu({app,win,dialog,dir,defaultDir,options,local,canChoose=(
         try {
           requireState(unchanged?.());
           const conflict=!idle();
-          const message=conflict?'默认资料接入设置与仅作主控冲突。':unavailable;
-          const details='选择返回会移除资料位置记录，保留原配对和默认资料。'+
-            (conflict?'默认资料可能已开启被控，返回后会恢复原有接入和启动设置。':'');
+          const message=conflict?t('core.controller.conflictTitle'):unavailable();
+          const details=conflict?t('core.controller.recoveryDetailConflict'):t('core.controller.recoveryDetail');
           if (!foreground() && !await recoveryWindow()) return null;
           requireState(unchanged());
-          if (!await confirm(prompt(message,details,'返回默认资料')) || !foreground()) return null;
+          if (!await confirm(prompt(message,details,t('core.controller.restoreAction'))) || !foreground()) return null;
           requireState(unchanged() && (!idle())===conflict && store.clear());
           active=false;initial=null;
-        } catch {throw Error(unavailable);}
+        } catch {throw Error(unavailable());}
       }
     }
     return {pairing:await create(options)};
   }
   async function change(action,identity,warn) {
     if (pending || committed || !foreground()) return;
-    if (!canChoose() || !idle()) return warn(busy);
+    if (!canChoose() || !idle()) return warn(busy());
     pending=true;
     try {
       const guard=store.present()?store.guardSelection():()=>!store.present();
@@ -121,23 +126,21 @@ function controllerMenu({app,win,dialog,dir,defaultDir,options,local,canChoose=(
       const stillLocal=()=>foreground() && canChoose() && idle() && guard() && same(before,current());
       if (action==='restore') {
         if (!standard || !active || !before) return;
-        if (!await confirm(prompt('返回默认资料？','只移除主控资料位置记录，原配对仍保留。应用将重新打开。','返回默认资料'))) return;
+        if (!await confirm(prompt(t('core.controller.restoreTitle'),t('core.controller.restoreDetail'),t('core.controller.restoreAction')))) return;
         if (!stillLocal()) return;
         requireState(store.clear());
       } else {
         let target=dir;
         if (action==='select' && standard && !active) {
-          const choice=await dialog.showOpenDialog(win,{title:'选择已有 Uni Remote 主控资料',
-            buttonLabel:'选择资料目录',properties:['openDirectory','dontAddToRecent','noResolveAliases']});
+          const choice=await dialog.showOpenDialog(win,{title:t('core.controller.selectDialogTitle'),
+            buttonLabel:t('core.controller.selectDialogButton'),properties:['openDirectory','dontAddToRecent','noResolveAliases']});
           if (choice.canceled || !stillLocal()) return;
           requireState(choice.filePaths.length===1);
           target=choice.filePaths[0];
         } else if (action!=='current' || standard) return;
         // Require explicit local consent before reading the two files.
-        const detail=(before?'将替换上次的主控选择。':'')+
-          '应用会在原位置核对身份与信任记录，只记住目录和公开指纹。以后直接打开应用时，仅可连接双方都记住的设备。'+
-          '在「连接」菜单可返回默认资料。请只使用自己的配对目录。';
-        if (!await confirm(prompt('使用这套主控资料并重新打开？',detail,'仅作主控')) || !stillLocal()) return;
+        const detail=before?t('core.controller.useDetailReplace'):t('core.controller.useDetail');
+        if (!await confirm(prompt(t('core.controller.useTitle'),detail,t('core.controller.useAccept'))) || !stillLocal()) return;
         const profile=store.inspect(target);
         const checked=await create({...options,viewerProfile:profile});
         requireState(standard || checked.id===identity);
@@ -150,13 +153,16 @@ function controllerMenu({app,win,dialog,dir,defaultDir,options,local,canChoose=(
       }
       reopen();
     } catch (error) {
-      if (!win.isDestroyed()) warn(error?.message===switched?switched:unavailable);
+      if (!win.isDestroyed()) {
+        const switchedMsg=switched();
+        warn(error?.code==='PROFILE_SWITCHED' || error?.message===switchedMsg ? switchedMsg : unavailable());
+      }
     } finally {pending=false;}
   }
   function menu(identity,warn) {
-    const [label,action]=active?['返回默认资料','restore']:standard?
-      ['选择已有主控资料…','select']:['双击启动时使用当前主控资料…','current'];
-    return {label:'连接',submenu:[{label,click:()=>change(action,identity,warn)}]};
+    const [label,action]=active?[t('core.controller.restoreAction'),'restore']:standard?
+      [t('core.controller.menuSelect'),'select']:[t('core.controller.menuCurrent'),'current'];
+    return {label:t('menu.connect'),submenu:[{label,click:()=>change(action,identity,warn)}]};
   }
   return {start,menu,get busy(){return pending||committed;}};
 }

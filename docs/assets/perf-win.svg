@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 384" width="860" height="384" role="img" aria-labelledby="title desc">
-  <title id="title">Mac → Windows 实测性能概览</title>
-  <desc id="desc">Uni Remote 在 Windows 11 被控端与 macOS 主控端全屏 Direct-to-Display 下的实测帧率与端到端帧龄（中位与 P95）柱状图。</desc>
+  <title id="title">Mac → Windows Measured Performance</title>
+  <desc id="desc">Bar charts of Uni Remote measured frame rate and end-to-end frame age (median and P95) streaming from Windows 11 host to macOS viewer in fullscreen Direct-to-Display mode.</desc>
   <style>
     text {
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
     }
     .title { font-size: 17px; font-weight: 600; fill: #111827; }
     .subtitle { font-size: 13px; font-weight: 600; fill: #374151; }
@@ -19,10 +19,10 @@
 
   <rect width="860" height="384" fill="#ffffff"/>
 
-  <text x="36" y="40" class="title">Mac → Windows 实测性能概览</text>
+  <text x="36" y="40" class="title">Mac → Windows Measured Performance</text>
 
   <!-- Left chart: Measured FPS -->
-  <text x="36" y="78" class="subtitle">实测帧率（FPS，越高越好）</text>
+  <text x="36" y="74" class="subtitle">Measured Frame Rate (FPS, higher is better)</text>
 
   <g stroke="#e5e7eb" stroke-width="1">
     <line x1="72" y1="116" x2="416" y2="116"/>
@@ -57,20 +57,20 @@
 
   <g text-anchor="middle">
     <text x="130" y="296" class="cat">2560×1600 120</text>
-    <text x="130" y="311" class="cat-sub">独立主屏</text>
+    <text x="130" y="311" class="cat-sub">Virtual Primary</text>
     <text x="244" y="296" class="cat">4K 120</text>
-    <text x="244" y="311" class="cat-sub">HDR / 独立主屏</text>
+    <text x="244" y="311" class="cat-sub">HDR / Virtual Primary</text>
     <text x="358" y="296" class="cat">4K 60</text>
-    <text x="358" y="311" class="cat-sub">独立主屏</text>
+    <text x="358" y="311" class="cat-sub">Virtual Primary</text>
   </g>
 
   <!-- Right chart: End-to-End Frame Age (Median + P95) -->
-  <text x="472" y="78" class="subtitle">端到端帧龄（ms，越低越好）</text>
+  <text x="472" y="74" class="subtitle">End-to-End Frame Age (ms, lower is better)</text>
 
-  <rect x="724" y="68.5" width="10" height="10" rx="2" fill="#1e293b"/>
-  <text x="739" y="77.5" class="legend" fill="#111827">中位</text>
-  <rect x="776" y="68.5" width="10" height="10" rx="2" fill="#cbd5e1"/>
-  <text x="791" y="77.5" class="legend" fill="#6b7280">P95</text>
+  <rect x="718" y="88" width="10" height="10" rx="2" fill="#1e293b"/>
+  <text x="733" y="97" class="legend" fill="#111827">Median</text>
+  <rect x="786" y="88" width="10" height="10" rx="2" fill="#cbd5e1"/>
+  <text x="801" y="97" class="legend" fill="#6b7280">P95</text>
 
   <g stroke="#e5e7eb" stroke-width="1">
     <line x1="502" y1="116" x2="824" y2="116"/>
@@ -117,13 +117,13 @@
 
   <g text-anchor="middle">
     <text x="558" y="296" class="cat">2560×1600 120</text>
-    <text x="558" y="311" class="cat-sub">独立主屏</text>
+    <text x="558" y="311" class="cat-sub">Virtual Primary</text>
     <text x="663" y="296" class="cat">4K 120</text>
-    <text x="663" y="311" class="cat-sub">HDR / 独立主屏</text>
+    <text x="663" y="311" class="cat-sub">HDR / Virtual Primary</text>
     <text x="768" y="296" class="cat">4K 60</text>
-    <text x="768" y="311" class="cat-sub">独立主屏</text>
+    <text x="768" y="311" class="cat-sub">Virtual Primary</text>
   </g>
 
-  <text x="36" y="346" class="footnote">测试平台：Windows 11（RTX 3080 Ti，有线千兆）→ MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz），全屏 Direct-to-Display。</text>
-  <text x="36" y="364" class="footnote">4K 120Hz 原主屏 HDR 与独立主屏 UniVdd 均达 120.0 FPS 零丢帧，端到端帧龄 15.0–15.1 ms（P95 18.5–18.9 ms），右图取保守上限。</text>
+  <text x="36" y="346" class="footnote">Testbed: Windows 11 (RTX 3080 Ti, Gigabit Ethernet) → MacBook Pro (Apple M5 Pro, 5 GHz Wi-Fi Ch 149 / 80 MHz), fullscreen Direct-to-Display.</text>
+  <text x="36" y="364" class="footnote">4K 120Hz native HDR &amp; UniVdd virtual primary both hit 120.0 FPS (0 drops), 15.0–15.1 ms (P95 18.5–18.9 ms); right chart plots upper bound.</text>
 </svg>

@@ -6,6 +6,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { PIPE_NAME, MAX_IPC_LINE_BYTES, sanitizeHostStatus } = require('./win-service-host.cjs');
+const { t, translateKnownMessage } = require('../shared/i18n-main.mjs');
 
 const DEFAULT_STATUS_TIMEOUT_MS = 3000;
 const DEFAULT_ELEVATED_TIMEOUT_MS = 30000;
@@ -44,7 +45,7 @@ function resolveServiceExe({
 
 function quoteWinArg(arg) {
   const s = String(arg);
-  if (/[\x00-\x1f]/.test(s)) throw Error('参数包含非法控制字符');
+  if (/[\x00-\x1f]/.test(s)) throw Error(t('main.winServiceClient.controlCharArg'));
   if (s.length > 0 && !/[\s"]/.test(s)) return s;
   let out = '"';
   let backslashes = 0;
@@ -216,7 +217,7 @@ function createWinServiceClient({
       }
       return {
         ...parseServiceStatusJson('', true),
-        error: '无法查询系统服务状态',
+        error: t('main.winServiceClient.queryFailed'),
       };
     }
   }
@@ -291,7 +292,9 @@ function createWinServiceClient({
         }
         entry.resolve(msg.data);
       } else {
-        entry.reject(Error(typeof msg.error === 'string' && msg.error ? msg.error : '服务请求失败'));
+        entry.reject(Error(typeof msg.error === 'string' && msg.error
+          ? translateKnownMessage(msg.error)
+          : t('main.winServiceClient.requestFailed')));
       }
     }
   }
@@ -325,7 +328,7 @@ function createWinServiceClient({
   }
 
   function connectPipe({ keepReconnecting = true } = {}) {
-    if (disposed) return Promise.reject(Error('服务客户端已关闭'));
+    if (disposed) return Promise.reject(Error(t('main.winServiceClient.closed')));
     if (keepReconnecting) autoReconnect = true;
     if (socket && !socket.destroyed && socket.writable) return Promise.resolve();
     if (connectPromise) return connectPromise;
@@ -343,7 +346,7 @@ function createWinServiceClient({
         connectPromise = null;
         if (disposed) {
           conn.destroy();
-          if (!settled) { settled = true; reject(Error('服务客户端已关闭')); }
+          if (!settled) { settled = true; reject(Error(t('main.winServiceClient.closed'))); }
           return;
         }
         socket = conn;
@@ -383,13 +386,13 @@ function createWinServiceClient({
           socket = null;
           clearInterval(pollTimer);
           pollTimer = null;
-          rejectAllPending('与系统服务的本地通信已断开');
+          rejectAllPending(t('main.winServiceClient.pipeLost'));
           onDisconnect?.();
         }
         if (!settled) {
           settled = true;
           connectPromise = null;
-          reject(Error('无法连接到系统服务通道'));
+          reject(Error(t('main.winServiceClient.pipeConnectFailed')));
         }
         if (autoReconnect && !disposed) scheduleReconnect();
       });
@@ -407,26 +410,26 @@ function createWinServiceClient({
     const old = socket;
     socket = null;
     connectPromise = null;
-    rejectAllPending('已断开与系统服务的本地通信');
+    rejectAllPending(t('main.winServiceClient.pipeDisconnected'));
     if (old) {
       try { old.destroy(); } catch {}
     }
   }
 
   async function sendCommand(cmd, args = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, autoConnect = true } = {}) {
-    if (disposed) throw Error('服务客户端已关闭');
+    if (disposed) throw Error(t('main.winServiceClient.closed'));
     if ((!socket || socket.destroyed) && autoConnect) {
       await connectPipe({ keepReconnecting: autoReconnect });
     }
     if (!socket || socket.destroyed || !socket.writable) {
-      throw Error('未连接到系统服务');
+      throw Error(t('main.winServiceClient.notConnected'));
     }
     const reqId = nextReqId++;
     const payload = { reqId, cmd, ...(args && typeof args === 'object' ? args : {}) };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(reqId);
-        reject(Error('系统服务响应超时'));
+        reject(Error(t('main.winServiceClient.timeout')));
       }, timeoutMs);
       timer.unref?.();
       pending.set(reqId, { resolve, reject, timer });
@@ -468,15 +471,15 @@ function createWinServiceClient({
     restoreLocalHost,
     hasActiveSession,
   } = {}) {
-    if (busy) return { ok: false, error: '正在切换运行模式，请稍候。' };
+    if (busy) return { ok: false, error: t('main.winServiceClient.busy') };
     if (!supported) {
-      return { ok: false, error: '未找到 UniRemoteService.exe，当前无法切换为系统服务模式。' };
+      return { ok: false, error: t('main.winServiceClient.exeNotFoundEnable') };
     }
     if (hasActiveSession?.()) {
-      return { ok: false, error: '当前有正在进行的连接，请先断开后再切换为系统服务模式。' };
+      return { ok: false, error: t('main.winServiceClient.activeSessionEnable') };
     }
     if (!electronExe || typeof electronExe !== 'string') {
-      return { ok: false, error: '无法确定应用可执行文件路径。' };
+      return { ok: false, error: t('main.winServiceClient.missingExePath') };
     }
 
     busy = true;
@@ -501,10 +504,10 @@ function createWinServiceClient({
           exitCode,
           status,
           error: cancelled
-            ? '已取消管理员授权，当前保持普通模式。'
+            ? t('main.winServiceClient.enableUacCancelled')
             : exitCode === 5
-              ? '需要管理员权限才能安装并启动系统服务。'
-              : `切换为系统服务模式失败（错误码 ${exitCode}），已恢复普通模式。`,
+              ? t('main.winServiceClient.enableNeedAdmin')
+              : t('main.winServiceClient.enableFailedCode', { code: exitCode }),
         };
       }
 
@@ -517,7 +520,7 @@ function createWinServiceClient({
         return {
           ok: false,
           status,
-          error: '系统服务未能正常启动，已恢复普通模式。',
+          error: t('main.winServiceClient.enableStartFailed'),
         };
       }
       if (hostStatus) {
@@ -535,7 +538,7 @@ function createWinServiceClient({
       return {
         ok: false,
         status,
-        error: error?.message || '切换为系统服务模式失败，已恢复普通模式。',
+        error: error?.message ? translateKnownMessage(error.message) : t('main.winServiceClient.enableFailedFallback'),
       };
     } finally {
       busy = false;
@@ -549,12 +552,12 @@ function createWinServiceClient({
     reloadUserData,
     hasActiveSession,
   } = {}) {
-    if (busy) return { ok: false, error: '正在切换运行模式，请稍候。' };
+    if (busy) return { ok: false, error: t('main.winServiceClient.busy') };
     if (!supported) {
-      return { ok: false, error: '未找到 UniRemoteService.exe，当前无法管理系统服务。' };
+      return { ok: false, error: t('main.winServiceClient.exeNotFoundManage') };
     }
     if (hasActiveSession?.()) {
-      return { ok: false, error: '当前有正在进行的连接，请先断开后再切换运行模式。' };
+      return { ok: false, error: t('main.winServiceClient.activeSessionDisable') };
     }
 
     busy = true;
@@ -576,10 +579,10 @@ function createWinServiceClient({
           exitCode,
           status,
           error: cancelled
-            ? '已取消管理员授权，当前仍保持系统服务模式。'
+            ? t('main.winServiceClient.disableUacCancelled')
             : exitCode === 5
-              ? '需要管理员权限才能停止或卸载系统服务。'
-              : `${uninstall ? '卸载' : '停止'}系统服务失败（错误码 ${exitCode}）。`,
+              ? t('main.winServiceClient.disableNeedAdmin')
+              : t(uninstall ? 'main.winServiceClient.uninstallFailedCode' : 'main.winServiceClient.stopFailedCode', { code: exitCode }),
         };
       }
 
@@ -596,7 +599,9 @@ function createWinServiceClient({
       return {
         ok: false,
         status,
-        error: error?.message || `${uninstall ? '卸载' : '停止'}系统服务失败。`,
+        error: error?.message
+          ? translateKnownMessage(error.message)
+          : t(uninstall ? 'main.winServiceClient.uninstallFailedFallback' : 'main.winServiceClient.stopFailedFallback'),
       };
     } finally {
       busy = false;

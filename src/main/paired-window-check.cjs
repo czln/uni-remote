@@ -16,6 +16,7 @@ const {prepareDetachedLogin}=require('./detached-login.cjs');
 const {makePermissions}=require('./mac-permissions.cjs');
 const {sharingPreference}=require('./sharing-preference.cjs');
 const {interfaces,allowed,PORT}=require('./discovery.cjs');
+const {t}=require('../shared/i18n-main.mjs');
 
 function guardHost(dir) {
   // Require the existing local identity and a single explicit Mac pin before
@@ -175,7 +176,7 @@ async function run({app,mode,peer,report}) {
     };
     async function prepare(native,settings,authentication,allowDisplay,loginMode) {
       if (viewer || !authorize() || !native || !authentication || allowDisplay!==headless || settings.virtual)
-        throw Error('登录预览请求无效。');
+        throw Error(t('main.pairedWindowCheck.invalidLoginPreview'));
       const topology=lib.func('int ur_preview_topology()');
       const summary=lib.func('uint32_t ur_preview_steps(bool)');
       hostSteps=summary;
@@ -187,7 +188,7 @@ async function run({app,mode,peer,report}) {
           state.session.phase==='negotiating' && controller.active?.starting===true;
         if (lease || !authorized() || loginMode?.width!==desktop.width ||
             loginMode.height!==desktop.height || loginMode.fps!==desktop.fps) {
-          fail(-117);throw Error('无屏预览请求无效。');
+          fail(-117);throw Error(t('main.pairedWindowCheck.invalidHeadlessPreview'));
         }
         const trace=(phase,code)=>{
           if (done || !Number.isSafeInteger(code) ||
@@ -201,7 +202,7 @@ async function run({app,mode,peer,report}) {
               preparedMode?.width!==desktop.width || preparedMode.height!==desktop.height ||
               preparedMode.fps!==desktop.fps || machine.loginOutput.eligible()!==true)) throw Error();
         } catch {
-          fail(-118);throw Error('无法确认无屏状态。');
+          fail(-118);throw Error(t('main.pairedWindowCheck.headlessUnverified'));
         }
         report({phase:'provision',status:preparedMode?1:0});
         lease=createWindowLease({authorized,loginOutput:machine.loginOutput,mode:preparedMode,
@@ -214,12 +215,12 @@ async function run({app,mode,peer,report}) {
           report({phase:'source',status:1,width:display.bounds.width,height:display.bounds.height});
           return {display,input:{handle(){return false;},releaseAll(){return true;}}};
         } catch {
-          fail(-119);throw Error('无屏预览已停止。');
+          fail(-119);throw Error(t('main.pairedWindowCheck.headlessStopped'));
         }
       }
       if (lib.func('int ur_output_state()')()!==1) {
         fail(-116);
-        throw Error('显示输出未就绪，已停止预览。');
+        throw Error(t('main.pairedWindowCheck.outputNotReady'));
       }
       if (app.commandLine.hasSwitch('trial-sample-only')) {
         const trial=lib.func('int ur_preview_trial(int)');
@@ -228,23 +229,23 @@ async function run({app,mode,peer,report}) {
           await wait(40);
           if (!authorize()) {
             trial(3);
-            throw Error('会话已结束。');
+            throw Error(t('main.pairedWindowCheck.sessionEnded'));
           }
           code=trial(0);
         }
         finish('sample',code);
-        throw Error('已完成本地取样。');
+        throw Error(t('main.pairedWindowCheck.localSampleDone'));
       }
       let status=prepareWindow(mode==='host-window'?1:mode==='host-main'?4:2,rect);
       while (status===0) {
         await wait(35);
-        if (!authorize()) throw Error('登录预览已结束。');
+        if (!authorize()) throw Error(t('main.pairedWindowCheck.loginPreviewEnded'));
         status=prepareWindow(0,rect);
       }
       report({phase:'selection',status:summary(false)});
-      if (status!==1) {finish('source',status);throw Error('系统登录窗口不可用。');}
+      if (status!==1) {finish('source',status);throw Error(t('main.pairedWindowCheck.loginWindowUnavailable'));}
       const [x,y,width,height]=[0,4,8,12].map(i=>rect.readInt32LE(i));
-      if (!authorize() || width<16 || height<16) throw Error('登录窗口已改变。');
+      if (!authorize() || width<16 || height<16) throw Error(t('main.pairedWindowCheck.loginWindowChanged'));
       report({phase:'source',status,width,height});
       return {display:{id:0,scaleFactor:1,displayFrequency:30,bounds:{x,y,width,height}},
         input:{handle(){return false;},releaseAll(){return true;}}};
@@ -254,7 +255,7 @@ async function run({app,mode,peer,report}) {
       const {width,height}=format;
       if (media || !negotiated || !authorize() || !authentication || role!==(viewer?'viewer':'host') ||
           socket.remoteAddress!==peer || format.codec!=='H265' || format.fps!==30 || format.kbps!==40000 ||
-          (!viewer && displayId!==0)) throw Error('登录预览无效。');
+          (!viewer && displayId!==0)) throw Error(t('main.pairedWindowCheck.invalidPreview'));
       media=true;
       report({phase:'media',status:1,width,height});
       if (!viewer) {
@@ -263,8 +264,18 @@ async function run({app,mode,peer,report}) {
           report({phase:'sent',status:1,width,height});
           options.onReady();
         },onError(error){
-          const map=['视频连接中断','无法持续采集','硬件编码失败','硬件解码失败','Metal','收到不符合约定','视频传输超时','未收到可见'];
-          const code=map.findIndex(prefix=>error?.message?.startsWith(prefix));
+          const statusMap={'-1':0,'-2':1,'-3':2,'-4':3,'-5':4,'-6':5,'-7':6,'-9':7};
+          let code=Object.hasOwn(statusMap,String(error?.nativeStatus)) ? statusMap[String(error.nativeStatus)] : -1;
+          if (code<0 && error?.code==='LOGIN_FRAME_UNAVAILABLE') code=7;
+          if (code<0 && typeof error?.message==='string') {
+            const keys=[
+              'main.nativeVideo.err.connectionLost','main.nativeVideo.err.captureFailed',
+              'main.nativeVideo.err.encodeFailed','main.nativeVideo.err.decodeFailed',
+              'main.nativeVideo.err.metalFailed','main.nativeVideo.err.protocolError',
+              'main.nativeVideo.err.timeout','main.nativeVideo.loginFrameUnavailable'
+            ];
+            code=keys.findIndex(k=>error.message===t(k,null,'zh-CN') || error.message===t(k,null,'en'));
+          }
           fail(code<0?-110:-121-code);
         }});
       }
@@ -273,7 +284,7 @@ async function run({app,mode,peer,report}) {
       const release=lib.func('void ur_preview_release(void *)');
       const fd=Buffer.alloc(4,0xff);
       const handle=open(width,height,fd);
-      if (!handle) throw Error('解码器不可用。');
+      if (!handle) throw Error(t('main.pairedWindowCheck.decoderUnavailable'));
       let pipe,closed=false;
       receiver={
         read:()=>closed?0:read(handle),
@@ -299,7 +310,7 @@ async function run({app,mode,peer,report}) {
           const result=receiver.read();
           if (result) finish('received',result);
         },10);
-      } catch {finish('error',-112);throw Error('预览管道不可用。');}
+      } catch {finish('error',-112);throw Error(t('main.pairedWindowCheck.pipeUnavailable'));}
       return {stop:()=>finish('ended',-111)};
     }
     controller=new Controller({state,pairing,native,prepare,update,canResume:()=>false,

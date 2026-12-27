@@ -1,6 +1,7 @@
 'use strict';
 
 const os=require('node:os');
+const {t}=require('../shared/i18n.mjs');
 
 const TOP_TRIGGER_EDGE_PX=4;
 const NOTCH_STRIP_MIN_PX=20;
@@ -321,7 +322,7 @@ function installFullscreen({win,state,changed}) {
 }
 
 function fullscreenMenu() {
-  return {label:'显示',submenu:[{role:'togglefullscreen',accelerator:'Control+Command+F'}]};
+  return {label:t('menu.view'),submenu:[{role:'togglefullscreen',accelerator:'Control+Command+F'}]};
 }
 module.exports={
   installFullscreen,
