@@ -663,3 +663,256 @@ test('blocked screen suggestions reflect the measured near-4K mode and preserve 
   assert.deepEqual(f.closed,[]);
   await f.vd.release();
 });
+
+test('Windows dynamic display.id binding supports all 5 SIZES at integer and fractional DPI and locks slot.id after verify',async()=>{
+  const {sameScreen}=require('../src/main/console-state.cjs');
+  for (const [width,height,fps,scale,measuredHz] of [
+    [1920,1080,30,1,60],
+    [1920,1080,60,1,59.94],
+    [1920,1080,120,1.25,119.88],
+    [2560,1600,60,2,60],
+    [2560,1600,120,2,120],
+    [3024,1964,60,2,60],
+    [3024,1964,120,2,119.88],
+    [3840,2160,60,2,60],
+    [3840,2160,120,1.5,120],
+    [3840,2160,120,1.75,119.88],
+    [3520,1980,60,1,60],
+    [3520,1980,60,1.25,59.94],
+    [3520,1980,120,2,119.88],
+  ]) {
+    const goal={width,height,fps};
+    const vddDisplay={
+      id:2779098405,
+      scaleFactor:scale,
+      bounds:{x:0,y:0,width:Math.round(width/scale),height:Math.round(height/scale)},
+      displayFrequency:Math.round(measuredHz),
+    };
+    const verifyCalls=[];
+    const f=fixture({
+      primary:vddDisplay,
+      api:{
+        platform:'win32',
+        open(...args){f.opens.push(args);return 1n;},
+        id:()=>0,
+        hz:()=>Math.max(60,fps),
+        promote:()=>1,
+        valid:p=>p===1n && !f.closed.includes(p),
+        verify(id,primary,settings,hz,handle){
+          verifyCalls.push({id,primary,settings,hz,handle});
+          return {hz:measuredHz};
+        },
+        close(p){f.closed.push(p);return 10n;},
+        restored:()=>1,
+      },
+    });
+    const acquired=await f.vd.acquire(goal);
+    assert.deepEqual(f.opens,[[width,height,Math.max(60,fps)]]);
+    assert.equal(verifyCalls.length,1);
+    assert.equal(verifyCalls[0].id,2779098405);
+    assert.equal(verifyCalls[0].handle,1n);
+    assert.equal(f.vd.verifiedHz,measuredHz);
+    assert.equal(f.vd.active,true);
+    assert.equal(f.vd.valid(),true);
+    assert.equal(sameScreen(acquired,vddDisplay),true);
+    const fmt=resolveFormat(goal,acquired);
+    assert.deepEqual([fmt.width,fmt.height,fmt.fps],[width,height,fps]);
+
+    // Switching primary to a different monitor with identical dimensions must invalidate the locked slot.id.
+    f.primary={...vddDisplay,id:2528732444};
+    assert.equal(f.vd.valid(),false);
+    f.primary=vddDisplay;
+    assert.equal(f.vd.valid(),true);
+    assert.equal(await f.vd.release(),true);
+    assert.equal(f.vd.active,false);
+    assert.deepEqual(f.closed,[1n]);
+  }
+
+  // Fractional rounding mismatch (3520x1980 @ 150% DPI -> 2347*1.5 = 3520.5 -> 3521) is rejected cleanly.
+  const badFrac=fixture({
+    timeoutMs:150,
+    primary:{id:2779098405,scaleFactor:1.5,bounds:{x:0,y:0,width:2347,height:1320},displayFrequency:60},
+    api:{platform:'win32',id:()=>0,hz:()=>60,promote:()=>1,valid:()=>true,verify:()=>({hz:60})},
+  });
+  await assert.rejects(badFrac.vd.acquire({width:3520,height:1980,fps:60}),/读取新主屏超时/);
+});
+
+test('Windows dynamic binding waits for Electron WM_DISPLAYCHANGE instead of binding stale pre-promotion physical primary',async()=>{
+  const lgTv={id:2528732444,scaleFactor:2,bounds:{x:0,y:0,width:1920,height:1080},displayFrequency:120};
+  const vdd={id:2779098405,scaleFactor:2,bounds:{x:0,y:0,width:1920,height:1080},displayFrequency:120};
+  let currentPrimary=lgTv;
+  let allDisplays=[lgTv];
+  let pollsAfterPromote=0;
+  let promoted=false;
+  const verifiedIds=[];
+  const f=fixture({
+    timeoutMs:2000,
+    screen:{
+      getPrimaryDisplay(){
+        if (promoted && ++pollsAfterPromote===3) {
+          currentPrimary=vdd;
+          allDisplays=[vdd,{...lgTv,bounds:{x:1920,y:0,width:1920,height:1080}}];
+        }
+        return currentPrimary;
+      },
+      getAllDisplays:()=>allDisplays,
+    },
+    api:{
+      platform:'win32',
+      open(...args){f.opens.push(args);return 7n;},
+      id:()=>0,
+      hz:()=>120,
+      promote(){promoted=true;return 1;},
+      valid:()=>true,
+      verify(id){verifiedIds.push(id);return {hz:119.88};},
+      close(p){f.closed.push(p);return 1n;},
+      restored:()=>1,
+    },
+  });
+  const acquired=await f.vd.acquire({width:3840,height:2160,fps:120});
+  assert.equal(acquired.id,2779098405);
+  assert.deepEqual(verifiedIds,[2779098405]);
+  assert.equal(f.vd.valid(),true);
+  currentPrimary=lgTv;
+  assert.equal(f.vd.valid(),false);
+  assert.equal(await f.vd.release(),true);
+});
+
+test('Windows virtual display reports Windows-specific errors and polls uint64_t restore tokens',async()=>{
+  for (const [promoteVal,pattern] of [
+    [0,/Windows.*主屏超时/],
+    [-2,/Windows.*原布局没有变化/],
+  ]) {
+    const f=fixture({
+      timeoutMs:130,
+      api:{platform:'win32',id:()=>0,promote:()=>promoteVal},
+    });
+    await assert.rejects(f.vd.acquire(hd),pattern);
+    assert.deepEqual(f.closed,[101]);
+  }
+
+  // uint64_t BigInt restore token polls 0 -> 0 -> 1 cleanly.
+  const states=[0,0,1];
+  const seenTokens=[];
+  const warnings=[];
+  const bigToken=0x1_0000_0007n;
+  const fOk=fixture({
+    onRestoreError:msg=>warnings.push(msg),
+    primary:{id:2779098405,scaleFactor:1,bounds:{x:0,y:0,width:1920,height:1080},displayFrequency:60},
+    api:{
+      platform:'win32',
+      id:()=>0,
+      hz:()=>60,
+      promote:()=>1,
+      valid:()=>true,
+      verify:()=>({hz:60}),
+      close(p){fOk.closed.push(p.id);return bigToken;},
+      restored(tok){seenTokens.push(tok);return states.shift();},
+    },
+  });
+  await fOk.vd.acquire(hd);
+  assert.equal(await fOk.vd.release(),true);
+  assert.deepEqual(seenTokens,[bigToken,bigToken,bigToken]);
+  assert.deepEqual(warnings,[]);
+
+  // Windows restore state -1 reports RESTORE_FAILED cleanly.
+  const failWarnings=[];
+  const fFail=fixture({
+    onRestoreError:msg=>failWarnings.push(msg),
+    primary:{id:2779098405,scaleFactor:1,bounds:{x:0,y:0,width:1920,height:1080},displayFrequency:60},
+    api:{
+      platform:'win32',
+      id:()=>0,
+      hz:()=>60,
+      promote:()=>1,
+      valid:()=>true,
+      verify:()=>({hz:60}),
+      close(p){fFail.closed.push(p.id);return 42n;},
+      restored:()=>-1,
+    },
+  });
+  await fFail.vd.acquire(hd);
+  assert.equal(await fFail.vd.release(),false);
+  assert.equal(failWarnings.length,1);
+  assert.match(failWarnings[0],/未能还原/);
+});
+
+test('virtual-display and host-display forward exclusive:true on win32 and leave macOS api.open 3-arg untouched',async()=>{
+  const {selectHostDisplay}=require('../src/main/host-display.cjs');
+  const goal={width:2560,height:1600,fps:60};
+
+  // 1. Windows host via selectHostDisplay forwards virtualExclusive:true -> api.open(w, h, hz, true).
+  const winDisplay={id:2779098405,scaleFactor:2,bounds:{x:0,y:0,width:1280,height:800},displayFrequency:60};
+  const winScreen={getPrimaryDisplay:()=>winDisplay,getAllDisplays:()=>[winDisplay]};
+  const winEx=fixture({
+    primary:winDisplay,
+    screen:winScreen,
+    api:{
+      platform:'win32',
+      open(...args){winEx.opens.push(args);return 1n;},
+      id:()=>0,
+      hz:()=>60,
+      promote:()=>1,
+      valid:()=>true,
+      verify:()=>({hz:60}),
+      close(p){winEx.closed.push(p);return 1n;},
+      restored:()=>1,
+    },
+  });
+  const acquiredWinEx=await selectHostDisplay({
+    screen:winScreen,
+    primary:winEx.vd,
+    settings:{...goal,virtual:true,virtualExclusive:true},
+    alive:()=>true,
+  });
+  assert.equal(acquiredWinEx.id,2779098405);
+  assert.deepEqual(winEx.opens,[[2560,1600,60,true]]);
+  await winEx.vd.release();
+
+  // Direct acquire with explicit { exclusive: true } and { exclusive: false } override on win32.
+  await winEx.vd.acquire(goal,()=>true,{exclusive:true});
+  assert.deepEqual(winEx.opens.at(-1),[2560,1600,60,true]);
+  await winEx.vd.release();
+
+  await winEx.vd.acquire({...goal,virtualExclusive:true},()=>true,{exclusive:false});
+  assert.deepEqual(winEx.opens.at(-1),[2560,1600,60]);
+  await winEx.vd.release();
+
+  // Windows host without virtualExclusive keeps default non-exclusive 3-arg open call.
+  await selectHostDisplay({
+    screen:winScreen,
+    primary:winEx.vd,
+    settings:{...goal,virtual:true},
+    alive:()=>true,
+  });
+  assert.deepEqual(winEx.opens.at(-1),[2560,1600,60]);
+  await winEx.vd.release();
+
+  // 2. macOS host (both platform:'darwin' and omitted platform) ignores exclusive completely -> 3-arg api.open!
+  for (const platform of ['darwin',undefined]) {
+    const macDisplay=display(101,goal,2,60);
+    const macScreen={getPrimaryDisplay:()=>macDisplay};
+    const macF=fixture({
+      primary:macDisplay,
+      screen:macScreen,
+      api:{
+        ...(platform?{platform}:{}),
+        open(...args){macF.opens.push(args);return {id:101};},
+        valid:()=>true,
+      },
+    });
+    const acquiredMac=await selectHostDisplay({
+      screen:macScreen,
+      primary:macF.vd,
+      settings:{...goal,virtual:true,virtualExclusive:true},
+      alive:()=>true,
+    });
+    assert.equal(acquiredMac,macDisplay);
+    assert.deepEqual(macF.opens,[[2560,1600,60]]);
+    await macF.vd.release();
+
+    await macF.vd.acquire(goal,()=>true,{exclusive:true});
+    assert.deepEqual(macF.opens,[[2560,1600,60],[2560,1600,60]]);
+    await macF.vd.release();
+  }
+});

@@ -88,7 +88,7 @@ test('a hidden window returns on Dock activation and a second launch without tri
 });
 
 test('no close prompt in development, on other platforms, when disabled, or while a session is active',()=>{
-  for(const options of [{packaged:false},{platform:'win32'},{platform:'linux'}]) {
+  for(const options of [{packaged:false},{platform:'win32',packaged:false},{platform:'linux'}]) {
     const f=fixture(options);
     assert(!f.close(1));
     assert.equal(f.dialogs.length,0);

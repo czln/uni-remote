@@ -329,12 +329,12 @@ test('a second pinned media stream is bound to a ready Mac session and closes on
 });
 
 test('native video needs support on both ends, and an explicit host reservation', {timeout:5000}, async t=>{
-  const {connect,a,b,node}=await setup(t,{nativeVideo:true});
-  const legacy=await connect(a,b);
+  const {connect,a,node}=await setup(t,{nativeVideo:true});
+  const legacy=await connect(a,await node('legacy','旧版','win32',{nativeVideo:false}));
   await approve(legacy,false,false);
   assert.equal(legacy.client.nativeVideo,false);
   assert.equal(legacy.server.nativeVideo,false);
-  assert.equal(legacy.client.openVideo(()=>assert.fail('mixed platform')),false);
+  assert.equal(legacy.client.openVideo(()=>assert.fail('missing native video')),false);
   const same=await connect(a,await node('c','Mac','darwin'));
   await approve(same,false,false);
   const ended=once(same.client,'close');
@@ -382,7 +382,7 @@ test('only a silent post-TLS disconnect before hello suggests checking the contr
   assert.equal(disconnect(),'无法验证对方设备证书');
 });
 
-test('feature negotiation requires both macOS peers, both opt-ins and native video', {timeout:5000}, async t=>{
+test('feature negotiation requires supported peers, both opt-ins and native video', {timeout:5000}, async t=>{
   const {a,b,node,connect}=await setup(t,macFeatures);
   for (const [options,video,display,login] of [
     [{},true,true,true],
@@ -390,7 +390,8 @@ test('feature negotiation requires both macOS peers, both opt-ins and native vid
     [{lockScreen:false},true,true,false],
     [{independentDisplay:false,lockScreen:false},true,false,false],
     [{nativeVideo:false},false,false,false],
-    [{platform:'win32'},false,false,false],
+    [{platform:'win32'},true,true,false],
+    [{platform:'win32',independentDisplay:false},true,false,false],
   ]) {
     const next=await node('other','兼容测试','darwin',options);
     for (const [from,to] of [[a,next],[next,b]]) {

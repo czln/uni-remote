@@ -203,22 +203,22 @@
             <div class="advanced-wrap">
               <button type="button" id="advanced-trigger" class="spec-btn" aria-expanded="false" aria-controls="advanced-panel">
                 <svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg>
-                <span>微调</span>
+                <span>高级设置</span>
                 <span id="advanced-summary" class="spec-summary">2帧</span>
               </button>
               <div id="advanced-panel" class="popover-panel" data-open="false">
                 <div class="popover-head">
-                  <span>高级串流参数</span>
-                  <button type="button" id="advanced-close" class="square" aria-label="关闭高级参数">
+                  <span>高级设置</span>
+                  <button type="button" id="advanced-close" class="square" aria-label="关闭高级设置">
                     <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
                   </button>
                 </div>
-                <label class="video-choice" id="latest-frame-choice" title="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+                <label class="video-choice" id="latest-frame-choice" title="仅用于原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
                   <span class="choice-copy">
                     <strong>最新帧策略</strong>
                     <small>画面积压时优先编码最新帧</small>
                   </span>
-                  <input type="checkbox" id="latest-frame" aria-description="仅用于 Mac 原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
+                  <input type="checkbox" id="latest-frame" aria-description="仅用于原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。">
                 </label>
                 <label class="video-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
                   <span class="choice-copy">
@@ -227,19 +227,26 @@
                   </span>
                   <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。">
                 </label>
-                <label class="video-choice slot-choice" id="encoder-slots-choice" title="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+                <label class="video-choice slot-choice" id="encoder-slots-choice" title="仅用于原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
                   <span class="choice-copy">
                     <strong>编码流水</strong>
                   </span>
                   <span class="select">
-                    <select id="encoder-slots" aria-label="编码流水模式" aria-description="仅用于 Mac 原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
+                    <select id="encoder-slots" aria-label="编码流水模式" aria-description="仅用于原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。">
                       <option value="2" selected>2 帧流水 · 追帧率</option>
                       <option value="1">1 帧零排队 · 追延迟</option>
                     </select>
                     <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
                   </span>
                 </label>
-                <p id="display-mode-hint" class="display-mode-hint">无屏 Mac 可选「独立主屏」。接有外屏时不切换布局，外屏休眠时会停止连接。</p>
+                <label class="video-choice" id="virtual-exclusive-choice" title="使用独立主屏时临时停用被控端的其他物理显示器，断开后自动恢复原布局。仅对 Windows 有效，下次连接生效。">
+                  <span class="choice-copy">
+                    <strong>使用独立主屏时关闭物理屏</strong>
+                    <small>临时停用其他物理显示器，断开自动恢复（仅对 Windows 有效）</small>
+                  </span>
+                  <input type="checkbox" id="virtual-exclusive" checked aria-description="使用独立主屏时临时停用被控端的其他物理显示器，断开后自动恢复原布局。仅对 Windows 有效，下次连接生效。">
+                </label>
+                <p id="display-mode-hint" class="display-mode-hint">支持独立主屏的 Mac 与 Windows 可选「独立主屏」。原主屏模式不切换布局，主屏休眠时会停止连接。</p>
               </div>
             </div>
           </div>
@@ -288,7 +295,7 @@
         <span id="flash-progress" class="mode-badge" role="status" hidden></span>
         <span id="viewer-login" class="login-badge" title="登录时仅显示本机鼠标指针" hidden><svg class="icon"><use href="#i-shield"/></svg><span id="login-kind">macOS 系统登录</span></span>
         <span class="dot"></span><strong class="truncate" id="viewer-name"></strong>
-        <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控 Mac 的虚拟主屏" hidden>独立主屏</span>
+        <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控端的独立虚拟主屏" hidden>独立主屏</span>
       </div>
       <span id="login-input-hint" class="login-input-hint" hidden>黑屏或仅有壁纸时，请勿输入密码</span>
       <button type="button" id="confirm-login-surface" class="primary" aria-describedby="login-input-hint" hidden disabled>已看到登录界面，启用键鼠</button>
@@ -296,8 +303,8 @@
       <span id="stream-timer" class="login-timer" role="timer" aria-atomic="true" hidden></span>
       <div class="metrics" id="session-metrics" aria-label="实际接收统计">
         <span id="size-stat" title="实际分辨率"></span>
-        <span id="fps-stat" title="Metal 实际呈现帧率"></span>
-        <span id="age-stat" title="最近 10 秒采集回调至 Metal 呈现的估算中位数"></span>
+        <span id="fps-stat" title="原生实际呈现帧率"></span>
+        <span id="age-stat" title="最近 10 秒采集回调至原生呈现的估算中位数"></span>
         <span id="rate-stat" title="接收码率"></span>
         <span id="rtt-stat" title="网络往返时间"></span>
         <span id="loss-stat" title="原生视频传输通道"></span>

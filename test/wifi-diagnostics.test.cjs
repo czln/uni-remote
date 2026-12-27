@@ -509,6 +509,77 @@ test('evaluateWifiDiagnostics handles EU Ch44, 2.4GHz, wired, high baseline RTT,
   assert.equal(evaluateWifiDiagnostics(idleSpikes, wired).kind, 'none');
 });
 
+test('evaluateWifiDiagnostics never false-positives awdl_active on healthy-Wi-Fi desktop pauses while still catching real AWDL spikes', async () => {
+  const {evaluateWifiDiagnostics} = await import('../src/renderer/wifi-diagnostics.mjs');
+  const wifiCh149 = parseAirPortProfile(makeAirPortJson({channel: '149 (5GHz, 80MHz)', countryCode: 'CN'}), AWDL_IFACES);
+  const wifiCh36 = parseAirPortProfile(makeAirPortJson({channel: '36 (5GHz, 160MHz)', countryCode: 'CN'}), AWDL_IFACES);
+  const wired = parseAirPortProfile(makeAirPortJson({status: 'spairport_status_off'}), NO_AWDL_IFACES);
+
+  // (a) Healthy-Wi-Fi real-desktop pauses (freezeMaxMs 80..3000 ms, mediaAckP95 <= 10 ms, transitP95 <= 8 ms)
+  // MUST NEVER trigger awdl_active on optimal Ch149, off-channel Ch36, or wired!
+  const desktopPauses = [
+    {elapsedMs: 3000, fps: 95, presentFps: 95, rtt: 3.4, rttP50Ms: 3.3, videoRttMaxMs: 5.1, mediaAckP95Ms: 6.0, transitP95Ms: 5.0, freezeMaxMs: 80, tcpRetransmits: 0},
+    {elapsedMs: 4000, fps: 63, presentFps: 63, rtt: 3.6, rttP50Ms: 3.4, videoRttMaxMs: 6.2, mediaAckP95Ms: 6.5, transitP95Ms: 4.8, freezeMaxMs: 195, tcpRetransmits: 0},
+    {elapsedMs: 5000, fps: 44, presentFps: 44, rtt: 4.1, rttP50Ms: 3.5, videoRttMaxMs: 14.9, mediaAckP95Ms: 8.3, transitP95Ms: 6.1, freezeMaxMs: 482, tcpRetransmits: 0},
+    {elapsedMs: 6000, fps: 12, presentFps: 12, rtt: 3.5, rttP50Ms: 3.4, videoRttMaxMs: 5.5, mediaAckP95Ms: 7.2, transitP95Ms: 5.2, freezeMaxMs: 515, tcpRetransmits: 0},
+    {elapsedMs: 7000, fps: 58, presentFps: 58, rtt: 3.2, rttP50Ms: 3.3, videoRttMaxMs: 4.9, mediaAckP95Ms: 5.8, transitP95Ms: 4.4, freezeMaxMs: 3017, tcpRetransmits: 0},
+    {elapsedMs: 8000, fps: 80, presentFps: 80, rtt: 3.8, rttP50Ms: 3.5, videoRttMaxMs: 7.0, mediaAckP95Ms: 6.9, transitP95Ms: 5.3, freezeMaxMs: 321, tcpRetransmits: 0}
+  ];
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, wifiCh149).kind, 'optimal');
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, wifiCh149).warnBadge, false);
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, wifiCh36).kind, 'channel_advisory');
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, wifiCh36).warnBadge, false);
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, wired).kind, 'none');
+  assert.equal(evaluateWifiDiagnostics(desktopPauses, null).kind, 'none');
+
+  // Historical stale cumulative tcpRetransmits (unchanged across samples) + desktop pauses must NOT trigger awdl_active
+  const staleRetransmitPauses = desktopPauses.map(s => ({...s, tcpRetransmits: 1}));
+  assert.equal(evaluateWifiDiagnostics(staleRetransmitPauses, wifiCh149).kind, 'optimal');
+  assert.equal(evaluateWifiDiagnostics(staleRetransmitPauses, wifiCh36).kind, 'channel_advisory');
+
+  // Near-static low-FPS desktop (< 10 FPS) with mild network bump must NOT trigger awdl_active via freeze alone
+  const lowFpsStatic = [
+    {elapsedMs: 3000, fps: 2, presentFps: 2, rtt: 4, rttP50Ms: 4, mediaAckP95Ms: 28, transitP95Ms: 12, freezeMaxMs: 500},
+    {elapsedMs: 4000, fps: 3, presentFps: 3, rtt: 4, rttP50Ms: 4, mediaAckP95Ms: 26, transitP95Ms: 12, freezeMaxMs: 400},
+    {elapsedMs: 5000, fps: 2, presentFps: 2, rtt: 4, rttP50Ms: 4, mediaAckP95Ms: 27, transitP95Ms: 12, freezeMaxMs: 450}
+  ];
+  assert.equal(evaluateWifiDiagnostics(lowFpsStatic, wifiCh149).kind, 'optimal');
+
+  // (b) Genuine AWDL network spikes STILL trigger awdl_active cleanly:
+  // 1. Strong mediaAckP95Ms >= 45 alone (even without freezeMaxMs)
+  const ackSpikes = [
+    {elapsedMs: 3000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 48, transitP95Ms: 18, freezeMaxMs: 20},
+    {elapsedMs: 4000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 62, transitP95Ms: 22, freezeMaxMs: 25},
+    {elapsedMs: 5000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 55, transitP95Ms: 19, freezeMaxMs: 18}
+  ];
+  assert.equal(evaluateWifiDiagnostics(ackSpikes, wifiCh36).kind, 'awdl_active');
+  assert.equal(evaluateWifiDiagnostics(ackSpikes, wifiCh36).warnBadge, true);
+
+  // 2. Strong transitP95Ms >= 40 alone
+  const transitSpikes = [
+    {elapsedMs: 3000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 20, transitP95Ms: 42, freezeMaxMs: 30},
+    {elapsedMs: 4000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 22, transitP95Ms: 50, freezeMaxMs: 30},
+    {elapsedMs: 5000, fps: 60, rttP50Ms: 4.5, mediaAckP95Ms: 25, transitP95Ms: 44, freezeMaxMs: 30}
+  ];
+  assert.equal(evaluateWifiDiagnostics(transitSpikes, wifiCh36).kind, 'awdl_active');
+
+  // 3. freezeMaxMs >= 65 + elevated network tail (mediaAckP95 >= 25 or transitP95 >= 20 or rtt >= 20 or increasing tcpRetransmits) during active motion
+  const corroboratedFreeze = [
+    {elapsedMs: 3000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 28, transitP95Ms: 12, freezeMaxMs: 75, tcpRetransmits: 0},
+    {elapsedMs: 4000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 12, transitP95Ms: 22, freezeMaxMs: 82, tcpRetransmits: 0},
+    {elapsedMs: 5000, fps: 60, rtt: 22, rttP50Ms: 4.5, mediaAckP95Ms: 12, transitP95Ms: 12, freezeMaxMs: 78, tcpRetransmits: 0}
+  ];
+  assert.equal(evaluateWifiDiagnostics(corroboratedFreeze, wifiCh36).kind, 'awdl_active');
+
+  const retransmitFreeze = [
+    {elapsedMs: 2000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 8, transitP95Ms: 6, freezeMaxMs: 16, tcpRetransmits: 0},
+    {elapsedMs: 3000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 8, transitP95Ms: 6, freezeMaxMs: 80, tcpRetransmits: 1},
+    {elapsedMs: 4000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 8, transitP95Ms: 6, freezeMaxMs: 85, tcpRetransmits: 2},
+    {elapsedMs: 5000, fps: 60, rtt: 4.5, rttP50Ms: 4.5, mediaAckP95Ms: 8, transitP95Ms: 6, freezeMaxMs: 90, tcpRetransmits: 3}
+  ];
+  assert.equal(evaluateWifiDiagnostics(retransmitFreeze, wifiCh36).kind, 'awdl_active');
+});
+
 // ---------------------------------------------------------------------------
 // 5. Performance panel HUD integration + onHudDirty hook
 // ---------------------------------------------------------------------------

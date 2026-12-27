@@ -35,6 +35,8 @@ row('Numpad0 Numpad1 Numpad2 Numpad3 Numpad4 Numpad5 Numpad6 Numpad7 Numpad8 Num
   [82, 83, 84, 85, 86, 87, 88, 89, 91, 92], [82, 79, 80, 81, 75, 76, 77, 71, 72, 73]);
 row('NumpadDecimal NumpadDivide NumpadMultiply NumpadSubtract NumpadAdd NumpadEnter',
   [65, 75, 67, 78, 69, 76], [83, 0xe035, 55, 74, 78, 0xe01c]);
+row('CapsLock PrintScreen Pause ContextMenu',
+  [57, 105, 113, 110], [58, 0xe037, 69, 0xe05d]);
 
 const shapes = new Map([
   ['key', ['code', 'down']], ['reset', []], ['move', ['x', 'y']],
@@ -54,7 +56,7 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize, loginSurface, outputReady } = {}) {
+function createInput(screen, { displayId, platform = process.platform, ffi = require('koffi'), loginOwner, authorize, loginSurface, outputReady, ownWindow } = {}) {
   if (platform==='darwin' && typeof outputReady!=='function') throw Error('无法核实显示状态，已禁止键鼠输入。');
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
       displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error('登录窗口不可用。');
@@ -69,7 +71,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
     }
     return !frozen;
   }
-  const native = platform === 'darwin' ? createMac(ffi,loginOwner,canPost) : platform === 'win32' ? createWindows(ffi) : null;
+  const native = platform === 'darwin' ? createMac(ffi,loginOwner,canPost) : platform === 'win32' ? createWindows(ffi, { ownWindow }) : null;
   if (!native) throw new Error('仅支持 macOS 和 Windows 键鼠控制');
   const held = new Set();
   const buttons = new Set();
@@ -84,21 +86,34 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
 
   function setKey(key, down) {
     const repeat = held.has(key);
-    if (!repeat && !down) return;
-    if (repeat && down && key.mask) return;
-    native.key(key, down, down ? modifiers() | key.mask : modifiers(key), down && repeat);
-    if (down) held.add(key);
-    else held.delete(key);
+    if (!repeat && !down) return true;
+    if (repeat && down && key.mask) return true;
+    const accepted = native.key(key, down, down ? modifiers() | key.mask : modifiers(key), down && repeat) !== false;
+    if (down) {
+      if (accepted) held.add(key);
+    } else {
+      held.delete(key);
+    }
+    return accepted;
   }
 
   function setButton(button, down) {
-    if (buttons.has(button) === down) return;
-    native.button(button, down, point, modifiers());
-    if (down) buttons.add(button);
-    else buttons.delete(button);
+    if (buttons.has(button) === down) return true;
+    const accepted = native.button(button, down, point, modifiers()) !== false;
+    if (down) {
+      if (accepted) buttons.add(button);
+    } else {
+      buttons.delete(button);
+    }
+    return accepted;
   }
 
   function releaseAll() {
+    const canceled = native.cancelOwnWindow?.();
+    if (canceled) {
+      for (const button of canceled.buttons) buttons.delete(button);
+      for (const key of [...held]) if (canceled.keys.has(key.win)) held.delete(key);
+    }
     // Button up and modifier changes can wake a sleeping output, too.
     if (!canPost()) {
       buttons.clear();held.clear();point=undefined;dx=dy=0;
@@ -132,7 +147,7 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
       if (authorize && !authorize(currentTurn)) throw Error('系统状态已改变，输入已停止。');
       if (loginOwner) {
         if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
-        if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert)/.test(event.code)) return false;
+        if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert|CapsLock|PrintScreen|Pause|ContextMenu)/.test(event.code)) return false;
         if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
         if (!(loginOwner()>1)) throw Error('系统登录界面已失效。');
       }
@@ -149,24 +164,24 @@ function createInput(screen, { displayId, platform = process.platform, ffi = req
       }
       currentTurn.display = display;
       if (event.type === 'key') {
-        setKey(keys.get(event.code), event.down);
-        return true;
+        return setKey(keys.get(event.code), event.down);
       }
-      point = native.position(event, display.bounds);
+      point = native.position(event, display.bounds, display);
       if (event.type === 'button') {
-        setButton(event.button, event.down);
-      } else {
-        native.move(point, buttons.values().next().value, modifiers());
-        if (event.type === 'wheel') {
-          dx += event.dx;
-          dy += event.dy;
-          const x = Math.trunc(dx), y = Math.trunc(dy);
-          if (x || y) native.wheel(x, y, modifiers());
-          dx -= x;
-          dy -= y;
-        }
+        return setButton(event.button, event.down);
       }
-      return true;
+      const moved = native.move(point, buttons.values().next().value, modifiers()) !== false;
+      if (event.type === 'wheel') {
+        dx += event.dx;
+        dy += event.dy;
+        const x = Math.trunc(dx), y = Math.trunc(dy);
+        let scrolled = true;
+        if (x || y) scrolled = native.wheel(x, y, modifiers()) !== false;
+        dx -= x;
+        dy -= y;
+        return moved && scrolled;
+      }
+      return moved;
     } finally {
       turn = undefined;
     }

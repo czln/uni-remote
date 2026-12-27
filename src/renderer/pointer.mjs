@@ -19,17 +19,30 @@ function now() {
     : Date.now();
 }
 
+const EDGE_EPS = 1e-6;
+
 export function mapPoint(rect,w,h,x,y,clamp=false) {
   if (!rect || ![w,h,rect.width,rect.height].every(v=>Number.isFinite(v)&& v>0)) return null;
   const scale=Math.min(rect.width/w,rect.height/h);
   x=(x-rect.left-(rect.width-w*scale)/2)/(w*scale);
   y=(y-rect.top-(rect.height-h*scale)/2)/(h*scale);
-  if (!Number.isFinite(x+y) || (!clamp && (x<0||x>1||y<0||y>1))) return null;
+  if (!Number.isFinite(x+y) || (!clamp && (x<-EDGE_EPS||x>1+EDGE_EPS||y<-EDGE_EPS||y>1+EDGE_EPS))) return null;
   const limit=v=>Math.min(1,Math.max(0,v));
   return {x:limit(x),y:limit(y)};
 }
 
-export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false}={}) {
+function isDarwinPlatform(platform, getPlatform) {
+  const value = typeof getPlatform === 'function' ? getPlatform() : platform;
+  if (typeof value === 'string' && value) return value === 'darwin';
+  if (typeof navigator === 'object' && navigator &&
+      typeof navigator.platform === 'string' && navigator.platform &&
+      !/^Node\.js\b/i.test(navigator.userAgent || '')) {
+    return /Mac/i.test(navigator.platform);
+  }
+  return true;
+}
+
+export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false,platform,getPlatform}={}) {
   const interval=Number.isFinite(moveIntervalMs)&&moveIntervalMs>0?moveIntervalMs:MOVE_INTERVAL_MS;
   const keys=new Set();
   // DOM button indices are left/middle/right, while buttons uses left/right/middle.
@@ -217,7 +230,10 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   }
   function key(e,down) {
     const code=e.code;
-    const local=e.metaKey && ['KeyQ','KeyW','Tab'].includes(code);
+    const darwin=isDarwinPlatform(platform,getPlatform);
+    const local=e.metaKey && (darwin
+      ? (['KeyQ','KeyW','Tab'].includes(code) || (e.ctrlKey && !e.altKey && !e.shiftKey && code==='KeyF'))
+      : code==='Tab');
     if (!local) e.preventDefault();
     if (!code) return;
     // Login sends physical codes. Dropping only the modifier would turn
@@ -232,7 +248,10 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
       // Both authentication receivers expect distinct physical transitions.
       if (e.metaKey || e.altKey || e.ctrlKey || e.repeat || keys.has(code)) return;
     }
-    if (local) return;
+    if (local) {
+      if (down && !e.repeat && code==='KeyF' && keys.size) reset();
+      return;
+    }
     // A held key can outlive login or focus. Ignore orphan events before
     // Command recovery so they cannot release keys in the new session.
     if ((!down || e.repeat) && !keys.has(code)) return;

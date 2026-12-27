@@ -74,6 +74,9 @@ function computeMetalFullscreenViewport(outputWidth,outputHeight,formatWidth,for
 test('style.css hides .bar only for non-authentication unrevealed fullscreen-immersive stage',()=>{
   const css=readFileSync(path.resolve(__dirname,'../src/renderer/style.css'),'utf8');
   assert.match(css,/#stage\.fullscreen-immersive:not\(\.authentication\):not\(\.bar-revealed\)\s+\.bar\s*\{\s*display\s*:\s*none\s*;?\s*\}/);
+  assert.match(css,/(?:^|\n)\.bar\s*\{[^}]*flex:\s*none;/);
+  assert.match(css,/body\.platform-darwin\.is-fullscreen\s+\.bar\s*\{[^}]*-webkit-app-region:\s*no-drag/);
+  assert.match(css,/body\.platform-darwin\.is-fullscreen\s+\.topbar\s*\{[^}]*-webkit-app-region:\s*no-drag/);
 });
 
 test('desktop fullscreen hides .bar immediately and login authentication NEVER hides .bar',async()=>{
@@ -498,4 +501,400 @@ test('macOS fullscreen revealed .bar clears native sliding titlebar/menubar and 
   ctrl.setActive(false,'darwin');
   assert.equal(ctrl.topInset(),0);
   assert.equal(props.has('--fullscreen-bar-inset'),false);
+});
+
+test('setExternalTopHover reveals .bar across native titlebar/blur and hides cleanly when cursor drops',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {createFullscreenBar}=await import('../src/renderer/app.mjs');
+  const stage=new MockNode();
+  const props=new Map();
+  stage.style={
+    setProperty:(k,v)=>props.set(k,v),
+    removeProperty:k=>props.delete(k)
+  };
+  const win=Object.assign(new EventTarget(),{screen:{height:982},innerHeight:945,innerWidth:1512});
+  const docEl=new EventTarget();
+  const doc={activeElement:null,documentElement:docEl};
+  const bar=new MockNode();
+  const btn=new MockNode();
+  bar.append(btn);
+  bar.getBoundingClientRect=()=>({x:0,y:38,left:0,top:38,width:1512,height:51,bottom:89});
+  let changes=0;
+  const ctrl=createFullscreenBar({stage,bar,win,doc,onChange:()=>{changes++;}});
+
+  // Inactive controller ignores external top hover.
+  assert.equal(ctrl.setExternalTopHover(true),false);
+  assert.equal(ctrl.isRevealed(),false);
+
+  ctrl.setActive(true,'darwin');
+  assert.equal(changes,1);
+
+  // Cursor previously inside remote desktop at y = 240; webview never sees y <= 3
+  // because macOS notch / sliding NSTitlebarContainerView intercepts top events.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:240,buttons:0}));
+  assert.equal(ctrl.isRevealed(),false);
+
+  // Main-process fullscreenTop { active: true } reveals .bar immediately.
+  assert.equal(ctrl.setExternalTopHover(true),true);
+  assert.equal(ctrl.isRevealed(),true);
+  assert.equal(stage.classList.contains('bar-revealed'),true);
+  assert.equal(changes,2);
+
+  // Window blur while cursor is in macOS menu bar / native titlebar must NOT hide .bar.
+  win.dispatchEvent(new Event('blur'));
+  t.mock.timers.tick(2000);
+  assert.equal(ctrl.isRevealed(),true);
+
+  // Even a stray pointermove below effectiveHideZone while externalTopHover is true holds .bar open.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:240,buttons:0}));
+  t.mock.timers.tick(2000);
+  assert.equal(ctrl.isRevealed(),true);
+
+  // When OS cursor leaves keepalive zone, setExternalTopHover(false) schedules normal 500 ms hide.
+  ctrl.setExternalTopHover(false);
+  t.mock.timers.tick(499);
+  assert.equal(ctrl.isRevealed(),true);
+  t.mock.timers.tick(1);
+  assert.equal(ctrl.isRevealed(),false);
+  assert.equal(stage.classList.contains('bar-revealed'),false);
+  assert.equal(changes,3);
+
+  // If pointer is hovering inside .bar (clientY = 60 <= effectiveHideZone), setExternalTopHover(false)
+  // keeps .bar open until pointer actually moves below effectiveHideZone.
+  ctrl.setExternalTopHover(true);
+  assert.equal(ctrl.isRevealed(),true);
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:60,buttons:0}));
+  ctrl.setExternalTopHover(false);
+  t.mock.timers.tick(2000);
+  assert.equal(ctrl.isRevealed(),true);
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:200,buttons:0}));
+  t.mock.timers.tick(500);
+  assert.equal(ctrl.isRevealed(),false);
+
+  // If pointer left via top edge (onTopLeave sets pointerY = 0) and then moved onto another monitor
+  // without ever re-entering webview, setExternalTopHover(false) must still collapse .bar cleanly.
+  docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:0,buttons:0}));
+  ctrl.setExternalTopHover(true);
+  assert.equal(ctrl.isRevealed(),true);
+  ctrl.setExternalTopHover(false);
+  t.mock.timers.tick(500);
+  assert.equal(ctrl.isRevealed(),false);
+
+  // Active drag (buttons !== 0) suppresses external top reveal until mouse button is released.
+  win.dispatchEvent(pointerEvent('pointerdown',{clientY:80,buttons:1}));
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:20,buttons:1}));
+  assert.equal(ctrl.setExternalTopHover(true),false);
+  assert.equal(ctrl.isRevealed(),false);
+  win.dispatchEvent(pointerEvent('pointerup',{clientY:20,buttons:0}));
+  assert.equal(ctrl.isRevealed(),true);
+  ctrl.setExternalTopHover(false);
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:200,buttons:0}));
+  t.mock.timers.tick(500);
+  assert.equal(ctrl.isRevealed(),false);
+
+  // Fast upward flick (clientY 48 -> 14 then mouseleave at clientY = 14) reveals immediately,
+  // whereas downward or side-edge exits at clientY = 14 do NOT falsely reveal.
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:10,buttons:0}));
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:14,buttons:0}));
+  docEl.dispatchEvent(pointerEvent('mouseleave',{clientY:14,buttons:0}));
+  assert.equal(ctrl.isRevealed(),false,'downward motion leaving at y=14 must not reveal');
+
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:48,buttons:0}));
+  win.dispatchEvent(pointerEvent('pointermove',{clientY:14,buttons:0}));
+  const sideLeave=pointerEvent('mouseleave',{clientY:14,buttons:0});
+  sideLeave.clientX=0;
+  docEl.dispatchEvent(sideLeave);
+  assert.equal(ctrl.isRevealed(),false,'left-edge side exit must not reveal');
+
+  const topFlick=pointerEvent('mouseleave',{clientY:14,buttons:0});
+  topFlick.clientX=700;
+  docEl.dispatchEvent(topFlick);
+  assert.equal(ctrl.isRevealed(),true,'fast upward flick leaving top edge at y=14 reveals immediately');
+  ctrl.destroy();
+});
+
+test('bootApp wires fullscreenTop IPC events to reveal and auto-hide .bar and update layout',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  const {bootApp}=await import('../src/renderer/app.mjs');
+  const html=readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
+  const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new MockNode()]));
+  const bar=new MockNode();
+  const stage=nodes.stage;
+  stage.style={setProperty(){},removeProperty(){}};
+  stage.querySelector=selector=>selector==='.bar'?bar:new MockNode();
+  const video=nodes['remote-video'];
+  const hud=nodes['perf-hud'];
+  hud.hidden=true;
+  const fullW=1512, fullH=945, barTop=38, barH=51;
+  bar.getBoundingClientRect=()=>({x:0,y:barTop,left:0,top:barTop,width:fullW,height:barH,bottom:barTop+barH});
+  video.getBoundingClientRect=()=>{
+    const barHidden=stage.classList.contains('fullscreen-immersive') &&
+      !stage.classList.contains('authentication') &&
+      !stage.classList.contains('bar-revealed');
+    const y=barHidden?0:barTop+barH;
+    return {x:0,y,left:0,top:y,width:fullW,height:fullH-y};
+  };
+  hud.getBoundingClientRect=()=>({x:0,y:0,left:0,top:0,width:0,height:0});
+
+  let app;
+  const saved={
+    document:global.document,window:global.window,Option:global.Option,
+    ResizeObserver:global.ResizeObserver
+  };
+  const savedNavigator=Object.getOwnPropertyDescriptor(global,'navigator');
+  t.after(()=>{
+    app?.clearSession();
+    for (const [k,v] of Object.entries(saved)) {
+      if (v===undefined) delete global[k];
+      else global[k]=v;
+    }
+    if (savedNavigator) Object.defineProperty(global,'navigator',savedNavigator);
+    else delete global.navigator;
+  });
+
+  const commands=[];
+  let listener;
+  const win=Object.assign(new EventTarget(),{
+    screen:{height:982},innerHeight:945,innerWidth:1512,
+    localStorage:{getItem:()=>null,setItem(){}},
+    uni:{
+      command:(action,payload,id)=>commands.push([action,payload,id]),
+      listen:fn=>{listener=fn;}
+    }
+  });
+  global.window=win;
+  global.document=Object.assign(new EventTarget(),{
+    hidden:false,
+    activeElement:null,
+    title:'Uni Remote',
+    hasFocus:()=>true,
+    getElementById:id=>nodes[id]??null,
+    createElement:()=>new MockNode(),
+    createElementNS:()=>new MockNode()
+  });
+  global.Option=MockNode;
+  global.ResizeObserver=class {observe(){} disconnect(){}};
+  Object.defineProperty(global,'navigator',{value:{userActivation:{isActive:true}},configurable:true});
+  nodes.resolution.value='3840x2160';
+  nodes.fps.value='120';
+  nodes['display-virtual'].checked=true;
+  nodes['local-cursor'].checked=true;
+
+  app=bootApp();
+  const peer={id:'b'.repeat(64),name:'Win Host',platform:'win32',host:'192.0.2.2',port:49762};
+  const baseState={
+    viewerProfile:false,platform:'darwin',nativeVideo:true,name:'MacBook',
+    enabled:false,addresses:['192.0.2.10'],port:peer.port,trusted:[peer],devices:[peer],
+    permissions:{screen:true,input:true},fullscreen:true,session:null
+  };
+  const desktopSession={
+    id:'desk-fs-top',role:'viewer',phase:'streaming',host:peer.host,peer,
+    video:{width:3840,height:2160,fps:120,cursorMode:'local'}
+  };
+  const layouts=()=>commands.filter(([a])=>a==='layout').map(([,rect])=>rect);
+
+  listener('state',{...baseState,session:{...desktopSession,phase:'negotiating'}});
+  listener('begin',{id:'desk-fs-top',role:'viewer',native:true,settings:{width:3840,height:2160,fps:120}});
+  listener('state',{...baseState,session:desktopSession,fullscreen:true});
+  assert.equal(stage.classList.contains('fullscreen-immersive'),true);
+  assert.equal(stage.classList.contains('bar-revealed'),false);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
+
+  // Main process reports cursor entered macOS notch / menu bar -> .bar reveals and video moves below .bar.
+  listener('fullscreenTop',{active:true});
+  assert.equal(stage.classList.contains('bar-revealed'),true);
+  assert.deepEqual(layouts().at(-1),[0,barTop+barH,fullW,fullH-(barTop+barH),0,0,0,0]);
+
+  // Main process reports cursor left keepalive zone -> after 500 ms .bar hides and Direct-to-Display returns.
+  listener('fullscreenTop',{active:false});
+  t.mock.timers.tick(500);
+  assert.equal(stage.classList.contains('bar-revealed'),false);
+  assert.deepEqual(layouts().at(-1),[0,0,fullW,fullH,0,0,0,0]);
+});
+
+test('main-process fullscreenTop cursor zone and monitor handle notch, non-notch, multi-display, and lifecycle cleanly',t=>{
+  t.mock.timers.enable({apis:['setInterval']});
+  const {classifyFullscreenTopCursor,createMacFullscreenTopMonitor}=require('../src/main/window-fullscreen.cjs');
+
+  // 14" notch MacBook Pro: display y=0..982, fullscreen window y=37..982 (height 945).
+  const notchDisplay={x:0,y:0,width:1512,height:982};
+  const notchWin={x:0,y:37,width:1512,height:945};
+  // Notch / macOS menu bar strip (y = 0..36) and top 4pt of webview (y = 37..41) reveal!
+  for (const y of [0,10,36,37,41]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:false}),true,`notch y=${y} reveals`);
+  }
+  // Clicking remote Chrome tabs at webview clientY = 15..35 (screen y = 52..72) must NEVER falsely reveal!
+  for (const y of [42,52,60,72,200]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false,`notch y=${y} does not false-trigger`);
+  }
+  // Once revealed (active=true), keepalive holds across white native titlebar (37..75) and .bar (75..126) up to win.y+115 (152).
+  for (const y of [10,37,55,95,126,152]) {
+    assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y},winBounds:notchWin,displayBounds:notchDisplay,active:true}),true,`notch keepalive y=${y}`);
+  }
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:153},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false,'notch drops past win.y+115');
+
+  // External / non-notch macOS display: display y=0..1440, win y=0..1440.
+  const extDisplay={x:0,y:0,width:2560,height:1440};
+  const extWin={x:0,y:0,width:2560,height:1440};
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:0},winBounds:extWin,displayBounds:extDisplay,active:false}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:4},winBounds:extWin,displayBounds:extDisplay,active:false}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:5},winBounds:extWin,displayBounds:extDisplay,active:false}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:15},winBounds:extWin,displayBounds:extDisplay,active:false}),false,'remote tab at y=15 must not false-trigger');
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:111},winBounds:extWin,displayBounds:extDisplay,active:true}),true,'non-notch keepalive covers .bar');
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:137},winBounds:extWin,displayBounds:extDisplay,active:true}),true);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:900,y:138},winBounds:extWin,displayBounds:extDisplay,active:true}),false);
+
+  // Multi-monitor isolation: cursor on monitor above (y < display.y) or to the right (x >= width) never triggers or keeps alive.
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:700,y:-10},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:false}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:1512,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false);
+  assert.equal(classifyFullscreenTopCursor({cursor:{x:-1,y:10},winBounds:notchWin,displayBounds:notchDisplay,active:true}),false);
+
+  // Lifecycle test for createMacFullscreenTopMonitor.
+  let cursor={x:700,y:300};
+  let focused=true;
+  let destroyed=false;
+  const events=[];
+  const state={fullscreen:false,session:null};
+  const win={
+    isDestroyed:()=>destroyed,
+    isMinimized:()=>false,
+    isVisible:()=>true,
+    isFocused:()=>focused,
+    getBounds:()=>notchWin
+  };
+  const screen={
+    getDisplayMatching:()=>({bounds:notchDisplay}),
+    getCursorScreenPoint:()=>cursor
+  };
+
+  // Non-darwin monitor never starts.
+  const win32Mon=createMacFullscreenTopMonitor({platform:'win32',win,screen,state:{fullscreen:true,session:{role:'viewer',phase:'streaming'}},onChange:v=>events.push(v)});
+  assert.equal(win32Mon.sync(),false);
+  assert.equal(win32Mon.isRunning(),false);
+
+  const mon=createMacFullscreenTopMonitor({platform:'darwin',win,screen,state,onChange:v=>events.push(v),pollIntervalMs:80});
+  assert.equal(mon.sync(),false);
+  assert.equal(mon.isRunning(),false);
+
+  // Login/authentication session in fullscreen must NOT run monitor.
+  state.fullscreen=true;
+  state.session={role:'viewer',phase:'streaming',authentication:true};
+  assert.equal(mon.sync(),false);
+  assert.equal(mon.isRunning(),false);
+
+  // Desktop viewer fullscreen starts polling.
+  state.session={role:'viewer',phase:'streaming'};
+  assert.equal(mon.sync(),true);
+  assert.equal(mon.isRunning(),true);
+
+  // Cursor at remote tab (y=52) -> zero IPC events.
+  cursor={x:700,y:52};
+  t.mock.timers.tick(240);
+  assert.deepEqual(events,[]);
+
+  // Cursor enters notch (y=12) -> single edge-triggered true event.
+  cursor={x:700,y:12};
+  t.mock.timers.tick(240);
+  assert.deepEqual(events,[true]);
+
+  // Cursor moves down onto white native titlebar (y=60) and .bar (y=105) -> stays true without duplicate IPC.
+  cursor={x:700,y:60};
+  t.mock.timers.tick(80);
+  cursor={x:700,y:105};
+  t.mock.timers.tick(80);
+  assert.deepEqual(events,[true]);
+
+  // Cursor drops below keepalive (y=200) -> single false event.
+  cursor={x:700,y:200};
+  t.mock.timers.tick(160);
+  assert.deepEqual(events,[true,false]);
+
+  // Losing focus (e.g. switched Spaces) clears active cleanly and suppresses reveal while unfocused.
+  cursor={x:700,y:10};
+  t.mock.timers.tick(80);
+  assert.deepEqual(events,[true,false,true]);
+  focused=false;
+  t.mock.timers.tick(80);
+  assert.deepEqual(events,[true,false,true,false]);
+  t.mock.timers.tick(160);
+  assert.deepEqual(events,[true,false,true,false]);
+
+  // Leaving fullscreen stops polling and clears active immediately.
+  focused=true;
+  t.mock.timers.tick(80);
+  assert.deepEqual(events,[true,false,true,false,true]);
+  state.fullscreen=false;
+  assert.equal(mon.sync(),false);
+  assert.equal(mon.isRunning(),false);
+  assert.deepEqual(events,[true,false,true,false,true,false]);
+
+  // Destroy cleans up silently without emitting after close.
+  state.fullscreen=true;
+  mon.sync();
+  t.mock.timers.tick(80);
+  const countBeforeDestroy=events.length;
+  destroyed=true;
+  mon.destroy();
+  assert.equal(mon.isRunning(),false);
+  assert.equal(events.length,countBeforeDestroy);
+});
+
+test('Control+Command+F fullscreen toggle shortcut is not blocked on macOS during desktop streaming',async t=>{
+  const {attachInput}=await import('../src/renderer/pointer.mjs');
+  const appSource=readFileSync(path.resolve(__dirname,'../src/main/app.cjs'),'utf8');
+  assert.match(appSource,/before-input-event[\s\S]{0,400}key\.control\s*&&\s*!key\.alt\s*&&\s*!key\.shift\s*&&\s*key\.code===['"]KeyF['"]/);
+
+  const savedWin=Object.getOwnPropertyDescriptor(globalThis,'window');
+  const savedPerf=Object.getOwnPropertyDescriptor(globalThis,'performance');
+  Object.defineProperty(globalThis,'window',{value:new EventTarget(),configurable:true});
+  Object.defineProperty(globalThis,'performance',{value:{now:()=>100},configurable:true});
+  t.after(()=>{
+    if (savedWin) Object.defineProperty(globalThis,'window',savedWin);
+    else delete globalThis.window;
+    if (savedPerf) Object.defineProperty(globalThis,'performance',savedPerf);
+    else delete globalThis.performance;
+  });
+
+  const makeHarness=platform=>{
+    const video=Object.assign(new EventTarget(),{
+      videoWidth:1920,videoHeight:1080,clientHeight:800,
+      getBoundingClientRect:()=>({left:0,top:0,width:800,height:800}),
+      focus(){},setPointerCapture(){},hasPointerCapture:()=>false,releasePointerCapture(){}
+    });
+    const sent=[];
+    const reset=attachInput(video,d=>sent.push(d),{platform});
+    t.after(()=>reset.stop());
+    const fire=(type,init)=>{
+      const ev=Object.assign(new Event(type,{cancelable:true}),init);
+      video.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    return {sent,fire};
+  };
+
+  // macOS: Control+Command+F is left local (not preventDefault'd, not sent to remote host),
+  // releases any previously held modifiers via reset so they cannot stick during transition,
+  // whereas Cmd+F and Ctrl+F still forward to the remote desktop.
+  const mac=makeHarness('darwin');
+  assert.equal(mac.fire('keydown',{code:'KeyF',metaKey:true,ctrlKey:true}),false);
+  assert.equal(mac.fire('keyup',{code:'KeyF',metaKey:true,ctrlKey:true}),false);
+  assert.deepEqual(mac.sent,[]);
+  mac.fire('keydown',{code:'ControlLeft',ctrlKey:true});
+  mac.fire('keydown',{code:'MetaLeft',ctrlKey:true,metaKey:true});
+  assert.equal(mac.fire('keydown',{code:'KeyF',ctrlKey:true,metaKey:true}),false);
+  assert.deepEqual(mac.sent,[
+    {type:'key',code:'ControlLeft',down:true},
+    {type:'key',code:'MetaLeft',down:true},
+    {type:'reset'}
+  ]);
+  mac.sent.length=0;
+  assert.equal(mac.fire('keydown',{code:'KeyF',metaKey:true,ctrlKey:false}),true);
+  assert.equal(mac.fire('keydown',{code:'KeyF',metaKey:false,ctrlKey:true}),true);
+  assert.deepEqual(mac.sent.map(e=>[e.code,e.down]),[['KeyF',true],['KeyF',true]]);
+
+  // Windows: Ctrl+Win+F is forwarded normally (not hijacked as macOS fullscreen).
+  const win32=makeHarness('win32');
+  assert.equal(win32.fire('keydown',{code:'KeyF',metaKey:true,ctrlKey:true}),true);
+  assert.deepEqual(win32.sent,[{type:'key',code:'KeyF',down:true}]);
 });

@@ -1,0 +1,81 @@
+;
+; UniVdd.inf
+; Uni Remote Clean-Room UMDF 2 + IddCx 1.4 Indirect Virtual Display Driver
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = univdd.cat
+DriverVer   = 01/01/2025,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName% = UniVdd_Install, Root\UniRemote\UniVdd
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+UniVdd.dll = 1
+
+[DestinationDirs]
+UniVdd_CopyFiles = 13
+
+[UniVdd_Install.NT]
+CopyFiles = UniVdd_CopyFiles
+AddReg    = UniVdd_Software_AddReg
+
+[UniVdd_CopyFiles]
+UniVdd.dll
+
+[UniVdd_Software_AddReg]
+HKR,, "IndirectDisplay", %REG_DWORD%, 1
+
+[UniVdd_Install.NT.HW]
+AddReg = UniVdd_Hardware_AddReg
+
+[UniVdd_Hardware_AddReg]
+HKR,, "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "UniRemoteVddGroup"
+HKR,, DeviceCharacteristics, %REG_DWORD%, 0x00000100
+; Allow LocalSystem (SY), Administrators (BA), User-Mode Drivers (UD), and
+; non-elevated Interactive Desktop Users (IU) read/write access to GUID_DEVINTERFACE_UNIVDD.
+HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;UD)(A;;GRGW;;;IU)"
+
+[UniVdd_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName   = %WudfRdDisplayName%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\WUDFRd.sys
+
+[UniVdd_Install.NT.Wdf]
+UmdfService                = UniVdd, UniVdd_UmdfInstall
+UmdfServiceOrder           = UniVdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
+UmdfHostProcessSharing     = ProcessSharingDisabled
+
+[UniVdd_UmdfInstall]
+UmdfLibraryVersion = 2.31.0
+ServiceBinary      = %13%\UniVdd.dll
+UmdfExtensions     = IddCx0102
+
+[Strings]
+ManufacturerName  = "Uni Remote"
+DiskName          = "Uni Remote Virtual Display Driver Installation Disk"
+DeviceName        = "Uni Remote Virtual Display Adapter"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+
+REG_SZ       = 0x00000000
+REG_MULTI_SZ = 0x00010000
+REG_DWORD    = 0x00010001

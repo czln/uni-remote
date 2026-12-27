@@ -4,6 +4,7 @@ const MAX_SAMPLES = 1800;
 const HOST_TTL_MS = 2500;
 const PING_TTL_MS = 9500;
 const REPORT_GRACE_MS = 500;
+const isNativeTransport = value => value === 'metal' || value === 'd3d11';
 const nativePeriod = ms => Number.isFinite(ms) && ms>=750 && ms<=1250;
 const numbered = entry => Number.isSafeInteger(entry.sample.hostSampleId) &&
   nativePeriod(entry.sample.hostIntervalMs);
@@ -14,7 +15,7 @@ const numbered = entry => Number.isSafeInteger(entry.sample.hostSampleId) &&
 // ticks. Neither endpoint sends a wall clock or its boot time.
 function fitsGap(rows, older, newer, t, start, local) {
   const prev=rows.at(-1), base=rows.at(-2);
-  if (prev?.transport!=='metal' || base?.transport!=='metal' ||
+  if (!isNativeTransport(prev?.transport) || !isNativeTransport(base?.transport) ||
       prev.hostSampleId!=null || prev.hostSampleAgeMs!=null || !nativePeriod(prev.intervalMs) ||
       !nativePeriod(local.intervalMs) || !Number.isSafeInteger(base.hostSampleId) ||
       base.hostSampleAgeMs==null || base.hostSampleAgeMs>REPORT_GRACE_MS ||
@@ -65,7 +66,7 @@ export function createHistory(now = () => performance.now()) {
       const t = now();
       while (pending.length && (t<pending[0].at || t-pending[0].at>HOST_TTL_MS)) pending.shift();
       correction=undefined;
-      if (local.transport==='metal' && pending.length===2 && pending.every(numbered)) {
+      if (isNativeTransport(local.transport) && pending.length===2 && pending.every(numbered)) {
         // An unassignable older report must not leave all later samples one
         // interval behind. Preserve the hole if the timing is ambiguous.
         const older=pending.shift();
@@ -84,14 +85,14 @@ export function createHistory(now = () => performance.now()) {
         controlRtt:ping?.ms ?? null, elapsedMs:Math.max(0, Math.round(t - start))};
       // A previous ping can still describe the last control response. Never
       // count it as a reply in this interval, or repeat its peak in a gap.
-      if (row.transport==='metal') {
+      if (isNativeTransport(row.transport)) {
         row.controlRttAgeMs=ping ? Math.round(t-ping.at) : null;
         row.controlRttCount=ping ? pingCount : 0;
         row.controlRttMaxMs=ping && pingCount ? pingMax : null;
         if (!pingCount) row.controlRtt=null;
       }
       pingMax=pingCount=0;
-      if (row.transport!=='metal' || typeof row.displaySync!=='boolean') delete row.displaySync;
+      if (!isNativeTransport(row.transport) || typeof row.displaySync!=='boolean') delete row.displaySync;
       rows.push(Object.freeze(row));
       if (rows.length > MAX_SAMPLES) rows.shift();
       return row;

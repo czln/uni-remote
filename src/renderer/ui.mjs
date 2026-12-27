@@ -44,6 +44,16 @@ export function createUI(actions) {
   let preferSlots = '2';
   try { preferSlots = window.localStorage.getItem(slotsKey) === '1' ? '1' : '2'; }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  const virtualExclusive = $('virtual-exclusive');
+  const virtualExclusiveKey = 'uni-remote.virtualExclusive';
+  let preferVirtualExclusive = true;
+  try {
+    const saved = window.localStorage.getItem(virtualExclusiveKey);
+    if (saved === '0') preferVirtualExclusive = false;
+    else if (saved === '1') preferVirtualExclusive = true;
+  }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  if (virtualExclusive) virtualExclusive.checked = preferVirtualExclusive;
   const themeSelect = $('theme-mode');
   const themeKey = 'uni-remote.theme';
   let themeMode = 'system';
@@ -304,7 +314,10 @@ export function createUI(actions) {
     const [width, height] = $('resolution').value.split('x').map(Number);
     const fps = Number($('fps').value);
     const opts = {width, height, fps, cursorMode: $('local-cursor').checked ? 'local' : 'remote'};
-    if ($('display-virtual').checked) opts.virtual = true;
+    if ($('display-virtual').checked) {
+      opts.virtual = true;
+      if (virtualExclusive?.checked === true) opts.virtualExclusive = true;
+    }
     if (fps >= 60 && !latestFrame.disabled && latestFrame.checked) opts.latestFrame = true;
     if (fps >= 60 && encoderSlots && !encoderSlots.disabled && encoderSlots.value === '1') opts.encoderSlots = 1;
     return opts;
@@ -551,16 +564,19 @@ export function createUI(actions) {
     }
   }
 
-  function stats({width, height, presentFps, mbps, rtt, frameAgeMs} = {}) {
+  function stats({width, height, presentFps, mbps, rtt, frameAgeMs, transport} = {}) {
     const format = (v, decimals = 0) => Number.isFinite(v) ? v.toFixed(decimals) : '—';
+    const backend = transport === 'd3d11' ? 'D3D11'
+      : transport === 'metal' ? 'Metal'
+      : state?.platform === 'win32' ? 'D3D11' : 'Metal';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
     $('fps-stat').textContent = format(presentFps) + ' FPS';
-    $('fps-stat').title = 'Metal 实际呈现帧率';
+    $('fps-stat').title = `${backend} 实际呈现帧率`;
     $('age-stat').textContent = Number.isFinite(frameAgeMs) ? '延迟 ≈ ' + format(frameAgeMs) + ' ms' : '延迟 —';
-    $('age-stat').title = '最近 10 秒采集回调至 Metal 呈现的估算中位数';
+    $('age-stat').title = `最近 10 秒采集回调至 ${backend} 呈现的估算中位数`;
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
     $('rtt-stat').textContent = 'RTT ' + format(rtt, rtt < 10 ? 1 : 0) + ' ms';
-    $('loss-stat').textContent = 'Metal';
+    $('loss-stat').textContent = backend;
     $('loss-stat').title = '原生视频通过 TLS 传输，无法从应用获取底层丢包率';
   }
 
@@ -655,7 +671,7 @@ export function createUI(actions) {
       streaming: ['这台电脑正在被控制', (virtual
         ? '对方可以查看并操作独立主屏。断开后会请求系统恢复原布局。'
         : '对方可以看到主屏幕并操作键盘和鼠标。') + shortcutHint +
-          (state.platform==='darwin' ? '最小化可移开窗口。关闭会断开本次连接。' : '')]
+          (state.platform==='darwin' || state.platform==='win32' ? '最小化可移开窗口。关闭会断开本次连接。' : '')]
     };
     const [title, hint] = blocked ? ['无法建立新配对','当前资料只读。请取消连接，选择双方都已记住的设备。']
       : labels[s.phase] || labels.connecting;
@@ -731,6 +747,14 @@ export function createUI(actions) {
       updateAdvancedSummary();
       try { window.localStorage.setItem(slotsKey, preferSlots); }
       catch { notify('无法保存编码流水模式，当前窗口内仍可使用。'); }
+    };
+  }
+  if (virtualExclusive) {
+    virtualExclusive.onchange = () => {
+      if (virtualExclusive.disabled || state?.session) return;
+      preferVirtualExclusive = virtualExclusive.checked;
+      try { window.localStorage.setItem(virtualExclusiveKey, preferVirtualExclusive ? '1' : '0'); }
+      catch { notify('无法保存独立主屏关闭物理屏设置，当前窗口内仍可使用。'); }
     };
   }
   applyTheme(themeMode);

@@ -3,7 +3,7 @@
 
 bool URAnnounce(ur::login::LAN local,NSString *ownerPin) {
     if (getuid()<501 || getuid()!=geteuid() || !getgid() || getgid()!=getegid() ||
-        !local.valid() || ![ownerPin isKindOfClass:NSString.class]) return false;
+        !local.valid() || (~local.mask)<2 || ![ownerPin isKindOfClass:NSString.class]) return false;
     // Only an existing public fingerprint, no account name or session state.
     NSString *pin=[ownerPin copy];
     if (pin.length!=64) return false;
@@ -27,16 +27,14 @@ bool URAnnounce(ur::login::LAN local,NSString *ownerPin) {
     source.sin_family=target.sin_family=AF_INET;
     source.sin_addr.s_addr=htonl(local.ip);
     target.sin_port=htons(port);
-    if (inet_pton(AF_INET,"239.255.71.83",&target.sin_addr)!=1) return false;
+    target.sin_addr.s_addr=htonl(local.ip|~local.mask);
 
     const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
     if (fd<0) return false;
-    const uint8_t ttl=1,loop=0;
-    // Send a single best-effort datagram. No receive side or group membership.
+    const int broadcast=1;
+    // Send a single best-effort subnet directed broadcast datagram. No receive side.
     const bool sent=!bind(fd,(sockaddr *)&source,sizeof(source)) &&
-        !setsockopt(fd,IPPROTO_IP,IP_MULTICAST_IF,&source.sin_addr,sizeof(source.sin_addr)) &&
-        !setsockopt(fd,IPPROTO_IP,IP_MULTICAST_TTL,&ttl,sizeof(ttl)) &&
-        !setsockopt(fd,IPPROTO_IP,IP_MULTICAST_LOOP,&loop,sizeof(loop)) &&
+        !setsockopt(fd,SOL_SOCKET,SO_BROADCAST,&broadcast,sizeof(broadcast)) &&
         sendto(fd,packet.bytes,packet.length,MSG_DONTWAIT|MSG_NOSIGNAL,
                (sockaddr *)&target,sizeof(target))==ssize_t(packet.length);
     close(fd);

@@ -7,7 +7,7 @@ const {resolveFormat,validateFormat,LOGIN_FRAME_UNAVAILABLE}=require('./native-v
 const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
 const DESKTOP_START_MS=30000, DESKTOP_ATTEMPTS=16, MAX_REDIAL_MS=2000;
 const NEAR_4K=[3520,1980];
-const NEAR_4K_ERROR='3520 × 1980 需要两台 Mac 都支持该原生档位，请更新 Uni Remote 或选择其他分辨率。';
+const NEAR_4K_ERROR='3520 × 1980 需要两端都支持该原生档位，请更新 Uni Remote 或选择其他分辨率。';
 // Append only. The original display-mode codes 1–8 are already on the wire.
 const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160],NEAR_4K];
 // A one-based, paired 60/120 Hz display-mode table shared with the native
@@ -50,6 +50,8 @@ function quality(q,native=true) {
       ![30,60,120].includes(q.fps)) throw Error('请选择支持的画质和帧率');
   if (q.virtual!==undefined && q.virtual!==true)
     throw Error('独立主屏需要双方使用支持该功能的原生版本。');
+  if (q.virtualExclusive!==undefined && typeof q.virtualExclusive!=='boolean')
+    throw Error('独立主屏物理屏设置无效。');
   if (q.cursorMode!==undefined && !['local','remote'].includes(q.cursorMode))
     throw Error('鼠标显示模式无效。');
   if (q.latestFrame!==undefined && typeof q.latestFrame!=='boolean')
@@ -59,7 +61,9 @@ function quality(q,native=true) {
   return {width:q.width,height:q.height,fps:q.fps,
     ...(q.fps>=60 && q.latestFrame===true?{latestFrame:true}:{}),
     ...(q.fps>=60 && q.encoderSlots===1?{encoderSlots:1}:{}),
-    ...(q.virtual?{virtual:true}:{}),...(q.cursorMode?{cursorMode:q.cursorMode}:{})};
+    ...(q.virtual?{virtual:true}:{}),
+    ...(q.virtual===true && q.virtualExclusive===true?{virtualExclusive:true}:{}),
+    ...(q.cursorMode?{cursorMode:q.cursorMode}:{})};
 }
 
 // Retry immediately, while this session still owns its input object. No delayed
@@ -269,6 +273,10 @@ class Controller {
       show('negotiating');
       startDeadline();
       settings=view.authentication?{width:1920,height:1080,fps:30}:quality(requested,true);
+      if (view.authentication || link.peer?.platform!=='win32' ||
+          requested.virtual!==true || requested.virtualExclusive!==true) {
+        delete settings.virtualExclusive;
+      }
       const auth=view.authentication?{authentication:true}:{};
       const fallback={};
       if (view.authentication && requested.virtual===true && link.independentDisplay===true) {
@@ -283,7 +291,8 @@ class Controller {
         startDeadline();
       }
       const wantDirectTls=!view.authentication && !current.trial &&
-        this.native?.directTls===true && typeof link.directMediaMaterial==='function';
+        (this.native?.directTlsViewer ?? this.native?.directTls)===true &&
+        typeof link.directMediaMaterial==='function';
       if (wantDirectTls) current.directTlsRequested=true;
       link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
         ...(current.trial?{trial:current.trial}:{}),video:'metal',
@@ -609,7 +618,8 @@ class Controller {
             !view.authentication && !current.trial && [60,120].includes(format.fps);
           const encoderSlots=settings.encoderSlots===1 && this.native.singleSlotEncoder===true &&
             !view.authentication && !current.trial && [60,120].includes(format.fps) ? 1 : undefined;
-          const directMaterial=msg.directTls===true && this.native.directTls===true &&
+          const directMaterial=msg.directTls===true &&
+            (this.native.directTlsHost ?? this.native.directTls)===true &&
             !view.authentication && !current.trial && typeof link.directMediaMaterial==='function'
             ? link.directMediaMaterial() : null;
           const directPort=startNative(format,source.display,cursorMode,latestFrame,encoderSlots,directMaterial);

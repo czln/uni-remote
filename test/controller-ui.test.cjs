@@ -163,7 +163,7 @@ test('remembered discovery entries and manual IP keep quality controls, known un
   device(0).onclick();
   manual(peer.host);
   manual('192.0.2.3:5555'); // No beacon. TLS must check the pin.
-  const quality={width:3840,height:2160,fps:60,virtual:true,cursorMode:'local'};
+  const quality={width:3840,height:2160,fps:60,virtual:true,virtualExclusive:true,cursorMode:'local'};
   assert.deepEqual(calls,[
     ['connect',peer.host,peer.port,quality],['connect',peer.host,peer.port,quality],
     ['connect','192.0.2.3',5555,quality]
@@ -187,7 +187,7 @@ test('a manual retry after a headless review timeout keeps the requested desktop
   render({reviewTarget,error:'登录确认已超时'});
   manual(get('host').value);
   assert.deepEqual(calls,[['connect',peer.host,peer.port,
-    {width:3840,height:2160,fps:60,virtual:true,cursorMode:'local'}]]);
+    {width:3840,height:2160,fps:60,virtual:true,virtualExclusive:true,cursorMode:'local'}]]);
   get('host').value='192.0.2.9';
   get('resolution').value='1920x1080';
   get('display-virtual').checked=false;

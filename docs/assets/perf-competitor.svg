@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 458" width="860" height="458" role="img" aria-labelledby="title desc">
-  <title id="title">与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</title>
+  <title id="title">Mac → Mac 与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</title>
   <desc id="desc">Uni Remote 与 Sunshine、Moonlight Qt 在相同 M4 / M5 Pro 硬件上的 Metal 呈现延迟、4K120 HEVC 编码延迟与同链路 1600p120 画面 P95 对照水平柱状图。</desc>
   <style>
     text {
@@ -28,7 +28,7 @@
 
   <rect width="860" height="458" fill="#ffffff"/>
 
-  <text x="36" y="40" class="title">与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</text>
+  <text x="36" y="40" class="title">Mac → Mac 与 Sunshine / Moonlight 同机延迟对照（ms，越低越好）</text>
 
   <!-- Legend -->
   <rect x="36" y="59" width="11" height="11" rx="2" fill="#1e293b"/>

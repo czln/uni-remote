@@ -235,3 +235,238 @@ int main() {
 }
 EOF
 work/native/hud-overlay-check
+
+# Verify real URViewer HUD texture ring reuse, GPU-in-flight avoidance,
+# fullscreen Direct-to-Display maximumDrawableCount=3 vs windowed/displaySync/
+# login/trial maximumDrawableCount=2, and EDR headroom invariants.
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -Wno-deprecated-declarations -fobjc-arc -DUR_FLASH_LAB=1 -Inative/mac \
+    -mmacosx-version-min=14.0 -x objective-c++ \
+    native/mac/{Channel,Decoder,Metrics}.mm native/mac/flash/{Stats,Tiles}.mm - \
+    -lz -framework Foundation -framework CoreFoundation \
+    -framework AppKit -framework Metal -framework QuartzCore -framework CoreVideo \
+    -framework CoreMedia -framework VideoToolbox -framework CoreGraphics \
+    -o work/native/viewer-hud-ring-check <<'EOF'
+#import <AppKit/AppKit.h>
+#include "Viewer.mm"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <set>
+#include <vector>
+
+namespace ur::flash {
+uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
+}
+
+@interface URTestWindow : NSWindow
+@property(nonatomic, assign) BOOL fakeFullScreen;
+@end
+@implementation URTestWindow
+- (NSWindowStyleMask)styleMask {
+    NSWindowStyleMask mask = [super styleMask];
+    return _fakeFullScreen ? (mask | NSWindowStyleMaskFullScreen) : (mask & ~NSWindowStyleMaskFullScreen);
+}
+@end
+
+@interface URViewer (URViewerUnitTest)
+- (CAMetalLayer *)testLayer;
+- (id<MTLTexture>)testHudTexture;
+- (int)testHudSlot;
+- (id<MTLTexture>)testHudRingAt:(int)idx;
+- (void)testSetHudInFlight:(uint32_t)val at:(int)idx;
+@end
+@implementation URViewer (URViewerUnitTest)
+- (CAMetalLayer *)testLayer { return _layer; }
+- (id<MTLTexture>)testHudTexture { return _hudTexture; }
+- (int)testHudSlot { return _hudSlot; }
+- (id<MTLTexture>)testHudRingAt:(int)idx { return _hudRing[idx]; }
+- (void)testSetHudInFlight:(uint32_t)val at:(int)idx {
+    (*_hudInFlight)[size_t(idx)].store(val, std::memory_order_release);
+}
+@end
+
+int main() {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) { std::puts("SKIP Metal device unavailable"); return 0; }
+
+        URTestWindow *win = [[URTestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 360)
+                                                            styleMask:NSWindowStyleMaskTitled
+                                                              backing:NSBackingStoreBuffered
+                                                                defer:NO];
+        auto link = std::make_shared<ur::Channel>(ur::StreamFormat{1920, 1080, 120, 40000, true});
+        URViewer *viewer = [[URViewer alloc] initWithLink:link view:win.contentView];
+        assert(viewer != nil);
+
+        // 1. Windowed mode invariants: maximumDrawableCount == 2, SDR dynamic range.
+        CAMetalLayer *layer = [viewer testLayer];
+        assert(layer != nil);
+        assert(layer.maximumDrawableCount == 2);
+        assert(!layer.displaySyncEnabled);
+        assert(!layer.wantsExtendedDynamicRangeContent);
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            assert([layer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+            assert(layer.contentsHeadroom == 0.0);
+        }
+#endif
+        [viewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(layer.maximumDrawableCount == 2);
+        [viewer setDisplaySync:NO];
+        assert(layer.maximumDrawableCount == 2);
+
+        // 2. 12 steady updates with identical 64x32 dims must reuse the 3-slot ring
+        // round-robin (zero new MTLTexture allocations after filling kHudRingSize).
+        std::vector<uint8_t> px(64 * 32 * 4, 0);
+        std::set<const void *> seenPtrs;
+        for (int i = 0; i < 12; ++i) {
+            std::fill(px.begin(), px.end(), uint8_t(10 + i * 17));
+            [viewer setHudOverlay:px.data() width:64 height:32 rect:NSMakeRect(12, 16, 32, 16)];
+            id<MTLTexture> tex = [viewer testHudTexture];
+            assert(tex != nil);
+            assert([viewer testHudSlot] >= 0 && [viewer testHudSlot] < kHudRingSize);
+            const void *ptr = (__bridge const void *)tex;
+            if (i >= kHudRingSize) assert(seenPtrs.count(ptr) == 1);
+            seenPtrs.insert(ptr);
+            uint8_t sample[4] = {0, 0, 0, 0};
+            [tex getBytes:sample bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+            assert(sample[0] == uint8_t(10 + i * 17));
+        }
+        assert(seenPtrs.size() == size_t(kHudRingSize));
+
+        // If the next slot is GPU-in-flight, setHudOverlay must skip it and pick the 3rd slot.
+        const int cur = [viewer testHudSlot];
+        const int busy = (cur + 1) % kHudRingSize;
+        [viewer testSetHudInFlight:1 at:busy];
+        [viewer setHudOverlay:px.data() width:64 height:32 rect:NSMakeRect(12, 16, 32, 16)];
+        assert([viewer testHudSlot] != cur && [viewer testHudSlot] != busy);
+        [viewer testSetHudInFlight:0 at:busy];
+
+        // Resize allocates new textures for the ring and subsequent same-size updates reuse them.
+        std::vector<uint8_t> big(128 * 32 * 4, 0x5A);
+        std::set<const void *> bigPtrs;
+        for (int i = 0; i < 6; ++i) {
+            [viewer setHudOverlay:big.data() width:128 height:32 rect:NSMakeRect(12, 16, 64, 16)];
+            id<MTLTexture> tex = [viewer testHudTexture];
+            assert(tex != nil && tex.width == 128 && tex.height == 32);
+            const void *ptr = (__bridge const void *)tex;
+            if (i >= kHudRingSize) assert(bigPtrs.count(ptr) == 1);
+            bigPtrs.insert(ptr);
+        }
+        assert(bigPtrs.size() == size_t(kHudRingSize));
+
+        // Clear releases idle ring textures cleanly.
+        [viewer setHudOverlay:nullptr width:0 height:0 rect:NSZeroRect];
+        assert([viewer testHudTexture] == nil && [viewer testHudSlot] == -1);
+        for (int i = 0; i < kHudRingSize; ++i) assert([viewer testHudRingAt:i] == nil);
+
+        // 3. Fullscreen Direct-to-Display && !displaySync (non-login, non-trial):
+        // maximumDrawableCount == 3 directly, plus macOS 26+ EDR headroom match.
+        win.fakeFullScreen = YES;
+        [viewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(layer.maximumDrawableCount == 3);
+        assert(!layer.wantsExtendedDynamicRangeContent);
+        assert(layer.mask == nil);
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            const CGFloat screenHeadroom = win.screen ?
+                win.screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+            if (screenHeadroom > 1.01) {
+                assert([layer.preferredDynamicRange isEqualToString:CADynamicRangeConstrainedHigh]);
+                assert(std::fabs(double(layer.contentsHeadroom) -
+                                 double(std::min<CGFloat>(screenHeadroom, 1.25))) < 1e-3);
+            } else {
+                assert([layer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+                assert(layer.contentsHeadroom == 0.0);
+            }
+        }
+#endif
+
+        // Fullscreen with HUD hole: masked fallback (no HUD tex) uses 2; uploading HUD
+        // texture re-enters unmasked Direct-to-Display and switches directly to 3.
+        const NSRect hudHole = NSMakeRect(16, 16, 120, 80);
+        [viewer layout:win.contentView.bounds exclude:hudHole];
+        assert(layer.maximumDrawableCount == 2);
+        assert(layer.mask != nil);
+        [viewer setHudOverlay:px.data() width:64 height:32 rect:hudHole];
+        assert(layer.maximumDrawableCount == 3);
+        assert(layer.mask == nil);
+        [viewer setHudOverlay:nullptr width:0 height:0 rect:NSZeroRect];
+        [viewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(layer.maximumDrawableCount == 3);
+
+        // 4. Fullscreen Direct-to-Display && displaySync == YES -> strictly 2;
+        // toggling displaySync back to NO in fullscreen restores 3.
+        [viewer setDisplaySync:YES];
+        assert(layer.displaySyncEnabled == YES);
+        assert(layer.maximumDrawableCount == 2);
+        [viewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(layer.maximumDrawableCount == 2);
+        [viewer setDisplaySync:NO];
+        assert(layer.displaySyncEnabled == NO);
+        assert(layer.maximumDrawableCount == 3);
+
+        // 5. Exiting fullscreen back to windowed strictly reverts to 2 & SDR dynamic range.
+        win.fakeFullScreen = NO;
+        [viewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(layer.maximumDrawableCount == 2);
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            assert([layer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+            assert(layer.contentsHeadroom == 0.0);
+        }
+#endif
+        [viewer setDisplaySync:NO];
+        assert(layer.maximumDrawableCount == 2);
+        [viewer stop];
+
+        // 6. Login surface strictly stays at maximumDrawableCount == 2 even in fullscreen.
+        auto loginLink = std::make_shared<ur::Channel>(ur::StreamFormat{1920, 1080, 120, 40000, true});
+        URViewer *loginViewer = [[URViewer alloc] initWithLink:loginLink view:win.contentView];
+        assert(loginViewer != nil);
+        [loginViewer requireLoginSurface];
+        CAMetalLayer *loginLayer = [loginViewer testLayer];
+        win.fakeFullScreen = YES;
+        [loginViewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(loginLayer.maximumDrawableCount == 2);
+        [loginViewer setDisplaySync:NO];
+        assert(loginLayer.maximumDrawableCount == 2);
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            assert([loginLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+            assert(loginLayer.contentsHeadroom == 0.0);
+        }
+#endif
+        [loginViewer stop];
+
+        // 7. Trial session & trial overlay strictly stay at maximumDrawableCount == 2
+        // even in fullscreen with displaySync == NO.
+        auto trialLink = std::make_shared<ur::Channel>(ur::StreamFormat{1920, 1080, 120, 40000, true});
+        trialLink->trial = std::make_unique<ur::flash::Trial>(1u);
+        URViewer *trialViewer = [[URViewer alloc] initWithLink:trialLink view:win.contentView];
+        assert(trialViewer != nil);
+        CAMetalLayer *trialLayer = [trialViewer testLayer];
+        win.fakeFullScreen = YES;
+        [trialViewer layout:win.contentView.bounds exclude:NSZeroRect];
+        assert(trialLayer.maximumDrawableCount == 2);
+        [trialViewer setDisplaySync:NO];
+        assert(trialLayer.maximumDrawableCount == 2);
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            assert([trialLayer.preferredDynamicRange isEqualToString:CADynamicRangeStandard]);
+            assert(trialLayer.contentsHeadroom == 0.0);
+        }
+#endif
+        [trialViewer layout:win.contentView.bounds exclude:hudHole];
+        assert(trialLayer.maximumDrawableCount == 2);
+        assert(trialLayer.mask != nil);
+        [trialViewer stop];
+
+        std::puts("PASS URViewer HUD texture ring reuse & drawable/EDR invariants");
+    }
+    return 0;
+}
+EOF
+work/native/viewer-hud-ring-check

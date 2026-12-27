@@ -12,7 +12,8 @@ const VIEWER_FLOW_LIMITS = Object.freeze({
   ackWaitP95Ms:60000, videoRttMaxMs:60000, viewerLoopLagMaxMs:60000,
   controlRttMaxMs:60000, controlRttAgeMs:60000, controlRttCount:1000
 });
-// Native desktop latency tails and process CPU sampling (Metal sessions only).
+// Native desktop latency tails and process CPU sampling (Metal / D3D11 native sessions).
+const NATIVE_TRANSPORTS = new Set(['metal', 'd3d11']);
 const HOST_NATIVE_BOUNDS = Object.freeze({
   hostCpuPct:[0,6400]
 });
@@ -205,7 +206,7 @@ function sanitizeMetrics(input) {
     const value = hasOwn.call(input, key) ? input[key] : null;
     if (value == null) continue;
     if (key === 'transport') {
-      if (value!=='metal' && value!=='webrtc') return null;
+      if (!NATIVE_TRANSPORTS.has(value) && value!=='webrtc') return null;
       out[key]=value;
     } else if (key === 'codec') {
       if (typeof value !== 'string' || !CODECS.includes(value)) return null;
@@ -226,12 +227,12 @@ function sanitizeMetrics(input) {
       out[key]=n;
     } else if (hasOwn.call(VIEWER_NATIVE_LIMITS,key)) {
       const n=finiteInRange(value,0,VIEWER_NATIVE_LIMITS[key]);
-      if (out.transport!=='metal' || n===null) return null;
+      if (!NATIVE_TRANSPORTS.has(out.transport) || n===null) return null;
       out[key]=n;
     } else if (hasOwn.call(HOST_NATIVE_BOUNDS,key) || hasOwn.call(HOST_FLOW_BOUNDS,key) ||
                key==='captureCoalesced' || key==='mediaAckMs' || key==='mediaAckP95Ms' ||
                key==='targetKbps' || key==='hostIntervalMs' || key==='hostSampleId') {
-      if (hasOwn.call(HOST_NATIVE_BOUNDS,key) && out.transport!=='metal') return null;
+      if (hasOwn.call(HOST_NATIVE_BOUNDS,key) && !NATIVE_TRANSPORTS.has(out.transport)) return null;
       const num=hostNumber(key,value);
       if (num===null) return null;
       out[key]=num;
@@ -243,23 +244,23 @@ function sanitizeMetrics(input) {
       out[key] = num;
     }
   }
-  // Only the viewer's own Metal layer can report its current sync state.
-  if (out.displaySync!=null && out.transport!=='metal') return null;
+  // Only the viewer's own native presentation layer can report its current sync state.
+  if (out.displaySync!=null && !NATIVE_TRANSPORTS.has(out.transport)) return null;
   if (out.drawableWidth!=null || out.drawableHeight!=null) {
     // Compare the already sanitized snapshot, never read a getter twice.
     if (!validDrawableAxis(out.drawableWidth,out.width) || !validDrawableAxis(out.drawableHeight,out.height)) return null;
   }
-  // Only a complete Metal host report can fill a previously settled viewer row.
+  // Only a complete native host report can fill a previously settled viewer row.
   if (out.hostLateMs!=null && (
     !Number.isInteger(out.hostLateMs) || out.hostLateMs<1 || out.hostLateMs>500 ||
-    out.transport!=='metal' || out.hostSampleId==null || out.hostSampleAgeMs==null || out.hostIntervalMs==null
+    !NATIVE_TRANSPORTS.has(out.transport) || out.hostSampleId==null || out.hostSampleAgeMs==null || out.hostIntervalMs==null
   )) return null;
   // The viewer can measure time on screen only with calibrated, continuous
   // presentations. Missing coverage must never look like a zero-delay sample.
   const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
     visibleAgeOver100Pct:over100, visibleAgeDurationMs:span}=out;
   if (p95!=null || over50!=null || over100!=null || span!=null) {
-    if (out.transport!=='metal' || out.clockBoundMs==null || !(out.presentFps>0) ||
+    if (!NATIVE_TRANSPORTS.has(out.transport) || out.clockBoundMs==null || !(out.presentFps>0) ||
         !Number.isInteger(out.ageSamples) || out.ageSamples<1 || out.ageSamples>2048 ||
         !Number.isInteger(out.presentIntervalSamples) || out.presentIntervalSamples<1 || out.presentIntervalSamples>2048 ||
         p95==null || p95>10500 || over50==null || over50>100 || over100==null || over100>over50 ||
@@ -273,6 +274,7 @@ module.exports = {
   HOST_STATS_KEYS,
   CODECS,
   LIMITATIONS,
+  NATIVE_TRANSPORTS,
   HOST_STATS_INTERVAL_MS,
   HOST_STATS_BOUNDS,
   CONTROL_RTT_MAX_MS,

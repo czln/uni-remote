@@ -3,20 +3,50 @@ const os = require('node:os');
 const net = require('node:net');
 const dgram = require('node:dgram');
 const PORT = 49762;
-const GROUP = '239.255.71.83';
 const SERVICE = 'uni-remote/1';
 const TTL = 10500;
 
 function ipNumber(address) {
   return address.split('.').reduce((v, i) => v * 256 + Number(i), 0) >>> 0;
 }
+function broadcastAddress(address, netmask) {
+  if (!net.isIPv4(address) || !net.isIPv4(netmask)) return null;
+  const mask = ipNumber(netmask);
+  const hostMask = (~mask) >>> 0;
+  if (mask === 0 || hostMask < 2 || (hostMask & (hostMask + 1)) !== 0) return null;
+  const bcast = (ipNumber(address) | hostMask) >>> 0;
+  return [
+    (bcast >>> 24) & 255,
+    (bcast >>> 16) & 255,
+    (bcast >>> 8) & 255,
+    bcast & 255,
+  ].join('.');
+}
 function privateIP(address) {
   return net.isIPv4(address) && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.)/.test(address);
 }
-function interfaces() {
-  return Object.values(os.networkInterfaces()).flat().filter(
-    i => !i.internal && i.family === 'IPv4' && privateIP(i.address) && net.isIPv4(i.netmask)
-  );
+const VIRTUAL_IFACE_RE = /(?:^|[\s_-])(?:vethernet|wsl|hyper-v|docker|vmnet|vmware|vbox|virtualbox|utun|tun|tap|wg|tailscale|zerotier|meta|clash|mihomo|hamachi|radmin|bridge|vnic)(?:$|[\s_()\d-])/i;
+
+function interfacePriority(name, address) {
+  const virtual = typeof name === 'string' && VIRTUAL_IFACE_RE.test(name);
+  if (/^169\.254\./.test(address)) return virtual ? 5 : 4;
+  if (virtual) return 3;
+  if (/^192\.168\./.test(address)) return 0;
+  if (/^10\./.test(address)) return 1;
+  return 2; // 172.16.0.0/12 non-virtual
+}
+function interfaces(raw = os.networkInterfaces()) {
+  const entries = [];
+  for (const [name, list] of Object.entries(raw || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const i of list) {
+      if (i && !i.internal && i.family === 'IPv4' && privateIP(i.address) && net.isIPv4(i.netmask)) {
+        entries.push({ info: i, priority: interfacePriority(name, i.address) });
+      }
+    }
+  }
+  entries.sort((a, b) => a.priority - b.priority);
+  return entries.map(e => e.info);
 }
 function allowed(address, list = interfaces()) {
   if (!privateIP(address)) return false;
@@ -43,31 +73,36 @@ function prune(peers, now) {
   for (const [id,val] of peers) if (now - val.time > TTL) { peers.delete(id); changed = true; }
   return changed;
 }
-// dgram.send() dispatches asynchronously while setMulticastInterface() mutates
-// the socket synchronously. Chain sends one interface at a time so trailing
-// virtual bridges (VM/Docker/OrbStack) never overwrite IP_MULTICAST_IF before
-// earlier LAN interfaces actually transmit their beacon.
-function sendMulticastAcross(socket, packet, addresses, port = PORT, group = GROUP,
-    isAlive = () => true, onDone = () => {}) {
-  const unique = [...new Set(addresses)];
+// Send sequentially across unique subnet directed broadcast targets so an error
+// on one interface never stalls beacons on other LAN subnets.
+function sendBroadcastAcross(socket, packet, targets, port = PORT,
+    canContinue = () => true, done = () => {}) {
+  const unique = [...new Set((targets || []).filter(t => typeof t === 'string' && net.isIPv4(t)))];
   let index = 0;
   let finished = false;
   const finish = () => {
     if (finished) return;
     finished = true;
-    onDone();
+    done();
   };
   function next() {
     if (finished) return;
     while (index < unique.length) {
-      if (!isAlive()) { finish(); return; }
-      const addr = unique[index++];
+      if (!canContinue()) { finish(); return; }
+      const target = unique[index++];
+      let settled = false;
+      const resume = () => {
+        if (settled) return;
+        settled = true;
+        next();
+      };
       try {
-        socket.setMulticastInterface(addr);
-        socket.send(packet, port, group, () => { next(); });
+        socket.send(packet, port, target, resume);
         return;
       } catch {
-        /* An interface can disappear during wake or reject multicast; continue. */
+        if (settled) return;
+        settled = true;
+        /* An interface can disappear during wake or reject broadcast; continue. */
       }
     }
     finish();
@@ -110,10 +145,7 @@ function discover({identity, advertise, update, warn}) {
       socket.bind(PORT, '0.0.0.0', () => {
         if (socket !== sock) return;
         bound = true;
-        socket.setMulticastTTL(1);
-        for (const i of list) {
-          try { socket.addMembership(GROUP,i.address); } catch {}
-        }
+        try { socket.setBroadcast(true); } catch {}
         send(socket, list);
       });
     } else if (bound) send(sock, list);
@@ -122,15 +154,10 @@ function discover({identity, advertise, update, warn}) {
     function send(socket, currentList) {
       if (!socket || socket !== sock || !bound || sending || !advertise()) return;
       sending = true;
-      sendMulticastAcross(
-        socket,
-        packet,
-        currentList.map(i => i.address),
-        PORT,
-        GROUP,
-        () => socket === sock && bound && advertise(),
-        () => { if (socket === sock) sending = false; }
-      );
+      const canContinue = () => socket === sock && bound && advertise();
+      const finish = () => { if (socket === sock) sending = false; };
+      const broadcasts = currentList.map(i => broadcastAddress(i.address, i.netmask)).filter(Boolean);
+      sendBroadcastAcross(socket, packet, broadcasts, PORT, canContinue, finish);
     }
   }
   tick();
@@ -143,4 +170,4 @@ function discover({identity, advertise, update, warn}) {
     if (s) s.close();
   }};
 }
-module.exports = {interfaces,privateIP,allowed,beacon,prune,sendMulticastAcross,discover,PORT,TTL};
+module.exports = {interfaces,privateIP,allowed,beacon,prune,broadcastAddress,sendBroadcastAcross,discover,PORT,TTL};

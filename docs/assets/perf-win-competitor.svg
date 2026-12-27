@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 448" width="860" height="448" role="img" aria-labelledby="title desc">
+  <title id="title">Mac → Windows 局域网端到端延迟对比（ms，越低越好）</title>
+  <desc id="desc">Uni Remote 本机全屏实测端到端帧龄与 Sunshine + Moonlight、Parsec、Microsoft RDP、RustDesk 局域网典型参考区间对比水平柱状图。</desc>
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+    }
+    .title { font-size: 17px; font-weight: 600; fill: #111827; }
+    .legend { font-size: 11.5px; font-weight: 500; }
+    .cat { font-size: 12px; font-weight: 500; fill: #374151; }
+    .tick { font-size: 11px; fill: #6b7280; font-variant-numeric: tabular-nums; }
+    .val-uni {
+      font-size: 11.5px; font-weight: 600; fill: #111827;
+      font-variant-numeric: tabular-nums;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .val-ref {
+      font-size: 11.5px; font-weight: 500; fill: #6b7280;
+      font-variant-numeric: tabular-nums;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .val-note {
+      font-size: 10.5px; font-weight: 400; fill: #6b7280;
+      paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round;
+    }
+    .footnote { font-size: 10.5px; fill: #6b7280; }
+  </style>
+
+  <rect width="860" height="448" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">Mac → Windows 局域网端到端延迟对比（ms，越低越好）</text>
+
+  <!-- Legend -->
+  <rect x="36" y="59" width="11" height="11" rx="2" fill="#1e293b"/>
+  <text x="53" y="68.5" class="legend" fill="#111827">Uni Remote（本机全屏实测，中位帧龄）</text>
+  <rect x="292" y="59" width="11" height="11" rx="2" fill="#cbd5e1"/>
+  <line x1="293" y1="64.5" x2="302" y2="64.5" stroke="#64748b" stroke-width="1.4"/>
+  <line x1="293" y1="61.5" x2="293" y2="67.5" stroke="#64748b" stroke-width="1.4"/>
+  <line x1="302" y1="61.5" x2="302" y2="67.5" stroke="#64748b" stroke-width="1.4"/>
+  <text x="309" y="68.5" class="legend" fill="#6b7280">同类方案（局域网典型参考区间，标注范围）</text>
+
+  <!-- Vertical gridlines (0 to 70 ms, 6.2 px/ms, x=224..658) -->
+  <g stroke="#e5e7eb" stroke-width="1">
+    <line x1="286" y1="86" x2="286" y2="370"/>
+    <line x1="348" y1="86" x2="348" y2="370"/>
+    <line x1="410" y1="86" x2="410" y2="370"/>
+    <line x1="472" y1="86" x2="472" y2="370"/>
+    <line x1="534" y1="86" x2="534" y2="370"/>
+    <line x1="596" y1="86" x2="596" y2="370"/>
+    <line x1="658" y1="86" x2="658" y2="370"/>
+  </g>
+  <line x1="224" y1="86" x2="224" y2="370" stroke="#9ca3af" stroke-width="1"/>
+
+  <!-- Subtle separator between Uni Remote live measurements and competitor reference ranges -->
+  <line x1="36" y1="201" x2="824" y2="201" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Category labels -->
+  <g class="cat" text-anchor="end">
+    <text x="212" y="110">Uni Remote · 1600p 120Hz</text>
+    <text x="212" y="146">Uni Remote · 4K 120Hz</text>
+    <text x="212" y="182">Uni Remote · 4K 60Hz</text>
+    <text x="212" y="228">Sunshine + Moonlight</text>
+    <text x="212" y="264">Parsec</text>
+    <text x="212" y="300">Microsoft RDP</text>
+    <text x="212" y="336">RustDesk · 局域网直连</text>
+  </g>
+
+  <!-- Uni Remote live measured bars (#1e293b) -->
+  <g fill="#1e293b">
+    <!-- 1600p 120Hz: 11.0 ms (w=68.20, x2=292.20) -->
+    <path d="M224,98 H289.7 Q292.2,98 292.2,100.5 V111.5 Q292.2,114 289.7,114 H224 Z"/>
+    <!-- 4K 120Hz: 15.1 ms (w=93.62, x2=317.62) -->
+    <path d="M224,134 H315.12 Q317.62,134 317.62,136.5 V147.5 Q317.62,150 315.12,150 H224 Z"/>
+    <!-- 4K 60Hz: 16.9 ms (w=104.78, x2=328.78) -->
+    <path d="M224,170 H326.28 Q328.78,170 328.78,172.5 V183.5 Q328.78,186 326.28,186 H224 Z"/>
+  </g>
+
+  <!-- Competitor typical LAN reference midpoint bars (#cbd5e1) -->
+  <g fill="#cbd5e1">
+    <!-- Sunshine + Moonlight: 18-25 ms (mid 21.5 ms, x2=357.30) -->
+    <path d="M224,216 H354.8 Q357.3,216 357.3,218.5 V229.5 Q357.3,232 354.8,232 H224 Z"/>
+    <!-- Parsec: 25-35 ms (mid 30.0 ms, x2=410.00) -->
+    <path d="M224,252 H407.5 Q410.0,252 410.0,254.5 V265.5 Q410.0,268 407.5,268 H224 Z"/>
+    <!-- Microsoft RDP: 35-60 ms (mid 47.5 ms, x2=518.50) -->
+    <path d="M224,288 H516.0 Q518.5,288 518.5,290.5 V301.5 Q518.5,304 516.0,304 H224 Z"/>
+    <!-- RustDesk LAN: 40-70 ms (mid 55.0 ms, x2=565.00) -->
+    <path d="M224,324 H562.5 Q565.0,324 565.0,326.5 V337.5 Q565.0,340 562.5,340 H224 Z"/>
+  </g>
+
+  <!-- Competitor range whiskers (#64748b) -->
+  <g stroke="#64748b" stroke-width="1.5" stroke-linecap="round">
+    <!-- Sunshine + Moonlight: 18..25 ms (335.6..379.0) -->
+    <line x1="335.6" y1="224" x2="379.0" y2="224"/>
+    <line x1="335.6" y1="220" x2="335.6" y2="228"/>
+    <line x1="379.0" y1="220" x2="379.0" y2="228"/>
+    <!-- Parsec: 25..35 ms (379.0..441.0) -->
+    <line x1="379.0" y1="260" x2="441.0" y2="260"/>
+    <line x1="379.0" y1="256" x2="379.0" y2="264"/>
+    <line x1="441.0" y1="256" x2="441.0" y2="264"/>
+    <!-- Microsoft RDP: 35..60 ms (441.0..596.0) -->
+    <line x1="441.0" y1="296" x2="596.0" y2="296"/>
+    <line x1="441.0" y1="292" x2="441.0" y2="300"/>
+    <line x1="596.0" y1="292" x2="596.0" y2="300"/>
+    <!-- RustDesk LAN: 40..70 ms (472.0..658.0) -->
+    <line x1="472.0" y1="332" x2="658.0" y2="332"/>
+    <line x1="472.0" y1="328" x2="472.0" y2="336"/>
+    <line x1="658.0" y1="328" x2="658.0" y2="336"/>
+  </g>
+
+  <!-- Direct bar values -->
+  <g>
+    <text x="300" y="110" class="val-uni">11.0 ms <tspan class="val-note">(实测 · P95 13.4)</tspan></text>
+    <text x="326" y="146" class="val-uni">15.0–15.1 ms <tspan class="val-note">(实测 · P95 18.5–18.9)</tspan></text>
+    <text x="337" y="182" class="val-uni">16.9 ms <tspan class="val-note">(实测 · P95 20.7)</tspan></text>
+
+    <text x="387" y="228" class="val-ref">18–25 ms <tspan class="val-note">(参考 · 4K 120Hz)</tspan></text>
+    <text x="449" y="264" class="val-ref">25–35 ms <tspan class="val-note">(参考 · 4K / 高刷)</tspan></text>
+    <text x="604" y="300" class="val-ref">35–60 ms <tspan class="val-note">(参考 · 最高 60Hz)</tspan></text>
+    <text x="666" y="336" class="val-ref">40–70 ms <tspan class="val-note">(参考 · 4K 60Hz)</tspan></text>
+  </g>
+
+  <!-- X-axis tick labels -->
+  <g class="tick" text-anchor="middle">
+    <text x="224" y="388">0</text>
+    <text x="286" y="388">10</text>
+    <text x="348" y="388">20</text>
+    <text x="410" y="388">30</text>
+    <text x="472" y="388">40</text>
+    <text x="534" y="388">50</text>
+    <text x="596" y="388">60</text>
+    <text x="658" y="388">70</text>
+  </g>
+
+  <text x="36" y="414" class="footnote">Uni Remote 实测平台：Windows 11（RTX 3080 Ti，有线千兆）→ MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz），全屏 Direct-to-Display。</text>
+  <text x="36" y="431" class="footnote">同类方案为 macOS 客户端连接 Windows 局域网典型参考区间（受编码参数、垂直同步与无线环境影响，非本机同场 A/B 实测）。</text>
+</svg>

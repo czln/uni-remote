@@ -1,0 +1,64 @@
+#pragma once
+#include "ChannelCore.hpp"
+#include "DirectTls.hpp"
+#include "DirectTlsWin.hpp"
+#include "Freshness.hpp"
+#include "MetricsWin.hpp"
+#include "Packet.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace ur::win {
+
+class ChannelWin final {
+public:
+    explicit ChannelWin(StreamFormat fmt, Diagnostics diagnostics = Diagnostics::desktop)
+        : format(fmt), stats(fmt, diagnostics) {}
+
+    ChannelWin(const ChannelWin &) = delete;
+    ChannelWin &operator=(const ChannelWin &) = delete;
+
+    ~ChannelWin() {
+        stop(stopped);
+    }
+
+    const StreamFormat format;
+    MetricsWin stats;
+    std::unique_ptr<ur::flash::Freshness> freshness;
+
+    bool openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort);
+
+    bool alive() const noexcept {
+        return state_.alive();
+    }
+
+    int status() const noexcept {
+        return state_.status();
+    }
+
+    void ready() noexcept {
+        state_.ready();
+    }
+
+    void stop(int reason = stopped);
+    bool read(void *data, size_t length);
+    bool header(Packet &packet);
+    bool send(Packet packet, const uint8_t *bytes = nullptr);
+    bool sendOwned(std::vector<uint8_t> &&framed, bool priority = false);
+    bool waitHandshake(uint32_t timeoutMs) const;
+    bool queryTcpTelemetry(TcpTelemetry &out) const;
+
+private:
+    std::shared_ptr<DirectTls> direct_;
+    std::mutex writeLock_;
+    std::mutex controlWriteLock_;
+    ChannelState state_;
+};
+
+using LinkWin = std::shared_ptr<ChannelWin>;
+
+} // namespace ur::win

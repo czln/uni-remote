@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 368" width="860" height="368" role="img" aria-labelledby="title desc">
-  <title id="title">实测性能概览（Mac mini M4 ↔ MacBook Pro M5 Pro）</title>
+  <title id="title">Mac → Mac 实测性能概览</title>
   <desc id="desc">Uni Remote 在 Mac mini M4（有线千兆）与 MacBook Pro M5 Pro（5 GHz Wi-Fi 149 信道 / 80 MHz）下的实测帧率与端到端帧龄柱状图。</desc>
   <style>
     text {
@@ -16,7 +16,7 @@
 
   <rect width="860" height="368" fill="#ffffff"/>
 
-  <text x="36" y="40" class="title">实测性能概览（Mac mini M4 ↔ MacBook Pro M5 Pro）</text>
+  <text x="36" y="40" class="title">Mac → Mac 实测性能概览</text>
 
   <!-- Left chart: Measured FPS -->
   <text x="36" y="78" class="subtitle">实测帧率（FPS，越高越好）</text>

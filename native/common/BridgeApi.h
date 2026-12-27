@@ -1,0 +1,144 @@
+#pragma once
+
+#include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
+
+// Shared compile-time C ABI contract between macOS (UniVideo.dylib) and
+// Windows (UniVideo.dll). Both Bridge.mm and BridgeWin.cpp include this header
+// so Clang and MSVC enforce exact symbol and signature parity at compile time
+// with zero runtime overhead.
+//
+// JS FFI bindings:
+//   - src/main/native-video.cjs  (shared video & control plane)
+//   - src/main/win-display.cjs   (Windows virtual display plane)
+
+#ifdef __cplusplus
+#define UR_BRIDGE_EXTERN_C extern "C"
+#else
+#define UR_BRIDGE_EXTERN_C
+#endif
+
+#if defined(_WIN32)
+#define UR_BRIDGE_EXPORT __declspec(dllexport)
+#elif defined(__APPLE__) || defined(__GNUC__) || defined(__clang__)
+#define UR_BRIDGE_EXPORT __attribute__((visibility("default")))
+#else
+#define UR_BRIDGE_EXPORT
+#endif
+
+#define UR_BRIDGE_API UR_BRIDGE_EXTERN_C UR_BRIDGE_EXPORT
+
+// Opaque endpoint handle; each platform defines struct UrEndpoint privately in
+// its bridge translation unit (native/mac/Bridge.mm, native/win/BridgeWin.cpp).
+#ifdef __cplusplus
+struct UrEndpoint;
+#else
+typedef struct UrEndpoint UrEndpoint;
+#endif
+
+// ---------------------------------------------------------------------------
+// Cross-platform shared C ABI (implemented on both macOS and Windows)
+// ---------------------------------------------------------------------------
+
+UR_BRIDGE_API uint32_t ur_version(void);
+
+UR_BRIDGE_API UrEndpoint *ur_open(
+    uint64_t view, uint32_t display,
+    int w, int h, int fps, int kbps, bool hevc,
+    int *fd);
+
+UR_BRIDGE_API UrEndpoint *ur_open_direct_host(
+    uint32_t display,
+    int w, int h, int fps, int kbps, bool hevc,
+    const char *localIP, const char *remoteIP,
+    const uint8_t *certDer, uint32_t certLen,
+    const uint8_t *rawKey, uint32_t rawKeyLen,
+    const uint8_t *peerPin, const uint8_t *proof,
+    uint16_t *boundPort);
+
+UR_BRIDGE_API void ur_start(UrEndpoint *endpoint);
+UR_BRIDGE_API int ur_status(UrEndpoint *endpoint);
+UR_BRIDGE_API void ur_close(UrEndpoint *endpoint);
+UR_BRIDGE_API int ur_metrics(UrEndpoint *endpoint, void *out, int capacity);
+UR_BRIDGE_API uint32_t ur_input(UrEndpoint *endpoint, uint32_t marker);
+
+UR_BRIDGE_API void ur_source_hz(UrEndpoint *endpoint, double hz);
+UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *endpoint);
+UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *endpoint);
+
+UR_BRIDGE_API bool ur_tcp(int socket, uint64_t *out);
+UR_BRIDGE_API void ur_layout(
+    UrEndpoint *endpoint,
+    double x, double y, double w, double h,
+    double hx, double hy, double hw, double hh);
+UR_BRIDGE_API void ur_sync(UrEndpoint *endpoint, bool enabled);
+
+// ---------------------------------------------------------------------------
+// macOS-only & Milestone-2-pending C ABI exports (native/mac/Bridge.mm)
+// ---------------------------------------------------------------------------
+#ifdef __APPLE__
+
+// Deliberately omitted on _WIN32 until Milestone 2 viewer support lands so
+// native-video.cjs observes directTlsHost=true and directTlsViewer=false.
+UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
+    uint64_t view,
+    int w, int h, int fps, int kbps, bool hevc,
+    const char *localIP, const char *remoteIP, uint16_t port,
+    const uint8_t *certDer, uint32_t certLen,
+    const uint8_t *rawKey, uint32_t rawKeyLen,
+    const uint8_t *peerPin, const uint8_t *proof);
+
+#if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
+UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display, int w, int h, int *fd);
+UR_BRIDGE_API UrEndpoint *ur_open_login_viewer(uint64_t view, int w, int h, int *fd);
+UR_BRIDGE_API bool ur_login_visible(UrEndpoint *endpoint);
+UR_BRIDGE_API int ur_login_owner(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_confirm_login_window(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_login_source_ready(UrEndpoint *endpoint);
+#endif
+
+UR_BRIDGE_API bool ur_responsive_media(int fd);
+UR_BRIDGE_API bool ur_control_qos(int fd);
+
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+UR_BRIDGE_API void ur_hud_overlay(
+    UrEndpoint *endpoint,
+    const uint8_t *bgra, int texW, int texH,
+    double x, double y, double w, double h);
+#endif
+
+#ifdef UR_FLASH_LAB
+UR_BRIDGE_API bool ur_flash_enable(UrEndpoint *endpoint, uint32_t mode);
+UR_BRIDGE_API uint32_t ur_flash_visibility(UrEndpoint *endpoint);
+UR_BRIDGE_API void ur_flash_mark(UrEndpoint *endpoint, uint32_t id);
+UR_BRIDGE_API void ur_flash_reset(UrEndpoint *endpoint);
+UR_BRIDGE_API int ur_flash_report(UrEndpoint *endpoint, void *out, int capacity);
+#endif
+
+#endif // __APPLE__
+
+// ---------------------------------------------------------------------------
+// Windows-only virtual display C ABI exports (native/win/BridgeWin.cpp)
+// ---------------------------------------------------------------------------
+#ifdef _WIN32
+
+// macOS declares its own ur_display_* symbols in native/mac/Display.h with
+// platform-native pointer handles; Windows exports uint64_t handle/token APIs
+// directly from UniVideo.dll for src/main/win-display.cjs.
+UR_BRIDGE_API bool ur_display_supported(void);
+UR_BRIDGE_API uint64_t ur_display_open(int w, int h, int fps);
+UR_BRIDGE_API uint64_t ur_display_open_ex(int w, int h, int fps, bool exclusive);
+UR_BRIDGE_API uint32_t ur_display_id(uint64_t handle);
+UR_BRIDGE_API double ur_display_hz(uint64_t handle);
+UR_BRIDGE_API int ur_display_promote(uint64_t handle);
+UR_BRIDGE_API bool ur_display_valid(uint64_t handle);
+UR_BRIDGE_API bool ur_display_verify(uint64_t handle, int w, int h, int fps);
+UR_BRIDGE_API uint64_t ur_display_retire(uint64_t handle);
+UR_BRIDGE_API int ur_display_restore_state(uint64_t token);
+UR_BRIDGE_API bool ur_display_waiting(uint64_t token);
+
+#endif // _WIN32

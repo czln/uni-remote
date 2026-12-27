@@ -1,3 +1,4 @@
+#include "../common/BridgeApi.h"
 #include "Endpoints.hpp"
 #include "DirectTls.hpp"
 #ifdef UR_WINDOW_PREVIEW
@@ -12,18 +13,19 @@
 // Koffi is only used for control-plane calls on Electron's main thread.
 // The endpoint owns one end of a socketpair. Node takes ownership of the
 // other end and pipes only encoded data into an authenticated TLS connection.
-namespace {
-struct Endpoint {
+struct UrEndpoint {
     ur::Link link;
     id<URSession> session;
     bool host,authentication;
     bool started=false;
     bool singleSlot=false;
 };
+namespace {
+// Kept for test harnesses that #include "Bridge.mm" directly.
+using Endpoint = UrEndpoint;
 }
-#define UR_API extern "C" __attribute__((visibility("default")))
 
-UR_API uint32_t ur_version() {
+UR_BRIDGE_API uint32_t ur_version() {
 #if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
     return 104;
 #elif defined(UR_SUNSHINE_WINDOW) && defined(UR_WINDOW_FIXTURE)
@@ -53,7 +55,7 @@ static_assert(!syntheticSender(1,0,1920,1080,60,true) && !syntheticSender(0,2,19
               !syntheticSender(0,1,3840,2160,120,false));
 #endif
 
-static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd,bool authentication) {
+static UrEndpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd,bool authentication) {
     @autoreleasepool {
 #if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
         if (authentication || !syntheticSender(view,display,w,h,fps,hevc) ||
@@ -76,11 +78,11 @@ static Endpoint *openEndpoint(uintptr_t view,uint32_t display,int w,int h,int fp
         else session=[[URHost alloc] initWithLink:link display:display authentication:authentication];
         if (!session) { close(handle); return nullptr; }
         *fd=handle;
-        return new Endpoint{link,session,display!=0,authentication};
+        return new UrEndpoint{link,session,display!=0,authentication};
     }
 }
-UR_API Endpoint *ur_open(uintptr_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd) {
-    return openEndpoint(view,display,w,h,fps,kbps,hevc,fd,false);
+UR_BRIDGE_API UrEndpoint *ur_open(uint64_t view,uint32_t display,int w,int h,int fps,int kbps,bool hevc,int *fd) {
+    return openEndpoint(static_cast<uintptr_t>(view),display,w,h,fps,kbps,hevc,fd,false);
 }
 #if defined(UR_DIRECT_TLS) && defined(UR_WINDOW_PREVIEW)
 static bool parseIPv4HostOrder(const char *ip,uint32_t &out) {
@@ -93,12 +95,12 @@ static bool parseIPv4HostOrder(const char *ip,uint32_t &out) {
 
 // Desktop-only in-process mutual TLS 1.3 media endpoints (zero socketpair).
 // Login/authentication sessions never use this path.
-UR_API Endpoint *ur_open_direct_host(uint32_t display,int w,int h,int fps,int kbps,bool hevc,
-                                     const char *localIP,const char *remoteIP,
-                                     const uint8_t *certDer,uint32_t certLen,
-                                     const uint8_t *rawKey,uint32_t rawKeyLen,
-                                     const uint8_t *peerPin,const uint8_t *proof,
-                                     uint16_t *boundPort) {
+UR_BRIDGE_API UrEndpoint *ur_open_direct_host(uint32_t display,int w,int h,int fps,int kbps,bool hevc,
+                                              const char *localIP,const char *remoteIP,
+                                              const uint8_t *certDer,uint32_t certLen,
+                                              const uint8_t *rawKey,uint32_t rawKeyLen,
+                                              const uint8_t *peerPin,const uint8_t *proof,
+                                              uint16_t *boundPort) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !display || !boundPort ||
             w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
@@ -118,15 +120,15 @@ UR_API Endpoint *ur_open_direct_host(uint32_t display,int w,int h,int fps,int kb
         URHost *session=[[URHost alloc] initWithLink:link display:display authentication:false];
         if (!session) { link->stop(); return nullptr; }
         *boundPort=port;
-        return new Endpoint{link,session,true,false};
+        return new UrEndpoint{link,session,true,false};
     }
 }
 
-UR_API Endpoint *ur_open_direct_viewer(uintptr_t view,int w,int h,int fps,int kbps,bool hevc,
-                                       const char *localIP,const char *remoteIP,uint16_t port,
-                                       const uint8_t *certDer,uint32_t certLen,
-                                       const uint8_t *rawKey,uint32_t rawKeyLen,
-                                       const uint8_t *peerPin,const uint8_t *proof) {
+UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(uint64_t view,int w,int h,int fps,int kbps,bool hevc,
+                                                const char *localIP,const char *remoteIP,uint16_t port,
+                                                const uint8_t *certDer,uint32_t certLen,
+                                                const uint8_t *rawKey,uint32_t rawKeyLen,
+                                                const uint8_t *peerPin,const uint8_t *proof) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !view || port<1024 ||
             w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
@@ -142,14 +144,14 @@ UR_API Endpoint *ur_open_direct_viewer(uintptr_t view,int w,int h,int fps,int kb
         cfg.peerPin=peerPin; cfg.proof=proof;
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,hevc},ur::Diagnostics::desktop);
         if (!link->openDirectViewer(cfg)) return nullptr;
-        URViewer *session=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)view];
+        URViewer *session=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)(uintptr_t)view];
         if (!session) { link->stop(); return nullptr; }
-        return new Endpoint{link,session,false,false};
+        return new UrEndpoint{link,session,false,false};
     }
 }
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
-UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
+UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
 #ifdef UR_WINDOW_PREVIEW
     if (!display) {
         @autoreleasepool {
@@ -163,27 +165,27 @@ UR_API Endpoint *ur_open_login(uint32_t display,int w,int h,int *fd) {
             const int handle=link->openPair();
             if (handle<0) return nullptr;
             *fd=handle;
-            return new Endpoint{link,session,true,true};
+            return new UrEndpoint{link,session,true,true};
         }
     }
 #endif
     return openEndpoint(0,display,w,h,30,40000,true,fd,true);
 }
 // Both ends are classified before any callback can see this channel.
-UR_API Endpoint *ur_open_login_viewer(uintptr_t view,int w,int h,int *fd) {
-    return openEndpoint(view,0,w,h,30,40000,true,fd,true);
+UR_BRIDGE_API UrEndpoint *ur_open_login_viewer(uint64_t view,int w,int h,int *fd) {
+    return openEndpoint(static_cast<uintptr_t>(view),0,w,h,30,40000,true,fd,true);
 }
-UR_API bool ur_login_visible(Endpoint *endpoint) {
+UR_BRIDGE_API bool ur_login_visible(UrEndpoint *endpoint) {
     if (!NSThread.isMainThread || !endpoint || !endpoint->started || !endpoint->authentication ||
         endpoint->host || endpoint->link->status()!=ur::running) return false;
     return [(URViewer *)endpoint->session loginVisible];
 }
-UR_API int ur_login_owner(Endpoint *endpoint) {
+UR_BRIDGE_API int ur_login_owner(UrEndpoint *endpoint) {
     if (!endpoint || !endpoint->host || !NSThread.isMainThread) return 0;
     return [(URHost *)endpoint->session loginOwnerPID];
 }
 #ifdef UR_WINDOW_PREVIEW
-UR_API bool ur_confirm_login_window(Endpoint *endpoint) {
+UR_BRIDGE_API bool ur_confirm_login_window(UrEndpoint *endpoint) {
     return NSThread.isMainThread && endpoint && endpoint->started && endpoint->host &&
         endpoint->authentication && endpoint->link->status()==ur::running &&
         [(URHost *)endpoint->session confirmLoginSurface];
@@ -192,25 +194,25 @@ UR_API bool ur_confirm_login_window(Endpoint *endpoint) {
 // A host that predates the native capture guard must not infer visibility
 // from a controller's "watching" message. Key releases need the separate
 // ownership check even after this predicate becomes false.
-UR_API bool ur_login_source_ready(Endpoint *endpoint) {
+UR_BRIDGE_API bool ur_login_source_ready(UrEndpoint *endpoint) {
     return NSThread.isMainThread && endpoint && endpoint->started && endpoint->host &&
         endpoint->authentication && endpoint->link->status()==ur::running;
 }
 #endif
 // Set once on the main thread, before dispatching capture work. The value
 // comes from the host's local display, never from video negotiation.
-UR_API void ur_source_hz(Endpoint *endpoint,double hz) {
+UR_BRIDGE_API void ur_source_hz(UrEndpoint *endpoint,double hz) {
     if (endpoint && endpoint->host && NSThread.isMainThread)
         [(URHost *)endpoint->session setSourceHz:hz];
 }
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
 // Only the regular desktop host may opt out of capturing the cursor.
-UR_API bool ur_use_local_cursor(Endpoint *endpoint) {
+UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *endpoint) {
     if (!NSThread.isMainThread || !endpoint || !endpoint->host ||
         endpoint->authentication || endpoint->started) return false;
     return [(URHost *)endpoint->session useLocalCursor];
 }
-UR_API bool ur_use_single_slot_encoder(Endpoint *ep) {
+UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *ep) {
     if (!NSThread.isMainThread || !ep || !ep->host || ep->authentication || ep->started ||
         !ep->link->stats.enabled() || ep->link->status()!=ur::waiting || ep->singleSlot) return false;
 #ifdef UR_FLASH_LAB
@@ -224,7 +226,7 @@ UR_API bool ur_use_single_slot_encoder(Endpoint *ep) {
 }
 #endif
 #ifdef UR_DESKTOP_LATEST_FRAME
-UR_API bool ur_use_latest_frame(Endpoint *ep) {
+UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *ep) {
     if (!NSThread.isMainThread || !ep || !ep->host || ep->authentication || ep->started ||
         !ep->link->stats.enabled() || ep->link->status()!=ur::waiting || ep->link->freshness) return false;
 #ifdef UR_FLASH_LAB
@@ -237,16 +239,16 @@ UR_API bool ur_use_latest_frame(Endpoint *ep) {
 }
 #endif
 // Recovery is a desktop opt-in. Never signal it on a login channel.
-UR_API void ur_enable_still_recovery(Endpoint *endpoint) {
+UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *endpoint) {
     if (endpoint && !endpoint->authentication && !endpoint->host && NSThread.isMainThread && !endpoint->started)
         [(URViewer *)endpoint->session enableStillRecovery];
 }
-UR_API void ur_start(Endpoint *endpoint) {
+UR_BRIDGE_API void ur_start(UrEndpoint *endpoint) {
     endpoint->started=true;
     @autoreleasepool { [endpoint->session start]; }
 }
 #ifdef UR_FLASH_LAB
-UR_API bool ur_flash_enable(Endpoint *ep,uint32_t mode) {
+UR_BRIDGE_API bool ur_flash_enable(UrEndpoint *ep,uint32_t mode) {
     if (!ep || ep->started || ep->authentication || !NSThread.isMainThread ||
         !ep->link->stats.enabled() || ep->link->trial || ep->link->freshness || ep->singleSlot || mode>3) return false;
     const auto& f=ep->link->format;
@@ -256,7 +258,7 @@ UR_API bool ur_flash_enable(Endpoint *ep,uint32_t mode) {
         ep->link->freshness=std::make_unique<ur::flash::Freshness>();
     return true;
 }
-UR_API uint32_t ur_flash_visibility(Endpoint *ep) {
+UR_BRIDGE_API uint32_t ur_flash_visibility(UrEndpoint *ep) {
     // Check while waiting for the first drawable, too. A running channel
     // already implies at least one valid Metal presentation on this viewer.
     if (!NSThread.isMainThread || !ep || ep->host || ep->authentication ||
@@ -266,14 +268,14 @@ UR_API uint32_t ur_flash_visibility(Endpoint *ep) {
         @catch (NSException *exception) { return 0; }
     }
 }
-UR_API void ur_flash_mark(Endpoint *ep,uint32_t id) {
+UR_BRIDGE_API void ur_flash_mark(UrEndpoint *ep,uint32_t id) {
     if (ep && ep->started && !ep->host && !ep->authentication && ep->link->trial && id)
         ep->link->trial->stats.mark(id);
 }
-UR_API void ur_flash_reset(Endpoint *ep) {
+UR_BRIDGE_API void ur_flash_reset(UrEndpoint *ep) {
     if (ep && !ep->authentication && ep->link->trial) ep->link->trial->stats.reset();
 }
-UR_API int ur_flash_report(Endpoint *ep,void *out,int cap) {
+UR_BRIDGE_API int ur_flash_report(UrEndpoint *ep,void *out,int cap) {
     if (!ep || ep->authentication || !ep->link->trial || !out || cap<1 || cap>65536) return 0;
     @autoreleasepool {
         NSDictionary *summary=ep->link->trial->stats.report();
@@ -284,7 +286,7 @@ UR_API int ur_flash_report(Endpoint *ep,void *out,int cap) {
     }
 }
 #endif
-UR_API int ur_status(Endpoint *endpoint) {
+UR_BRIDGE_API int ur_status(UrEndpoint *endpoint) {
 #ifdef UR_FLASH_LAB
     // The JS trial visibility monitor starts only after the first actual
     // presentation. Use its existing startup poll to recover a missed
@@ -295,7 +297,7 @@ UR_API int ur_status(Endpoint *endpoint) {
 #endif
     return endpoint->link->status();
 }
-UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {
+UR_BRIDGE_API int ur_metrics(UrEndpoint *endpoint,void *out,int capacity) {
     if (!endpoint || endpoint->authentication || !out || capacity<=0) return 0;
     @autoreleasepool {
         auto stats=endpoint->link->stats.report(endpoint->host);
@@ -322,7 +324,7 @@ UR_API int ur_metrics(Endpoint *endpoint,void *out,int capacity) {
 }
 // Apple's responsive multimedia class is intended for screen sharing.
 // Only touch our connected TCP media socket. Failure leaves the default QoS.
-UR_API bool ur_responsive_media(int fd) {
+UR_BRIDGE_API bool ur_responsive_media(int fd) {
     if (fd<0) return false;
     tcp_connection_info info{};
     socklen_t size=sizeof(info);
@@ -338,7 +340,7 @@ UR_API bool ur_responsive_media(int fd) {
 // Prioritize latency-sensitive control traffic (input, pings) ahead of bulk
 // media on Wi-Fi. Prefer interactive voice (VO) and fall back to responsive
 // video (RV) if the OS or sandbox declines VO.
-UR_API bool ur_control_qos(int fd) {
+UR_BRIDGE_API bool ur_control_qos(int fd) {
     if (fd<0) return false;
     tcp_connection_info info{};
     socklen_t size=sizeof(info);
@@ -358,7 +360,7 @@ UR_API bool ur_control_qos(int fd) {
 
 // Query only the connected media socket passed by the local main process.
 // These counters cover the life of that socket. They are not packet loss.
-UR_API bool ur_tcp(int socket,uint64_t *out) {
+UR_BRIDGE_API bool ur_tcp(int socket,uint64_t *out) {
     tcp_connection_info info{};
     socklen_t size=sizeof(info);
     if (socket<0 || !out || getsockopt(socket,IPPROTO_TCP,TCP_CONNECTION_INFO,&info,&size) ||
@@ -369,14 +371,14 @@ UR_API bool ur_tcp(int socket,uint64_t *out) {
     out[3]=info.tcpi_snd_sbbytes;
     return true;
 }
-UR_API void ur_layout(Endpoint *endpoint,double x,double y,double w,double h,double hx,double hy,double hw,double hh) {
+UR_BRIDGE_API void ur_layout(UrEndpoint *endpoint,double x,double y,double w,double h,double hx,double hy,double hw,double hh) {
     if (!endpoint->host && NSThread.isMainThread) @autoreleasepool {
         [(URViewer*)endpoint->session layout:NSMakeRect(x,y,w,h) exclude:NSMakeRect(hx,hy,hw,hh)];
     }
 }
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-UR_API void ur_hud_overlay(Endpoint *endpoint,const uint8_t *bgra,int texW,int texH,
-                           double x,double y,double w,double h) {
+UR_BRIDGE_API void ur_hud_overlay(UrEndpoint *endpoint,const uint8_t *bgra,int texW,int texH,
+                                  double x,double y,double w,double h) {
     if (!endpoint || endpoint->host || endpoint->authentication || !NSThread.isMainThread) return;
 #ifdef UR_FLASH_LAB
     if (endpoint->link->trial) return;
@@ -393,17 +395,17 @@ UR_API void ur_hud_overlay(Endpoint *endpoint,const uint8_t *bgra,int texW,int t
     }
 }
 #endif
-UR_API uint32_t ur_input(Endpoint *endpoint,uint32_t marker) {
+UR_BRIDGE_API uint32_t ur_input(UrEndpoint *endpoint,uint32_t marker) {
     if (!endpoint || endpoint->authentication) return 0;
     if (!endpoint->host) return endpoint->link->stats.beginInput();
     endpoint->link->stats.posted(marker);
     return 0;
 }
-UR_API void ur_sync(Endpoint *endpoint,bool enabled) {
+UR_BRIDGE_API void ur_sync(UrEndpoint *endpoint,bool enabled) {
     if (endpoint && !endpoint->host && !endpoint->authentication && NSThread.isMainThread)
         [(URViewer*)endpoint->session setDisplaySync:enabled];
 }
-UR_API void ur_close(Endpoint *endpoint) {
+UR_BRIDGE_API void ur_close(UrEndpoint *endpoint) {
     if (endpoint) @autoreleasepool {
         [endpoint->session stop];
         delete endpoint;

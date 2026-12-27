@@ -1,7 +1,10 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <memory>
 #include "Decoder.hpp"
 #include "Endpoints.hpp"
 #ifdef UR_FLASH_LAB
@@ -49,6 +52,7 @@ extern "C" void displayed(uint64_t index,double time);
 
 namespace {
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
+static constexpr int kHudRingSize=3;
 struct alignas(16) HudUniform {
     float rectNdc[4];
     float sizePx[2];
@@ -141,12 +145,15 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     uint64_t _seq;
     dispatch_queue_t _direct;
     uint64_t _drawCount;
-    bool _enqueued,_visible,_retryScheduled,_fullscreenFill;
+    bool _enqueued,_visible,_retryScheduled,_fullscreenFill,_displaySyncEnabled;
     NSRect _lastRect,_lastHole;
     bool _hasLayout;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
     id<MTLRenderPipelineState> _hudPipeline;
     id<MTLTexture> _hudTexture;
+    id<MTLTexture> _hudRing[kHudRingSize];
+    std::shared_ptr<std::array<std::atomic<uint32_t>,kHudRingSize>> _hudInFlight;
+    int _hudSlot;
     NSRect _hudRect,_hudHole;
     CGSize _boundsSize;
     bool _hudRedraw;
@@ -176,6 +183,9 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     _pipeline=videoPipeline(device);
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
     _hudPipeline=hudPipeline(device);
+    _hudInFlight=std::make_shared<std::array<std::atomic<uint32_t>,kHudRingSize>>();
+    for (auto& count : *_hudInFlight) count.store(0,std::memory_order_relaxed);
+    _hudSlot=-1;
 #endif
     if (!_commands || !_pipeline ||
         CVMetalTextureCacheCreate(NULL,NULL,device,NULL,&_cache) || !_cache) return nil;
@@ -250,10 +260,18 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         const CGSize nativeSize=CGSizeMake(std::max<CGFloat>(1,std::round(bounds.size.width*scale)),
                                            std::max<CGFloat>(1,std::round(bounds.size.height*scale)));
         bool changed=false;
+        NSUInteger wantDrawables=2;
         {
             std::lock_guard lock(_mutex);
             changed=!_fullscreenFill;
             _fullscreenFill=true;
+            // Exclusive Direct-to-Display with displaySync=NO uses 3 drawables
+            // directly so brief 14-76 ms trackpad/OS DCP ASync->Sync kicks,
+            // 11.4 ms ProMotion sawtooth beats, and external brightness ramps
+            // are absorbed on frame #1 with zero mid-stream CATransaction
+            // switches. Strictly keep 2 in windowed, login, trial, and
+            // displaySync=YES modes to preserve lowest latency.
+            wantDrawables=(!_displaySyncEnabled && !_login && !isTrial) ? 3u : 2u;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
             const NSRect nextHole=NSIsEmptyRect(hole) ? NSZeroRect : hole;
             const bool hudChanged=!NSEqualRects(_hudHole,nextHole) || !CGSizeEqualToSize(_boundsSize,bounds.size);
@@ -271,8 +289,30 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #endif
 #endif
         }
-        if (changed || !NSEqualRects(_surface.frame,bounds) || _layer.mask!=nil ||
+        bool dynamicRangeDiffers=false;
+#if defined(__MAC_26_0)
+        // On macOS 26+ Liquid Retina XDR, the desktop Space runs at headroom ~1.20.
+        // Leaving a fullscreen CAMetalLayer at CADynamicRangeStandard causes
+        // WindowServer to drop headroom 1.20 -> 1.00 after 15.0 s via a 2.0 s
+        // commitBrightness animation that forces Apple DCP from ASync to Sync.
+        // Match the display's existing SDR/Liquid-Glass headroom (capped at 1.25)
+        // while keeping BGRA8Unorm + wantsExtendedDynamicRangeContent=NO so SDR
+        // brightness/color and Direct-to-Display ASync swap stay identical.
+        NSString *wantDynamicRange=nil;
+        CGFloat wantHeadroom=0.0;
+        if (@available(macOS 26.0, *)) {
+            const CGFloat screenHeadroom=parent.window.screen ?
+                parent.window.screen.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+            const bool matchDesktopHeadroom=!isTrial && screenHeadroom>1.01;
+            wantDynamicRange=matchDesktopHeadroom ? CADynamicRangeConstrainedHigh : CADynamicRangeStandard;
+            wantHeadroom=matchDesktopHeadroom ? std::min<CGFloat>(screenHeadroom,1.25) : 0.0;
+            dynamicRangeDiffers=![_layer.preferredDynamicRange isEqualToString:wantDynamicRange] ||
+                std::fabs(double(_layer.contentsHeadroom)-double(wantHeadroom))>1e-3;
+        }
+#endif
+        if (changed || dynamicRangeDiffers || !NSEqualRects(_surface.frame,bounds) || _layer.mask!=nil ||
             !_layer.opaque || !_layer.framebufferOnly || _layer.wantsExtendedDynamicRangeContent ||
+            _layer.maximumDrawableCount!=wantDrawables ||
             _layer.contentsScale!=scale || !CGSizeEqualToSize(_layer.drawableSize,nativeSize)) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
@@ -281,6 +321,15 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             if (!_layer.opaque) _layer.opaque=YES;
             if (!_layer.framebufferOnly) _layer.framebufferOnly=YES;
             if (_layer.wantsExtendedDynamicRangeContent) _layer.wantsExtendedDynamicRangeContent=NO;
+            if (_layer.maximumDrawableCount!=wantDrawables) _layer.maximumDrawableCount=wantDrawables;
+#if defined(__MAC_26_0)
+            if (@available(macOS 26.0, *)) {
+                if (wantDynamicRange && ![_layer.preferredDynamicRange isEqualToString:wantDynamicRange])
+                    _layer.preferredDynamicRange=wantDynamicRange;
+                if (std::fabs(double(_layer.contentsHeadroom)-double(wantHeadroom))>1e-3)
+                    _layer.contentsHeadroom=wantHeadroom;
+            }
+#endif
             if (_layer.contentsScale!=scale) _layer.contentsScale=scale;
             if (!CGSizeEqualToSize(_layer.drawableSize,nativeSize)) _layer.drawableSize=nativeSize;
             [CATransaction commit];
@@ -310,6 +359,14 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     [CATransaction setDisableActions:YES];
     _surface.frame=image;
     _layer.contentsScale=scale;
+    if (_layer.maximumDrawableCount!=2) _layer.maximumDrawableCount=2;
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        if (![_layer.preferredDynamicRange isEqualToString:CADynamicRangeStandard])
+            _layer.preferredDynamicRange=CADynamicRangeStandard;
+        if (_layer.contentsHeadroom!=0.0) _layer.contentsHeadroom=0.0;
+    }
+#endif
     // Render at the visible physical size, bounded by the negotiated frame.
     _layer.drawableSize=CGSizeMake(std::min<CGFloat>(f.width,ceil(image.size.width*scale)),
                                   std::min<CGFloat>(f.height,ceil(image.size.height*scale)));
@@ -338,6 +395,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             _fullscreenFill=false;
         }
         rect=NSIntersectionRect(rect,parent.bounds);
+        if (NSIsEmptyRect(rect) && _layer.maximumDrawableCount!=2) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _layer.maximumDrawableCount=2;
+            [CATransaction commit];
+        }
     }
     if (!NSIsEmptyRect(rect)) [self layout:rect exclude:_lastHole];
 }
@@ -346,19 +409,29 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 
 // Called only by the login viewer bridge, before workers start.
 - (void)requireLoginSurface {
-    std::lock_guard lock(_mutex);
-    _fullscreenFill=false;
+    {
+        std::lock_guard lock(_mutex);
+        _fullscreenFill=false;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-    _hudTexture=nil;
-    _hudRect=NSZeroRect;
-    _hudHole=NSZeroRect;
-    _hudRedraw=false;
+        _hudTexture=nil;
+        _hudSlot=-1;
+        for (int i=0;i<kHudRingSize;++i) _hudRing[i]=nil;
+        _hudRect=NSZeroRect;
+        _hudHole=NSZeroRect;
+        _hudRedraw=false;
 #ifndef UR_RENDER_COMPARE
-    _lastImage.reset();
-    _lastVideoUs=0;
+        _lastImage.reset();
+        _lastVideoUs=0;
 #endif
 #endif
-    _login.emplace();
+        _login.emplace();
+    }
+    if (NSThread.isMainThread && _layer && _layer.maximumDrawableCount!=2) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _layer.maximumDrawableCount=2;
+        [CATransaction commit];
+    }
 }
 
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -367,27 +440,66 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #ifdef UR_FLASH_LAB
     if (_link->trial) return;
 #endif
-    // Allocate a fresh immutable shared MTLTexture per update so we never
-    // call replaceRegion: on a texture that may still be in-flight on the GPU.
+    // Reuse a non-active, GPU-idle slot from a 3-texture ring via replaceRegion:
+    // whenever dimensions & format match, avoiding per-second Metal texture
+    // allocations while remaining 100% free of CPU-GPU data races and never
+    // blocking either the AppKit main thread or the video render queue.
     id<MTLTexture> tex=nil;
+    int nextSlot=-1;
     NSRect nextRect=NSZeroRect;
     if (bgra && width>0 && height>0 && width<=4096 && height<=4096 &&
         std::isfinite(rect.origin.x) && std::isfinite(rect.origin.y) &&
         std::isfinite(rect.size.width) && std::isfinite(rect.size.height) &&
         rect.origin.x>=0 && rect.origin.y>=0 && rect.size.width>0 && rect.size.height>0 &&
         _hudPipeline && _layer.device) {
-        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:NSUInteger(width)
-                                                                                     height:NSUInteger(height)
-                                                                                  mipmapped:NO];
-        desc.storageMode=MTLStorageModeShared;
-        desc.usage=MTLTextureUsageShaderRead;
-        tex=[_layer.device newTextureWithDescriptor:desc];
+        const NSUInteger wantW=NSUInteger(width);
+        const NSUInteger wantH=NSUInteger(height);
+        int activeSlot=-1;
+        {
+            std::lock_guard lock(_mutex);
+            activeSlot=_hudSlot;
+        }
+        int chosen=-1;
+        for (int step=1;step<=kHudRingSize;++step) {
+            const int candidate=(activeSlot>=0 ? (activeSlot+step) : (step-1))%kHudRingSize;
+            if (candidate==activeSlot) continue;
+            if ((*_hudInFlight)[size_t(candidate)].load(std::memory_order_acquire)==0) {
+                chosen=candidate;
+                break;
+            }
+        }
+        if (chosen>=0) {
+            id<MTLTexture> existing=_hudRing[chosen];
+            if (existing && existing.width==wantW && existing.height==wantH &&
+                existing.pixelFormat==MTLPixelFormatBGRA8Unorm) {
+                tex=existing;
+            } else {
+                MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:wantW
+                                                                                             height:wantH
+                                                                                          mipmapped:NO];
+                desc.storageMode=MTLStorageModeShared;
+                desc.usage=MTLTextureUsageShaderRead;
+                tex=[_layer.device newTextureWithDescriptor:desc];
+                _hudRing[chosen]=tex;
+            }
+            if (tex) nextSlot=chosen;
+        } else {
+            // All ring slots are momentarily in flight on the GPU: allocate a
+            // one-off immutable texture instead of waiting or racing.
+            MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:wantW
+                                                                                         height:wantH
+                                                                                      mipmapped:NO];
+            desc.storageMode=MTLStorageModeShared;
+            desc.usage=MTLTextureUsageShaderRead;
+            tex=[_layer.device newTextureWithDescriptor:desc];
+        }
         if (tex) {
-            [tex replaceRegion:MTLRegionMake2D(0,0,NSUInteger(width),NSUInteger(height))
+            [tex replaceRegion:MTLRegionMake2D(0,0,wantW,wantH)
                    mipmapLevel:0
                      withBytes:bgra
-                   bytesPerRow:NSUInteger(width)*4u];
+                   bytesPerRow:wantW*4u];
             nextRect=rect;
         }
     }
@@ -398,6 +510,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         const bool hasTex=(tex!=nil);
         presenceChanged=(hadTex!=hasTex);
         _hudTexture=tex;
+        _hudSlot=tex ? nextSlot : -1;
         _hudRect=nextRect;
 #ifndef UR_RENDER_COMPARE
         // During active 60/120 FPS streaming the next decoded frame (<8-16 ms
@@ -411,6 +524,11 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             [self scheduleLocked:false];
         }
 #endif
+    }
+    if (!tex) {
+        for (int i=0;i<kHudRingSize;++i) {
+            if ((*_hudInFlight)[size_t(i)].load(std::memory_order_acquire)==0) _hudRing[i]=nil;
+        }
     }
     if (presenceChanged && _hasLayout && !NSIsEmptyRect(_lastHole)) {
         [self layout:_lastRect exclude:_lastHole];
@@ -671,14 +789,18 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     bool hudOnly=false;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
     id<MTLTexture> hudTex=nil;
+    int hudSlot=-1;
+    std::shared_ptr<std::array<std::atomic<uint32_t>,kHudRingSize>> hudInFlight=_hudInFlight;
     NSRect hudRect=NSZeroRect;
     NSRect hudHole=NSZeroRect;
     CGSize boundsSize=CGSizeZero;
 #endif
     auto link=_link;
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
     bool isTrial=false;
 #ifdef UR_FLASH_LAB
     isTrial=bool(link->trial);
+#endif
 #endif
     {
         std::unique_lock lock(_mutex);
@@ -710,6 +832,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         fullscreenFill=_fullscreenFill;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         hudTex=_hudTexture;
+        if (hudTex && _hudSlot>=0 && _hudSlot<kHudRingSize && hudInFlight) {
+            hudSlot=_hudSlot;
+            (*hudInFlight)[size_t(hudSlot)].fetch_add(1,std::memory_order_acq_rel);
+        }
         hudRect=_hudRect;
         hudHole=_hudHole;
         boundsSize=_boundsSize;
@@ -762,6 +888,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     if (!enc || !make(&y,0,MTLPixelFormatR8Unorm) || !make(&uv,1,MTLPixelFormatRG8Unorm)) {
         if (y) CFRelease(y);
         if (uv) CFRelease(uv);
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        if (hudSlot>=0 && hudInFlight)
+            (*hudInFlight)[size_t(hudSlot)].fetch_sub(1,std::memory_order_release);
+#endif
         [enc endEncoding];
         link->stop(ur::noRenderer);
         return;
@@ -859,6 +989,8 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
         (void)image;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         (void)hudTex;
+        if (hudSlot>=0 && hudInFlight)
+            (*hudInFlight)[size_t(hudSlot)].fetch_sub(1,std::memory_order_release);
 #endif
 #ifdef UR_FLASH_LAB
         if (link->trial && command.status==MTLCommandBufferStatusCompleted &&
@@ -873,7 +1005,26 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
     if (++_drawCount%60==0) CVMetalTextureCacheFlush(_cache,0);
 }
 
-- (void)setDisplaySync:(BOOL)enabled { _layer.displaySyncEnabled=enabled; }
+- (void)setDisplaySync:(BOOL)enabled {
+    _layer.displaySyncEnabled=enabled;
+    bool wantThree=false;
+    {
+        std::lock_guard lock(_mutex);
+        _displaySyncEnabled=bool(enabled);
+        bool isTrial=false;
+#ifdef UR_FLASH_LAB
+        isTrial=bool(_link->trial);
+#endif
+        wantThree=!enabled && _fullscreenFill && !_login && !isTrial;
+    }
+    const NSUInteger wantDrawables=wantThree ? 3u : 2u;
+    if (_layer.maximumDrawableCount!=wantDrawables) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _layer.maximumDrawableCount=wantDrawables;
+        [CATransaction commit];
+    }
+}
 
 #ifdef UR_DESKTOP_SYNC_SAMPLE
 // Sample the attached layer at report time. A request made by the UI may
@@ -894,8 +1045,10 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
 #ifndef UR_RENDER_COMPARE
         _streaming=false;
 #endif
+        _fullscreenFill=false;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
         _hudTexture=nil;
+        _hudSlot=-1;
         _hudRect=NSZeroRect;
         _hudHole=NSZeroRect;
         _hudRedraw=false;
@@ -910,16 +1063,22 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device) {
             [self->_promotionLink invalidate];
             self->_promotionLink=nil;
         }
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        for (int i=0;i<kHudRingSize;++i) self->_hudRing[i]=nil;
+#endif
         [self->_surface removeFromSuperview];
     };
     if (NSThread.isMainThread) teardown();
     else dispatch_async(dispatch_get_main_queue(),teardown);
 #else
-    if (NSThread.isMainThread) [_surface removeFromSuperview];
-    else {
-        URMetalSurface *surface=_surface;
-        dispatch_async(dispatch_get_main_queue(),^{ [surface removeFromSuperview]; });
-    }
+    auto teardown=^{
+#if !defined(UR_SYSTEM_LOGIN_ONLY)
+        for (int i=0;i<kHudRingSize;++i) self->_hudRing[i]=nil;
+#endif
+        [self->_surface removeFromSuperview];
+    };
+    if (NSThread.isMainThread) teardown();
+    else dispatch_async(dispatch_get_main_queue(),teardown);
 #endif
 }
 - (void)dealloc {

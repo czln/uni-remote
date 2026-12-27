@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 384" width="860" height="384" role="img" aria-labelledby="title desc">
+  <title id="title">Mac → Windows 实测性能概览</title>
+  <desc id="desc">Uni Remote 在 Windows 11 被控端与 macOS 主控端全屏 Direct-to-Display 下的实测帧率与端到端帧龄（中位与 P95）柱状图。</desc>
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+    }
+    .title { font-size: 17px; font-weight: 600; fill: #111827; }
+    .subtitle { font-size: 13px; font-weight: 600; fill: #374151; }
+    .legend { font-size: 11px; font-weight: 500; }
+    .tick { font-size: 11px; fill: #6b7280; font-variant-numeric: tabular-nums; }
+    .val { font-size: 12.5px; font-weight: 600; fill: #111827; font-variant-numeric: tabular-nums; }
+    .val-sm { font-size: 11.5px; font-weight: 600; fill: #111827; font-variant-numeric: tabular-nums; }
+    .val-p95 { font-size: 11.5px; font-weight: 500; fill: #6b7280; font-variant-numeric: tabular-nums; }
+    .cat { font-size: 11.5px; font-weight: 500; fill: #374151; }
+    .cat-sub { font-size: 10.5px; fill: #6b7280; }
+    .footnote { font-size: 10.5px; fill: #6b7280; }
+  </style>
+
+  <rect width="860" height="384" fill="#ffffff"/>
+
+  <text x="36" y="40" class="title">Mac → Windows 实测性能概览</text>
+
+  <!-- Left chart: Measured FPS -->
+  <text x="36" y="78" class="subtitle">实测帧率（FPS，越高越好）</text>
+
+  <g stroke="#e5e7eb" stroke-width="1">
+    <line x1="72" y1="116" x2="416" y2="116"/>
+    <line x1="72" y1="156" x2="416" y2="156"/>
+    <line x1="72" y1="196" x2="416" y2="196"/>
+    <line x1="72" y1="236" x2="416" y2="236"/>
+  </g>
+  <line x1="72" y1="276" x2="416" y2="276" stroke="#9ca3af" stroke-width="1"/>
+
+  <g class="tick" text-anchor="end">
+    <text x="64" y="120">120</text>
+    <text x="64" y="160">90</text>
+    <text x="64" y="200">60</text>
+    <text x="64" y="240">30</text>
+    <text x="64" y="280">0</text>
+  </g>
+
+  <g fill="#1e293b">
+    <!-- 2560x1600 120Hz (UniVdd): 120.0 FPS -->
+    <path d="M106,276 V118.5 Q106,116 108.5,116 H151.5 Q154,116 154,118.5 V276 Z"/>
+    <!-- 4K 120Hz (HDR / UniVdd): 120.0 FPS -->
+    <path d="M220,276 V118.5 Q220,116 222.5,116 H265.5 Q268,116 268,118.5 V276 Z"/>
+    <!-- 4K 60Hz (UniVdd): 60.0 FPS -->
+    <path d="M334,276 V198.5 Q334,196 336.5,196 H379.5 Q382,196 382,198.5 V276 Z"/>
+  </g>
+
+  <g class="val" text-anchor="middle">
+    <text x="130" y="107">120.0</text>
+    <text x="244" y="107">120.0</text>
+    <text x="358" y="187">60.0</text>
+  </g>
+
+  <g text-anchor="middle">
+    <text x="130" y="296" class="cat">2560×1600 120</text>
+    <text x="130" y="311" class="cat-sub">独立主屏</text>
+    <text x="244" y="296" class="cat">4K 120</text>
+    <text x="244" y="311" class="cat-sub">HDR / 独立主屏</text>
+    <text x="358" y="296" class="cat">4K 60</text>
+    <text x="358" y="311" class="cat-sub">独立主屏</text>
+  </g>
+
+  <!-- Right chart: End-to-End Frame Age (Median + P95) -->
+  <text x="472" y="78" class="subtitle">端到端帧龄（ms，越低越好）</text>
+
+  <rect x="724" y="68.5" width="10" height="10" rx="2" fill="#1e293b"/>
+  <text x="739" y="77.5" class="legend" fill="#111827">中位</text>
+  <rect x="776" y="68.5" width="10" height="10" rx="2" fill="#cbd5e1"/>
+  <text x="791" y="77.5" class="legend" fill="#6b7280">P95</text>
+
+  <g stroke="#e5e7eb" stroke-width="1">
+    <line x1="502" y1="116" x2="824" y2="116"/>
+    <line x1="502" y1="169.33" x2="824" y2="169.33"/>
+    <line x1="502" y1="222.67" x2="824" y2="222.67"/>
+  </g>
+  <line x1="502" y1="276" x2="824" y2="276" stroke="#9ca3af" stroke-width="1"/>
+
+  <g class="tick" text-anchor="end">
+    <text x="494" y="120">30</text>
+    <text x="494" y="173.3">20</text>
+    <text x="494" y="226.7">10</text>
+    <text x="494" y="280">0</text>
+  </g>
+
+  <!-- Median bars (#1e293b) -->
+  <g fill="#1e293b">
+    <!-- 1600p 120: 11.0 ms (y=217.33, h=58.67) -->
+    <path d="M527,276 V219.83 Q527,217.33 529.5,217.33 H552.5 Q555,217.33 555,219.83 V276 Z"/>
+    <!-- 4K 120: 15.1 ms (y=195.47, h=80.53) -->
+    <path d="M632,276 V197.97 Q632,195.47 634.5,195.47 H657.5 Q660,195.47 660,197.97 V276 Z"/>
+    <!-- 4K 60: 16.9 ms (y=185.87, h=90.13) -->
+    <path d="M737,276 V188.37 Q737,185.87 739.5,185.87 H762.5 Q765,185.87 765,188.37 V276 Z"/>
+  </g>
+
+  <!-- P95 bars (#cbd5e1) -->
+  <g fill="#cbd5e1">
+    <!-- 1600p 120 P95: 13.4 ms (y=204.53, h=71.47) -->
+    <path d="M561,276 V207.03 Q561,204.53 563.5,204.53 H586.5 Q589,204.53 589,207.03 V276 Z"/>
+    <!-- 4K 120 P95: 18.9 ms (y=175.20, h=100.80) -->
+    <path d="M666,276 V177.70 Q666,175.20 668.5,175.20 H691.5 Q694,175.20 694,177.70 V276 Z"/>
+    <!-- 4K 60 P95: 20.7 ms (y=165.60, h=110.40) -->
+    <path d="M771,276 V168.10 Q771,165.60 773.5,165.60 H796.5 Q799,165.60 799,168.10 V276 Z"/>
+  </g>
+
+  <g text-anchor="middle">
+    <text x="541" y="209.3" class="val-sm">11.0</text>
+    <text x="575" y="196.5" class="val-p95">13.4</text>
+    <text x="646" y="187.5" class="val-sm">15.1</text>
+    <text x="680" y="167.2" class="val-p95">18.9</text>
+    <text x="751" y="177.9" class="val-sm">16.9</text>
+    <text x="785" y="157.6" class="val-p95">20.7</text>
+  </g>
+
+  <g text-anchor="middle">
+    <text x="558" y="296" class="cat">2560×1600 120</text>
+    <text x="558" y="311" class="cat-sub">独立主屏</text>
+    <text x="663" y="296" class="cat">4K 120</text>
+    <text x="663" y="311" class="cat-sub">HDR / 独立主屏</text>
+    <text x="768" y="296" class="cat">4K 60</text>
+    <text x="768" y="311" class="cat-sub">独立主屏</text>
+  </g>
+
+  <text x="36" y="346" class="footnote">测试平台：Windows 11（RTX 3080 Ti，有线千兆）→ MacBook Pro（Apple M5 Pro，5 GHz Wi-Fi 149 信道 / 80 MHz），全屏 Direct-to-Display。</text>
+  <text x="36" y="364" class="footnote">4K 120Hz 原主屏 HDR 与独立主屏 UniVdd 均达 120.0 FPS 零丢帧，端到端帧龄 15.0–15.1 ms（P95 18.5–18.9 ms），右图取保守上限。</text>
+</svg>

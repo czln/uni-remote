@@ -8,15 +8,6 @@
 #endif
 
 namespace ur {
-bool Packet::validFrame(uint64_t expected,bool hevc) const {
-    const uint64_t prefix=uint64_t(sets[0])+sets[1]+sets[2];
-    return magic==Packet{}.magic && kind==video && seq==expected && capture && submit>=capture &&
-        encoded>=submit && encoded-submit<30000000 && submit-capture<30000000 &&
-        (!display || display<=capture) && size>=prefix+5 && size<=prefix+maxPayload &&
-        sets[0]<=maxParameter && sets[1]<=maxParameter && sets[2]<=maxParameter &&
-        ((sets[0] && sets[1] && (hevc ? !!sets[2] : !sets[2])) || (!prefix && expected!=1));
-}
-
 #ifdef UR_LAN_RECEIVER
 bool Channel::adoptReceiver() {
     constexpr int stream=3;
@@ -73,29 +64,16 @@ int Channel::openPair() {
 #endif
 
 void Channel::stop(int reason) {
-    int old=state.load();
-    while (old==waiting || old==running) {
-        if (state.compare_exchange_weak(old,reason)) {
+    if (state.transitionStop(reason)) {
 #ifdef UR_DIRECT_TLS
-            if (direct) direct->stop(reason);
+        if (direct) direct->stop(reason);
 #endif
-            if (fd>=0) shutdown(fd,SHUT_RDWR);
-            break;
-        }
+        if (fd>=0) shutdown(fd,SHUT_RDWR);
     }
 }
 bool Channel::read(void *data,size_t length) {
 #ifdef UR_DIRECT_TLS
-    if (direct) {
-        if (!alive()) return false;
-        if (!length) return true;
-        int reason=ioError;
-        if (!direct->read(data,length,&reason)) {
-            stop(reason);
-            return false;
-        }
-        return alive();
-    }
+    if (direct) return readDirectExact(*direct,state,data,length);
 #endif
     uint8_t *dst=static_cast<uint8_t*>(data);
     while (length && alive()) {
@@ -108,6 +86,9 @@ bool Channel::read(void *data,size_t length) {
     return !length && alive();
 }
 bool Channel::header(Packet &p) {
+#if defined(UR_DIRECT_TLS) && !defined(UR_FLASH_LAB) && !defined(UR_LAN_RECEIVER)
+    if (direct) return readDirectHeader(*direct,state,p);
+#endif
     if (!read(&p,sizeof p)) return false;
 #ifdef UR_LAN_RECEIVER
     // A desktop fixture never carries recovery or login packets. Decoder
@@ -130,27 +111,18 @@ bool Channel::header(Packet &p) {
       return false;
     }
 #endif
-    if (p.magic!=Packet{}.magic || (p.kind!=video && (p.size || p.sets[0] || p.sets[1] || p.sets[2]))) {
+    if (!validPacketHeader(p)) {
         stop(badMessage);
         return false;
     }
     return true;
 }
 bool Channel::send(Packet p,const uint8_t *bytes) {
-    std::lock_guard lock(writeLock);
-    if (p.kind==ping) p.seq=nowUS();
-    if (p.kind==pong) p.capture=nowUS();
 #ifdef UR_DIRECT_TLS
-    if (direct) {
-        if (!alive()) return false;
-        const size_t payloadLen=bytes ? p.size : 0;
-        if (!direct->send(&p,sizeof p,bytes,payloadLen)) {
-            stop(ioError);
-            return false;
-        }
-        return alive();
-    }
+    if (direct) return sendDirectPacket(*direct,state,writeLock,p,bytes,nowUS);
 #endif
+    std::lock_guard lock(writeLock);
+    if (needsControlTimestamp(p.kind)) stampControlPacket(p,nowUS());
     struct iovec vec[]={{&p,sizeof p},{const_cast<uint8_t*>(bytes),p.size}};
     int count=bytes ? 2:1, index=0;
     while (alive() && index<count) {

@@ -1,6 +1,6 @@
 'use strict';
 const {setTimeout:delay}=require('node:timers/promises');
-const {DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE}=require('./host-display.cjs');
+const {DISPLAY_SIZES,supportedSize,displayFailure}=require('./host-display.cjs');
 
 const CANCEL='虚拟显示器启动已取消';
 const TIMEOUT='等待虚拟显示器生效超时';
@@ -16,13 +16,43 @@ function unsignedId(id) {
   if (typeof id==='bigint') id=Number(id);
   return Number.isInteger(id) && id>=-0x80000000 && id<=0xffffffff ? id>>>0 : 0;
 }
-function matches(display,slot) {
+function matches(display,slot,isWin=false) {
   const {id,scaleFactor:k,bounds,displayFrequency:hz}=display??{};
-  return unsignedId(id)===slot.id && Number.isFinite(k) && k>0 &&
+  const did=unsignedId(id);
+  if (!isWin) {
+    return did===slot.id && Number.isFinite(k) && k>0 &&
+      Number.isFinite(bounds?.width) && Number.isFinite(bounds.height) &&
+      bounds.width*k===slot.width && bounds.height*k===slot.height &&
+      (slot.width!==3520 || k===2) &&
+      (hz==null || hz===0 || (Number.isFinite(hz) && Math.abs(hz-slot.hz)<=1));
+  }
+  if (id===-1 || !did || did===0xffffffff) return false;
+  if (slot.id && did!==slot.id) return false;
+  return Number.isFinite(k) && k>0 &&
     Number.isFinite(bounds?.width) && Number.isFinite(bounds.height) &&
-    bounds.width*k===slot.width && bounds.height*k===slot.height &&
-    (slot.width!==3520 || k===2) &&
+    bounds.width>0 && bounds.height>0 &&
+    (bounds.x==null || bounds.x===0) && (bounds.y==null || bounds.y===0) &&
+    Math.round(bounds.width*k)===slot.width && Math.round(bounds.height*k)===slot.height &&
     (hz==null || hz===0 || (Number.isFinite(hz) && Math.abs(hz-slot.hz)<=1));
+}
+function validToken(token,isWin) {
+  if (typeof token==='bigint') return isWin && token>0n && token<=0xffffffffffffffffn;
+  if (!Number.isInteger(token) || token<=0) return false;
+  return isWin ? Number.isSafeInteger(token) : token<=0xffffffff;
+}
+function safePrimaryId(screen) {
+  try {
+    const d=screen.getPrimaryDisplay();
+    if (!d || d.id===-1) return 0;
+    const id=unsignedId(d.id);
+    return id===0xffffffff ? 0 : id;
+  } catch {return 0;}
+}
+function safeAllDisplays(screen) {
+  try {
+    const list=screen.getAllDisplays?.();
+    return Array.isArray(list) ? list : [];
+  } catch {return [];}
 }
 function call(reason,fn) {
   try {return fn();}
@@ -36,6 +66,8 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       !Number.isFinite(timeoutMs) || timeoutMs<0 || !Number.isFinite(restoreTimeoutMs) || restoreTimeoutMs<0)
     throw new DisplayError('虚拟显示器参数无效');
   let current=null,restoring=null,reservation=null;
+  const isWin=api.platform==='win32';
+  const failure=displayFailure(api.platform);
   const supportsSleepLease=['sleepingPrimary','sleepSnapshot','openChecked','closeSleepSnapshot']
     .every(key=>typeof api[key]==='function');
 
@@ -46,12 +78,12 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     return false;
   }
   async function observe(token) {
-    if (!Number.isInteger(token) || token<=0 || token>0xffffffff) return warn(UNCONFIRMED);
+    if (!validToken(token,isWin)) return warn(UNCONFIRMED);
     const end=now()+restoreTimeoutMs;
     for (;;) {
       const state=api.restored(token);
       if (state===1) return true;
-      if (state===-1) return warn(LAYOUT_CHANGED);
+      if (state===-1) return warn(isWin ? RESTORE_FAILED : LAYOUT_CHANGED);
       if (state===-2) return warn(RESTORE_FAILED);
       if (state!==0 && state!==2 && state!==3 && state!==4) return warn(UNCONFIRMED);
       const remaining=end-now();
@@ -96,7 +128,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     if (!call(invalid,()=>api.valid(slot.pointer))) throw new DisplayError(invalid);
     if (slot!==current) throw new DisplayError(CANCEL);
     const display=call('无法读取主显示器状态',()=>screen.getPrimaryDisplay());
-    return slot===current && matches(display,slot) ? display : null;
+    return slot===current && matches(display,slot,isWin) ? display : null;
   }
 
   // A previous retirement or independent mode probe can outlive the
@@ -178,11 +210,15 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     return acquireSlot(settings,alive,unsignedId(id));
   }
 
-  async function acquireSlot(settings,alive,expected,grant=null) {
+  async function acquireSlot(settings,alive,expected,grant=null,options=null) {
     const {width,height,fps}=settings??{};
     if (!supportedSize(width,height) || ![30,60,120].includes(fps) || typeof alive!=='function')
       throw new DisplayError('虚拟显示器参数无效');
     if (!call(INIT,alive)) throw new DisplayError(CANCEL);
+    const wantExclusive=options?.exclusive!==undefined
+      ? options.exclusive===true
+      : settings?.virtualExclusive===true;
+    const exclusive=isWin && wantExclusive;
     const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,reservation:grant,
       deadline:call(INIT,now)+timeoutMs};
     // Only a regular desktop request may retire a previous lease. An
@@ -194,11 +230,12 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     try {
       const previousRelease=restoring;
       if (previousRelease) {
-        slot.timeoutReason=DISPLAY_FAILURE.restore;
+        slot.timeoutReason=failure.restore;
         await withinDeadline(slot,()=>previousRelease);
         slot.timeoutReason=undefined;
       }
       remaining(slot);
+      const beforeId=isWin ? safePrimaryId(screen) : 0;
       const create='无法创建虚拟显示器';
       if (grant) {
         if (now()>=grant.deadline || grant.released || grant!==reservation) throw new DisplayError(CANCEL);
@@ -212,7 +249,9 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       } else {
         slot.pointer=call(create,()=>expected
           ? api.openSleeping(expected,width,height,slot.hz)
-          : api.open(width,height,slot.hz));
+          : (exclusive
+            ? api.open(width,height,slot.hz,true)
+            : api.open(width,height,slot.hz)));
       }
       remaining(slot);
       if (!slot.pointer) {
@@ -230,9 +269,17 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
         throw new DisplayError(hints.length?'系统仍保留独立主屏，可尝试 '+hints.join('、')+'。':RETIRING);
       }
       const identity='无法获取虚拟显示器标识';
-      slot.id=unsignedId(call(identity,()=>api.id(slot.pointer)));
+      const rawId=unsignedId(call(identity,()=>api.id(slot.pointer)));
       remaining(slot);
-      if (!slot.id || slot.id===expected) throw new DisplayError(identity);
+      if (isWin) {
+        // Windows CCD IDs and Chromium PersistentHash display.id live in
+        // separate namespaces; bind slot.id from Electron after promotion.
+        slot.nativeId=rawId;
+        slot.id=0;
+      } else {
+        slot.id=rawId;
+        if (!slot.id || slot.id===expected) throw new DisplayError(identity);
+      }
       // The host may borrow an existing 120 Hz monitor for a 30/60 FPS
       // stream. Never accept a peer-provided refresh override or downgrade.
       if (api.hz!==undefined) {
@@ -243,37 +290,55 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
             (selected!==slot.hz && typeof api.verify!=='function')) throw new DisplayError(error);
         slot.hz=selected;
       }
-      let promoted=false,lastScale=0;
-      slot.timeoutReason=DISPLAY_FAILURE.promote;
+      let promoted=false,lastScale=0,lastId=0,promotedAt=0;
+      slot.timeoutReason=failure.promote;
       while (true) {
         remaining(slot);
         if (!promoted) {
           const reason='无法将虚拟显示器设为主显示器';
           const result=call(reason,()=>api.promote(slot.pointer));
           remaining(slot);
-          if (result===-2) throw new DisplayError(DISPLAY_FAILURE.unchanged);
+          if (result===-2) throw new DisplayError(failure.unchanged);
           if (result!==0 && result!==1) throw new DisplayError(reason);
+          const wasPromoted=promoted;
           promoted=result===1;
-          if (promoted) slot.timeoutReason=DISPLAY_FAILURE.readback;
+          if (promoted) {
+            promotedAt=now();
+            slot.timeoutReason=failure.readback;
+            if (isWin && !wasPromoted) {
+              await wait(Math.min(50,remaining(slot)));
+              continue;
+            }
+          }
         }
         if (promoted) {
           let primary=read(slot);
-          if (!primary) slot.timeoutReason=DISPLAY_FAILURE.readback;
+          if (isWin && primary && !slot.id && beforeId && unsignedId(primary.id)===beforeId &&
+              typeof screen.getAllDisplays==='function') {
+            const displays=safeAllDisplays(screen);
+            const settleMs=Math.min(2500,Math.floor(timeoutMs/2));
+            const anotherExists=displays.some(d=>unsignedId(d?.id) && unsignedId(d.id)!==beforeId);
+            if (anotherExists || now()-promotedAt<settleMs) primary=null;
+          }
+          if (!primary) slot.timeoutReason=failure.readback;
           remaining(slot);
           const scale=primary?.scaleFactor??0;
-          if (primary && scale===lastScale) {
+          const readId=primary ? unsignedId(primary.id) : 0;
+          if (primary && scale===lastScale && (!isWin || readId===lastId)) {
             // Verify the pixel and point geometry in a fresh process. The
             // primary can change during that await, even if the ID is reused.
             if (api.verify!==undefined) {
-              slot.timeoutReason=DISPLAY_FAILURE.verify;
-              const result=await withinDeadline(slot,()=>api.verify(slot.id,primary,slot.settings,slot.hz));
+              slot.timeoutReason=failure.verify;
+              const verifyId=slot.id || readId;
+              const result=await withinDeadline(slot,()=>api.verify(verifyId,primary,slot.settings,slot.hz,slot.pointer));
               remaining(slot);
               // Older adapters return a boolean after checking the mode.
               // Newer ones also return its measured (possibly fractional) Hz.
               const hz=result===true ? slot.hz : result?.hz;
               if (Number.isFinite(hz) && Math.abs(hz-slot.hz)<1) {
-                slot.timeoutReason=DISPLAY_FAILURE.readback;
+                slot.timeoutReason=failure.readback;
                 primary=read(slot);
+                if (isWin && primary && unsignedId(primary.id)!==readId) primary=null;
               } else primary=null;
               remaining(slot);
               if (primary) {
@@ -281,13 +346,18 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
                 if (!primary.displayFrequency) primary={...primary,displayFrequency:hz};
               }
             }
-            if (primary?.scaleFactor===scale) {
+            if (primary?.scaleFactor===scale && (!isWin || unsignedId(primary.id)===readId)) {
+              if (isWin && !slot.id) slot.id=readId;
               slot.scale=scale;
               slot.ready=true;
               return primary;
             }
             lastScale=0;
-          } else lastScale=scale;
+            lastId=0;
+          } else {
+            lastScale=scale;
+            lastId=readId;
+          }
         }
         await wait(Math.min(50,remaining(slot)));
       }
@@ -304,7 +374,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     try {return !!slot?.ready && read(slot)?.scaleFactor===slot.scale;}
     catch {return false;}
   }
-  return {acquire:(settings,alive=()=>true)=>acquireSlot(settings,alive),sleepingPrimary,acquireSleeping,
+  return {acquire:(settings,alive=()=>true,options)=>acquireSlot(settings,alive,undefined,null,options),sleepingPrimary,acquireSleeping,
     sleepLease,supportsSleepLease,ownsSleepLease,
     headless:()=>!current && !restoring && !reservation && api.headless?.()===true,
     release(){

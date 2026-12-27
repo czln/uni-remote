@@ -1,71 +1,50 @@
-#include "Channel.hpp"
+#include "Metrics.hpp"
 #include "VisibleAge.hpp"
 #include <mach/mach.h>
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 
 namespace ur {
 static constexpr size_t maxIntervals=2048;
 static constexpr uint64_t rttWindowUS=10000000, rttStaleUS=2500000;
 static constexpr size_t maxRoundtrips=64;
 
-static void duration(std::vector<double>& out,uint64_t start,uint64_t end) {
-    if (out.size()<512 && start && end>=start && end-start<=30000000)
-        out.push_back((end-start)/1000.0);
+static id nsOptional(std::optional<double> value) {
+    return value ? @(*value) : NSNull.null;
 }
-static id average(const std::vector<double>& samples) {
-    if (samples.empty()) return NSNull.null;
-    return @(std::accumulate(samples.begin(),samples.end(),0.0)/samples.size());
+static id average(std::span<const double> samples) {
+    return nsOptional(computeAverage(samples));
 }
-static id percentile(const std::vector<double>& sorted,double q) {
-    if (sorted.empty()) return NSNull.null;
-    return @(sorted[size_t(ceil(q*sorted.size()))-1]);
-}
-void Metrics::Counts::skip(SkipCause cause) {
-    switch (cause) {
-        case SkipCause::credit:    ++skipCredit; break;
-        case SkipCause::latest:    ++skipLatest; break;
-        case SkipCause::encoder:   ++skipEncoder; break;
-        case SkipCause::admission: ++skipAdmission; break;
-        case SkipCause::codec:     ++skipCodec; break;
-        case SkipCause::other:     ++skipOther; break;
-    }
+static id percentile(std::span<const double> sorted,double q) {
+    return nsOptional(computePercentile(sorted,q));
 }
 void Metrics::capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced,SkipCause cause) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    count.captured++;
-    if (coalesced) count.coalesced++;
-    else if (skipped) count.skip(cause);
-    duration(count.delay,display,arrival);
+    count.recordCapture(display,arrival,skipped,coalesced,cause);
 }
 void Metrics::encode(const Frame& frame) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    count.encoded++;
-    duration(count.admission,frame.capture,frame.submit);
-    duration(count.encode,frame.submit,frame.encoded);
+    count.recordEncode(frame);
 }
 void Metrics::sent(const Packet& p, uint64_t when) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    count.sent++;
-    count.bytes+=p.size;
-    duration(count.queue,p.encoded,when);
+    count.recordSent(p,when);
 }
 // Both endpoints of this interval are on the encoder's monotonic clock.
 // It includes TLS queues and the receiver returning a frame acknowledgement.
 void Metrics::acknowledged(uint64_t encodedUS,uint64_t ackUS) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    duration(count.mediaAck,encodedUS,ackUS);
+    count.recordAcknowledged(encodedUS,ackUS);
 }
 void Metrics::targetRate(int kbps) {
     if (!enabled()) return;
     // Only a successful change to the encoder budget reaches this method.
     // The rate is a gauge, so it survives idle periods and sample resets.
-    if (kbps<500 || kbps>format.kbps) return;
+    if (!validTargetKbps(kbps,format.kbps)) return;
     std::lock_guard lock(mutex);
     targetKbps=kbps;
 }
@@ -74,27 +53,27 @@ void Metrics::receive(const Packet& p,uint64_t first,uint64_t last) {
     std::lock_guard lock(mutex);
     count.received++;
     count.bytes+=p.size;
-    duration(count.assembly,first,last);
-    if (auto diff=offset(last)) duration(count.transit,p.encoded+*diff,last);
+    recordDuration(count.assembly,first,last);
+    if (auto diff=offset(last)) recordDuration(count.transit,p.encoded+*diff,last);
 }
 // The viewer has validated the received frame, acquired a decoder slot and
 // written credit to the local relay. This interval excludes the return path.
 void Metrics::ackSent(uint64_t arrivalUS,uint64_t writtenUS) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    duration(count.ackWait,arrivalUS,writtenUS);
+    recordDuration(count.ackWait,arrivalUS,writtenUS);
 }
 void Metrics::decode(Timing t,uint64_t first) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
     count.decoded++;
-    duration(count.decode,t.received,t.decoded);
-    duration(count.processing,first,t.decoded);
+    recordDuration(count.decode,t.received,t.decoded);
+    recordDuration(count.processing,first,t.decoded);
 }
 void Metrics::skip(SkipCause cause) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    count.skip(cause);
+    count.recordSkip(cause);
 }
 // Time at most one event every 100 ms. Match the first presented frame
 // whose capture callback followed local event delivery. This cannot prove
@@ -107,17 +86,12 @@ uint32_t Metrics::beginInput() {
 void Metrics::posted(uint32_t marker) {
     if (!enabled()) return;
     std::lock_guard lock(mutex);
-    if (!marker || (!marks.empty() && marker<=marks.back().id)) return;
-    marks.push_back({marker,nowUS()});
-    if (marks.size()>32) marks.pop_front();
+    marks.posted(marker,nowUS());
 }
 uint64_t Metrics::afterInput(uint64_t sourceTime) {
     if (!enabled()) return 0;
     std::lock_guard lock(mutex);
-    for (auto it=marks.rbegin();it!=marks.rend();++it) {
-        if (it->time<=sourceTime && sourceTime-it->time<2000000) return it->id;
-    }
-    return 0;
+    return marks.afterInput(sourceTime);
 }
 void Metrics::present(Timing t,uint64_t when) {
     if (!enabled()) return;
@@ -148,8 +122,8 @@ void Metrics::present(Timing t,uint64_t when) {
     total++;
     count.presented++;
     inputHistory.presented(t.input,when);
-    duration(count.present,t.decoded,when);
-    duration(count.gpu,t.submitted,when);
+    recordDuration(count.present,t.decoded,when);
+    recordDuration(count.gpu,t.submitted,when);
     if (auto diff=offset(when)) {
         const uint64_t adjusted=t.capture+*diff;
         if (adjusted && when>=adjusted && when-adjusted<=10000000) {
@@ -228,46 +202,25 @@ NSDictionary *Metrics::report(bool host) {
     if (!enabled()) return nil;
     std::unique_lock lock(mutex);
     const uint64_t now=nowUS();
-    const double seconds=std::max(0.001,(now-lastReport)/1000000.0);
+    const double seconds=reportIntervalSeconds(now,lastReport);
     lastReport=now;
-    std::optional<double> cpuPct;
-    if (const auto cpuNow=taskCpuUS()) {
-        if (lastCpu && now>lastCpu->wallUS) {
-            const uint64_t wallUS=now-lastCpu->wallUS;
-            if (wallUS>=1000 && wallUS<=60000000 && *cpuNow>=lastCpu->cpuUS) {
-                const double pct=double(*cpuNow-lastCpu->cpuUS)*100.0/double(wallUS);
-                if (std::isfinite(pct)) cpuPct=std::clamp(pct,0.0,6400.0);
-            }
-        }
-        lastCpu=CpuBaseline{now,*cpuNow};
-    }
+    const auto cpuPct=cpu.sample(now,taskCpuUS());
     Counts c=std::move(count);
     count=Counts{};
-    const double mbps=c.bytes*8.0/1000000.0/seconds;
-    while (!marks.empty() && marks.front().time+2000000<now) marks.pop_front();
+    marks.prune(now);
     if (host) {
         const int target=targetKbps;
         lock.unlock();
-        std::sort(c.mediaAck.begin(),c.mediaAck.end());
-        std::sort(c.encode.begin(),c.encode.end());
-        std::sort(c.queue.begin(),c.queue.end());
-        NSMutableDictionary *out=[@{
-                 @"hostIntervalMs":seconds<=60 ? @(seconds*1000) : NSNull.null,
-                 @"captureFps":@(c.captured/seconds),@"encodeFps":@(c.encoded/seconds),
-                 @"sendFps":@(c.sent/seconds),@"sendMbps":@(mbps),
-                 @"encodeMs":average(c.encode),@"packetQueueMs":average(c.queue),
-                 @"encodeP95Ms":percentile(c.encode,.95),@"packetQueueP95Ms":percentile(c.queue,.95),
-                 @"captureMs":average(c.delay),@"captureQueueMs":average(c.admission),@"captureDropped":@(c.skipped()),
-                 @"skipOther":@(c.skipOther),@"skipCredit":@(c.skipCredit),@"skipLatest":@(c.skipLatest),
-                 @"skipEncoder":@(c.skipEncoder),@"skipAdmission":@(c.skipAdmission),@"skipCodec":@(c.skipCodec),
-                 @"captureCoalesced":@(c.coalesced),
-                 @"mediaAckMs":average(c.mediaAck),@"mediaAckP95Ms":percentile(c.mediaAck,.95),
-                 @"targetKbps":@(target),
-                 // Reflects hardware-accelerated encoding (RequireHardwareAcceleratedVideoEncoder), not MaximizePowerEfficiency.
-                 @"powerEfficientEncoder":@YES} mutableCopy];
-        if (cpuPct) out[@"hostCpuPct"]=@(*cpuPct);
+        // Reflects hardware-accelerated encoding (RequireHardwareAcceleratedVideoEncoder), not MaximizePowerEfficiency.
+        const std::string json=formatHostMetricsJson(c,seconds,target,cpuPct);
+        NSData *data=[[NSData alloc] initWithBytesNoCopy:const_cast<char *>(json.data())
+                                                  length:json.size()
+                                            freeWhenDone:NO];
+        NSDictionary *out=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        data=nil;
         return out;
     }
+    const double mbps=computeMbps(c.bytes,seconds);
     id uncertainty=NSNull.null, rtt=NSNull.null;
     const bool calibrated=offset(now).has_value();
     if (calibrated) {

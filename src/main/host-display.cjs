@@ -15,6 +15,14 @@ const DISPLAY_FAILURE=Object.freeze({
   readback:'应用读取新主屏超时。系统与应用报告的主屏或尺寸不一致，已停止连接。',
   verify:'核对独立主屏的实际分辨率和刷新率超时。请检查所选档位。'
 });
+const WIN_DISPLAY_FAILURE=Object.freeze({
+  ...DISPLAY_FAILURE,
+  promote:'等待 Windows 把独立屏设为主屏超时。请稍后以相同的分辨率和帧率重试。',
+  unchanged:'Windows 已接受主屏切换请求，但原布局没有变化。已停止切换。'
+});
+function displayFailure(platform) {
+  return platform==='win32' ? WIN_DISPLAY_FAILURE : DISPLAY_FAILURE;
+}
 function supportedSize(width,height) {
   return DISPLAY_SIZES.some(([w,h])=>w===width && h===height);
 }
@@ -53,7 +61,7 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
     // retry the generic constructor if the checked screen wakes or changes.
     check();
     if (sleeping) return primary.acquireSleeping(expected,settings,alive);
-    return primary.acquire(settings,alive);
+    return primary.acquire(settings,alive,{exclusive:settings.virtualExclusive===true});
   }
   if (sleeping && mayCreateLoginDisplay!==true)
     throw Error('被控 Mac 的主屏正在休眠。请在连接偏好选择「独立主屏」后重连。');
@@ -77,7 +85,8 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
   } catch (error) {
     // Only translate known display errors. Never send a system exception
     // or the native display identifiers over an authentication connection.
-    if (Object.values(DISPLAY_FAILURE).includes(error?.message)) throw Error(error.message);
+    if (Object.values(DISPLAY_FAILURE).includes(error?.message) ||
+        Object.values(WIN_DISPLAY_FAILURE).includes(error?.message)) throw Error(error.message);
     if (error?.message==='等待虚拟显示器生效超时')
       throw Error('临时显示器未能及时成为可用主屏。请稍后以相同的分辨率和帧率重试。');
     if (error?.message==='无法将虚拟显示器设为主显示器')
@@ -87,4 +96,4 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
     throw Error('锁屏后无法准备系统登录窗口所需的临时显示器。');
   }
 }
-module.exports={selectHostDisplay,currentPrimary,DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE};
+module.exports={selectHostDisplay,currentPrimary,DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE,WIN_DISPLAY_FAILURE,displayFailure};

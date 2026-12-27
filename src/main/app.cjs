@@ -16,7 +16,7 @@ const {prepareDetachedLogin}=require('./detached-login.cjs');
 const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
 const {installUIRecovery}=require('./ui-recovery.cjs');
-const {installFullscreen,fullscreenMenu}=require('./window-fullscreen.cjs');
+const {installFullscreen,fullscreenMenu,createMacFullscreenTopMonitor}=require('./window-fullscreen.cjs');
 const {createAgentAccess}=require('./login-agent-access.cjs');
 const {createLoginItem}=require('./login-item.cjs');
 const {firstLoginSettings}=require('./first-login.cjs');
@@ -24,6 +24,7 @@ const {setTimeout:wait}=require('node:timers/promises');
 const {makePermissions}=require('./mac-permissions.cjs');
 const {consoleMode,sameScreen}=require('./console-state.cjs');
 const {createVirtualDisplay}=require('./virtual-display.cjs');
+const {createWinDisplay}=require('./win-display.cjs');
 const {Controller}=require('./session.cjs');
 const {selectHostDisplay,currentPrimary}=require('./host-display.cjs');
 const {createExporter}=require('./export.cjs');
@@ -65,6 +66,10 @@ function buildWindow({show=true,partition}={}) {
     webPreferences:{partition,preload:path.join(__dirname,'preload.cjs'),nodeIntegration:false,
       sandbox:true,contextIsolation:true,webSecurity:true,backgroundThrottling:false,
       webviewTag:false,spellcheck:false,devTools:!app.isPackaged}});
+  if (!isMac) {
+    win.setMenu?.(null);
+    win.removeMenu?.();
+  }
   const wc=win.webContents;
   wc.setWindowOpenHandler(()=>({action:'deny'}));
   wc.on('will-navigate',e=>e.preventDefault());
@@ -115,6 +120,10 @@ async function diagnostic() {
     }
   }
   info.nativeVideo=!!nativeVideo(win,app.isPackaged);
+  if (process.platform==='win32') {
+    const winDisplay=createWinDisplay(app.isPackaged);
+    info.primarySupport=!!winDisplay;
+  }
   info.inputBindingsLoaded=typeof createInput(screen,{outputReady:outputPolicy(current).ready}).handle==='function';
   console.log(JSON.stringify(info));
   win.destroy();
@@ -132,7 +141,9 @@ async function boot() {
   const output=outputPolicy(machine);
   const win=buildWindow({show:!background && (!machine || output.ready())});
   const native=nativeVideo(win,app.isPackaged);
-  const primary=native && machine?.display ? createVirtualDisplay({api:machine.display,screen,
+  const winDisplay=platform==='win32' && native ? createWinDisplay(app.isPackaged) : null;
+  const displayApi=isMac ? machine?.display : winDisplay;
+  const primary=native && displayApi ? createVirtualDisplay({api:displayApi,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canAuthenticate=!!(native && machine?.inventory);
   const options={dir,name,platform,nativeVideo:!!native,independentDisplay:!!primary,localPath:machine?.localPath,
@@ -150,7 +161,8 @@ async function boot() {
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
-  const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
+  const state={name,platform,version:app.getVersion(),theme:themeMode,nativeVideo:!!native,
+    hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
   if (review && app.commandLine.hasSwitch('review-headless') && native) {
     const target=app.commandLine.getSwitchValue('review-login');
@@ -162,7 +174,7 @@ async function boot() {
       : null;
   const trialPeer=trialRole?pairing.trusted()[0].id:null;
   state.flashAvailable=trialRole==='viewer';
-  let server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0;
+  let server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0,preVirtualBounds=null;
   let permissionsPending=false,permissionEpoch=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
@@ -201,9 +213,24 @@ async function boot() {
   const canHost=()=>!viewerProfile && state.enabled && !firstLogin?.busy && mode()!=='blocked';
   wc.on('before-input-event',(_event,key)=>{
     const watching=state.session?.role==='viewer' && state.session.phase==='streaming';
-    wc.setIgnoreMenuShortcuts(watching && !(key.meta && ['KeyW','KeyQ'].includes(key.code)));
+    const localMacShortcut=isMac && key.meta && (
+      ['KeyW','KeyQ'].includes(key.code) ||
+      (key.control && !key.alt && !key.shift && key.code==='KeyF')
+    );
+    wc.setIgnoreMenuShortcuts(watching && !localMacShortcut);
   });
+  function stopBlocker() {
+    if (blocker===undefined) return;
+    const id=blocker;
+    blocker=undefined;
+    try {powerSaveBlocker.stop(id);} catch {}
+  }
+  function startBlocker(type) {
+    stopBlocker();
+    if (!disposed) blocker=powerSaveBlocker.start(type);
+  }
   const emit=(type,body)=>{
+    if (type==='begin' && body?.role==='viewer' && !body.authentication) startBlocker('prevent-app-suspension');
     if (!disposed && !wc.isDestroyed() && (!recovery || recovery.ready())) wc.send('uni:event',type,body);
   };
   function endActivity() {
@@ -211,7 +238,7 @@ async function boot() {
     loginWindow=undefined;
     current?.release();
   }
-  let previousPhase;
+  let previousPhase, fullscreenTopMonitor;
   function update(){
     if (state.session?.phase==='handoff') {
       activeDisplay=undefined;
@@ -226,6 +253,7 @@ async function boot() {
         ['login','connecting','negotiating','handoff'].includes(s.phase)?s.phase:'blocked';
       if (phase!==previousPhase) {previousPhase=phase;status(phase);}
     }
+    fullscreenTopMonitor?.sync();
     emit('state',state);
   }
   function warn(message) { state.error=message; update(); }
@@ -239,8 +267,16 @@ async function boot() {
   }
   refreshWifi();
   let hudOverlay;
+  fullscreenTopMonitor=createMacFullscreenTopMonitor({
+    platform,
+    win,
+    screen,
+    state,
+    onChange:active=>emit('fullscreenTop',{active})
+  });
   const setFullscreen=installFullscreen({win,state,changed:()=>{
     if (!state.fullscreen) hudOverlay?.clear();
+    fullscreenTopMonitor.sync();
     emit('state',state);
   }});
   const exportStats=createExporter({
@@ -251,17 +287,33 @@ async function boot() {
   });
   const onEnd=(_role,{resuming=false}={})=>{
     hudOverlay?.clear();
+    fullscreenTopMonitor?.stop();
     endActivity();
     exportStats.cancel();
     activeDisplay=undefined;
-    primary?.release();
-    if (blocker!==undefined) {powerSaveBlocker.stop(blocker);blocker=undefined;}
+    const savedBounds=preVirtualBounds;
+    preVirtualBounds=null;
+    const released=primary?.release();
+    stopBlocker();
     if(!disposed) {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
       globalShortcut.unregister('CommandOrControl+Alt+Shift+Escape');
       if (resuming) return;
       if (output.ready() && win.isFullScreen()) win.setFullScreen(false);
       win.setTitle('Uni Remote');
+      if (savedBounds) {
+        Promise.resolve(released).catch(()=>{}).finally(()=>{
+          if (disposed || win.isDestroyed() || state.session || primary?.active || win.isMinimized()) return;
+          const restored=currentPrimary(screen);
+          const area=restored?.workArea ?? restored?.bounds;
+          if (!area || !(area.width>0) || !(area.height>0)) return;
+          const w=Math.min(savedBounds.width,area.width);
+          const h=Math.min(savedBounds.height,area.height);
+          const x=Math.round(Math.min(Math.max(savedBounds.x,area.x),area.x+Math.max(0,area.width-w)));
+          const y=Math.round(Math.min(Math.max(savedBounds.y,area.y),area.y+Math.max(0,area.height-h)));
+          try { win.setPosition(x,y); } catch {}
+        });
+      }
     }
   };
   async function prepare(useNative,settings,authentication=false,mayCreateLoginDisplay=false,loginMode) {
@@ -331,6 +383,9 @@ async function boot() {
       win.setTitle('系统登录 · Uni Remote');
       return {input,display,virtual:false};
     }
+    if (settings.virtual && !win.isDestroyed() && !win.isMinimized()) {
+      preVirtualBounds=win.getBounds();
+    }
     display=await selectHostDisplay({screen,primary,settings,alive});
     const hz=primary?.verifiedHz;
     if (saved.trial && (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())) {
@@ -349,7 +404,21 @@ async function boot() {
     }
     if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
       throw Error('准备期间权限或显示模式已改变。');
-    const input=createInput(screen,{displayId:display.id,
+    const ownWindow=!isMac && !win.isDestroyed() ? {
+      hwnd:win.getNativeWindowHandle(),
+      isDestroyed:()=>win.isDestroyed(),
+      minimize:()=>{if(!win.isDestroyed()) win.minimize();},
+      toggleMaximize:()=>{
+        if (win.isDestroyed()) return;
+        if (win.isMaximized()) win.unmaximize();
+        else win.maximize();
+      },
+      close:()=>{if(!win.isDestroyed()) win.close();},
+      isMaximized:()=>!win.isDestroyed() && win.isMaximized(),
+      unmaximize:()=>{if(!win.isDestroyed()) win.unmaximize();},
+      focus:()=>{if(!win.isDestroyed()) win.focus();}
+    } : undefined;
+    const input=createInput(screen,{displayId:display.id,ownWindow,
       authorize:turn=>{
         const ok=inSession();
         if (turn && ok) turn.consoleDesktop=true;
@@ -358,11 +427,11 @@ async function boot() {
       outputReady:turn=>(turn?.consoleDesktop===true || mode()==='desktop') &&
         sameScreen(display,turn?.display ?? currentPrimary(screen)) && output.ready()});
     activeDisplay=display;
-    if (!authentication) blocker=powerSaveBlocker.start('prevent-app-suspension');
+    if (!authentication) startBlocker('prevent-display-sleep');
     win.setTitle(authentication?'系统登录 · Uni Remote':'正在共享主屏 · Uni Remote');
     if (!authentication) {
       if (!backgroundHost && !win.isVisible() && output.ready()) win.showInactive();
-      if (settings.virtual && output.ready()) {
+      if (settings.virtual && output.ready() && !win.isDestroyed() && !win.isMinimized()) {
         const bounds=win.getBounds();
         win.setPosition(Math.round(display.bounds.x+Math.max(0,display.bounds.width-bounds.width)/2),
           Math.round(display.bounds.y+Math.max(0,display.bounds.height-bounds.height)/2));
@@ -393,7 +462,6 @@ async function boot() {
   }});
   installPermissions(wc,controller,state);
   hudOverlay=createHudOverlayController({
-    win,
     getViewer:()=>controller.active?.view?.role==='viewer' && controller.active.native ? controller.active.video : null,
     isAllowed:()=>!disposed && state.fullscreen===true && state.session?.role==='viewer' &&
       state.session.phase==='streaming' && !state.session.authentication && !controller.active?.trial
@@ -604,8 +672,11 @@ async function boot() {
           controller.command(id,action,payload);
           if (controller.active?.id===id) hudOverlay?.onLayout(payload,state.fullscreen===true);
           return;
-        case 'hudDirty':
-          if (controller.active?.id===id) hudOverlay?.markDirty();
+        case 'hudFrame':
+          if (controller.active?.id===id) hudOverlay?.onFrame(payload);
+          return;
+        case 'hudClear':
+          if (controller.active?.id===id) hudOverlay?.clear();
           return;
         case 'fullscreen': return setFullscreen(payload,id);
         case 'theme':
@@ -718,9 +789,17 @@ async function boot() {
     if (!disposed && !win.isDestroyed()) win.setBackgroundColor(windowBackground(nativeTheme?.shouldUseDarkColors===true));
   };
   nativeTheme?.on?.('updated',onThemeUpdated);
+  const onBeforeQuit=()=>{
+    stopBlocker();
+    try { primary?.release(); } catch {}
+  };
+  app.once('before-quit',onBeforeQuit);
   win.once('closed',()=>{
     disposed=true; ++listenEpoch;
+    stopBlocker();
+    app.off('before-quit',onBeforeQuit);
     hudOverlay?.clear();
+    fullscreenTopMonitor?.destroy();
     endActivity();
     ipcMain.off('uni:cmd',handle);
     nativeTheme?.off?.('updated',onThemeUpdated);
@@ -728,7 +807,7 @@ async function boot() {
     clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
     for(const event of displayEvents) screen.off(event,checkEnvironment);
-    controller.stop(); server?.close(); lan?.close();
+    controller.stop(); try { primary?.release(); } catch {} server?.close(); lan?.close();
   });
   await win.loadFile(page);
   if (disposed) return;

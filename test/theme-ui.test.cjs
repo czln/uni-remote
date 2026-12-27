@@ -94,7 +94,8 @@ async function setupUI(t,actions={},localStorage) {
     if (get(id)) get(id).parentElement=get('permissions');
   }
   if (get('permissions-trigger-label')) get('permissions-trigger-label').parentElement=get('permissions-trigger');
-  for (const id of ['advanced-close','latest-frame-choice','latest-frame','local-cursor','encoder-slots-choice','encoder-slots','display-mode-hint']) {
+  for (const id of ['advanced-close','latest-frame-choice','latest-frame','local-cursor',
+    'encoder-slots-choice','encoder-slots','virtual-exclusive-choice','virtual-exclusive','display-mode-hint']) {
     if (get(id)) get(id).parentElement=get('advanced-panel');
   }
   if (get('advanced-summary')) get('advanced-summary').parentElement=get('advanced-trigger');
@@ -163,7 +164,12 @@ async function setupUI(t,actions={},localStorage) {
     document.dispatchEvent(event);
     return event.defaultPrevented;
   };
-  return {ui,root,body,get,render,calls,click,escape};
+  const manual=(host=peer.host)=>{
+    get('host').value=host;
+    get('manual').onsubmit({preventDefault(){}});
+  };
+  const connectDevice=(index=0)=>get('devices').children[index].children.at(-1).onclick();
+  return {ui,root,body,get,render,calls,click,escape,manual,connectDevice};
 }
 
 // ==================== Main Process Theme Preference ====================
@@ -265,11 +271,20 @@ test('index.html exposes Scheme B theme, permissions, and advanced controls with
   assert.equal([...themeSelect[1].matchAll(/<option\b/g)].length,3);
 
   for (const id of ['permissions-trigger','permissions-trigger-label','permissions-close','permissions',
-    'advanced-trigger','advanced-panel','advanced-close','advanced-summary']) {
+    'advanced-trigger','advanced-panel','advanced-close','advanced-summary',
+    'virtual-exclusive-choice','virtual-exclusive']) {
     assert.match(html,new RegExp(`\\bid="${id}"`),`missing #${id}`);
   }
   assert.match(html,/\bid="permissions"[^>]*data-mode="popover"[^>]*data-open="false"/);
   assert.match(html,/\bid="advanced-panel"[^>]*data-open="false"/);
+  assert.doesNotMatch(html,/微调/);
+  assert.match(html,/<button\b[^>]*\bid="advanced-trigger"[^>]*>[\s\S]*?<span>高级设置<\/span>/);
+  const advPanel=html.match(/<div\b[^>]*\bid="advanced-panel"[^>]*>([\s\S]*?)<\/div>\s*<\/div>\s*<\/div>/);
+  assert(advPanel,'missing #advanced-panel contents');
+  assert.match(advPanel[1],/<div\b[^>]*class="popover-head"[^>]*>[\s\S]*?<span>高级设置<\/span>/);
+  assert.match(advPanel[1],/\bid="advanced-close"[^>]*aria-label="关闭高级设置"/);
+  assert.match(advPanel[1],/<input\b[^>]*type="checkbox"[^>]*\bid="virtual-exclusive"[^>]*\bchecked\b/);
+  assert.match(advPanel[1],/使用独立主屏时关闭物理屏[\s\S]*仅对 Windows 有效/);
 });
 
 test('style.css defines explicit dark/light/system theme selectors, macOS chrome clearance, and fullscreen-immersive rules',()=>{
@@ -574,6 +589,8 @@ test('popovers dismiss on outside click, Escape, trust dialog open, and profile 
   assert.equal(get('advanced-panel').getAttribute('data-open'),'true');
   dispatchOutsideClick(get('encoder-slots'));
   assert.equal(get('advanced-panel').getAttribute('data-open'),'true');
+  dispatchOutsideClick(get('virtual-exclusive'));
+  assert.equal(get('advanced-panel').getAttribute('data-open'),'true');
   dispatchOutsideClick(get('host'));
   assert.equal(get('advanced-panel').getAttribute('data-open'),'false');
 
@@ -616,4 +633,94 @@ test('document.body tracks platform-darwin and is-fullscreen classes accurately'
   render({platform:'win32',fullscreen:true});
   assert.equal(body.classList.has('platform-darwin'),false);
   assert.equal(body.classList.has('is-fullscreen'),true);
+});
+
+// ==================== Virtual Exclusive Display Option ====================
+
+test('virtual-exclusive defaults to checked, persists in localStorage, and handles corrupt or unavailable storage',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const data=new Map();
+  const storage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v)};
+
+  // Unset storage defaults to checked=true even on a fresh DOM node.
+  const first=await setupUI(t,{},storage);
+  first.render();
+  const box=first.get('virtual-exclusive');
+  assert.equal(box.checked,true);
+
+  // Unchecking persists '0' and restores checked=false in a new window.
+  box.checked=false;
+  box.onchange();
+  assert.equal(data.get('uni-remote.virtualExclusive'),'0');
+
+  const second=await setupUI(t,{},storage);
+  second.render();
+  assert.equal(second.get('virtual-exclusive').checked,false);
+
+  // Re-checking persists '1' and restores checked=true in a new window.
+  second.get('virtual-exclusive').checked=true;
+  second.get('virtual-exclusive').onchange();
+  assert.equal(data.get('uni-remote.virtualExclusive'),'1');
+
+  const third=await setupUI(t,{},storage);
+  third.render();
+  assert.equal(third.get('virtual-exclusive').checked,true);
+
+  // Corrupted storage value falls back safely to default true.
+  data.set('uni-remote.virtualExclusive','corrupt');
+  const fourth=await setupUI(t,{},storage);
+  fourth.render();
+  assert.equal(fourth.get('virtual-exclusive').checked,true);
+
+  // Unavailable storage keeps default true, stays toggleable in memory, and surfaces a warning toast.
+  const denied=()=>{throw Error('storage denied');};
+  const noStore=await setupUI(t,{},{getItem:denied,setItem:denied});
+  noStore.render();
+  assert.equal(noStore.get('virtual-exclusive').checked,true);
+  noStore.get('virtual-exclusive').checked=false;
+  noStore.get('virtual-exclusive').onchange();
+  assert.equal(noStore.get('toast').hidden,false);
+  assert.match(noStore.get('notice').textContent,/无法保存.*物理屏/);
+  noStore.get('display-virtual').checked=true;
+  noStore.manual();
+  assert.equal(noStore.calls[0][3].virtual,true);
+  assert.equal('virtualExclusive' in noStore.calls[0][3],false);
+});
+
+test('quality() emits virtualExclusive: true only when virtual display mode is selected and virtual-exclusive is checked',async t=>{
+  const data=new Map();
+  const storage={getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v)};
+  const {get,render,calls,manual,connectDevice}=await setupUI(t,{},storage);
+  render();
+
+  // Default state: original display + virtual-exclusive checked -> omit virtualExclusive.
+  assert.equal(get('display-virtual').checked,false);
+  assert.equal(get('virtual-exclusive').checked,true);
+  manual();
+  assert.equal('virtual' in calls[0][3],false);
+  assert.equal('virtualExclusive' in calls[0][3],false);
+
+  // Original display + virtual-exclusive unchecked -> omit virtualExclusive.
+  get('virtual-exclusive').checked=false;
+  get('virtual-exclusive').onchange();
+  connectDevice();
+  assert.equal('virtual' in calls[1][3],false);
+  assert.equal('virtualExclusive' in calls[1][3],false);
+
+  // Virtual display + virtual-exclusive unchecked -> virtual: true, omit virtualExclusive.
+  get('display-virtual').checked=true;
+  manual();
+  assert.equal(calls[2][3].virtual,true);
+  assert.equal('virtualExclusive' in calls[2][3],false);
+
+  // Virtual display + virtual-exclusive checked -> virtual: true AND virtualExclusive: true (including at 30 FPS & via device card).
+  get('virtual-exclusive').checked=true;
+  get('virtual-exclusive').onchange();
+  manual();
+  assert.deepEqual(calls[3][3],{width:2560,height:1600,fps:60,cursorMode:'local',virtual:true,virtualExclusive:true});
+
+  get('fps').value='30';
+  get('fps').onchange();
+  connectDevice();
+  assert.deepEqual(calls[4][3],{width:2560,height:1600,fps:30,cursorMode:'local',virtual:true,virtualExclusive:true});
 });

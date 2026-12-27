@@ -9,6 +9,8 @@ const PLOT_TOP = 6;
 const PLOT_HEIGHT = 30;
 const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
 const IDLE_MS_THRESHOLD = 1000;
+const isNativeTransport = value => value === 'metal' || value === 'd3d11';
+const transportLabel = value => value === 'd3d11' ? 'D3D11' : 'Metal';
 
 // Per-report observations, not the rolling ten-second distributions above.
 const FLOW_FIELDS = [
@@ -220,7 +222,8 @@ function normalizeSample(raw, prev, now=performance.now()) {
   for (const key of NUMERIC_KEYS) {
     sample[key] = num(raw[key]);
   }
-  sample.metal=raw.transport==='metal';
+  sample.transport=isNativeTransport(raw.transport) ? raw.transport : null;
+  sample.metal=sample.transport!==null;
   const displaySync=sample.metal && Object.hasOwn(raw,'displaySync') ? raw.displaySync : null;
   sample.displaySync=typeof displaySync==='boolean' ? displaySync : null;
   sample.codec = cleanText(raw.codec, 24);
@@ -414,7 +417,7 @@ function isToggleShortcut(event) {
   );
 }
 
-export function createPerformancePanel({video, onExport, onResetInput, onSync, onHudDirty} = {}) {
+export function createPerformancePanel({video, onExport, onResetInput, onSync, onHudDirty, onVisibilityChange} = {}) {
   const stage = document.getElementById('stage');
   const toggleBtn = document.getElementById('perf-toggle');
   const defaultToggleTitle = toggleBtn?.title || '显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)';
@@ -431,12 +434,28 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   const history = [];
   let open = false, exportTimer;
   let nativeTarget = false;
-  let syncRequested=false, syncPending=0, syncPaint;
+  let syncRequested=false, syncPending=0, syncPaint, appliedSyncPaint;
+  let syncVisible = false, syncState = 'unknown', syncValueText = '—', syncTitle = '';
+  let exportDisabled = false, exportLabelText = '导出 CSV', exportFeedbackText = '';
+  let latestChipState = {visible: false, text: '', title: '', tone: ''};
+  let slotsChipState = {visible: false, text: '', title: '', tone: ''};
+  let targetText = '— 表示未提供数据', targetTitle = '';
+  let kpiRttLabel = '视频 RTT', kpiLossLabel = '丢包率', healthFreezesLabel = '长间隔 (增量)';
+  let hiddenDelayKeys = new Set();
+  let flowOpen = false;
+  let hoveredControl = null;
+  let scrollTop = 0;
+  let canvasOverlayMode = false;
+  let domStale = false;
+  let lastStructuralKey = '';
+  let lastSnapshot = null;
+  let layoutHints = null;
   let wifiInfo = null;
   let lastWifiDiag = null;
+  let platform = null;
 
-  function markHudDirty() {
-    if (open && hud && !hud.hidden) onHudDirty?.();
+  function markHudDirty(meta) {
+    if (open && hud && !hud.hidden) onHudDirty?.(meta);
   }
 
   // Build HUD DOM cleanly via createElement (no innerHTML, CSP-safe)
@@ -600,7 +619,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       ['sendFps', '发送', '网络发送帧率'],
       ['receiveFps', '接收', '网络接收帧率'],
       ['fps', '解码', '解码输出帧率'],
-      ['presentFps', '呈现', 'Metal 为实际呈现帧率，兼容通道为提交合成的帧率']
+      ['presentFps', '呈现', '原生通道为实际呈现帧率，兼容通道为提交合成的帧率']
     ];
     for (const [key, label, desc] of stageDefs) {
       const cell = el('div', 'perf-stage-cell');
@@ -635,15 +654,15 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       ['bufferMs', '抖动缓冲', '抖动缓冲延迟与目标缓冲'],
       ['decodeMs', '解码耗时', '接收端单帧解码耗时'],
       ['processingMs', '接收至解码', '首包到达至解码完成，包含抖动缓冲与解码耗时'],
-      ['presentWaitMs', '呈现等待', 'Metal 为解码完成到实际呈现，兼容通道为提交合成到预计显示'],
+      ['presentWaitMs', '呈现等待', '原生通道为解码完成到实际呈现，兼容通道为提交合成到预计显示'],
       ['jitterMs', '网络抖动', '接收端网络抖动'],
       ['transitP95Ms','传输 P95','本次采样中从编码完成到对端收齐的时间估算第 95 百分位'],
       ['transitMs','传输估算','编码完成到对端收齐这一帧，包含发送排队和接收组帧'],
-      ['renderMs','提交至呈现','提交 Metal 命令后到系统回报呈现的时间，包含在呈现等待内'],
+      ['renderMs','提交至呈现','提交 GPU 呈现命令后到系统回报呈现的时间，包含在呈现等待内'],
       ['presentIntervalMs','帧间隔 P50','近 10 秒内，相邻两帧实际呈现间隔的中位数'],
       ['presentIntervalP95Ms','帧间隔 P95','近 10 秒内，相邻两帧实际呈现间隔的第 95 百分位'],
       ['presentIntervalMaxMs','最长帧间隔','只统计连续画面。间隔超过 500 ms 会重新开始统计'],
-      ['presentIntervalSamples','间隔样本','本机 Metal 记录的最近连续区间，最多 10 秒。静止画面无新间隔'],
+      ['presentIntervalSamples','间隔样本','本机原生渲染记录的最近连续区间，最多 10 秒。静止画面无新间隔'],
       ['clockBoundMs','时钟误差估计','最近 6 秒最低往返时间的一半，未考虑系统时钟漂移']
     ];
     const visibleSection = el('div', 'perf-visible-age');
@@ -710,13 +729,15 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     hud.replaceChildren(head, meta, wifiHint, kpis, chartsWrap, pipeSection, delaySection, visibleSection, healthGrid, flow);
 
     Object.assign(refs, {
+      head, meta, kpis, chartsWrap, pipeSection, delaySection, healthGrid,
       target, statusPill, statusText, syncBtn, syncValue, exportBtn, exportLabel, closeBtn, feedback,
       resChip, codecChip, hwChip, decEffChip, limitChip, latestChip, slotsChip, wifiChip,
       wifiHint, wifiHintTitle, wifiHintDetail, sessionMeta, flow, flowCells, flowSummary,
       kpiFps, kpiAge, kpiRtt, kpiLoss,
       fpsChart, latencyChart, chartWindow, chartNote,
       stageCells, delayCells, visibleSection,
-      healthDropped, healthFreezes, healthRate, healthIdle
+      healthDropped, healthFreezes, healthRate, healthIdle,
+      stageDefs, delayDefs, visibleDefs
     });
   }
 
@@ -728,8 +749,21 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
   // The button toggles the requested setting. Its suffix reports only a
   // viewer-side readback, never an optimistic acknowledgement of a click.
+  function applySyncDom() {
+    const {syncBtn, syncValue} = refs;
+    if (!syncBtn) return;
+    if (syncBtn.hidden !== !syncVisible) syncBtn.hidden = !syncVisible;
+    if (appliedSyncPaint === syncPaint) return;
+    appliedSyncPaint = syncPaint;
+    syncBtn.dataset.displaySync = syncState;
+    syncBtn.setAttribute('aria-pressed', String(syncRequested));
+    syncBtn.setAttribute('aria-busy', String(!!syncPending));
+    syncValue.textContent = syncValueText;
+    syncBtn.title = syncTitle;
+    syncBtn.setAttribute('aria-description', syncTitle);
+  }
+
   function renderSync(actual=null) {
-    const {syncBtn,syncValue}=refs;
     const state=syncPending ? 'pending' : actual==null ? 'unknown' : actual ? 'on' : 'off';
     const paint=state+syncRequested;
     if (syncPaint===paint) return;
@@ -737,27 +771,33 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     const status=syncPending ? (syncRequested?'已请求开启':'已请求关闭')+'，等待本机采样确认。'
       : actual==null ? '本机未提供垂直同步状态。'
       : '采样时本机垂直同步已'+(actual?'开启':'关闭')+'。';
-    syncBtn.dataset.displaySync=state;
-    syncBtn.setAttribute('aria-pressed',String(syncRequested));
-    syncBtn.setAttribute('aria-busy',String(!!syncPending));
-    syncValue.textContent=syncPending ? '…' : actual==null ? '—' : actual ? '开' : '关';
-    syncBtn.title=status+'仅本次会话生效。开启可减少画面撕裂，可能增加显示延迟。近 10 秒的统计可能包含切换前的画面。';
-    syncBtn.setAttribute('aria-description',syncBtn.title);
+    syncState = state;
+    syncValueText = syncPending ? '…' : actual==null ? '—' : actual ? '开' : '关';
+    syncTitle = status+'仅本次会话生效。开启可减少画面撕裂，可能增加显示延迟。近 10 秒的统计可能包含切换前的画面。';
+    if (canvasOverlayMode) {
+      domStale = true;
+    } else {
+      applySyncDom();
+    }
   }
 
   function resetSync(visible) {
     syncRequested=false;
     syncPending=0;
-    refs.syncBtn.hidden=!visible;
+    syncVisible=Boolean(visible);
+    if (!canvasOverlayMode && refs.syncBtn) refs.syncBtn.hidden=!syncVisible;
     renderSync();
   }
 
   function readSync(sample) {
     if (!nativeTarget || !sample.metal) {
-      if (!refs.syncBtn.hidden) resetSync(false);
+      if (syncVisible) resetSync(false);
       return;
     }
-    if (refs.syncBtn.hidden) refs.syncBtn.hidden=false;
+    if (!syncVisible) {
+      syncVisible = true;
+      if (!canvasOverlayMode && refs.syncBtn) refs.syncBtn.hidden = false;
+    }
     // One native reading can already be in the 80 ms host-report grace
     // period. Skip it even if it happens to match after rapid toggles.
     if (syncPending>0) {
@@ -768,30 +808,56 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     renderSync(sample.displaySync);
   }
 
+  function applyExportDom() {
+    if (!refs.exportBtn) return;
+    refs.feedback.textContent = exportFeedbackText;
+    refs.exportBtn.disabled = exportDisabled;
+    refs.exportLabel.textContent = exportLabelText;
+  }
+
   function setExporting(pending, notify = true) {
     clearTimeout(exportTimer);
-    refs.feedback.textContent='';
-    refs.exportBtn.disabled=pending;
-    refs.exportLabel.textContent=pending ? '导出中…' : '导出 CSV';
-    if (notify) markHudDirty();
+    exportFeedbackText = '';
+    exportDisabled = Boolean(pending);
+    exportLabelText = exportDisabled ? '导出中…' : '导出 CSV';
+    if (canvasOverlayMode) {
+      domStale = true;
+      if (open) lastSnapshot = computeModel().snapshot;
+    } else {
+      applyExportDom();
+    }
+    if (notify) markHudDirty({structural: false});
   }
   function exportResult(message) {
-    if (!refs.exportBtn.disabled) return;
+    if (!exportDisabled) return;
     setExporting(false, false);
     const text=cleanText(message,100);
     if (!text || hud.inert) {
-      markHudDirty();
+      if (open && canvasOverlayMode) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: false});
       return;
     }
-    refs.feedback.textContent=text;
-    markHudDirty();
+    exportFeedbackText = text;
+    if (canvasOverlayMode) {
+      domStale = true;
+      if (open) lastSnapshot = computeModel().snapshot;
+    } else if (refs.feedback) {
+      refs.feedback.textContent = text;
+    }
+    markHudDirty({structural: false});
     exportTimer=setTimeout(()=>{
-      refs.feedback.textContent='';
-      markHudDirty();
+      exportFeedbackText = '';
+      if (canvasOverlayMode) {
+        domStale = true;
+        if (open) lastSnapshot = computeModel().snapshot;
+      } else if (refs.feedback) {
+        refs.feedback.textContent = '';
+      }
+      markHudDirty({structural: false});
     },6500);
   }
   function handleExport() {
-    if (!open || hud.inert || refs.exportBtn.disabled) return;
+    if (!open || hud.inert || exportDisabled) return;
     onResetInput?.();
     setExporting(true);
     if (!history.length) exportResult('等待第一批采样后即可导出。');
@@ -859,12 +925,24 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     return {total,perSec:total/(totalDtMs/1000)};
   }
 
-  function renderWifiDiagnostics() {
-    if (!hud || !refs.wifiChip || !refs.wifiHint) return false;
-    const result = hud.inert
+  function computeWifiDiag() {
+    const result = !hud || hud.inert
       ? {kind: 'none', severity: 'none', warnBadge: false, chipText: '', chipState: '', title: '', detail: ''}
-      : evaluateWifiDiagnostics(history, wifiInfo);
+      : evaluateWifiDiagnostics(history, wifiInfo, {platform});
+    const changed = !lastWifiDiag ||
+      lastWifiDiag.kind !== result.kind ||
+      lastWifiDiag.severity !== result.severity ||
+      lastWifiDiag.warnBadge !== result.warnBadge ||
+      lastWifiDiag.chipText !== result.chipText ||
+      lastWifiDiag.chipState !== result.chipState ||
+      lastWifiDiag.title !== result.title ||
+      lastWifiDiag.detail !== result.detail;
+    lastWifiDiag = result;
+    return {result, changed};
+  }
 
+  function applyWifiDiagDom(result) {
+    if (!hud || !refs.wifiChip || !refs.wifiHint) return;
     const chipVisible = Boolean(result.chipText);
     refs.wifiChip.hidden = !chipVisible;
     refs.wifiChip.textContent = result.chipText || '';
@@ -891,70 +969,176 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
         ? `${defaultToggleTitle} · ${result.title}`
         : defaultToggleTitle;
     }
+  }
 
-    const changed = !lastWifiDiag ||
-      lastWifiDiag.kind !== result.kind ||
-      lastWifiDiag.severity !== result.severity ||
-      lastWifiDiag.warnBadge !== result.warnBadge ||
-      lastWifiDiag.chipText !== result.chipText ||
-      lastWifiDiag.chipState !== result.chipState ||
-      lastWifiDiag.title !== result.title ||
-      lastWifiDiag.detail !== result.detail;
-    lastWifiDiag = result;
+  function renderWifiDiagnostics() {
+    if (!hud || !refs.wifiChip || !refs.wifiHint) return false;
+    const {result, changed} = computeWifiDiag();
+    if (canvasOverlayMode && open) {
+      if (changed) domStale = true;
+    } else if (changed) {
+      applyWifiDiagDom(result);
+    }
     return changed;
   }
 
-  function renderEmpty() {
-    refs.flow.hidden=true;
-    refs.flowSummary.textContent='本期跳帧与传输明细';
-    for (const {cell,val} of refs.flowCells) { setText(val,'—',true); setTone(cell,''); }
-    if (!hud || !refs.statusText) return;
-    refs.statusText.textContent = '等待统计';
-    setTone(refs.statusPill, '');
-
-    setText(refs.resChip, '—', true);
-    setText(refs.codecChip, '编码 —', true);
-    setText(refs.hwChip, '编码能效 —', true);
-    setText(refs.decEffChip, '解码 —', true);
-    setText(refs.limitChip, '限流 —', true);
-    setTone(refs.limitChip, '');
-    setText(refs.sessionMeta, '— · — 帧', true);
-
-    for (const kpi of [refs.kpiFps, refs.kpiAge, refs.kpiRtt, refs.kpiLoss]) {
-      setTone(kpi.card, '');
-      setText(kpi.val, '—', true);
-      setText(kpi.sub, '—', true);
+  function computeTargetState(sample) {
+    if (!negotiated && !sample?.metal) return;
+    const limit = requestedFps > streamFps ? '（请求 ' + requestedFps + '）' : '';
+    const format = negotiated ? '协商 ' + negotiated.width + ' × ' + negotiated.height + ' · ' + streamFps + ' FPS' + limit : '';
+    const note = limit ? '主屏刷新率限制了协商帧率。' : '';
+    if (sample?.metal) {
+      const pixels = (w, h) => w > 0 && h > 0 && Number.isInteger(w) && Number.isInteger(h) ? w + '×' + h : '—';
+      const receive = pixels(sample.width, sample.height);
+      const shown = pixels(sample.drawableWidth, sample.drawableHeight);
+      const backend = transportLabel(sample.transport);
+      targetText = (negotiated ? '协商 ' + streamFps + ' FPS · ' : '') + '接收 ' + receive + ' · 呈现 ' + shown;
+      targetTitle = (format ? format + '。' : '') + note + `接收为视频画面尺寸，呈现为 ${backend} 上次实际显示的纹理尺寸，均以像素计。` +
+        '窗口缩放可能改变呈现尺寸，无法由此推断物理屏幕分辨率。';
+    } else {
+      targetText = format;
+      targetTitle = note + '协商值为视频流上限，实际速率由桌面变化、硬件和网络决定。';
     }
-
-    renderChart(refs.fpsChart, [], 60, '等待帧率采样', fmtFps, 'fps');
-    renderChart(refs.latencyChart, [], 40, '等待延迟采样', fmtMsUnit, 'frameAgeMs');
-    refs.chartWindow.textContent = '近 0/' + MAX_HISTORY + ' 样本';
-    refs.chartNote.textContent = '延迟为采集到预计显示';
-    setTone(refs.chartNote, '');
-
-    for (const {cell, val} of Object.values(refs.stageCells)) {
-      setTone(cell, '');
-      setText(val, '—', true);
-    }
-    for (const {cell, val, sub} of Object.values(refs.delayCells)) {
-      setTone(cell, '');
-      setText(val, '—', true);
-      if (sub) setText(sub, '目标 —', true);
-    }
-    for (const item of [refs.healthDropped, refs.healthFreezes, refs.healthRate, refs.healthIdle]) {
-      setTone(item.cell, '');
-      setText(item.val, '—', true);
-      setText(item.sub, '—', true);
-    }
-    renderWifiDiagnostics();
   }
 
-  function render() {
-    if (!hud || !open) return;
+  function buildChartSnapshot({title, yMax, emptyLabel, areaKey, xs, formatLegend, seriesDefs}) {
+    const latestSample = history.length ? history[history.length - 1] : null;
+    const normXs = xs.map(x => (x - PLOT_LEFT) / PLOT_WIDTH);
+    return {
+      title,
+      yMax,
+      emptyLabel,
+      areaKey,
+      xs: normXs,
+      series: seriesDefs.map(def => {
+        const latestVal = latestSample ? latestSample[def.key] : null;
+        return {
+          key: def.key,
+          label: def.label,
+          legendText: def.label + ' ' + formatLegend(latestVal),
+          missing: latestVal == null,
+          color: def.color,
+          width: def.width,
+          dash: def.dash,
+          areaTop: def.areaTop,
+          areaBot: def.areaBot,
+          values: history.map(item => item[def.key])
+        };
+      })
+    };
+  }
+
+  const FPS_SERIES_STYLE = [
+    {key: 'captureFps', label: '采集', color: '#fbbf24', width: 1.25, dash: [3.2, 2.4]},
+    {key: 'presentFps', label: '呈现', color: '#34d399', width: 1.45, dash: []},
+    {key: 'fps', label: '解码', color: '#4ea8ff', width: 1.8, dash: [], areaTop: 'rgba(78, 168, 255, 0.24)', areaBot: 'rgba(78, 168, 255, 0.01)'}
+  ];
+  const LATENCY_SERIES_STYLE = [
+    {key: 'frameAgeP95Ms', label: 'P95', color: '#fb923c', width: 1.3, dash: [3.2, 2.4]},
+    {key: 'rtt', label: 'RTT', color: '#2dd4bf', width: 1.35, dash: [1.6, 2.1]},
+    {key: 'frameAgeMs', label: 'P50', color: '#a78bfa', width: 1.8, dash: [], areaTop: 'rgba(167, 139, 250, 0.24)', areaBot: 'rgba(167, 139, 250, 0.01)'}
+  ];
+
+  function computeModel() {
+    const {result: wifiResult} = computeWifiDiag();
+    const wifiChipVisible = Boolean(wifiResult.chipText);
+    const wifiBannerVisible = wifiResult.kind !== 'none' && wifiResult.kind !== 'optimal' && Boolean(wifiResult.title || wifiResult.detail);
+    const inert = Boolean(hud?.inert);
+
     if (history.length === 0) {
-      renderEmpty();
-      markHudDirty();
-      return;
+      const delayCellsAll = refs.delayDefs.map(([key, label]) => ({
+        key,
+        label,
+        val: '—',
+        missing: true,
+        sub: key === 'bufferMs' ? '目标 —' : null,
+        subMissing: true,
+        tone: '',
+        hidden: hiddenDelayKeys.has(key)
+      }));
+      const visibleAgeVisible = Boolean(nativeTarget && !inert && refs.visibleSection && !refs.visibleSection.hidden);
+      const visibleCells = refs.visibleDefs.map(([key, label]) => ({
+        key,
+        label,
+        val: '—',
+        missing: true
+      }));
+      const flowCells = FLOW_FIELDS.map(([key, label]) => ({
+        key,
+        label,
+        val: '—',
+        missing: true,
+        tone: ''
+      }));
+      const snapshot = {
+        empty: true,
+        status: {text: '等待统计', tone: ''},
+        controls: {
+          sync: {visible: syncVisible, state: syncState, valueText: syncValueText},
+          export: {disabled: exportDisabled, label: exportLabelText}
+        },
+        meta: {
+          feedback: exportFeedbackText,
+          res: {text: '—', missing: true},
+          codec: {text: '编码 —', missing: true},
+          hw: {text: '编码能效 —', missing: true},
+          decEff: {text: '解码 —', missing: true},
+          limit: {text: '限流 —', missing: true, tone: ''},
+          latest: {visible: latestChipState.visible, text: latestChipState.text, tone: latestChipState.tone},
+          slots: {visible: slotsChipState.visible, text: slotsChipState.text, tone: slotsChipState.tone},
+          wifi: {visible: wifiChipVisible, text: wifiResult.chipText || '', tone: wifiChipVisible ? wifiResult.chipState : ''},
+          sessionMeta: {text: '— · — 帧', missing: true}
+        },
+        wifiHint: {
+          visible: wifiBannerVisible,
+          severity: wifiResult.severity,
+          title: wifiResult.title,
+          detail: wifiResult.detail
+        },
+        kpis: [
+          {label: '解码帧率', val: '—', missing: true, unit: 'FPS', sub: '—', subMissing: true, tone: ''},
+          {label: '延迟估算 P50', val: '—', missing: true, unit: 'ms', sub: '—', subMissing: true, tone: ''},
+          {label: kpiRttLabel, val: '—', missing: true, unit: 'ms', sub: '—', subMissing: true, tone: ''},
+          {label: kpiLossLabel, val: '—', missing: true, unit: '', sub: '—', subMissing: true, tone: ''}
+        ],
+        charts: {
+          fps: buildChartSnapshot({
+            title: '帧率 · FPS', yMax: 60, emptyLabel: '等待帧率采样', areaKey: 'fps',
+            xs: [], formatLegend: fmtFps, seriesDefs: FPS_SERIES_STYLE
+          }),
+          latency: buildChartSnapshot({
+            title: '延迟 · ms', yMax: 40, emptyLabel: '等待延迟采样', areaKey: 'frameAgeMs',
+            xs: [], formatLegend: fmtMsUnit, seriesDefs: LATENCY_SERIES_STYLE
+          }),
+          windowText: '近 0/' + MAX_HISTORY + ' 样本',
+          noteText: '延迟为采集到预计显示',
+          noteTone: ''
+        },
+        pipeline: {
+          targetText,
+          stages: refs.stageDefs.map(([key, label]) => ({key, label, val: '—', missing: true, tone: ''}))
+        },
+        delays: {
+          cells: delayCellsAll.filter(c => !c.hidden)
+        },
+        visibleAge: {
+          visible: visibleAgeVisible,
+          cells: visibleCells
+        },
+        health: [
+          {label: '丢帧 (增量)', val: '—', missing: true, sub: '—', subMissing: true, tone: ''},
+          {label: healthFreezesLabel, val: '—', missing: true, sub: '—', subMissing: true, tone: ''},
+          {label: '收 / 发码率', val: '—', missing: true, sub: '—', subMissing: true, tone: ''},
+          {label: '距上一帧', val: '—', missing: true, sub: '—', subMissing: true, tone: ''}
+        ],
+        flow: {
+          visible: false,
+          open: flowOpen,
+          summaryText: '本期跳帧与传输明细',
+          cells: flowCells
+        }
+      };
+      return {snapshot, dom: {empty: true, wifiResult, xs: [], delayCellsAll, visibleCells, flowCells}};
     }
 
     const s = history[history.length - 1];
@@ -970,107 +1154,126 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       (s.fps === 0 && (s.presentFps == null || s.presentFps === 0))
     );
 
-    const hint=s.metal ? pressureHint(history) : '';
-    // Status pill
+    const hint = s.metal ? pressureHint(history) : '';
+    let statusText = '实时监控', statusTone = 'ok';
     if (waitingFirstFrame) {
-      refs.statusText.textContent = '等待统计';
-      setTone(refs.statusPill, 'idle');
+      statusText = '等待统计'; statusTone = 'idle';
     } else if (s.loss >= 2) {
-      refs.statusText.textContent = '丢包偏高';
-      setTone(refs.statusPill, s.loss >= 5 ? 'bad' : 'warn');
+      statusText = '丢包偏高'; statusTone = s.loss >= 5 ? 'bad' : 'warn';
     } else if (hint) {
-      refs.statusText.textContent = '性能波动';
-      setTone(refs.statusPill, 'warn');
+      statusText = '性能波动'; statusTone = 'warn';
     } else if (isIdle && (s.sendFps >= 5 || s.receiveFps >= 5)) {
-      refs.statusText.textContent = '画面未更新';
-      setTone(refs.statusPill, 'warn');
+      statusText = '画面未更新'; statusTone = 'warn';
     } else if (isIdle) {
-      refs.statusText.textContent = '无新帧';
-      setTone(refs.statusPill, 'idle');
+      statusText = '无新帧'; statusTone = 'idle';
     } else if (s.fps != null && s.fps > 0 && s.fps < 5) {
-      refs.statusText.textContent = '低频更新';
-      setTone(refs.statusPill, 'idle');
+      statusText = '低频更新'; statusTone = 'idle';
     } else if (s.freezes > 0) {
-      refs.statusText.textContent = '长间隔 +' + Math.round(s.freezes);
-      setTone(refs.statusPill, 'warn');
+      statusText = '长间隔 +' + Math.round(s.freezes); statusTone = 'warn';
     } else if (s.limitation && s.limitation !== 'none') {
-      refs.statusText.textContent = LIMITATION_INFO[s.limitation].text;
-      setTone(refs.statusPill, 'warn');
-    } else {
-      refs.statusText.textContent = '实时监控';
-      setTone(refs.statusPill, 'ok');
+      statusText = LIMITATION_INFO[s.limitation].text; statusTone = 'warn';
     }
 
-    // Meta strip
-    setText(
-      refs.resChip,
-      hasResolution ? `${Math.round(s.width)} × ${Math.round(s.height)}` : '—',
-      !hasResolution
-    );
-    renderTarget(s);
-    setText(refs.codecChip, s.codec ? s.codec : '编码 —', !s.codec);
-    setText(
-      refs.hwChip,
-      s.metal && s.powerEfficientEncoder ? '硬件编码' : s.powerEfficientEncoder === true ? '高效编码' : s.powerEfficientEncoder === false ? '普通编码' : '编码能效 —',
-      s.powerEfficientEncoder == null
-    );
-    setText(
-      refs.decEffChip,
-      s.metal && s.powerEfficientDecoder ? '硬件解码' : s.powerEfficientDecoder === true ? '节能解码'
-        : s.powerEfficientDecoder === false ? '标准解码' : '解码 —',
-      s.powerEfficientDecoder == null
-    );
+    computeTargetState(s);
+
+    const resText = hasResolution ? `${Math.round(s.width)} × ${Math.round(s.height)}` : '—';
+    const codecText = s.codec ? s.codec : '编码 —';
+    const hwText = s.metal && s.powerEfficientEncoder ? '硬件编码'
+      : s.powerEfficientEncoder === true ? '高效编码'
+      : s.powerEfficientEncoder === false ? '普通编码' : '编码能效 —';
+    const decEffText = s.metal && s.powerEfficientDecoder ? '硬件解码'
+      : s.powerEfficientDecoder === true ? '节能解码'
+      : s.powerEfficientDecoder === false ? '标准解码' : '解码 —';
+
+    let limitText = '限流 —', limitMissing = true, limitTone = '', limitTitle = null;
     if (s.metal) {
-      setText(refs.limitChip,'Metal',false);
-      setTone(refs.limitChip,'ok');
-      refs.limitChip.title='硬件编码与解码，Metal 实际呈现。TLS 不提供底层丢包率。';
+      const backend = transportLabel(s.transport);
+      limitText = backend;
+      limitMissing = false;
+      limitTone = 'ok';
+      limitTitle = `硬件编码与解码，${backend} 实际呈现。TLS 不提供底层丢包率。`;
     } else if (s.limitation) {
       const info = LIMITATION_INFO[s.limitation];
-      setText(refs.limitChip, info.text, false);
-      setTone(refs.limitChip, info.tone);
-    } else {
-      setText(refs.limitChip, '限流 —', true);
-      setTone(refs.limitChip, '');
+      limitText = info.text;
+      limitMissing = false;
+      limitTone = info.tone;
     }
+
     const elapsedText = fmtElapsed(s.elapsedMs);
     const framesText = s.frames != null ? fmtCount(s.frames) + ' 帧' : '— 帧';
-    setText(refs.sessionMeta, `${elapsedText} · ${framesText}`, s.elapsedMs == null && s.frames == null);
+    const sessionMetaText = `${elapsedText} · ${framesText}`;
+    const sessionMetaMissing = s.elapsedMs == null && s.frames == null;
 
-    // Hero KPIs
-    setText(refs.kpiFps.val, fmtFps(s.fps), s.fps == null);
-    setText(
-      refs.kpiFps.sub,
-      '呈现 ' + (s.presentFps == null ? '—' : fmtFps(s.presentFps) + ' FPS'),
-      s.presentFps == null
-    );
-    setTone(refs.kpiFps.card, '');
-
-    refs.kpiAge.card.title=(s.metal ? '近 10 秒采集回调至实际呈现，跨机时钟校准后估算。' : '近 10 秒采集至预计显示。') +
+    // KPIs
+    const kpiFps = {
+      label: '解码帧率',
+      val: fmtFps(s.fps),
+      missing: s.fps == null,
+      unit: 'FPS',
+      sub: '呈现 ' + (s.presentFps == null ? '—' : fmtFps(s.presentFps) + ' FPS'),
+      subMissing: s.presentFps == null,
+      tone: ''
+    };
+    const kpiAgeTitle = (s.metal ? '近 10 秒采集回调至实际呈现，跨机时钟校准后估算。' : '近 10 秒采集至预计显示。') +
       '未计入输入投递。有效数据 ' +
       (s.ageSamples == null ? '暂缺' : s.ageSamples + ' 帧');
-    setText(refs.kpiAge.val, fmtMs(s.frameAgeMs), s.frameAgeMs == null);
-    setText(refs.kpiAge.sub, 'P95 ' + fmtMsUnit(s.frameAgeP95Ms), s.frameAgeP95Ms == null);
-    setTone(
-      refs.kpiAge.card,
-      s.frameAgeP95Ms != null && s.frameAgeP95Ms >= 100 ? 'bad'
+    const kpiAge = {
+      label: '延迟估算 P50',
+      val: fmtMs(s.frameAgeMs),
+      missing: s.frameAgeMs == null,
+      unit: 'ms',
+      sub: 'P95 ' + fmtMsUnit(s.frameAgeP95Ms),
+      subMissing: s.frameAgeP95Ms == null,
+      tone: s.frameAgeP95Ms != null && s.frameAgeP95Ms >= 100 ? 'bad'
         : s.frameAgeMs != null && s.frameAgeMs >= 50 ? 'warn' : ''
-    );
+    };
+    const kpiRttSubTitle = s.controlRttAgeMs == null ? '' :
+      '距最近控制回复 ' + fmtMsUnit(s.controlRttAgeMs) + '，本期最大值 ' + fmtMsUnit(s.controlRttMaxMs);
+    const kpiRtt = {
+      label: kpiRttLabel,
+      val: fmtMs(s.rtt),
+      missing: s.rtt == null,
+      unit: 'ms',
+      sub: '控制 ' + fmtMsUnit(s.controlRtt),
+      subMissing: s.controlRtt == null,
+      tone: s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
+    };
 
-    setText(refs.kpiRtt.val, fmtMs(s.rtt), s.rtt == null);
-    setText(refs.kpiRtt.sub, '控制 ' + fmtMsUnit(s.controlRtt), s.controlRtt == null);
-    refs.kpiRtt.sub.title = s.controlRttAgeMs == null ? '' :
-      '距最近控制回复 '+fmtMsUnit(s.controlRttAgeMs)+'，本期最大值 '+fmtMsUnit(s.controlRttMaxMs);
-    setTone(
-      refs.kpiRtt.card,
-      s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
-    );
-
+    let kpiLoss;
     if (s.metal) {
-      showInputTiming(refs.kpiLoss,s);
+      const missed = s.inputSuperseded10s > 0 || s.inputExpired10s > 0;
+      const counts = [s.inputMatched10s, s.inputSuperseded10s, s.inputExpired10s, s.inputPending];
+      const haveCounts = counts.some(n => n != null);
+      const pending = s.inputPending > 0;
+      const missing = s.inputFrameMs == null;
+      const p95 = 'P95 ' + (missed ? fmtMs(s.inputFrameP95Ms) : fmtMsUnit(s.inputFrameP95Ms));
+      const sub = missed ? (missing ? '计时样本缺失' : '缺样 ' + p95)
+        : missing ? (pending ? '等待新帧' : '暂无近期样本') : p95;
+      kpiLoss = {
+        label: kpiLossLabel,
+        val: fmtMs(s.inputFrameMs),
+        missing,
+        unit: '',
+        sub,
+        subMissing: missing && !missed,
+        tone: missed ? 'warn' : '',
+        title: '从发送输入计时，直到呈现对端投递后收到采集回调的新帧。画面可能已在排队。' +
+          (s.inputSamples == null ? '' : '本次 P50 和 P95 统计有 ' + fmtCount(s.inputSamples) + ' 个有效样本。') +
+          (haveCounts ? '\n每 100 ms 最多记录一个计时标记。按处理结束时刻统计近 10 秒，匹配 ' +
+            fmtCount(s.inputMatched10s) + ' 个，被新标记取代 ' + fmtCount(s.inputSuperseded10s) + ' 个，' +
+            '等待满 2 秒过期 ' + fmtCount(s.inputExpired10s) + ' 个。当前等待 ' + fmtCount(s.inputPending) + ' 个。' : '') +
+          '\n计时样本无法判断操作是否生效。'
+      };
     } else {
-      setText(refs.kpiLoss.val,fmtLoss(s.loss),s.loss==null);
-      setText(refs.kpiLoss.sub,'抖动 '+fmtMsUnit(s.jitterMs),s.jitterMs==null);
-      setTone(refs.kpiLoss.card,s.loss>=3?'bad':s.loss>=1?'warn':'');
+      kpiLoss = {
+        label: kpiLossLabel,
+        val: fmtLoss(s.loss),
+        missing: s.loss == null,
+        unit: '',
+        sub: '抖动 ' + fmtMsUnit(s.jitterMs),
+        subMissing: s.jitterMs == null,
+        tone: s.loss >= 3 ? 'bad' : s.loss >= 1 ? 'warn' : ''
+      };
     }
 
     // Trend Charts
@@ -1085,9 +1288,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
         if (item[k] != null && (maxMs == null || item[k] > maxMs)) maxMs = item[k];
       }
     }
-
-    renderChart(refs.fpsChart, xs, niceFpsCeiling(maxFps), '暂无有效帧率采样', fmtFps, 'fps');
-    renderChart(refs.latencyChart, xs, niceMsCeiling(maxMs), '暂无有效延迟采样', fmtMsUnit, 'frameAgeMs');
+    const fpsYMax = niceFpsCeiling(maxFps);
+    const msYMax = niceMsCeiling(maxMs);
 
     let spanLabel = '';
     if (history.length >= 2) {
@@ -1097,138 +1299,480 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
         spanLabel = ' · ' + ((lastElapsed - firstElapsed) / 1000).toFixed(1) + ' s';
       }
     }
-    refs.chartWindow.textContent = `最近 ${history.length} 次${spanLabel}`;
+    const chartWindowText = `最近 ${history.length} 次${spanLabel}`;
+    let chartNoteText, chartNoteTone;
     if (hint && !waitingFirstFrame) {
-      refs.chartNote.textContent=hint;
-      setTone(refs.chartNote,'warn');
+      chartNoteText = hint; chartNoteTone = 'warn';
     } else if (isIdle) {
-      refs.chartNote.textContent = '当前没有新画面';
-      setTone(refs.chartNote, 'idle');
+      chartNoteText = '当前没有新画面'; chartNoteTone = 'idle';
     } else if (waitingFirstFrame) {
-      refs.chartNote.textContent = '等待画面统计';
-      setTone(refs.chartNote, 'idle');
+      chartNoteText = '等待画面统计'; chartNoteTone = 'idle';
     } else {
-      refs.chartNote.textContent=s.metal?'采集回调至实际呈现 · 估算':'延迟为采集到预计显示';
-      setTone(refs.chartNote, '');
+      chartNoteText = s.metal ? '采集回调至实际呈现 · 估算' : '延迟为采集到预计显示'; chartNoteTone = '';
     }
 
     // Distinct Stage FPS Pipeline
-    const stageOrder = ['captureFps', 'encodeFps', 'sendFps', 'receiveFps', 'fps', 'presentFps'];
     let prevStageVal = null;
-    for (const key of stageOrder) {
+    const stages = refs.stageDefs.map(([key, label, desc]) => {
       const val = s[key];
-      const {cell, val: valNode, desc} = refs.stageCells[key];
-      if (key==='captureFps' || key==='encodeFps' || key==='sendFps') {
-        cell.title=s.hostSampleAgeMs==null ? desc+'。本次没有新的主机统计。' :
-          desc+'。主机采样间隔 '+fmtMsUnit(s.hostIntervalMs)+'，主控收到后 '+fmtMsUnit(s.hostSampleAgeMs)+' 记入本行。';
+      let title = null;
+      if (key === 'captureFps' || key === 'encodeFps' || key === 'sendFps') {
+        title = s.hostSampleAgeMs == null ? desc + '。本次没有新的主机统计。' :
+          desc + '。主机采样间隔 ' + fmtMsUnit(s.hostIntervalMs) + '，主控收到后 ' + fmtMsUnit(s.hostSampleAgeMs) + ' 记入本行。';
       }
-      setText(valNode, fmtFps(val), val == null);
-      // A 120 Hz source may intentionally feed a negotiated 60 FPS stream.
-      const baseline = key==='encodeFps' && prevStageVal!=null && streamFps>0
-        ? Math.min(streamFps,prevStageVal) : prevStageVal;
+      const baseline = key === 'encodeFps' && prevStageVal != null && streamFps > 0
+        ? Math.min(streamFps, prevStageVal) : prevStageVal;
       const dropWarn = !isIdle && val != null && baseline != null && baseline >= 15 && val < baseline * 0.82;
-      setTone(cell, dropWarn ? 'warn' : '');
       if (val != null) prevStageVal = val;
-    }
+      return {key, label, val: fmtFps(val), missing: val == null, tone: dropWarn ? 'warn' : '', title};
+    });
 
-    // Stage Delays
-    refs.visibleSection.hidden = !nativeTarget || !s.metal || !!hud.inert;
-    const measured = !refs.visibleSection.hidden && hasVisibleAge(s);
-    for (const [key, {cell, val, sub, visibleFormat}] of Object.entries(refs.delayCells)) {
+    // Stage Delays + Visible Age
+    const visibleAgeVisible = Boolean(nativeTarget && s.metal && !inert);
+    const measured = visibleAgeVisible && hasVisibleAge(s);
+    const delayCellsAll = refs.delayDefs.map(([key, label]) => {
       const v = s[key];
-      if (visibleFormat) {
-        setText(val, measured ? visibleFormat(v) : '—', !measured);
-        continue;
+      const hidden = hiddenDelayKeys.has(key);
+      if (key === 'presentIntervalSamples' || key === 'rttSamples' || key === 'targetKbps') {
+        const value = key === 'targetKbps' && v != null ? fmtMbps(v / 1000) + ' Mbps' : fmtCount(v);
+        return {key, label, val: value, missing: v == null, sub: null, subMissing: false, tone: '', hidden};
       }
-      if (key==='presentIntervalSamples' || key==='rttSamples' || key==='targetKbps') {
-        const value=key==='targetKbps' && v!=null ? fmtMbps(v/1000)+' Mbps' : fmtCount(v);
-        setText(val,value,v==null);
-        setTone(cell,'');
-        continue;
-      }
-      setText(val, fmtMsUnit(v), v == null);
-      setTone(cell, v != null && v >= 40 ? 'warn' : '');
-      if (sub && key === 'bufferMs') {
-        setText(sub, '目标 ' + fmtMsUnit(s.jitterTargetMs), s.jitterTargetMs == null);
-      }
-    }
+      return {
+        key,
+        label,
+        val: fmtMsUnit(v),
+        missing: v == null,
+        sub: key === 'bufferMs' ? '目标 ' + fmtMsUnit(s.jitterTargetMs) : null,
+        subMissing: s.jitterTargetMs == null,
+        tone: v != null && v >= 40 ? 'warn' : '',
+        hidden
+      };
+    });
+    const visibleCells = refs.visibleDefs.map(([key, label, , visibleFormat]) => {
+      const v = s[key];
+      return {
+        key,
+        label,
+        val: measured ? visibleFormat(v) : '—',
+        missing: !measured
+      };
+    });
+
+    // Flow Details
+    const flowVisible = Boolean(nativeTarget && s.metal && !inert);
+    const flowCause = [];
+    const flowCells = FLOW_FIELDS.map(([key, label]) => {
+      const value = s[key];
+      const skip = key.startsWith('skip');
+      if (flowVisible && skip && value > 0) flowCause.push([label, value]);
+      const text = value == null ? '—' : key === 'tcpPeakBufferedBytes' ? fmtMs(value / 1024) + ' KiB' :
+        key.endsWith('Pct') ? fmtPct(value) :
+        key.endsWith('Ms') ? fmtMsUnit(value) : fmtCount(value);
+      return {
+        key,
+        label,
+        val: text,
+        missing: value == null,
+        tone: (skip && value > 0) || (key.endsWith('Ms') && value >= 40) ? 'warn' : ''
+      };
+    });
+    flowCause.sort((a, b) => b[1] - a[1]);
+    const flowSummaryText = flowVisible
+      ? '本期跳帧与传输明细' + flowCause.slice(0, 2).map(([label, count]) => ' · ' + label + ' ' + fmtCount(count)).join('')
+      : '本期跳帧与传输明细';
 
     // Health, Bitrate & Idle
-    refs.flow.hidden=!nativeTarget || !s.metal || !!hud.inert;
-    if (!refs.flow.hidden) {
-      const cause=[];
-      for (const {key,label,cell,val} of refs.flowCells) {
-        const value=s[key];
-        const skip=key.startsWith('skip');
-        if (skip && value>0) cause.push([label,value]);
-        const text=value==null ? '—' : key==='tcpPeakBufferedBytes' ? fmtMs(value/1024)+' KiB' :
-          key.endsWith('Pct') ? fmtPct(value) :
-          key.endsWith('Ms') ? fmtMsUnit(value) : fmtCount(value);
-        setText(val,text,value==null);
-        setTone(cell,(skip && value>0) || (key.endsWith('Ms') && value>=40) ? 'warn' : '');
-      }
-      cause.sort((a,b)=>b[1]-a[1]);
-      refs.flowSummary.textContent='本期跳帧与传输明细'+cause.slice(0,2).map(([label,count])=>' · '+label+' '+fmtCount(count)).join('');
-    }
     const dropWin = computeWindowDeltas('dropped');
-    setText(refs.healthDropped.val, fmtCount(s.dropped), s.dropped == null);
+    let dropSub = '—', dropSubMissing = true;
     if (s.dropped != null && s.dropped > 0 && s._droppedPerSec != null) {
-      setText(refs.healthDropped.sub, fmtRate(s._droppedPerSec), false);
+      dropSub = fmtRate(s._droppedPerSec); dropSubMissing = false;
     } else if (dropWin.total != null) {
       const winRate = dropWin.perSec != null && dropWin.total > 0 ? ' · ' + fmtRate(dropWin.perSec) : '';
-      setText(refs.healthDropped.sub, '窗口 ' + Math.round(dropWin.total) + winRate, false);
-    } else {
-      setText(refs.healthDropped.sub, '—', true);
+      dropSub = '窗口 ' + Math.round(dropWin.total) + winRate; dropSubMissing = false;
     }
-    setTone(refs.healthDropped.cell, s.dropped != null && s.dropped > 0 ? 'warn' : '');
+    const healthDropped = {
+      label: '丢帧 (增量)',
+      val: fmtCount(s.dropped),
+      missing: s.dropped == null,
+      sub: dropSub,
+      subMissing: dropSubMissing,
+      tone: s.dropped != null && s.dropped > 0 ? 'warn' : ''
+    };
 
-    const freezeWin = computeWindowDeltas('freezes');
-    setText(refs.healthFreezes.val, fmtCount(s.freezes), s.freezes == null);
-    if (s.freezes != null && s.freezes > 0 && s._freezesPerSec != null) {
-      setText(refs.healthFreezes.sub, fmtRate(s._freezesPerSec), false);
-    } else if (freezeWin.total != null) {
-      const winRate = freezeWin.perSec != null && freezeWin.total > 0 ? ' · ' + fmtRate(freezeWin.perSec) : '';
-      setText(refs.healthFreezes.sub, '窗口 ' + Math.round(freezeWin.total) + winRate, false);
-    } else {
-      setText(refs.healthFreezes.sub, '—', true);
-    }
-    setTone(refs.healthFreezes.cell, s.freezes > 0 && s.fps >= 5 ? 'warn' : '');
+    let healthFreezes;
+    let healthFreezesTitle = null;
     if (s.metal) {
-      setText(refs.healthFreezes.val,fmtCount(s.captureDropped),s.captureDropped==null);
-      const paced=s.captureCoalesced>0?'合并 '+fmtCount(s.captureCoalesced)+' · ':'';
-      const prev=history.at(-2);
-      const delta=s.hostSampleId>0 && s.hostSampleId===prev?.hostSampleId+1 &&
-        prev.tcpRetransmits!=null && s.tcpRetransmits!=null && s.tcpRetransmits>=prev.tcpRetransmits
-        ? s.tcpRetransmits-prev.tcpRetransmits : null;
-      setText(refs.healthFreezes.sub,paced+(delta==null?'累计重传 '+fmtCount(s.tcpRetransmits):'本期重传 '+fmtCount(delta)),!paced && s.tcpRetransmits==null);
-      refs.healthFreezes.cell.title='上行为采集端本期跳过的源帧数。另有 '+fmtCount(s.captureCoalesced)+' 帧因目标帧率被主动合并。视频连接累计发送 '+
-        fmtCount(s.tcpPackets)+' 包，重传 '+fmtCount(s.tcpRetransmits)+' 包（'+fmtCount(s.tcpRetransmitBytes)+
-        ' 字节）。发送缓冲含在途 '+fmtCount(s.tcpBufferedBytes)+' 字节。重传次数不能直接换算为丢包率。';
-      setTone(refs.healthFreezes.cell,s.captureDropped>0?'warn':'');
+      const paced = s.captureCoalesced > 0 ? '合并 ' + fmtCount(s.captureCoalesced) + ' · ' : '';
+      const prev = history.at(-2);
+      const delta = s.hostSampleId > 0 && s.hostSampleId === prev?.hostSampleId + 1 &&
+        prev.tcpRetransmits != null && s.tcpRetransmits != null && s.tcpRetransmits >= prev.tcpRetransmits
+        ? s.tcpRetransmits - prev.tcpRetransmits : null;
+      healthFreezes = {
+        label: healthFreezesLabel,
+        val: fmtCount(s.captureDropped),
+        missing: s.captureDropped == null,
+        sub: paced + (delta == null ? '累计重传 ' + fmtCount(s.tcpRetransmits) : '本期重传 ' + fmtCount(delta)),
+        subMissing: !paced && s.tcpRetransmits == null,
+        tone: s.captureDropped > 0 ? 'warn' : ''
+      };
+      healthFreezesTitle = '上行为采集端本期跳过的源帧数。另有 ' + fmtCount(s.captureCoalesced) + ' 帧因目标帧率被主动合并。视频连接累计发送 ' +
+        fmtCount(s.tcpPackets) + ' 包，重传 ' + fmtCount(s.tcpRetransmits) + ' 包（' + fmtCount(s.tcpRetransmitBytes) +
+        ' 字节）。发送缓冲含在途 ' + fmtCount(s.tcpBufferedBytes) + ' 字节。重传次数不能直接换算为丢包率。';
+    } else {
+      const freezeWin = computeWindowDeltas('freezes');
+      let freezeSub = '—', freezeSubMissing = true;
+      if (s.freezes != null && s.freezes > 0 && s._freezesPerSec != null) {
+        freezeSub = fmtRate(s._freezesPerSec); freezeSubMissing = false;
+      } else if (freezeWin.total != null) {
+        const winRate = freezeWin.perSec != null && freezeWin.total > 0 ? ' · ' + fmtRate(freezeWin.perSec) : '';
+        freezeSub = '窗口 ' + Math.round(freezeWin.total) + winRate; freezeSubMissing = false;
+      }
+      healthFreezes = {
+        label: healthFreezesLabel,
+        val: fmtCount(s.freezes),
+        missing: s.freezes == null,
+        sub: freezeSub,
+        subMissing: freezeSubMissing,
+        tone: s.freezes > 0 && s.fps >= 5 ? 'warn' : ''
+      };
     }
 
     const recvText = s.mbps == null ? '—' : fmtMbps(s.mbps) + ' Mbps';
     const sendText = s.sendMbps == null ? '—' : fmtMbps(s.sendMbps) + ' Mbps';
-    setText(refs.healthRate.val, recvText, s.mbps == null);
-    setText(refs.healthRate.sub, '发 ' + sendText, s.sendMbps == null);
-    setTone(refs.healthRate.cell, '');
+    const healthRate = {
+      label: '收 / 发码率',
+      val: recvText,
+      missing: s.mbps == null,
+      sub: '发 ' + sendText,
+      subMissing: s.sendMbps == null,
+      tone: ''
+    };
 
-    setText(refs.healthIdle.val, fmtAgo(s.lastFrameAgoMs), s.lastFrameAgoMs == null);
+    let idleSub = '—', idleSubMissing = true, idleTone = '';
     if (waitingFirstFrame) {
-      setText(refs.healthIdle.sub, '等待统计', false);
-      setTone(refs.healthIdle.cell, 'idle');
+      idleSub = '等待统计'; idleSubMissing = false; idleTone = 'idle';
     } else if (isIdle) {
-      setText(refs.healthIdle.sub, '无新帧', false);
-      setTone(refs.healthIdle.cell, 'idle');
+      idleSub = '无新帧'; idleSubMissing = false; idleTone = 'idle';
     } else if (s.lastFrameAgoMs != null) {
-      setText(refs.healthIdle.sub, '有新画面', false);
-      setTone(refs.healthIdle.cell, '');
-    } else {
-      setText(refs.healthIdle.sub, '—', true);
-      setTone(refs.healthIdle.cell, '');
+      idleSub = '有新画面'; idleSubMissing = false; idleTone = '';
     }
-    renderWifiDiagnostics();
-    markHudDirty();
+    const healthIdle = {
+      label: '距上一帧',
+      val: fmtAgo(s.lastFrameAgoMs),
+      missing: s.lastFrameAgoMs == null,
+      sub: idleSub,
+      subMissing: idleSubMissing,
+      tone: idleTone
+    };
+
+    const snapshot = {
+      empty: false,
+      status: {text: statusText, tone: statusTone},
+      controls: {
+        sync: {visible: syncVisible, state: syncState, valueText: syncValueText},
+        export: {disabled: exportDisabled, label: exportLabelText}
+      },
+      meta: {
+        feedback: exportFeedbackText,
+        res: {text: resText, missing: !hasResolution},
+        codec: {text: codecText, missing: !s.codec},
+        hw: {text: hwText, missing: s.powerEfficientEncoder == null},
+        decEff: {text: decEffText, missing: s.powerEfficientDecoder == null},
+        limit: {text: limitText, missing: limitMissing, tone: limitTone},
+        latest: {visible: latestChipState.visible, text: latestChipState.text, tone: latestChipState.tone},
+        slots: {visible: slotsChipState.visible, text: slotsChipState.text, tone: slotsChipState.tone},
+        wifi: {visible: wifiChipVisible, text: wifiResult.chipText || '', tone: wifiChipVisible ? wifiResult.chipState : ''},
+        sessionMeta: {text: sessionMetaText, missing: sessionMetaMissing}
+      },
+      wifiHint: {
+        visible: wifiBannerVisible,
+        severity: wifiResult.severity,
+        title: wifiResult.title,
+        detail: wifiResult.detail
+      },
+      kpis: [kpiFps, kpiAge, kpiRtt, kpiLoss],
+      charts: {
+        fps: buildChartSnapshot({
+          title: '帧率 · FPS', yMax: fpsYMax, emptyLabel: '暂无有效帧率采样', areaKey: 'fps',
+          xs, formatLegend: fmtFps, seriesDefs: FPS_SERIES_STYLE
+        }),
+        latency: buildChartSnapshot({
+          title: '延迟 · ms', yMax: msYMax, emptyLabel: '暂无有效延迟采样', areaKey: 'frameAgeMs',
+          xs, formatLegend: fmtMsUnit, seriesDefs: LATENCY_SERIES_STYLE
+        }),
+        windowText: chartWindowText,
+        noteText: chartNoteText,
+        noteTone: chartNoteTone
+      },
+      pipeline: {
+        targetText,
+        stages
+      },
+      delays: {
+        cells: delayCellsAll.filter(c => !c.hidden)
+      },
+      visibleAge: {
+        visible: visibleAgeVisible,
+        cells: visibleCells
+      },
+      health: [healthDropped, healthFreezes, healthRate, healthIdle],
+      flow: {
+        visible: flowVisible,
+        open: flowOpen,
+        summaryText: flowSummaryText,
+        cells: flowCells
+      }
+    };
+
+    return {
+      snapshot,
+      dom: {
+        empty: false,
+        sample: s,
+        wifiResult,
+        xs,
+        fpsYMax,
+        msYMax,
+        limitTitle,
+        kpiAgeTitle,
+        kpiRttSubTitle,
+        healthFreezesTitle,
+        delayCellsAll,
+        visibleCells,
+        flowCells
+      }
+    };
+  }
+
+  function structuralKeyOf(snap) {
+    return [
+      snap.controls.sync.visible ? 1 : 0,
+      snap.meta.feedback ? 'fb' : 'chips',
+      snap.meta.res.missing ? 0 : 1,
+      snap.meta.latest.visible ? snap.meta.latest.text : '',
+      snap.meta.slots.visible ? snap.meta.slots.text : '',
+      snap.delays.cells.length,
+      snap.visibleAge.visible ? 1 : 0,
+      snap.flow.visible ? (snap.flow.open ? 'open' : 'closed') : 'hidden'
+    ].join('|');
+  }
+
+  function applyModelToDom(model) {
+    if (!hud || !refs.statusText) return;
+    const {snapshot: snap, dom} = model;
+
+    applySyncDom();
+    applyExportDom();
+    applyWifiDiagDom(dom.wifiResult);
+
+    refs.statusText.textContent = snap.status.text;
+    setTone(refs.statusPill, snap.status.tone);
+
+    setText(refs.resChip, snap.meta.res.text, snap.meta.res.missing);
+    setText(refs.codecChip, snap.meta.codec.text, snap.meta.codec.missing);
+    setText(refs.hwChip, snap.meta.hw.text, snap.meta.hw.missing);
+    setText(refs.decEffChip, snap.meta.decEff.text, snap.meta.decEff.missing);
+    setText(refs.limitChip, snap.meta.limit.text, snap.meta.limit.missing);
+    setTone(refs.limitChip, snap.meta.limit.tone);
+    if (dom.limitTitle != null) refs.limitChip.title = dom.limitTitle;
+    setText(refs.sessionMeta, snap.meta.sessionMeta.text, snap.meta.sessionMeta.missing);
+
+    refs.target.textContent = targetText;
+    if (targetTitle !== undefined) refs.target.title = targetTitle;
+
+    const kpiRefs = [refs.kpiFps, refs.kpiAge, refs.kpiRtt, refs.kpiLoss];
+    for (let i = 0; i < 4; i++) {
+      const k = snap.kpis[i];
+      const r = kpiRefs[i];
+      setText(r.val, k.val, k.missing);
+      setText(r.sub, k.sub, k.subMissing);
+      setTone(r.card, k.tone);
+      if (k.title != null) r.card.title = k.title;
+    }
+    if (!dom.empty) {
+      refs.kpiAge.card.title = dom.kpiAgeTitle;
+      refs.kpiRtt.sub.title = dom.kpiRttSubTitle;
+    }
+
+    renderChart(
+      refs.fpsChart,
+      dom.xs,
+      snap.charts.fps.yMax,
+      snap.charts.fps.emptyLabel,
+      fmtFps,
+      'fps'
+    );
+    renderChart(
+      refs.latencyChart,
+      dom.xs,
+      snap.charts.latency.yMax,
+      snap.charts.latency.emptyLabel,
+      fmtMsUnit,
+      'frameAgeMs'
+    );
+    refs.chartWindow.textContent = snap.charts.windowText;
+    refs.chartNote.textContent = snap.charts.noteText;
+    setTone(refs.chartNote, snap.charts.noteTone);
+
+    for (const st of snap.pipeline.stages) {
+      const {cell, val} = refs.stageCells[st.key];
+      if (st.title != null) cell.title = st.title;
+      setText(val, st.val, st.missing);
+      setTone(cell, st.tone);
+    }
+
+    if (!dom.empty) {
+      refs.visibleSection.hidden = !snap.visibleAge.visible;
+    }
+    for (const d of dom.delayCellsAll) {
+      const {cell, val, sub} = refs.delayCells[d.key];
+      setText(val, d.val, d.missing);
+      setTone(cell, d.tone);
+      if (sub && d.sub != null) setText(sub, d.sub, d.subMissing);
+    }
+    for (const v of dom.visibleCells) {
+      const {val} = refs.delayCells[v.key];
+      setText(val, v.val, v.missing);
+    }
+
+    refs.flow.hidden = !snap.flow.visible;
+    if (dom.empty || !refs.flow.hidden) {
+      refs.flowSummary.textContent = snap.flow.summaryText;
+      for (const f of dom.flowCells) {
+        const entry = refs.flowCells.find(c => c.key === f.key);
+        if (entry) {
+          setText(entry.val, f.val, f.missing);
+          setTone(entry.cell, f.tone);
+        }
+      }
+    }
+
+    const healthRefs = [refs.healthDropped, refs.healthFreezes, refs.healthRate, refs.healthIdle];
+    for (let i = 0; i < 4; i++) {
+      const h = snap.health[i];
+      const r = healthRefs[i];
+      setText(r.val, h.val, h.missing);
+      setText(r.sub, h.sub, h.subMissing);
+      setTone(r.cell, h.tone);
+    }
+    if (dom.healthFreezesTitle != null) refs.healthFreezes.cell.title = dom.healthFreezesTitle;
+  }
+
+  function renderEmpty() {
+    if (!hud || !refs.statusText) return;
+    const model = computeModel();
+    lastSnapshot = model.snapshot;
+    applyModelToDom(model);
+    domStale = false;
+    lastStructuralKey = structuralKeyOf(model.snapshot);
+  }
+
+  function render() {
+    if (!hud || !open) return;
+    const model = computeModel();
+    lastSnapshot = model.snapshot;
+    const sKey = structuralKeyOf(model.snapshot);
+    if (canvasOverlayMode && sKey === lastStructuralKey) {
+      // Zero DOM mutations on steady-state 1 Hz telemetry ticks during fullscreen
+      // Direct-to-Display so Chromium never triggers BeginMainFrame / SwapBuffers.
+      domStale = true;
+      markHudDirty({structural: false});
+      return;
+    }
+    applyModelToDom(model);
+    domStale = false;
+    lastStructuralKey = sKey;
+    markHudDirty({structural: canvasOverlayMode});
+  }
+
+  function refreshLayoutHints(hudRect) {
+    if (!hud || hud.hidden) {
+      layoutHints = null;
+      return null;
+    }
+    const hr = hudRect || hud.getBoundingClientRect?.();
+    if (!hr || !(hr.width > 0) || !(hr.height > 0)) {
+      layoutHints = null;
+      return null;
+    }
+    const originX = Math.max(0, Math.floor(hr.x ?? hr.left ?? 0));
+    const originY = Math.max(0, Math.floor(hr.y ?? hr.top ?? 0));
+    scrollTop = Number.isFinite(hud.scrollTop) ? hud.scrollTop : 0;
+    const boxOf = node => {
+      if (!node || node.hidden) return null;
+      const r = node.getBoundingClientRect?.();
+      if (!r || !(r.height > 0)) return null;
+      return {
+        y: (r.top ?? r.y ?? 0) - originY + scrollTop,
+        h: r.height
+      };
+    };
+    const ctrlOf = node => {
+      if (!node || node.hidden) return null;
+      const r = node.getBoundingClientRect?.();
+      if (!r || !(r.width > 0) || !(r.height > 0)) return null;
+      return {
+        x: (r.left ?? r.x ?? 0) - originX,
+        y: (r.top ?? r.y ?? 0) - originY + scrollTop,
+        w: r.width,
+        h: r.height
+      };
+    };
+    const headBox = boxOf(refs.head);
+    const headRect = refs.head?.getBoundingClientRect?.();
+    const padX = headBox && headRect && Number.isFinite(headRect.left ?? headRect.x)
+      ? Math.max(6, Math.round((headRect.left ?? headRect.x) - originX))
+      : undefined;
+    layoutHints = {
+      padX,
+      scrollHeight: Number.isFinite(hud.scrollHeight) && hud.scrollHeight > 0 ? hud.scrollHeight : 0,
+      clientHeight: Number.isFinite(hud.clientHeight) && hud.clientHeight > 0 ? hud.clientHeight : hr.height,
+      sections: {
+        head: headBox,
+        meta: boxOf(refs.meta),
+        wifiHint: boxOf(refs.wifiHint),
+        kpis: boxOf(refs.kpis),
+        charts: boxOf(refs.chartsWrap),
+        pipeline: boxOf(refs.pipeSection),
+        delays: boxOf(refs.delaySection),
+        visibleAge: boxOf(refs.visibleSection),
+        health: boxOf(refs.healthGrid),
+        flow: boxOf(refs.flow)
+      },
+      controls: {
+        vsync: ctrlOf(refs.syncBtn),
+        export: ctrlOf(refs.exportBtn),
+        close: ctrlOf(refs.closeBtn),
+        flowSummary: ctrlOf(refs.flowSummary)
+      }
+    };
+    return layoutHints;
+  }
+
+  function setCanvasOverlayMode(enabled) {
+    const next = Boolean(enabled);
+    if (canvasOverlayMode === next) return;
+    canvasOverlayMode = next;
+    if (next) {
+      if (open) {
+        const model = computeModel();
+        lastSnapshot = model.snapshot;
+        if (domStale) {
+          applyModelToDom(model);
+          domStale = false;
+        }
+        lastStructuralKey = structuralKeyOf(model.snapshot);
+      }
+    } else {
+      hoveredControl = null;
+      if (domStale) {
+        const model = computeModel();
+        lastSnapshot = model.snapshot;
+        applyModelToDom(model);
+        domStale = false;
+        lastStructuralKey = structuralKeyOf(model.snapshot);
+      }
+    }
   }
 
   function syncVisibility() {
@@ -1242,9 +1786,15 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   function toggle(force) {
     const next = typeof force === 'boolean' ? force : !open;
     open = next;
+    if (!open) hoveredControl = null;
     onResetInput?.();
     syncVisibility();
-    if (open) render();
+    if (open) {
+      render();
+      onVisibilityChange?.(true);
+    } else {
+      onVisibilityChange?.(false);
+    }
     restoreVideoFocus();
     return open;
   }
@@ -1254,14 +1804,20 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       document.activeElement &&
       (document.activeElement === toggleBtn || hud?.contains(document.activeElement))
     );
+    const wasOpen = open;
     open = false;
+    hoveredControl = null;
     syncVisibility();
+    if (wasOpen) onVisibilityChange?.(false);
     if (focusInside) restoreVideoFocus();
   }
 
   function reset(keepOpen=false) {
     if (!keepOpen) hide();
     refs.flow.open=false;
+    flowOpen = false;
+    scrollTop = 0;
+    hoveredControl = null;
     history.length = 0;
     nativeTarget = false;
     setLatestFrame(false, undefined, false);
@@ -1270,11 +1826,13 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     refs.visibleSection.hidden = true;
     refs.kpiLoss.card.title='';
     requestedFps=streamFps=negotiated=undefined;
-    refs.target.textContent='— 表示未提供数据';
+    targetText='— 表示未提供数据';
+    targetTitle='';
+    refs.target.textContent=targetText;
     refs.target.title='';
     setExporting(false, false);
     renderEmpty();
-    if (keepOpen) markHudDirty();
+    if (keepOpen) markHudDirty({structural: true});
   }
 
   function push(sample,previousCorrection) {
@@ -1285,7 +1843,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       return;
     }
     let prev = history.at(-1);
-    if (prev?.metal && sample.transport==='metal' && previousCorrection?.transport==='metal' &&
+    if (prev?.metal && isNativeTransport(sample.transport) && previousCorrection?.transport===sample.transport &&
         prev.elapsedMs!=null && prev.elapsedMs===previousCorrection.elapsedMs && prev.hostSampleId==null &&
         Number.isSafeInteger(previousCorrection.hostSampleId) && previousCorrection.hostSampleId>0) {
       // A late host report fills a gap in the previous point. Preserve the
@@ -1325,16 +1883,48 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     for (const type of blockEvents) {
       hud.addEventListener(type, event => {
         event.stopPropagation();
-        if (type === 'click') markHudDirty();
+        if (type === 'click') markHudDirty({structural: false});
       });
     }
 
     hud.addEventListener('scroll', () => {
-      markHudDirty();
+      scrollTop = Number.isFinite(hud.scrollTop) ? hud.scrollTop : 0;
+      markHudDirty({structural: false, scroll: true});
     }, {passive: true});
 
     refs.flow.addEventListener('toggle', () => {
-      markHudDirty();
+      flowOpen = Boolean(refs.flow.open);
+      if (canvasOverlayMode && open) {
+        const model = computeModel();
+        lastSnapshot = model.snapshot;
+        lastStructuralKey = structuralKeyOf(model.snapshot);
+      }
+      markHudDirty({structural: true});
+    });
+
+    const hoverTargets = [
+      ['vsync', refs.syncBtn],
+      ['export', refs.exportBtn],
+      ['close', refs.closeBtn],
+      ['flow', refs.flowSummary]
+    ];
+    for (const [key, node] of hoverTargets) {
+      if (!node || typeof node.addEventListener !== 'function') continue;
+      node.addEventListener('pointerenter', () => {
+        if (hoveredControl === key) return;
+        hoveredControl = key;
+        if (canvasOverlayMode) markHudDirty({structural: false});
+      });
+      node.addEventListener('pointerleave', () => {
+        if (hoveredControl !== key) return;
+        hoveredControl = null;
+        if (canvasOverlayMode) markHudDirty({structural: false});
+      });
+    }
+    hud.addEventListener('pointerleave', () => {
+      if (!hoveredControl) return;
+      hoveredControl = null;
+      if (canvasOverlayMode) markHudDirty({structural: false});
     });
 
     hud.addEventListener('pointerdown', event => {
@@ -1369,11 +1959,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
     refs.syncBtn.addEventListener('click',event=>{
       event.stopPropagation();
-      if (!open || !nativeTarget || hud.inert || refs.syncBtn.hidden) return;
+      if (!open || !nativeTarget || hud.inert || !syncVisible) return;
       syncRequested=!syncRequested;
       syncPending=2;
       renderSync();
-      markHudDirty();
+      if (canvasOverlayMode) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: false});
       onResetInput?.();
       onSync?.(syncRequested);
       restoreVideoFocus();
@@ -1398,20 +1989,12 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
   let requestedFps,streamFps,negotiated;
   function renderTarget(sample) {
-    if (!negotiated && !sample?.metal) return;
-    const limit=requestedFps>streamFps ? '（请求 '+requestedFps+'）' : '';
-    const format=negotiated ? '协商 '+negotiated.width+' × '+negotiated.height+' · '+streamFps+' FPS'+limit : '';
-    const note=limit ? '主屏刷新率限制了协商帧率。' : '';
-    if (sample?.metal) {
-      const pixels=(w,h)=>w>0 && h>0 && Number.isInteger(w) && Number.isInteger(h) ? w+'×'+h : '—';
-      const receive=pixels(sample.width,sample.height);
-      const shown=pixels(sample.drawableWidth,sample.drawableHeight);
-      refs.target.textContent=(negotiated?'协商 '+streamFps+' FPS · ':'')+'接收 '+receive+' · 呈现 '+shown;
-      refs.target.title=(format?format+'。':'')+note+'接收为视频画面尺寸，呈现为 Metal 上次实际显示的纹理尺寸，均以像素计。'+
-        '窗口缩放可能改变呈现尺寸，无法由此推断物理屏幕分辨率。';
+    computeTargetState(sample);
+    if (!canvasOverlayMode || !open) {
+      refs.target.textContent = targetText;
+      refs.target.title = targetTitle;
     } else {
-      refs.target.textContent=format;
-      refs.target.title=note+'协商值为视频流上限，实际速率由桌面变化、硬件和网络决定。';
+      domStale = true;
     }
   }
   function setTarget({width,height,fps},metal=false) {
@@ -1420,73 +2003,131 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     refs.visibleSection.hidden = !nativeTarget || !!hud.inert;
     negotiated=undefined;
     requestedFps=streamFps=fps;
-    refs.kpiRtt.lbl.textContent=metal?'当前视频 RTT':'视频 RTT';
+    kpiRttLabel = metal ? '当前视频 RTT' : '视频 RTT';
+    kpiLossLabel = metal ? '输入后首帧 · ms' : '丢包率';
+    healthFreezesLabel = metal ? '源帧跳过' : '长间隔 (增量)';
+    refs.kpiRtt.lbl.textContent=kpiRttLabel;
     refs.kpiRtt.card.title=metal?'最近一次视频心跳往返耗时。下方为控制通道 RTT，阶段明细另列整帧确认耗时。'
       :'上方为视频通道往返时间，下方为控制通道往返时间';
-    refs.kpiLoss.lbl.textContent=metal?'输入后首帧 · ms':'丢包率';
+    refs.kpiLoss.lbl.textContent=kpiLossLabel;
     refs.kpiLoss.card.title=metal?'等待输入和对应时间之后的新帧':'网络丢包率与抖动';
-    refs.hwChip.title=metal?'VideoToolbox 硬件编码':'发送端报告的编码器能效，不保证硬件加速';
-    refs.decEffChip.title=metal?'VideoToolbox 硬件解码':'接收端解码器能效状态';
+    refs.hwChip.title=metal?'硬件编码器':'发送端报告的编码器能效，不保证硬件加速';
+    refs.decEffChip.title=metal?'硬件解码器':'接收端解码器能效状态';
     resetSync(nativeTarget && !hud.inert);
     refs.limitChip.title='质量受限原因';
     refs.sessionMeta.title=metal?'已运行时长 · 累计实际呈现帧数':'已运行时长 · 累计解码帧数';
     for (const key of ['captureMs','transitMs','renderMs','clockBoundMs','captureQueueMs','transitP95Ms',
       'mediaAckMs','mediaAckP95Ms','targetKbps',
       'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
-      'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples']) refs.delayCells[key].cell.hidden=!metal;
-    for (const key of ['bufferMs','jitterMs']) refs.delayCells[key].cell.hidden=metal;
-    refs.healthFreezes.lbl.textContent=metal?'源帧跳过':'长间隔 (增量)';
+      'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples']) {
+      refs.delayCells[key].cell.hidden=!metal;
+      if (!metal) hiddenDelayKeys.add(key);
+      else hiddenDelayKeys.delete(key);
+    }
+    for (const key of ['bufferMs','jitterMs']) {
+      refs.delayCells[key].cell.hidden=metal;
+      if (metal) hiddenDelayKeys.add(key);
+      else hiddenDelayKeys.delete(key);
+    }
+    refs.healthFreezes.lbl.textContent=healthFreezesLabel;
     refs.healthFreezes.cell.title=metal?'被新画面替换或由编码器跳过的源帧数':'WebRTC 的 freezeCount 增量';
-    refs.kpiFps.card.title=metal?'解码帧率与 Metal 实际呈现帧率':'解码帧率与提交合成帧率';
-    refs.target.textContent = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
-    refs.target.title='这是本次请求的上限。各阶段的读数来自实测。';
-    markHudDirty();
+    refs.kpiFps.card.title=metal?'解码帧率与原生实际呈现帧率':'解码帧率与提交合成帧率';
+    targetText = '请求上限  ' + width + ' × ' + height + '  ·  ' + fps + ' FPS';
+    targetTitle = '这是本次请求的上限。各阶段的读数来自实测。';
+    refs.target.textContent = targetText;
+    refs.target.title = targetTitle;
+    if (open) lastSnapshot = computeModel().snapshot;
+    markHudDirty({structural: true});
   }
   function setFormat({width,height,fps}) {
     streamFps=fps;
     negotiated={width,height};
     renderTarget(history.at(-1));
-    markHudDirty();
+    if (open) lastSnapshot = computeModel().snapshot;
+    markHudDirty({structural: false});
   }
   function setLatestFrame(requested, confirmed, notify = true) {
     const chip=refs.latestChip;
-    chip.hidden=requested!==true;
-    const active=confirmed===true && nativeTarget;
-    chip.textContent=chip.hidden ? '' : active ? '最新帧已启用' : '最新帧未启用';
-    chip.title=chip.hidden ? '' : active ? '画面积压时，被控端优先编码最新帧。'
-      : '当前连接使用默认策略。请确认双方均使用支持最新帧策略的 Mac 原生视频版本。';
-    setTone(chip,chip.hidden?'':active?'ok':'warn');
-    if (notify) markHudDirty();
+    const hidden = requested !== true;
+    const active = confirmed === true && nativeTarget;
+    const text = hidden ? '' : active ? '最新帧已启用' : '最新帧未启用';
+    const title = hidden ? '' : active ? '画面积压时，被控端优先编码最新帧。'
+      : '当前连接使用默认策略。请确认双方均使用支持最新帧策略的原生视频版本。';
+    const tone = hidden ? '' : active ? 'ok' : 'warn';
+    latestChipState = {visible: !hidden, text, title, tone};
+    chip.hidden = hidden;
+    chip.textContent = text;
+    chip.title = title;
+    setTone(chip, tone);
+    if (notify) {
+      if (open) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: true});
+    }
   }
   function setEncoderSlots(requested, active, notify = true) {
     const chip=refs.slotsChip;
     const wantedSingle=requested===1;
     if (hud?.inert || (!nativeTarget && !wantedSingle)) {
+      slotsChipState = {visible: false, text: '', title: '', tone: ''};
       chip.hidden=true;
       chip.textContent='';
       chip.title='';
       setTone(chip,'');
-      if (notify) markHudDirty();
+      if (notify) {
+        if (open) lastSnapshot = computeModel().snapshot;
+        markHudDirty({structural: true});
+      }
       return;
     }
     chip.hidden=false;
     if (wantedSingle) {
       const enabled=active===1 && nativeTarget;
-      chip.textContent=enabled ? '1 帧零排队' : '2 帧流水（1 帧未启用）';
-      chip.title=enabled ? '被控端已启用 1 帧零排队编码，减少编码器内排队延迟。'
-        : '当前连接使用默认 2 帧流水。请确认双方均使用支持 1 帧零排队编码的 Mac 原生 60/120 FPS 版本。';
-      setTone(chip,enabled ? 'ok' : 'warn');
+      const text = enabled ? '1 帧零排队' : '2 帧流水（1 帧未启用）';
+      const title = enabled ? '被控端已启用 1 帧零排队编码，减少编码器内排队延迟。'
+        : '当前连接使用默认 2 帧流水。请确认双方均使用支持 1 帧零排队编码的原生 60/120 FPS 版本。';
+      const tone = enabled ? 'ok' : 'warn';
+      slotsChipState = {visible: true, text, title, tone};
+      chip.textContent = text;
+      chip.title = title;
+      setTone(chip, tone);
     } else {
+      slotsChipState = {visible: true, text: '2 帧流水', title: '被控端使用默认 2 帧流水硬件编码，优先满帧吞吐。', tone: ''};
       chip.textContent='2 帧流水';
       chip.title='被控端使用默认 2 帧流水硬件编码，优先满帧吞吐。';
       setTone(chip,'');
     }
-    if (notify) markHudDirty();
+    if (notify) {
+      if (open) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: true});
+    }
   }
   function setWifiInfo(info) {
     wifiInfo = info && typeof info === 'object' ? info : null;
     const changed = renderWifiDiagnostics();
-    if (changed) markHudDirty();
+    if (changed) {
+      if (open) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: false});
+    }
   }
-  return {push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, setEncoderSlots, setWifiInfo, exportResult};
+  function setPlatform(next) {
+    const value = typeof next === 'string' && next ? next : null;
+    if (platform === value) return;
+    platform = value;
+    const changed = renderWifiDiagnostics();
+    if (changed) {
+      if (open) lastSnapshot = computeModel().snapshot;
+      markHudDirty({structural: false});
+    }
+  }
+  return {
+    push, reset, toggle, hide, setTarget, setFormat, setLatestFrame, setEncoderSlots,
+    setWifiInfo, setPlatform, exportResult,
+    isOpen: () => open,
+    setCanvasOverlayMode,
+    getCanvasSnapshot: () => lastSnapshot || computeModel().snapshot,
+    refreshLayoutHints,
+    getLayoutHints: () => layoutHints,
+    getScrollTop: () => scrollTop,
+    getHoveredControl: () => hoveredControl
+  };
 }

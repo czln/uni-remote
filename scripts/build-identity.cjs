@@ -26,6 +26,14 @@ function buildIdentity(root) {
   }
   for (const entry of ['package.json','package-lock.json','scripts/build-identity.cjs',
     'scripts/package.cjs','scripts/pack-mac.cjs','src','native/mac']) visit(entry);
+  let hasCommon=false;
+  try {
+    fs.lstatSync(path.join(root,'native/common'));
+    hasCommon=true;
+  } catch (err) {
+    if (err.code!=='ENOENT') throw err;
+  }
+  if (hasCommon) visit('native/common');
   return hash.digest('hex');
 }
 

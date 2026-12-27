@@ -1,4 +1,5 @@
 #pragma once
+#include "../common/Packet.hpp"
 #include <VideoToolbox/VideoToolbox.h>
 #include <dispatch/dispatch.h>
 #include <atomic>
@@ -29,21 +30,6 @@
 
 namespace ur {
 inline uint64_t nowUS() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000; }
-constexpr uint32_t maxPayload = 8 * 1024 * 1024;
-constexpr uint32_t maxParameter = 4096;
-struct StreamFormat {
-    int width, height, fps, kbps;
-    bool hevc;
-};
-struct Frame {
-    uint64_t index = 0, display = 0, capture = 0, submit = 0, encoded = 0;
-    // Parameter sets precede the length-prefixed access unit, only at a sync frame.
-    uint32_t sets[3] = {};
-    std::vector<uint8_t> bytes;
-#ifdef UR_FLASH_LAB
-    bool isPatch=false;
-#endif
-};
 using OnFrame = std::function<void(Frame&&)>;
 using OnDrop = std::function<void(uint64_t)>;
 

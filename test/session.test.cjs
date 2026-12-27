@@ -695,3 +695,129 @@ test('invalid native requests cannot bypass the negotiated format or exceed layo
     assert.equal(validLayout(bad),false);
   }
 });
+
+test('quality validates virtualExclusive, preserves it only with virtual:true, and rejects non-boolean values', () => {
+  const select = require('../src/main/session.cjs').quality;
+  assert.deepEqual(
+    select({ width: 2560, height: 1600, fps: 60, virtual: true, virtualExclusive: true }),
+    { width: 2560, height: 1600, fps: 60, virtual: true, virtualExclusive: true },
+  );
+  const off = select({ width: 2560, height: 1600, fps: 60, virtual: true, virtualExclusive: false });
+  assert.deepEqual(off, { width: 2560, height: 1600, fps: 60, virtual: true });
+  assert.equal(Object.hasOwn(off, 'virtualExclusive'), false);
+
+  // Without virtual:true, virtualExclusive is stripped cleanly; explicit virtual:false stays rejected.
+  const nonVirtual = select({ width: 2560, height: 1600, fps: 60, virtualExclusive: true });
+  assert.deepEqual(nonVirtual, { width: 2560, height: 1600, fps: 60 });
+  assert.equal(Object.hasOwn(nonVirtual, 'virtualExclusive'), false);
+  assert.throws(
+    () => select({ width: 2560, height: 1600, fps: 60, virtual: false, virtualExclusive: true }),
+    /独立主屏需要双方/,
+  );
+
+  for (const bad of [null, 0, 1, 'true', '1', {}, []]) {
+    assert.throws(
+      () => select({ width: 2560, height: 1600, fps: 60, virtual: true, virtualExclusive: bad }),
+      /独立主屏物理屏设置无效/,
+    );
+  }
+});
+
+test('Controller sends virtualExclusive only to win32 peers, strips it for darwin peers, and host accepts it defensively', async () => {
+  const { EventEmitter } = require('node:events');
+  const req = { width: 2560, height: 1600, fps: 60, virtual: true, virtualExclusive: true };
+  const makeLink = platform => Object.assign(new EventEmitter(), {
+    peer: { id: 'a'.repeat(64), name: platform === 'win32' ? 'WinPC' : 'MacBook', platform },
+    peerId: 'a'.repeat(64),
+    ready: true,
+    nativeVideo: true,
+    independentDisplay: true,
+    lockScreen: false,
+    trustedReconnect: true,
+    loginRequired: false,
+    firstLogin: false,
+    sent: [],
+    send(msg) { this.sent.push(msg); return true; },
+    close(reason) { this.ready = false; this.closed = reason; this.emit('close', reason); },
+    openVideo() { return true; },
+  });
+
+  // Viewer -> win32 peer preserves virtualExclusive: true on the wire.
+  const winLink = makeLink('win32');
+  const winEvents = [];
+  const winViewer = new Controller({
+    pairing: { trusted: () => [winLink.peer] },
+    isLocal: () => true,
+    native: () => ({ stop() {} }),
+    state: { enabled: false, session: null, error: '', devices: [] },
+    emit(type, body) { winEvents.push({ type, body }); },
+    update() {},
+    async prepare() { throw Error('unexpected'); },
+    onEnd() {},
+    onPair() {},
+  });
+  winViewer.attach(winLink, 'viewer', address, req, 45678);
+  winLink.emit('ready');
+  const winStart = winLink.sent.find(m => m.type === 'start');
+  assert.equal(winStart?.settings?.virtual, true);
+  assert.equal(winStart?.settings?.virtualExclusive, true);
+  assert.equal(winEvents.find(e => e.type === 'begin')?.body?.settings?.virtualExclusive, true);
+  winViewer.stop();
+
+  // Viewer -> darwin peer (including older v0.4.31 Mac hosts) NEVER sends virtualExclusive on the wire.
+  for (const platform of ['darwin', '', undefined]) {
+    const macLink = makeLink(platform);
+    const macEvents = [];
+    const macViewer = new Controller({
+      pairing: { trusted: () => [macLink.peer] },
+      isLocal: () => true,
+      native: () => ({ stop() {} }),
+      state: { enabled: false, session: null, error: '', devices: [] },
+      emit(type, body) { macEvents.push({ type, body }); },
+      update() {},
+      async prepare() { throw Error('unexpected'); },
+      onEnd() {},
+      onPair() {},
+    });
+    macViewer.attach(macLink, 'viewer', address, req, 45678);
+    macLink.emit('ready');
+    const macStart = macLink.sent.find(m => m.type === 'start');
+    assert.equal(macStart?.settings?.virtual, true);
+    assert.equal(Object.hasOwn(macStart.settings, 'virtualExclusive'), false, `platform=${platform}`);
+    assert.equal(Object.hasOwn(macEvents.find(e => e.type === 'begin').body.settings, 'virtualExclusive'), false);
+    macViewer.stop();
+  }
+
+  // Host start handler validates & forwards virtualExclusive: true to prepare() without failing.
+  const preparedSettings = [];
+  const hostLink = makeLink('darwin');
+  const hostCtrl = new Controller({
+    pairing: { trusted: () => [hostLink.peer] },
+    isLocal: () => true,
+    native: () => ({ stop() {} }),
+    state: { enabled: true, session: null, error: '', devices: [] },
+    emit() {},
+    update() {},
+    async prepare(_useNative, settings) {
+      preparedSettings.push(settings);
+      return {
+        virtual: true,
+        display: { id: 101, bounds: { width: 1280, height: 800 }, scaleFactor: 2, displayFrequency: 60 },
+        input: { handle: () => true, releaseAll: () => true },
+      };
+    },
+    onEnd() {},
+    onPair() {},
+  });
+  hostCtrl.incoming(hostLink, address);
+  hostLink.emit('ready');
+  hostLink.emit('message', { type: 'start', video: 'metal', stats: true, settings: req });
+  await setImmediate();
+  await setImmediate();
+  assert.equal(preparedSettings.length, 1);
+  assert.equal(preparedSettings[0].virtual, true);
+  assert.equal(preparedSettings[0].virtualExclusive, true);
+  assert.ok(hostLink.sent.some(m => m.type === 'videoReady' && m.virtual === true));
+  assert.equal(hostLink.closed, undefined);
+  hostCtrl.stop();
+});

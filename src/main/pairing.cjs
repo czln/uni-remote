@@ -236,13 +236,13 @@ async function makePairing(config) {
     ALPNProtocols: [ALPN], rejectUnauthorized: false,
   };
 
-  const media = platform==='darwin' && nativeVideo ? mediaTransport(options,certificate=>{
+  const media = platformSupported(platform) && nativeVideo ? mediaTransport(options,certificate=>{
     if (viewer && !viewer.valid()) throw Error(PROFILE_ERROR);
     return fingerprint(certificate);
   }) : null;
 
-  const offersDisplay = !!media && independentDisplay === true;
-  const offersLogin = !!media && lockScreen === true;
+  const offersDisplay = platformSupported(platform) && !!media && independentDisplay === true;
+  const offersLogin = platform === 'darwin' && !!media && lockScreen === true;
 
   function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port}) {
     const session = new EventEmitter();
@@ -319,8 +319,7 @@ async function makePairing(config) {
         if (performance.now() - pendingPing >= heartbeatMs * 3) stop('连接心跳超时', false);
         return;
       }
-      pendingPing = performance.now();
-      write({ type: 'ping' });
+      if (write({ type: 'ping' })) pendingPing = performance.now();
     }
     // Reuse the authenticated control socket. One outstanding ping and the
     // original liveness deadline apply regardless of the sampling interval.
@@ -358,10 +357,10 @@ async function makePairing(config) {
         if (viewer && !viewer.valid()) return stop(PROFILE_ERROR,false);
         const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
         if (viewer && !remembered) return stop(PROFILE_ONLY,false);
-        negotiated=!!media && msg.platform==='darwin' && msg.video===VIDEO_ALPN;
+        negotiated=!!media && platformSupported(msg.platform) && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
-        display=negotiated && offersDisplay && msg.independentDisplay===true;
-        login=negotiated && offersLogin && msg.lockScreen===true;
+        display=negotiated && offersDisplay && platformSupported(msg.platform) && msg.independentDisplay===true;
+        login=negotiated && offersLogin && msg.platform==='darwin' && msg.lockScreen===true;
         // Only the host can require login. A locked host waits for a matching
         // pinned hello before publishing its name, state or a session object.
         if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {

@@ -5,19 +5,26 @@ const path=require('node:path');
 
 const LOGIN_FRAME_UNAVAILABLE='未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。';
 const MEDIA_HIGH_WATER_MARK=262144;
+const hostPlatform=()=>typeof process==='object' && process?.platform ? process.platform
+  : typeof os?.platform==='function' ? os.platform() : 'darwin';
+const hostArch=()=>typeof process==='object' && process?.arch ? process.arch
+  : typeof os?.arch==='function' ? os.arch() : '';
 const errors={
   '-1':'视频连接中断，请检查网络后重新连接。',
   '-2':'无法持续采集主屏，请检查录屏权限和当前显示器。',
   '-3':'硬件编码失败，请降低分辨率或帧率。',
   '-4':'无法用硬件解码当前视频。',
-  '-5':'Metal 显示失败，请检查显示器后重新连接。',
+  '-5':hostPlatform()==='win32'
+    ? 'D3D11 显示失败，请检查显示器后重新连接。'
+    : 'Metal 显示失败，请检查显示器后重新连接。',
   '-6':'收到不符合约定的视频数据，已停止会话。',
   '-7':'视频传输超时，已停止会话。',
   '-9':LOGIN_FRAME_UNAVAILABLE
 };
 function resolveFormat(settings,display) {
-  const w=Math.round(display.bounds.width*display.scaleFactor);
-  const h=Math.round(display.bounds.height*display.scaleFactor);
+  const scale=display?.scaleFactor ?? 1;
+  const w=Math.round(display.bounds.width*scale);
+  const h=Math.round(display.bounds.height*scale);
   const fit=Math.min(1,settings.width/w,settings.height/h);
   const width=Math.floor(w*fit/2+1e-6)*2;
   const height=Math.floor(h*fit/2+1e-6)*2;
@@ -42,14 +49,15 @@ function validLayout(values,allowFullscreen=false) {
     values[1]>=(allowFullscreen===true ? 0 : 40) && values[2]>=1 && values[3]>=1;
 }
 
-function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false}={}) {
+function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error('原生视频组件版本不匹配。');
-  const open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');
+  let open,tcp;
+  try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
   const status=lib.func('int ur_status(void *)');
   const metrics=lib.func('int ur_metrics(void *, void *, int)');
-  const tcp=lib.func('bool ur_tcp(int, void *)');
+  try {tcp=lib.func('bool ur_tcp(int, void *)');} catch {}
   let classify,classifyControl,enableStillRecovery,useLocalCursor,useLatestFrame,useSingleSlotEncoder,openLoginViewer,loginVisible,loginSourceReady,openDirectHost,openDirectViewer,hudOverlay;
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
@@ -58,12 +66,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
     try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
     try {useSingleSlotEncoder=lib.func('bool ur_use_single_slot_encoder(void *)');} catch {}
-    try {
-      openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');
-      openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');
-    } catch { openDirectHost=openDirectViewer=undefined; }
+    try {openDirectHost=lib.func('void *ur_open_direct_host(uint32_t,int,int,int,int,bool,const char *,const char *,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *)');} catch {}
+    try {openDirectViewer=lib.func('void *ur_open_direct_viewer(uint64_t,int,int,int,int,bool,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *)');} catch {}
     try {hudOverlay=lib.func('void ur_hud_overlay(void *, const uint8_t *, int, int, double, double, double, double)');} catch {}
   }
+  const hasDirectHost=typeof openDirectHost==='function';
+  const hasDirectViewer=typeof openDirectViewer==='function';
+  if (!open && !hasDirectHost && !hasDirectViewer) throw Error('原生视频组件缺少入口函数。');
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
     try {classify=lib.func('bool ur_responsive_media(int)');} catch {}
@@ -93,18 +102,23 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (Buffer.isBuffer(directTls.proof)) directTls.proof.fill(0);
     };
     if (directMode) {
+      const roleDirect=viewer ? hasDirectViewer : hasDirectHost;
       const validDirect=directTls && typeof directTls==='object' &&
         typeof directTls.localAddress==='string' && typeof directTls.remoteAddress==='string' &&
         Buffer.isBuffer(directTls.certDer) && directTls.certDer.length>0 && directTls.certDer.length<=16384 &&
         Buffer.isBuffer(directTls.rawKey) && directTls.rawKey.length===97 &&
         Buffer.isBuffer(directTls.peerPin) && directTls.peerPin.length===32 &&
         Buffer.isBuffer(directTls.proof) && directTls.proof.length===32;
-      if (!validDirect || authentication!==false || trialMode!==undefined || !launch.directTls ||
+      if (!validDirect || authentication!==false || trialMode!==undefined || !roleDirect ||
           (role!=='host' && role!=='viewer') || socket!==undefined ||
           (viewer && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))) {
         wipeDirect();
         throw Error('当前视频会话不支持进程内原生直连传输。');
       }
+    } else if (platform==='win32') {
+      throw Error('Windows 原生视频仅支持进程内直连传输（directTls）。');
+    } else if (!authentication && !open) {
+      throw Error('当前原生视频组件仅支持进程内直连传输（directTls）。');
     }
     if (latestFrame===true && (role!=='host' || authentication!==false || !launch.latestFrame ||
         trialMode!==undefined || ![60,120].includes(format.fps) || format.codec!=='H265')) {
@@ -130,7 +144,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       wipeDirect();
       throw Error('此原生组件不支持本机指针。');
     }
-    const view=viewer ? win.getNativeWindowHandle().readBigUInt64LE() : 0n;
+    const handle=viewer ? win.getNativeWindowHandle() : null;
+    const view=!viewer ? 0n : handle.length>=8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
     const {width,height,kbps,fps,codec}=format;
     const fd=directMode ? null : Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
@@ -223,6 +238,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         ready=true;
         if (!authentication) clearInterval(poll);
         onReady();
+        if (pointer && !authentication) poll=setInterval(()=>check(),200);
       }
     }
     try {
@@ -250,7 +266,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       function readBuffered() {
         // Reacquire the optional descriptor every time. Never retain the
         // descriptor or turn an unavailable TCP measurement into zero.
-        if (directMode || !pointer || !counters || !socket || socket.destroyed) return;
+        if (directMode || !pointer || !counters || !tcp || !socket || socket.destroyed) return;
         try {
           const fd=socket._handle?.fd;
           if (Number.isInteger(fd) && fd>=0 && tcp(fd,counters))
@@ -371,16 +387,32 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   }});
   Object.defineProperty(launch,'latestFrame',{value:typeof useLatestFrame==='function'});
   Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
-  Object.defineProperty(launch,'directTls',{value:typeof openDirectHost==='function' && typeof openDirectViewer==='function'});
+  Object.defineProperty(launch,'directTlsHost',{value:hasDirectHost});
+  Object.defineProperty(launch,'directTlsViewer',{value:hasDirectViewer});
+  Object.defineProperty(launch,'directTls',{value:hasDirectHost || hasDirectViewer});
   Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
   return Object.defineProperty(launch,'localCursor',{value:typeof useLocalCursor==='function'});
 }
+function nativeVideoPath({packaged=false,platform=hostPlatform(),arch=hostArch(),
+                          release=os.release(),resourcesPath=typeof process==='object'?process?.resourcesPath:undefined}={}) {
+  if (platform==='darwin') {
+    if (arch!=='arm64' || parseInt(release,10)<23) return null;
+    return packaged ? path.join(resourcesPath,'../Frameworks/UniVideo.dylib')
+      : path.resolve(__dirname,'../../work/native/UniVideo.dylib');
+  }
+  if (platform==='win32') {
+    if (arch!=='x64') return null;
+    return packaged ? path.join(resourcesPath,'UniVideo.dll')
+      : path.resolve(__dirname,'../../work/native/UniVideo.dll');
+  }
+  return null;
+}
 function nativeVideo(win,packaged) {
-  if (process.platform!=='darwin' || process.arch!=='arm64' ||
-      parseInt(os.release(),10)<23) return null;
-  const file=packaged ? path.join(process.resourcesPath,'../Frameworks/UniVideo.dylib')
-    : path.resolve(__dirname,'../../work/native/UniVideo.dylib');
-  try { return loadVideo(file,win,1,{flashLab:packaged && process.argv.includes('--flash-lab')}); }
+  const file=nativeVideoPath({packaged});
+  if (!file) return null;
+  const flashLab=hostPlatform()==='darwin' && packaged &&
+    typeof process==='object' && Array.isArray(process.argv) && process.argv.includes('--flash-lab');
+  try { return loadVideo(file,win,1,{flashLab}); }
   catch { return null; }
 }
-module.exports={nativeVideo,loadVideo,resolveFormat,validateFormat,validLayout,LOGIN_FRAME_UNAVAILABLE};
+module.exports={nativeVideo,nativeVideoPath,loadVideo,resolveFormat,validateFormat,validLayout,LOGIN_FRAME_UNAVAILABLE};

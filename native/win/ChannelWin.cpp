@@ -1,0 +1,82 @@
+#include "ChannelWin.hpp"
+#include "TimeWin.hpp"
+
+#include <cstring>
+#include <utility>
+
+namespace ur::win {
+
+bool ChannelWin::openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort) {
+    if (direct_ || status() != waiting || !stats.enabled() || !boundPort) return false;
+    auto tls = DirectTls::create();
+    if (!tls || !tls->openServer(cfg, boundPort)) return false;
+    direct_ = std::move(tls);
+    return true;
+}
+
+void ChannelWin::stop(int reason) {
+    if (state_.transitionStop(reason)) {
+        if (direct_) direct_->stop(reason);
+    }
+}
+
+bool ChannelWin::read(void *data, size_t length) {
+    if (!direct_) return false;
+    return readDirectExact(*direct_, state_, data, length);
+}
+
+bool ChannelWin::header(Packet &p) {
+    if (!direct_) return false;
+    return readDirectHeader(*direct_, state_, p);
+}
+
+bool ChannelWin::send(Packet p, const uint8_t *bytes) {
+    if (!direct_) return false;
+    if (needsControlTimestamp(p.kind)) {
+        const size_t payloadLen = bytes ? static_cast<size_t>(p.size) : 0;
+        std::vector<uint8_t> framed(sizeof(Packet) + payloadLen);
+        std::lock_guard<std::mutex> lock(controlWriteLock_);
+        if (!state_.alive()) return false;
+        stampControlPacket(p, nowUS());
+        std::memcpy(framed.data(), &p, sizeof(p));
+        if (payloadLen) std::memcpy(framed.data() + sizeof(p), bytes, payloadLen);
+        if (!direct_->sendOwned(std::move(framed), /*priority=*/true)) {
+            stopDirect(*direct_, state_, ioError);
+            return false;
+        }
+        return state_.alive();
+    }
+    return sendDirectPacket(*direct_, state_, writeLock_, p, bytes, nowUS);
+}
+
+bool ChannelWin::sendOwned(std::vector<uint8_t> &&framed, bool priority) {
+    if (!direct_ || framed.size() < sizeof(Packet)) return false;
+
+    Packet p{};
+    std::memcpy(&p, framed.data(), sizeof(p));
+    const bool urgent = priority || needsControlTimestamp(p.kind);
+    std::lock_guard<std::mutex> lock(urgent ? controlWriteLock_ : writeLock_);
+    if (!state_.alive()) return false;
+
+    if (needsControlTimestamp(p.kind)) {
+        stampControlPacket(p, nowUS());
+        std::memcpy(framed.data(), &p, sizeof(p));
+    }
+    if (!direct_->sendOwned(std::move(framed), urgent)) {
+        stopDirect(*direct_, state_, ioError);
+        return false;
+    }
+    return state_.alive();
+}
+
+bool ChannelWin::waitHandshake(uint32_t timeoutMs) const {
+    if (!direct_ || !alive()) return false;
+    return waitDirectTlsHandshake(direct_, timeoutMs);
+}
+
+bool ChannelWin::queryTcpTelemetry(TcpTelemetry &out) const {
+    if (!direct_) return false;
+    return queryDirectTlsTcpTelemetry(direct_, out);
+}
+
+} // namespace ur::win

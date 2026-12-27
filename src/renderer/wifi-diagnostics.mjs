@@ -56,7 +56,18 @@ function selectSteadyWindow(samples) {
   return (skipWarmup ? valid.slice(1) : valid).slice(-WINDOW_SIZE);
 }
 
-export function evaluateWifiDiagnostics(samples, wifiInfo) {
+export function evaluateWifiDiagnostics(samples, wifiInfo, { platform } = {}) {
+  if (platform && platform !== 'darwin') {
+    return {
+      kind: 'none',
+      severity: 'none',
+      warnBadge: false,
+      chipText: '',
+      chipState: '',
+      title: '',
+      detail: ''
+    };
+  }
   const info = wifiInfo && typeof wifiInfo === 'object' ? wifiInfo : null;
   const chipText = formatWifiChip(info);
   const steady = selectSteadyWindow(samples);
@@ -86,16 +97,33 @@ export function evaluateWifiDiagnostics(samples, wifiInfo) {
   }
 
   // 2. Periodic AWDL off-channel radio switching detection
-  const awdlWindow = steady.slice(-AWDL_WINDOW);
+  const awdlStart = Math.max(0, steady.length - AWDL_WINDOW);
   let awdlSpikes = 0;
-  for (const s of awdlWindow) {
+  for (let i = awdlStart; i < steady.length; i++) {
+    const s = steady[i];
     if (isIdleSample(s)) continue;
     const baseRtt = num(s.rttP50Ms) ?? num(s.rtt);
     if (baseRtt == null || baseRtt >= 18) continue;
     const ack = num(s.mediaAckP95Ms);
     const transit = num(s.transitP95Ms);
     const freeze = num(s.freezeMaxMs);
-    if ((ack != null && ack >= 45) || (transit != null && transit >= 40) || (freeze != null && freeze >= 65)) {
+    const strongNetworkTail = (ack != null && ack >= 45) || (transit != null && transit >= 40);
+    const currentRtt = num(s.rtt);
+    const videoRttMax = num(s.videoRttMaxMs);
+    const prev = i > 0 ? steady[i - 1] : null;
+    const retransmits = num(s.tcpRetransmits);
+    const prevRetransmits = prev ? num(prev.tcpRetransmits) : null;
+    const newRetransmit = retransmits != null && retransmits > 0 &&
+      (prevRetransmits == null || retransmits > prevRetransmits);
+    const motionFps = maxNum(s.fps, s.presentFps);
+    const activeMotion = motionFps == null || motionFps >= 10;
+    const hasNetworkEvidence =
+      (ack != null && ack >= 25) ||
+      (transit != null && transit >= 20) ||
+      (currentRtt != null && currentRtt >= 20) ||
+      (videoRttMax != null && videoRttMax >= 30) ||
+      newRetransmit;
+    if (strongNetworkTail || (freeze != null && freeze >= 65 && activeMotion && hasNetworkEvidence)) {
       awdlSpikes++;
     }
   }

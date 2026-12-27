@@ -734,3 +734,30 @@ test('getBoundingClientRect is cached via ResizeObserver and invalidated on resi
   reset.stop();
   assert.equal(observers[0].disconnected, true);
 });
+
+test('mapPoint tolerates IEEE-754 edge rounding while rejecting out-of-frame and letterbox clicks', async () => {
+  const {mapPoint} = await import('../src/renderer/pointer.mjs');
+  const fsRect = {left: 0, top: 0, width: 1512, height: 945};
+
+  // Exact 16:10 fullscreen (2560x1600 -> 1512x945): scale = 945/1600 = 0.590625,
+  // where h * scale = 944.9999999999999 and y at rect.bottom exceeds 1 by ~2e-16.
+  assert.deepEqual(mapPoint(fsRect, 2560, 1600, 756, 945, false), {x: 0.5, y: 1});
+  assert.deepEqual(mapPoint(fsRect, 2560, 1600, 1512, 945, false), {x: 1, y: 1});
+  assert.deepEqual(mapPoint(fsRect, 2560, 1600, 0, 0, false), {x: 0, y: 0});
+  assert.deepEqual(mapPoint(fsRect, 2560, 1600, 1512, 0, false), {x: 1, y: 0});
+  assert.deepEqual(mapPoint(fsRect, 2560, 1600, 0, 945, false), {x: 0, y: 1});
+
+  // Genuine 1px out-of-frame points still return null when clamp=false.
+  assert.equal(mapPoint(fsRect, 2560, 1600, -1, 472, false), null);
+  assert.equal(mapPoint(fsRect, 2560, 1600, 1513, 472, false), null);
+  assert.equal(mapPoint(fsRect, 2560, 1600, 756, -1, false), null);
+  assert.equal(mapPoint(fsRect, 2560, 1600, 756, 946, false), null);
+
+  // Letterboxed 16:9 video in 16:10 rect (video spans y in [47.25, 897.75]).
+  assert.deepEqual(mapPoint(fsRect, 1920, 1080, 756, 47.25, false), {x: 0.5, y: 0});
+  assert.deepEqual(mapPoint(fsRect, 1920, 1080, 756, 897.75, false), {x: 0.5, y: 1});
+  assert.equal(mapPoint(fsRect, 1920, 1080, 756, 46, false), null);
+  assert.equal(mapPoint(fsRect, 1920, 1080, 756, 899, false), null);
+  assert.equal(mapPoint(fsRect, 1920, 1080, 756, 945, false), null);
+  assert.deepEqual(mapPoint(fsRect, 1920, 1080, 756, 945, true), {x: 0.5, y: 1});
+});

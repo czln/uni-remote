@@ -6,7 +6,7 @@
 function installHostWindow({app,win,dialog,powerMonitor,platform=process.platform,
                             state,available,busy=()=>false,stopHosting}) {
   const mac=platform==='darwin';
-  const protect=mac && app.isPackaged===true;
+  const protect=(mac || platform==='win32') && app.isPackaged===true;
   const wc=win.webContents;
   let stopping=false,asking=false,unavailable=false;
   const stop=()=>{stopping=true;};
@@ -39,7 +39,9 @@ function installHostWindow({app,win,dialog,powerMonitor,platform=process.platfor
         type:'question',buttons:['取消','最小化并继续允许被控','退出应用'],
         defaultId:0,cancelId:0,noLink:true,
         message:'关闭窗口后，还要允许其他设备连接吗？',
-        detail:'最小化后，Uni Remote 仍在程序坞中运行，锁屏时也可接收已配对设备的请求。退出后，此桌面将无法接入，直到重新打开应用。'
+        detail:mac
+          ? '最小化后，Uni Remote 仍在程序坞中运行，锁屏时也可接收已配对设备的请求。退出后，此桌面将无法接入，直到重新打开应用。'
+          : '最小化后，Uni Remote 仍在任务栏中运行并继续等待连接。退出后，此桌面将无法接入，直到重新打开应用。'
       });
     } catch {
       // A failed dialog is never affirmative consent to close or minimize.

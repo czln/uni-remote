@@ -249,7 +249,12 @@ button:not(:disabled):active { opacity: 0.86; }
   flex: none;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
+}
+body.platform-darwin .topbar {
   -webkit-app-region: drag;
+}
+body.platform-darwin.is-fullscreen .topbar {
+  -webkit-app-region: no-drag;
 }
 body.platform-darwin:not(.is-fullscreen) .topbar {
   padding-left: 84px;
@@ -678,7 +683,7 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--ink);
 }
 #host::placeholder {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   color: var(--muted);
   font-size: 13px;
 }
@@ -979,6 +984,7 @@ select:hover { border-color: var(--border-strong); background: var(--btn-hover);
   color: var(--soft);
   font-size: 12px;
   gap: 6px;
+  white-space: nowrap;
 }
 .spec-btn:hover { background: var(--btn-hover); border-color: var(--border-strong); color: var(--ink); }
 .spec-btn .icon { width: 13.5px; height: 13.5px; color: var(--muted); }
@@ -1192,12 +1198,18 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
 #stage.fullscreen-immersive:not(.authentication):not(.bar-revealed) .bar { display: none; }
 #stage.fullscreen-immersive:not(.authentication).bar-revealed .bar { margin-top: var(--fullscreen-bar-inset, 0px); border-top: 1px solid rgba(255, 255, 255, 0.08); }
 .bar {
+  flex: none;
   background: #13151a;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   gap: 12px;
   padding: 0 16px;
   min-height: 51px;
+}
+body.platform-darwin .bar {
   -webkit-app-region: drag;
+}
+body.platform-darwin.is-fullscreen .bar {
+  -webkit-app-region: no-drag;
 }
 body.platform-darwin:not(.is-fullscreen) .bar {
   padding-left: 84px;

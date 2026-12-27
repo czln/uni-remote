@@ -21,6 +21,17 @@ contextBridge.exposeInMainWorld('uni',{
     if (action==='theme') {
       if (id!==undefined || !['system','dark','light'].includes(payload)) return;
     }
+    if (action==='hudFrame') {
+      if (typeof id!=='string' || !payload || typeof payload!=='object' ||
+          !ArrayBuffer.isView(payload.bitmap) || payload.bitmap.BYTES_PER_ELEMENT!==1 ||
+          !Number.isInteger(payload.width) || !Number.isInteger(payload.height) ||
+          payload.width<1 || payload.height<1 || payload.width>4096 || payload.height>4096 ||
+          payload.bitmap.byteLength!==payload.width*payload.height*4 ||
+          !Array.isArray(payload.rect) || payload.rect.length!==4 ||
+          !payload.rect.every(n=>typeof n==='number' && Number.isFinite(n) && n>=0 && n<=32768) ||
+          !(payload.rect[2]>0) || !(payload.rect[3]>0)) return;
+    }
+    if (action==='hudClear' && (typeof id!=='string' || (payload!==null && payload!==undefined))) return;
     ipcRenderer.send('uni:cmd',action,payload,id);
   }
 });

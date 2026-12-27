@@ -14,7 +14,7 @@ namespace {
 constexpr uint32_t address=0xc0a82b25,mask=0xffffff00;
 constexpr int descriptor=71;
 const char *const pin="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-enum Step { ok,inventory,openSocket,bindSource,chooseInterface,setTTL,setLoop,sendPacket,shortWrite };
+enum Step { ok,inventory,openSocket,bindSource,enableBroadcast,sendPacket,shortWrite };
 struct Model {
     ifaddrs adapter{};
     sockaddr_in ip{},netmask{};
@@ -30,7 +30,7 @@ void reset() {
     model=Model{};
     auto &entry=model.adapter;
     entry.ifa_name=const_cast<char *>("en13");
-    entry.ifa_flags=IFF_UP|IFF_RUNNING|IFF_MULTICAST;
+    entry.ifa_flags=IFF_UP|IFF_RUNNING|IFF_BROADCAST;
     entry.ifa_addr=(sockaddr *)&model.ip;
     entry.ifa_netmask=(sockaddr *)&model.netmask;
     model.ip.sin_family=model.netmask.sin_family=AF_INET;
@@ -60,27 +60,16 @@ int fakeBind(int fd,const sockaddr *sa,socklen_t length) {
     return model.failure==bindSource?-1:0;
 }
 int fakeOption(int fd,int level,int option,const void *value,socklen_t n) {
-    assert(fd==descriptor && level==IPPROTO_IP && model.binds==1);
-    switch (++model.options) {
-    case 1:
-        assert(option==IP_MULTICAST_IF && n==sizeof(in_addr));
-        assert(ntohl(((const in_addr *)value)->s_addr)==address);
-        return model.failure==chooseInterface?-1:0;
-    case 2:
-        assert(option==IP_MULTICAST_TTL && n==1 && *(const uint8_t *)value==1);
-        return model.failure==setTTL?-1:0;
-    case 3:
-        assert(option==IP_MULTICAST_LOOP && n==1 && *(const uint8_t *)value==0);
-        return model.failure==setLoop?-1:0;
-    default:
-        abort();
-    }
+    assert(fd==descriptor && level==SOL_SOCKET && model.binds==1);
+    assert(++model.options==1);
+    assert(option==SO_BROADCAST && n==sizeof(int) && *(const int *)value==1);
+    return model.failure==enableBroadcast?-1:0;
 }
 ssize_t fakeSend(int fd,const void *buf,size_t count,int flags,const sockaddr *sa,socklen_t length) {
     const auto dst=(const sockaddr_in *)sa;
-    assert(fd==descriptor && model.options==3 && length==sizeof(*dst) && dst->sin_len==length);
+    assert(fd==descriptor && model.options==1 && length==sizeof(*dst) && dst->sin_len==length);
     assert(dst->sin_family==AF_INET && ntohs(dst->sin_port)==49762);
-    assert(ntohl(dst->sin_addr.s_addr)==0xefff4753 && (flags & MSG_DONTWAIT));
+    assert(ntohl(dst->sin_addr.s_addr)==(address|~mask) && (flags & MSG_DONTWAIT));
     assert(count>0 && count<=480 && !model.sends);
     ++model.sends;
     model.sent=[NSData dataWithBytes:buf length:count];
@@ -153,7 +142,10 @@ int main() {
         assert(!URAnnounce({address,0xffff0000},sample) && !model.opens);
         model.adapter.ifa_addr=nullptr;
         assert(!URAnnounce(local,sample) && !model.opens);
-        for (auto fail : {inventory,openSocket,bindSource,chooseInterface,setTTL,setLoop,sendPacket,shortWrite}) {
+        reset();
+        model.netmask.sin_addr.s_addr=htonl(0xfffffffe);
+        assert(!URAnnounce({address,0xfffffffe},sample) && !model.opens);
+        for (auto fail : {inventory,openSocket,bindSource,enableBroadcast,sendPacket,shortWrite}) {
             reset();
             model.failure=fail;
             assert(!URAnnounce(local,sample));

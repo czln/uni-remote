@@ -6,29 +6,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
 const {EventEmitter}=require('node:events');
-const {resolveBitmapDimensions,createHudOverlayController}=require('../src/main/hud-overlay.cjs');
-
-function makeImage({width,height,bitmap,scaleFactors,scaledSizes,empty=false}) {
-  return {
-    isEmpty:()=>empty,
-    getSize:sf=>{
-      if (sf!==undefined && scaledSizes && scaledSizes[sf]) return scaledSizes[sf];
-      return {width,height};
-    },
-    ...(scaleFactors ? {getScaleFactors:()=>scaleFactors} : {}),
-    toBitmap:()=>bitmap
-  };
-}
-
-function deferred() {
-  let resolve,reject;
-  const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});
-  return {promise,resolve,reject};
-}
-
-async function flushMicrotasks(rounds=6) {
-  for (let i=0;i<rounds;i++) await Promise.resolve();
-}
+const {normalizeHudFrame,createHudOverlayController}=require('../src/main/hud-overlay.cjs');
 
 // Mirrors Viewer.mm + Shader.h exact NDC and SDF math.
 function computeHudUniform(hudRect,boundsW,boundsH,outputW,outputH) {
@@ -66,308 +44,903 @@ function evalHudSdfAlpha(u,v,sizeW,sizeH,radiusPx) {
   return t*t*(3-2*t);
 }
 
-test('resolveBitmapDimensions handles 1x, 2x Retina, 3x, fractional HiDPI, and invalid inputs',()=>{
-  // 1x display: getSize() == physical size
-  const bmp1x=Buffer.alloc(440*500*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:bmp1x}),bmp1x,440,500),
-    {width:440,height:500}
-  );
+// Lightweight mock CPU 2D Canvas that records drawing calls, verifies willReadFrequently:true,
+// and fills an RGBA pixel buffer (with known #111824 backdrop color) for getImageData().
+function createMockCanvasFactory() {
+  const created=[];
+  function createCanvas() {
+    const ops=[];
+    const texts=[];
+    let contextArgs=null;
+    const canvas={
+      width:0,
+      height:0,
+      isConnected:false,
+      get ops(){return ops;},
+      get texts(){return texts;},
+      get contextArgs(){return contextArgs;},
+      getContext(kind,opts) {
+        contextArgs=[kind,opts];
+        if (kind!=='2d') return null;
+        return {
+          font:'',
+          fillStyle:'',
+          strokeStyle:'',
+          lineWidth:1,
+          lineCap:'butt',
+          lineJoin:'miter',
+          textAlign:'left',
+          textBaseline:'alphabetic',
+          globalAlpha:1,
+          save(){ops.push(['save']);},
+          restore(){ops.push(['restore']);},
+          setTransform(...a){ops.push(['setTransform',...a]);},
+          translate(x,y){ops.push(['translate',x,y]);},
+          beginPath(){ops.push(['beginPath']);},
+          closePath(){ops.push(['closePath']);},
+          rect(x,y,w,h){ops.push(['rect',x,y,w,h]);},
+          clip(){ops.push(['clip']);},
+          moveTo(x,y){ops.push(['moveTo',x,y]);},
+          lineTo(x,y){ops.push(['lineTo',x,y]);},
+          arcTo(x1,y1,x2,y2,r){ops.push(['arcTo',x1,y1,x2,y2,r]);},
+          arc(x,y,r,s,e){ops.push(['arc',x,y,r,s,e]);},
+          fill(){ops.push(['fill',this.fillStyle]);},
+          stroke(){ops.push(['stroke',this.strokeStyle]);},
+          setLineDash(d){ops.push(['setLineDash',d]);},
+          fillRect(x,y,w,h){ops.push(['fillRect',x,y,w,h,this.fillStyle]);},
+          fillText(text,x,y){
+            texts.push({text:String(text),x,y,fillStyle:this.fillStyle,font:this.font});
+            ops.push(['fillText',String(text),x,y]);
+          },
+          measureText(text){return {width:String(text).length*6};},
+          createLinearGradient(){return {addColorStop(){}};},
+          getImageData(x,y,w,h) {
+            assert.equal(x,0);
+            assert.equal(y,0);
+            assert.equal(w,canvas.width);
+            assert.equal(h,canvas.height);
+            // Return straight-alpha RGBA (#111824 = R:0x11, G:0x18, B:0x24, A:0xff) with a
+            // distinct test pixel at (1,0) carrying semi-transparent straight alpha (0xaa,0xbb,0xcc,0x80).
+            const data=new Uint8ClampedArray(w*h*4);
+            for (let i=0;i<data.length;i+=4) {
+              data[i]=0x11;
+              data[i+1]=0x18;
+              data[i+2]=0x24;
+              data[i+3]=0xff;
+            }
+            if (w*h>=2) {
+              data[4]=0xaa; data[5]=0xbb; data[6]=0xcc; data[7]=0x80;
+            }
+            return {width:w,height:h,data};
+          }
+        };
+      }
+    };
+    created.push(canvas);
+    return canvas;
+  }
+  return {createCanvas,created};
+}
 
-  // 2x Retina: getSize() returns DIP size, toBitmap() returns 2x physical pixels
-  const bmp2x=Buffer.alloc(880*1000*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:bmp2x}),bmp2x,440,500),
-    {width:880,height:1000}
-  );
-
-  // 2x Retina with getScaleFactors() and getSize(sf)
-  assert.deepEqual(
-    resolveBitmapDimensions(
-      makeImage({width:440,height:500,bitmap:bmp2x,scaleFactors:[1,2],scaledSizes:{1:{width:440,height:500},2:{width:880,height:1000}}}),
-      bmp2x,440,500
-    ),
-    {width:880,height:1000}
-  );
-
-  // 2x Retina where getSize() already reports physical pixels
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:880,height:1000,bitmap:bmp2x}),bmp2x,440,500),
-    {width:880,height:1000}
-  );
-
-  // 3x scale factor
-  const bmp3x=Buffer.alloc(300*450*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:100,height:150,bitmap:bmp3x}),bmp3x,100,150),
-    {width:300,height:450}
-  );
-
-  // Fractional 1.5x HiDPI with ceil rounding on odd DIP dimensions
-  const bmpFrac=Buffer.alloc(662*752*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:441,height:501,bitmap:bmpFrac}),bmpFrac,441,501),
-    {width:662,height:752}
-  );
-
-  // Clipped Electron capture (actual captured height smaller than requested DIP height)
-  const bmpClipped=Buffer.alloc(880*1700*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:440,height:850,bitmap:bmpClipped}),bmpClipped,440,900),
-    {width:880,height:1700}
-  );
-
-  // Uint8Array input also accepted
-  const u8=new Uint8Array(200*100*4);
-  assert.deepEqual(
-    resolveBitmapDimensions(makeImage({width:100,height:50,bitmap:u8}),u8,100,50),
-    {width:200,height:100}
-  );
-
-  // Invalid / mismatched / empty / oversized inputs return null
-  assert.equal(resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:bmp1x,empty:true}),bmp1x,440,500),null);
-  assert.equal(resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:Buffer.alloc(0)}),Buffer.alloc(0),440,500),null);
-  assert.equal(resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:Buffer.alloc(12345)}),Buffer.alloc(12345),440,500),null);
-  assert.equal(resolveBitmapDimensions(makeImage({width:440,height:500,bitmap:Buffer.alloc(100)}),Buffer.alloc(100),440,500),null);
-  assert.equal(resolveBitmapDimensions(null,null,440,500),null);
-  const oversized=Buffer.alloc(4097*1*4);
-  assert.equal(resolveBitmapDimensions(makeImage({width:4097,height:1,bitmap:oversized}),oversized,4097,1),null);
+test('production source code contains ZERO calls or references to webContents.capturePage()',()=>{
+  const srcRoot=path.resolve(__dirname,'../src');
+  const files=fs.readdirSync(srcRoot,{recursive:true}).filter(f=>/\.[cm]js$/.test(f));
+  for (const rel of files) {
+    const content=fs.readFileSync(path.join(srcRoot,rel),'utf8');
+    assert.equal(/\bcapturePage\s*\(/.test(content),false,`src/${rel} must never call capturePage()`);
+  }
+  const overlaySrc=fs.readFileSync(path.resolve(__dirname,'../src/main/hud-overlay.cjs'),'utf8');
+  assert.doesNotMatch(overlaySrc,/webContents/);
 });
 
-test('hud-overlay controller captures fullscreen HUD, uploads 2x BGRA, and clears when bar revealed or closed',async t=>{
-  t.mock.timers.enable({apis:['setTimeout','Date']});
+test('rgbaToBgraInPlace swaps R<->B preserving straight alpha for aligned and unaligned buffers',async()=>{
+  const {rgbaToBgraInPlace}=await import('../src/renderer/hud-canvas.mjs');
+
+  // Aligned Uint8ClampedArray (fast Uint32Array path on little-endian)
+  const rgba=new Uint8ClampedArray([
+    0x11, 0x18, 0x24, 0xff,
+    0xaa, 0xbb, 0xcc, 0x80,
+    0x00, 0x55, 0xff, 0x01
+  ]);
+  const bgra=rgbaToBgraInPlace(rgba);
+  assert.ok(bgra instanceof Uint8Array);
+  assert.equal(bgra.buffer,rgba.buffer,'converts in place with zero extra allocation');
+  assert.deepEqual([...bgra],[
+    0x24, 0x18, 0x11, 0xff,
+    0xcc, 0xbb, 0xaa, 0x80,
+    0xff, 0x55, 0x00, 0x01
+  ]);
+
+  // Unaligned view (byteOffset = 2 -> exercises scalar byte-swap path)
+  const raw=new ArrayBuffer(12);
+  const view=new Uint8Array(raw,2,8);
+  view.set([0x10, 0x20, 0x30, 0x40, 0xde, 0xad, 0xbe, 0xef]);
+  const swapped=rgbaToBgraInPlace(view);
+  assert.equal(swapped.byteOffset,2);
+  assert.deepEqual([...swapped],[0x30, 0x20, 0x10, 0x40, 0xbe, 0xad, 0xde, 0xef]);
+
+  // Rejects non-4-byte-aligned length or non-byte views
+  assert.throws(()=>rgbaToBgraInPlace(new Uint8Array(3)),TypeError);
+  assert.throws(()=>rgbaToBgraInPlace(new Uint16Array(4)),TypeError);
+});
+
+test('computeHudCanvasSize scales cleanly across 1x/2x/3x/fractional DPR and enforces 4096px cap',async()=>{
+  const {computeHudCanvasSize}=await import('../src/renderer/hud-canvas.mjs');
+
+  assert.deepEqual(computeHudCanvasSize(440,500,1),{
+    dipWidth:440,dipHeight:500,width:440,height:500,dpr:1,scaleX:1,scaleY:1
+  });
+  assert.deepEqual(computeHudCanvasSize(440,500,2),{
+    dipWidth:440,dipHeight:500,width:880,height:1000,dpr:2,scaleX:2,scaleY:2
+  });
+  assert.deepEqual(computeHudCanvasSize(440,500,3),{
+    dipWidth:440,dipHeight:500,width:1320,height:1500,dpr:3,scaleX:3,scaleY:3
+  });
+  const frac=computeHudCanvasSize(441,501,1.5);
+  assert.equal(frac.width,662);
+  assert.equal(frac.height,752);
+
+  // Oversized DPR (> 3) clamps to 3, and huge DIP height caps effectiveDpr to keep <= 4096px.
+  const capped=computeHudCanvasSize(440,2500,3);
+  assert.equal(capped.height,4096);
+  assert.ok(capped.width<=4096 && capped.width>=1);
+
+  // Invalid inputs return null.
+  assert.equal(computeHudCanvasSize(0,500,2),null);
+  assert.equal(computeHudCanvasSize(440,-1,2),null);
+  assert.equal(computeHudCanvasSize(4097,100,1),null);
+  assert.equal(computeHudCanvasSize(NaN,100,2),null);
+});
+
+test('createHudCanvasRenderer uses unattached willReadFrequently CPU canvas, outputs Retina BGRA, and tears down cleanly',async()=>{
+  const {createHudCanvasRenderer}=await import('../src/renderer/hud-canvas.mjs');
+  const fx=createMockCanvasFactory();
+  const renderer=createHudCanvasRenderer({createCanvas:fx.createCanvas});
+
+  assert.equal(renderer.isSupported(),true);
+  assert.equal(fx.created.length,1);
+  const canvas=fx.created[0];
+  assert.equal(canvas.isConnected,false,'canvas must never be attached to DOM');
+  assert.deepEqual(canvas.contextArgs,['2d',{alpha:true,willReadFrequently:true}]);
+
+  const snapshot={
+    status:{text:'实时监控',tone:'ok'},
+    controls:{
+      sync:{visible:true,state:'off',valueText:'关'},
+      export:{disabled:false,label:'导出 CSV'}
+    },
+    meta:{
+      feedback:'',
+      res:{text:'3840 × 2160',missing:false},
+      codec:{text:'H265',missing:false},
+      hw:{text:'硬件编码',missing:false},
+      decEff:{text:'硬件解码',missing:false},
+      limit:{text:'Metal',missing:false,tone:'ok'},
+      latest:{visible:true,text:'最新帧已启用',tone:'ok'},
+      slots:{visible:true,text:'2 帧流水',tone:''},
+      wifi:{visible:true,text:'5GHz Ch149 · 80MHz',tone:'ok'},
+      sessionMeta:{text:'01:15 · 8,920 帧',missing:false}
+    },
+    wifiHint:{visible:true,severity:'warn',title:'检测到 AWDL 离信道卡顿',detail:'建议切换至信道 149（80 MHz）'},
+    kpis:[
+      {label:'解码帧率',val:'119.8',missing:false,unit:'FPS',sub:'呈现 119.8 FPS',subMissing:false,tone:''},
+      {label:'延迟估算 P50',val:'14.2',missing:false,unit:'ms',sub:'P95 16.5 ms',subMissing:false,tone:''},
+      {label:'当前视频 RTT',val:'3.1',missing:false,unit:'ms',sub:'控制 3.4 ms',subMissing:false,tone:''},
+      {label:'输入后首帧 · ms',val:'18.4',missing:false,unit:'',sub:'P95 22.1 ms',subMissing:false,tone:''}
+    ],
+    charts:{
+      fps:{
+        title:'帧率 · FPS',yMax:120,emptyLabel:'暂无有效帧率采样',areaKey:'fps',xs:[0,0.5,1],
+        series:[
+          {key:'captureFps',label:'采集',legendText:'采集 120.0',missing:false,color:'#fbbf24',width:1.25,dash:[3.2,2.4],values:[119,120,120]},
+          {key:'presentFps',label:'呈现',legendText:'呈现 119.8',missing:false,color:'#34d399',width:1.45,dash:[],values:[119,119.5,119.8]},
+          {key:'fps',label:'解码',legendText:'解码 119.8',missing:false,color:'#4ea8ff',width:1.8,dash:[],areaTop:'rgba(78,168,255,0.24)',areaBot:'rgba(78,168,255,0.01)',values:[119,119.6,119.8]}
+        ]
+      },
+      latency:{
+        title:'延迟 · ms',yMax:40,emptyLabel:'暂无有效延迟采样',areaKey:'frameAgeMs',xs:[0,0.5,1],
+        series:[
+          {key:'frameAgeP95Ms',label:'P95',legendText:'P95 16.5 ms',missing:false,color:'#fb923c',width:1.3,dash:[3.2,2.4],values:[17,16.8,16.5]},
+          {key:'rtt',label:'RTT',legendText:'RTT 3.1 ms',missing:false,color:'#2dd4bf',width:1.35,dash:[1.6,2.1],values:[3.2,3.0,3.1]},
+          {key:'frameAgeMs',label:'P50',legendText:'P50 14.2 ms',missing:false,color:'#a78bfa',width:1.8,dash:[],areaTop:'rgba(167,139,250,0.24)',areaBot:'rgba(167,139,250,0.01)',values:[14.8,14.5,14.2]}
+        ]
+      },
+      windowText:'最近 3 次 · 2.0 s',
+      noteText:'采集回调至实际呈现 · 估算',
+      noteTone:''
+    },
+    pipeline:{
+      targetText:'协商 120 FPS · 接收 3840×2160 · 呈现 3024×1898',
+      stages:[
+        {label:'采集',val:'120.0',missing:false,tone:''},
+        {label:'编码',val:'120.0',missing:false,tone:''},
+        {label:'发送',val:'120.0',missing:false,tone:''},
+        {label:'接收',val:'119.9',missing:false,tone:''},
+        {label:'解码',val:'119.8',missing:false,tone:''},
+        {label:'呈现',val:'119.8',missing:false,tone:''}
+      ]
+    },
+    delays:{
+      cells:[
+        {label:'采集耗时',val:'0.1 ms',missing:false,sub:null,tone:''},
+        {label:'编码耗时',val:'5.4 ms',missing:false,sub:null,tone:''},
+        {label:'解码耗时',val:'2.1 ms',missing:false,sub:null,tone:''},
+        {label:'提交至呈现',val:'2.5 ms',missing:false,sub:null,tone:''}
+      ]
+    },
+    visibleAge:{
+      visible:true,
+      cells:[
+        {label:'可见帧龄 P95',val:'21.4 ms',missing:false},
+        {label:'超过 50 ms',val:'0.00%',missing:false},
+        {label:'超过 100 ms',val:'0.00%',missing:false},
+        {label:'有效时长',val:'9.80 s',missing:false}
+      ]
+    },
+    health:[
+      {label:'丢帧 (增量)',val:'0',missing:false,sub:'窗口 0',subMissing:false,tone:''},
+      {label:'源帧跳过',val:'0',missing:false,sub:'本期重传 0',subMissing:false,tone:''},
+      {label:'收 / 发码率',val:'48.2 Mbps',missing:false,sub:'发 48.3 Mbps',subMissing:false,tone:''},
+      {label:'距上一帧',val:'4 ms',missing:false,sub:'有新画面',subMissing:false,tone:''}
+    ],
+    flow:{
+      visible:true,
+      open:true,
+      summaryText:'本期跳帧与传输明细',
+      cells:[
+        {label:'等待帧确认',val:'0',missing:false,tone:''},
+        {label:'主控调度延误',val:'0.8 ms',missing:false,tone:''}
+      ]
+    }
+  };
+
+  const layoutHints={
+    padX:10,
+    scrollHeight:920,
+    clientHeight:720,
+    sections:{head:{y:8,h:28}},
+    controls:{
+      vsync:{x:230,y:9,w:78,h:26},
+      export:{x:314,y:9,w:84,h:26},
+      close:{x:404,y:9,w:26,h:26},
+      flowSummary:{x:10,y:760,w:420,h:22}
+    }
+  };
+
+  const frame=renderer.render(snapshot,{
+    rect:[1060,60,440,720],
+    dpr:2,
+    scrollTop:40,
+    layoutHints,
+    hovered:'export'
+  });
+  assert.ok(frame);
+  assert.equal(frame.width,880);
+  assert.equal(frame.height,1440);
+  assert.equal(frame.dpr,2);
+  assert.deepEqual(frame.rect,[1060,60,440,720]);
+  assert.equal(frame.bitmap.byteLength,880*1440*4);
+
+  // Verify BGRA byte order (RGBA #111824 -> BGRA [0x24,0x18,0x11,0xff] and straight alpha preserved).
+  assert.deepEqual([...frame.bitmap.subarray(0,8)],[0x24,0x18,0x11,0xff,0xcc,0xbb,0xaa,0x80]);
+
+  // Verify key telemetry labels/values and Retina DPR transform were rendered.
+  assert.deepEqual(canvas.ops.find(op=>op[0]==='setTransform'),['setTransform',2,0,0,2,0,0]);
+  const drawn=canvas.texts.map(t=>t.text);
+  for (const needle of ['性能调试','实时监控','3840 × 2160','119.8','14.2','3.1','5GHz Ch149 · 80MHz','检测到 AWDL 离信道卡顿','导出 CSV','垂直同步 关','可见帧龄 P95','主控调度延误']) {
+    assert.ok(drawn.some(t=>t.includes(needle)),`expected HUD canvas text to include "${needle}"`);
+  }
+
+  // Reuses the same single offscreen canvas on subsequent frames and frees memory on destroy().
+  const frame2=renderer.render({...snapshot,meta:{...snapshot.meta,feedback:'已导出本次会话的性能采样。'}},{
+    rect:[1060,60,440,720],dpr:2
+  });
+  assert.equal(fx.created.length,1);
+  assert.ok(frame2.bitmap.byteLength===880*1440*4);
+  renderer.destroy();
+  assert.equal(canvas.width,0);
+  assert.equal(canvas.height,0);
+});
+
+test('normalizeHudFrame validates BGRA Buffer/Uint8Array payloads and rejects malformed frames',()=>{
+  const buf=Buffer.alloc(880*1000*4,0x7f);
+  const ok1=normalizeHudFrame({bitmap:buf,width:880,height:1000,rect:[1060,60,440,500],dpr:2});
+  assert.ok(ok1);
+  assert.equal(ok1.bitmap,buf);
+  assert.equal(ok1.width,880);
+  assert.equal(ok1.height,1000);
+  assert.deepEqual(ok1.rect,[1060,60,440,500]);
+  assert.equal(ok1.dpr,2);
+
+  // Uint8Array with non-zero byteOffset is wrapped zero-copy into a Buffer.
+  const backing=new ArrayBuffer(72);
+  const sub=new Uint8Array(backing,8,4*4*4);
+  sub[0]=0x24; sub[1]=0x18; sub[2]=0x11; sub[3]=0xff;
+  const ok2=normalizeHudFrame({bitmap:sub,width:4,height:4,rect:[10,20,2,2]});
+  assert.ok(ok2);
+  assert.ok(Buffer.isBuffer(ok2.bitmap));
+  assert.equal(ok2.bitmap.buffer,backing);
+  assert.equal(ok2.bitmap.byteOffset,8);
+  assert.deepEqual([...ok2.bitmap.subarray(0,4)],[0x24,0x18,0x11,0xff]);
+
+  // Rejects mismatched size, oversized dims, bad rect, bad dpr, non-byte views.
+  assert.equal(normalizeHudFrame(null),null);
+  assert.equal(normalizeHudFrame({bitmap:Buffer.alloc(12),width:2,height:2,rect:[0,0,2,2]}),null);
+  assert.equal(normalizeHudFrame({bitmap:Buffer.alloc(4097*4),width:4097,height:1,rect:[0,0,10,10]}),null);
+  assert.equal(normalizeHudFrame({bitmap:Buffer.alloc(16),width:2,height:2,rect:[0,0,0,2]}),null);
+  assert.equal(normalizeHudFrame({bitmap:Buffer.alloc(16),width:2,height:2,rect:[-1,0,2,2]}),null);
+  assert.equal(normalizeHudFrame({bitmap:Buffer.alloc(16),width:2,height:2,rect:[0,0,2,2],dpr:0}),null);
+  assert.equal(normalizeHudFrame({bitmap:new Uint16Array(8),width:2,height:2,rect:[0,0,2,2]}),null);
+});
+
+test('hud-overlay controller uploads CPU-canvas BGRA frames synchronously without capturePage() and clears cleanly',()=>{
   const uploads=[];
-  const captures=[];
+  let viewerReturns=true;
   const viewer={
     hudOverlay(bmp,w,h,rect) {
       uploads.push({bmp,w,h,rect});
-      return true;
+      return viewerReturns;
     }
   };
   let allowed=true;
   const ctrl=createHudOverlayController({
-    capturePage:async rect=>{
-      captures.push(rect);
-      const bmp=Buffer.alloc(rect.width*2*rect.height*2*4,0xab);
-      return makeImage({width:rect.width,height:rect.height,bitmap:bmp});
-    },
     getViewer:()=>viewer,
     isAllowed:()=>allowed
   });
 
-  // Windowed layout -> clears overlay, does not capture.
+  // Windowed layout -> clears overlay and refuses frames.
   assert.equal(ctrl.onLayout([0,51,1512,898,1060,60,440,500],false),false);
   assert.equal(ctrl.isActive(),false);
-  assert.equal(captures.length,0);
   assert.deepEqual(uploads.at(-1),{bmp:null,w:0,h:0,rect:[0,0,0,0]});
+  assert.equal(ctrl.onFrame({bitmap:new Uint8Array(880*1000*4),width:880,height:1000,rect:[1060,60,440,500],dpr:2}),false);
+  assert.equal(uploads.length,1);
 
-  // Fullscreen with bar hidden and HUD closed -> clears overlay, does not capture.
+  // Fullscreen with bar hidden and HUD closed -> clears overlay.
   assert.equal(ctrl.onLayout([0,0,1512,949,0,0,0,0],true),false);
-  assert.equal(captures.length,0);
-  assert.deepEqual(uploads.at(-1),{bmp:null,w:0,h:0,rect:[0,0,0,0]});
+  assert.equal(ctrl.isActive(),false);
 
-  // Fullscreen with bar hidden and HUD open (fractional height rounded via floor/ceil).
+  // Fullscreen with bar hidden and HUD open -> activates and uploads immediately on onFrame.
   assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,500.25],true),true);
   assert.equal(ctrl.isActive(),true);
-  await flushMicrotasks();
-  assert.equal(captures.length,1);
-  assert.deepEqual(captures[0],{x:1060,y:60,width:440,height:501});
-  assert.equal(uploads.at(-1).w,880);
-  assert.equal(uploads.at(-1).h,1002);
-  assert.deepEqual(uploads.at(-1).rect,[1060,60,440,501]);
-  assert.equal(uploads.at(-1).bmp.byteLength,880*1002*4);
+  assert.deepEqual(ctrl.currentRect(),[1060,60,440,501]);
 
-  // Redundant identical layout call does not trigger an unnecessary extra capture.
-  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,500.25],true),true);
-  await flushMicrotasks();
-  assert.equal(captures.length,1);
+  const raw=new Uint8Array(880*1002*4);
+  raw[0]=0x24; raw[1]=0x18; raw[2]=0x11; raw[3]=0xff;
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),true);
+  assert.equal(ctrl.hasFrame(),true);
+  const last=uploads.at(-1);
+  assert.ok(Buffer.isBuffer(last.bmp));
+  assert.equal(last.w,880);
+  assert.equal(last.h,1002);
+  assert.deepEqual(last.rect,[1060,60,440,501]);
+  assert.deepEqual([...last.bmp.subarray(0,4)],[0x24,0x18,0x11,0xff]);
 
-  // Top bar revealed (rect.y = 51) -> clears immediately.
-  assert.equal(ctrl.onLayout([0,51,1512,898,1060,111,440,500],true),false);
+  // Malformed frame clears native overlay so Viewer.mm falls back to _layer.mask (never stuck/blank).
+  assert.equal(ctrl.onFrame({bitmap:new Uint8Array(123),width:880,height:1002,rect:[1060,60,440,501]}),false);
+  assert.equal(ctrl.hasFrame(),false);
+  assert.equal(uploads.at(-1).bmp,null);
+
+  // Viewer failure clears native overlay; next good frame recovers.
+  viewerReturns=false;
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),false);
+  assert.equal(ctrl.hasFrame(),false);
+  assert.equal(uploads.at(-1).bmp,null);
+  viewerReturns=true;
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),true);
+  assert.equal(ctrl.hasFrame(),true);
+
+  // Revealing top bar (vy = 51) clears immediately and rejects subsequent stale frames.
+  assert.equal(ctrl.onLayout([0,51,1512,898,1060,111,440,501],true),false);
   assert.equal(ctrl.isActive(),false);
-  assert.deepEqual(uploads.at(-1),{bmp:null,w:0,h:0,rect:[0,0,0,0]});
+  assert.equal(ctrl.hasFrame(),false);
+  assert.equal(uploads.at(-1).bmp,null);
+  const countAfterReveal=uploads.length;
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),false);
+  assert.equal(uploads.length,countAfterReveal);
 
-  // Bar hidden again + login/authentication active -> must NEVER capture and must clear!
+  // Login / authentication (isAllowed() === false) clears and refuses both onLayout and onFrame.
+  ctrl.onLayout([0,0,1512,949,1060,60,440,501],true);
+  ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2});
   allowed=false;
-  assert.equal(ctrl.onLayout([0,0,1512,949,1060,60,440,500],true),false);
+  assert.equal(ctrl.onFrame({bitmap:raw,width:880,height:1002,rect:[1060,60,440,501],dpr:2}),false);
   assert.equal(ctrl.isActive(),false);
-  assert.equal(captures.length,1);
-  assert.deepEqual(uploads.at(-1),{bmp:null,w:0,h:0,rect:[0,0,0,0]});
+  assert.equal(ctrl.hasFrame(),false);
+  assert.equal(uploads.at(-1).bmp,null);
 });
 
-test('hud-overlay controller coalesces markDirty bursts, enforces single in-flight capture, and schedules 1 follow-up',async t=>{
-  t.mock.timers.enable({apis:['setTimeout','Date']});
-  const uploads=[];
-  let activeCount=0, maxConcurrent=0;
-  const pending=[];
-  const viewer={
-    hudOverlay(bmp,w,h,rect) {
-      uploads.push({w,h,rect,cleared:bmp===null});
-      return true;
+test('preload.cjs validates hudFrame and hudClear IPC payloads cleanly across realms',()=>{
+  const calls=[];
+  const context={
+    document:{hasFocus:()=>true,hidden:false},
+    navigator:{userActivation:{isActive:true}},
+    require(name) {
+      assert.equal(name,'electron');
+      return {
+        contextBridge:{exposeInMainWorld(key,api){context[key]=api;}},
+        ipcRenderer:{send(...args){calls.push(args);}}
+      };
     }
   };
-  const ctrl=createHudOverlayController({
-    minIntervalMs:60,
-    capturePage:rect=>{
-      activeCount++;
-      maxConcurrent=Math.max(maxConcurrent,activeCount);
-      const d=deferred();
-      pending.push({rect,resolve:val=>{activeCount--;d.resolve(val);}});
-      return d.promise;
-    },
-    getViewer:()=>viewer,
-    isAllowed:()=>true
-  });
+  vm.runInNewContext(fs.readFileSync(require.resolve('../src/main/preload.cjs'),'utf8'),context);
+  const {command}=context.uni;
 
-  // Opening HUD launches capture #1 immediately.
-  ctrl.onLayout([0,0,1512,949,1060,60,440,500],true);
-  assert.equal(pending.length,1);
-  assert.equal(maxConcurrent,1);
+  // Rejects malformed hudFrame & hudClear payloads.
+  command('hudFrame',null,'sess-1');
+  command('hudFrame',{bitmap:new Uint8Array(16),width:2,height:2,rect:[0,0,2,2]},undefined);
+  command('hudFrame',{bitmap:new Uint8Array(12),width:2,height:2,rect:[0,0,2,2]},'sess-1');
+  command('hudFrame',{bitmap:new Uint8Array(4097*4),width:4097,height:1,rect:[0,0,1,1]},'sess-1');
+  command('hudFrame',{bitmap:new Uint8Array(16),width:2,height:2,rect:[0,0,0,2]},'sess-1');
+  command('hudClear',{extra:true},'sess-1');
+  command('hudClear',null,undefined);
+  assert.deepEqual(calls,[]);
 
-  // Burst of 10 markDirty() calls while capture #1 is in flight must not launch capture #2.
-  for (let i=0;i<10;i++) assert.equal(ctrl.markDirty(),true);
-  t.mock.timers.tick(20);
-  assert.equal(pending.length,1);
-  assert.equal(maxConcurrent,1);
-
-  // Complete capture #1 at t=20ms: follow-up capture #2 is throttled to t=60ms (40ms remaining).
-  const bmp=Buffer.alloc(880*1000*4);
-  pending.shift().resolve(makeImage({width:440,height:500,bitmap:bmp}));
-  await flushMicrotasks();
-  assert.equal(uploads.length,1);
-  assert.equal(uploads[0].cleared,false);
-  assert.equal(pending.length,0);
-
-  t.mock.timers.tick(39);
-  assert.equal(pending.length,0);
-  t.mock.timers.tick(1);
-  assert.equal(pending.length,1);
-  assert.equal(maxConcurrent,1);
-
-  // Complete capture #2: no more dirty marks -> no further captures.
-  pending.shift().resolve(makeImage({width:440,height:500,bitmap:bmp}));
-  await flushMicrotasks();
-  assert.equal(uploads.length,2);
-  t.mock.timers.tick(1000);
-  assert.equal(pending.length,0);
-
-  // After 1000ms (> 60ms), next 1 Hz stats markDirty() captures immediately.
-  ctrl.markDirty();
-  assert.equal(pending.length,1);
-  pending.shift().resolve(makeImage({width:440,height:500,bitmap:bmp}));
-  await flushMicrotasks();
-  assert.equal(uploads.length,3);
+  // Accepts valid cross-realm Uint8Array hudFrame and null hudClear.
+  const valid={bitmap:new Uint8Array(16),width:2,height:2,rect:[1060,60,1,1],dpr:2};
+  command('hudFrame',valid,'sess-1');
+  command('hudClear',null,'sess-1');
+  assert.equal(calls.length,2);
+  assert.equal(calls[0][0],'uni:cmd');
+  assert.equal(calls[0][1],'hudFrame');
+  assert.equal(calls[0][2],valid);
+  assert.equal(calls[0][3],'sess-1');
+  assert.deepEqual(calls[1],['uni:cmd','hudClear',null,'sess-1']);
 });
 
-test('hud-overlay controller clear() cancels timers and discards stale in-flight captures via epoch',async t=>{
-  t.mock.timers.enable({apis:['setTimeout','Date']});
-  const uploads=[];
-  const pending=[];
-  const viewer={
-    hudOverlay(bmp,w,h,rect) {
-      uploads.push({cleared:bmp===null,w,h,rect});
-      return true;
+test('bootApp fullscreen Direct-to-Display renders #perf-hud on CPU canvas with zero 1Hz DOM writes and working buttons',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {bootApp}=await import('../src/renderer/app.mjs');
+  const html=fs.readFileSync(path.resolve(__dirname,'../src/renderer/index.html'),'utf8');
+
+  class FakeClassList {
+    #set=new Set();
+    add(n){this.#set.add(n);}
+    remove(n){this.#set.delete(n);}
+    contains(n){return this.#set.has(n);}
+    has(n){return this.#set.has(n);}
+    toggle(n,force){
+      const next=force===undefined?!this.#set.has(n):Boolean(force);
+      if (next) this.#set.add(n); else this.#set.delete(n);
+      return next;
     }
+  }
+  let domTextWrites=0;
+  let trackWrites=false;
+  class FakeNode extends EventTarget {
+    children=[];
+    parentElement={};
+    attributes={};
+    dataset={};
+    classList=new FakeClassList();
+    #text='';
+    constructor(tag='') {
+      super();
+      this.tag=tag;
+      this.value='';
+      this.scrollTop=0;
+      this.scrollHeight=760;
+      this.clientHeight=720;
+    }
+    get textContent(){return this.#text;}
+    set textContent(v){
+      const s=String(v??'');
+      if (trackWrites && this.#text!==s) domTextWrites++;
+      this.#text=s;
+    }
+    append(...items){this.children.push(...items);}
+    replaceChildren(...items){this.children=items;this.value=items[0]?.value??'';}
+    contains(n){return n===this || this.children.some(c=>c===n || c.contains?.(n));}
+    findById(id){
+      if (this.id===id) return this;
+      for (const c of this.children) {
+        const hit=c.findById?.(id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    focus(){if (global.document) global.document.activeElement=this;}
+    setAttribute(k,v){this.attributes[k]=String(v);}
+    getAttribute(k){return this.attributes[k];}
+    querySelector(){return new FakeNode();}
+    closest(){return null;}
+    showModal(){this.open=true;}
+    close(){this.open=false;}
+    getBoundingClientRect(){return {x:0,y:0,left:0,top:0,width:0,height:0};}
+  }
+
+  const nodes=Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new FakeNode()]));
+  const bar=new FakeNode();
+  const stage=nodes.stage;
+  stage.style={setProperty(){},removeProperty(){}};
+  stage.querySelector=sel=>sel==='.bar'?bar:new FakeNode();
+  const video=nodes['remote-video'];
+  const hud=nodes['perf-hud'];
+  hud.hidden=true;
+
+  const fullW=1512, fullH=949, barH=51;
+  video.getBoundingClientRect=()=>{
+    const barHidden=stage.classList.contains('fullscreen-immersive') &&
+      !stage.classList.contains('authentication') &&
+      !stage.classList.contains('bar-revealed');
+    const y=barHidden?0:barH;
+    return {x:0,y,left:0,top:y,width:fullW,height:fullH-y};
   };
-  const ctrl=createHudOverlayController({
-    minIntervalMs:60,
-    capturePage:rect=>{
-      const d=deferred();
-      pending.push({rect,d});
-      return d.promise;
-    },
-    getViewer:()=>viewer,
-    isAllowed:()=>true
+  hud.getBoundingClientRect=()=>hud.hidden
+    ? {x:0,y:0,left:0,top:0,width:0,height:0}
+    : {x:1060,y:60,left:1060,top:60,width:440,height:720};
+
+  const canvasFx=createMockCanvasFactory();
+  let app;
+  let rafCalls=0;
+  const saved={
+    document:global.document,window:global.window,Option:global.Option,
+    ResizeObserver:global.ResizeObserver,requestAnimationFrame:global.requestAnimationFrame
+  };
+  const savedNavigator=Object.getOwnPropertyDescriptor(global,'navigator');
+  t.after(()=>{
+    app?.clearSession();
+    for (const [k,v] of Object.entries(saved)) {
+      if (v===undefined) delete global[k];
+      else global[k]=v;
+    }
+    if (savedNavigator) Object.defineProperty(global,'navigator',savedNavigator);
+    else delete global.navigator;
   });
 
-  // Start capture #1, then clear() before it resolves.
-  ctrl.onLayout([0,0,1512,949,1060,60,440,500],true);
-  assert.equal(pending.length,1);
-  ctrl.clear();
-  assert.equal(ctrl.isActive(),false);
-  assert.equal(uploads.length,1);
-  assert.equal(uploads[0].cleared,true);
+  const commands=[];
+  let listener;
+  const win=Object.assign(new EventTarget(),{
+    devicePixelRatio:2,
+    screen:{height:982},
+    innerHeight:949,
+    innerWidth:1512,
+    localStorage:{getItem:()=>null,setItem(){}},
+    uni:{
+      command:(action,payload,id)=>commands.push([action,payload,id]),
+      listen:fn=>{listener=fn;}
+    }
+  });
+  global.window=win;
+  global.requestAnimationFrame=()=>{rafCalls++;return rafCalls;};
+  global.document=Object.assign(new EventTarget(),{
+    hidden:false,
+    activeElement:null,
+    title:'Uni Remote',
+    hasFocus:()=>true,
+    getElementById:id=>nodes[id]??null,
+    createElement:tag=>tag==='canvas'?canvasFx.createCanvas():new FakeNode(tag),
+    createElementNS:(_ns,tag)=>new FakeNode(tag)
+  });
+  global.Option=FakeNode;
+  global.ResizeObserver=class {observe(){} disconnect(){}};
+  Object.defineProperty(global,'navigator',{value:{userActivation:{isActive:true}},configurable:true});
+  nodes.resolution.value='3840x2160';
+  nodes.fps.value='120';
+  nodes['display-virtual'].checked=true;
+  nodes['local-cursor'].checked=true;
 
-  // Stale capture #1 resolves late -> MUST be discarded (no upload!).
-  pending.shift().d.resolve(makeImage({width:440,height:500,bitmap:Buffer.alloc(880*1000*4)}));
-  await flushMicrotasks();
-  assert.equal(uploads.length,1);
+  app=bootApp();
+  const peer={id:'c'.repeat(64),name:'Win Host',platform:'win32',host:'192.0.2.3',port:49762};
+  const baseState={
+    viewerProfile:false,platform:'darwin',nativeVideo:true,hudOverlay:true,name:'MacBook',
+    enabled:false,addresses:['192.0.2.10'],port:peer.port,trusted:[peer],devices:[peer],
+    permissions:{screen:true,input:true},fullscreen:true,session:null
+  };
+  const desktopSession={
+    id:'fs-hud-1',role:'viewer',phase:'streaming',host:peer.host,peer,
+    video:{width:3840,height:2160,fps:120,cursorMode:'local'}
+  };
+  const hudFrames=()=>commands.filter(([a])=>a==='hudFrame');
 
-  // Re-open, clear while in flight, then re-open BEFORE old capture resolves ->
-  // old capture is discarded AND a fresh capture runs for the new epoch!
-  ctrl.onLayout([0,0,1512,949,1060,60,440,500],true);
-  assert.equal(pending.length,1);
-  ctrl.clear();
-  ctrl.onLayout([0,0,1512,949,1060,60,440,620],true);
-  assert.equal(pending.length,1); // still waiting on old promise to settle
+  // Start fullscreen native streaming session and open #perf-hud via Cmd+Shift+S.
+  listener('state',{...baseState,session:{...desktopSession,phase:'negotiating'}});
+  listener('begin',{id:'fs-hud-1',role:'viewer',native:true,settings:{width:3840,height:2160,fps:120}});
+  listener('state',{...baseState,session:desktopSession,fullscreen:true});
 
-  pending.shift().d.resolve(makeImage({width:440,height:500,bitmap:Buffer.alloc(880*1000*4)}));
-  await flushMicrotasks();
-  t.mock.timers.tick(60);
-  assert.equal(pending.length,1);
-  assert.deepEqual(pending[0].rect,{x:1060,y:60,width:440,height:620});
-  pending.shift().d.resolve(makeImage({width:440,height:620,bitmap:Buffer.alloc(880*1240*4)}));
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,false);
-  assert.equal(uploads.at(-1).h,1240);
+  const openEv=Object.assign(new Event('keydown',{cancelable:true}),{code:'KeyS',metaKey:true,shiftKey:true});
+  win.dispatchEvent(openEv);
+  assert.equal(hud.hidden,false);
+  assert.equal(hudFrames().length,1,'opening HUD in fullscreen immediately sends CPU-canvas hudFrame');
+  assert.equal(commands.some(([a])=>a==='hudDirty'),false,'legacy hudDirty IPC is never sent');
+  assert.equal(rafCalls,0,'must never wake requestAnimationFrame VSync loop');
+
+  const firstFrame=hudFrames()[0][1];
+  assert.equal(firstFrame.width,880);
+  assert.equal(firstFrame.height,1440);
+  assert.deepEqual(firstFrame.rect,[1060,60,440,720]);
+  assert.equal(firstFrame.dpr,2);
+  assert.deepEqual([...firstFrame.bitmap.subarray(0,4)],[0x24,0x18,0x11,0xff]);
+
+  // Sample #1 performs the one-time structural transition (empty -> native live telemetry).
+  const sample=(n,fps)=>({
+    transport:'metal',codec:'H265',width:3840,height:2160,drawableWidth:3024,drawableHeight:1898,
+    intervalMs:1000,frames:n*120,fps,presentFps:fps,receiveFps:fps,captureFps:120,encodeFps:120,sendFps:120,
+    mbps:48.5,sendMbps:48.6,rtt:3.1,frameAgeMs:14.2,frameAgeP95Ms:16.5,ageSamples:120,
+    decodeMs:2.1,encodeMs:5.4,renderMs:2.5,presentWaitMs:2.8,transitMs:3.2,clockBoundMs:1.5,
+    presentIntervalMs:8.33,presentIntervalP95Ms:8.6,presentIntervalMaxMs:9.1,presentIntervalSamples:120,
+    visibleAgeP95Ms:21.4,visibleAgeOver50Pct:0,visibleAgeOver100Pct:0,visibleAgeDurationMs:1000,
+    dropped:0,captureDropped:0,lastFrameAgoMs:4,displaySync:false,
+    powerEfficientEncoder:true,powerEfficientDecoder:true
+  });
+  listener('nativeStats',{id:'fs-hud-1',sample:sample(1,119.5)});
+  await Promise.resolve();
+  assert.ok(hudFrames().length>=2);
+
+  // Steady-state 1 Hz ticks (#2, #3, #4): MUST produce fresh hudFrames with ZERO DOM text mutations and ZERO rAF!
+  domTextWrites=0;
+  trackWrites=true;
+  const framesBeforeSteady=hudFrames().length;
+  for (let i=2;i<=4;i++) {
+    listener('nativeStats',{id:'fs-hud-1',sample:sample(i,118+i*0.3)});
+    await Promise.resolve();
+  }
+  trackWrites=false;
+  assert.equal(hudFrames().length,framesBeforeSteady+3,'each 1Hz tick emits exactly one CPU-canvas hudFrame');
+  assert.equal(domTextWrites,0,'steady-state 1Hz ticks perform ZERO DOM text mutations in fullscreen Direct-to-Display');
+  assert.equal(rafCalls,0,'steady-state 1Hz ticks perform ZERO requestAnimationFrame calls');
+
+  // Interactive controls inside #perf-hud remain 100% functional in fullscreen Direct-to-Display!
+  const vsyncBtn=hud.findById('perf-vsync');
+  const exportBtn=hud.findById('perf-export');
+  const closeBtn=hud.findById('perf-close');
+  assert.ok(vsyncBtn && exportBtn && closeBtn);
+
+  // Hovering export button triggers a canvas redraw (with zero DOM writes).
+  const beforeHover=hudFrames().length;
+  exportBtn.dispatchEvent(new Event('pointerenter'));
+  await Promise.resolve();
+  assert.equal(hudFrames().length,beforeHover+1);
+
+  // Clicking VSync button sends displaySync command and updates canvas immediately.
+  const beforeVsync=hudFrames().length;
+  vsyncBtn.dispatchEvent(new Event('click'));
+  await Promise.resolve();
+  assert.ok(commands.some(([a,p])=>a==='displaySync' && p===true));
+  assert.equal(hudFrames().length,beforeVsync+1);
+
+  // Revealing top bar flushes live DOM stats (no stale values when DOM HUD becomes visible!).
+  listener('fullscreenTop',{active:true});
+  assert.equal(nodes['fps-stat'].textContent,'119 FPS');
+
+  // Clicking close button hides HUD and sends zero-hole layout immediately.
+  listener('fullscreenTop',{active:false});
+  t.mock.timers.tick(500);
+  closeBtn.dispatchEvent(new Event('click'));
+  assert.equal(hud.hidden,true);
+  const lastLayout=commands.filter(([a])=>a==='layout').at(-1)[1];
+  assert.deepEqual(lastLayout.slice(4),[0,0,0,0]);
 });
 
-test('hud-overlay controller falls back to clearing native overlay on capture error or empty/mismatched bitmap',async t=>{
-  t.mock.timers.enable({apis:['setTimeout','Date']});
-  const uploads=[];
-  const viewer={
-    hudOverlay(bmp,w,h,rect) {
-      uploads.push({cleared:bmp===null,w,h,rect});
-      return true;
+test('toggling wifiHint (optimal <-> awdl_active) in canvasOverlayMode performs ZERO DOM mutations and ZERO structural layout callbacks while updating CPU canvas',async t=>{
+  const {createPerformancePanel}=await import('../src/renderer/performance.mjs');
+  const {createHudCanvasRenderer}=await import('../src/renderer/hud-canvas.mjs');
+
+  let domMutations=0;
+  let trackMutations=false;
+  function makeTrackedDataset() {
+    const raw={};
+    return new Proxy(raw,{
+      set(target,prop,val) {
+        if (trackMutations && target[prop]!==val) domMutations++;
+        target[prop]=val;
+        return true;
+      },
+      deleteProperty(target,prop) {
+        if (trackMutations && prop in target) domMutations++;
+        delete target[prop];
+        return true;
+      }
+    });
+  }
+  class TrackedClassList {
+    #set=new Set();
+    toggle(name,force) {
+      const had=this.#set.has(name);
+      const next=force===undefined?!had:Boolean(force);
+      if (next!==had) {
+        if (trackMutations) domMutations++;
+        if (next) this.#set.add(name); else this.#set.delete(name);
+      }
+      return next;
     }
+  }
+  class TrackedNode extends EventTarget {
+    children=[];
+    attributes={};
+    dataset=makeTrackedDataset();
+    #text='';
+    #hidden=false;
+    #title='';
+    classList=new TrackedClassList();
+    get textContent(){return this.#text;}
+    set textContent(v){
+      const s=String(v??'');
+      if (trackMutations && this.#text!==s) domMutations++;
+      this.#text=s;
+    }
+    get hidden(){return this.#hidden;}
+    set hidden(v){
+      const b=Boolean(v);
+      if (trackMutations && this.#hidden!==b) domMutations++;
+      this.#hidden=b;
+    }
+    get title(){return this.#title;}
+    set title(v){
+      const s=String(v??'');
+      if (trackMutations && this.#title!==s) domMutations++;
+      this.#title=s;
+    }
+    append(...items){if (trackMutations) domMutations++; this.children.push(...items);}
+    replaceChildren(...items){if (trackMutations) domMutations++; this.children=items;}
+    setAttribute(k,v){
+      const s=String(v);
+      if (trackMutations && this.attributes[k]!==s) domMutations++;
+      this.attributes[k]=s;
+    }
+    contains(n){return n===this || this.children.some(c=>c===n || c.contains?.(n));}
+    find(id){
+      if (this.id===id) return this;
+      for (const c of this.children) {
+        const m=c.find?.(id);
+        if (m) return m;
+      }
+      return null;
+    }
+    getBoundingClientRect(){return {x:0,y:0,left:0,top:0,width:0,height:0};}
+  }
+
+  const hud=new TrackedNode();
+  hud.id='perf-hud';
+  hud.hidden=true;
+  const toggleBtn=new TrackedNode();
+  toggleBtn.id='perf-toggle';
+  toggleBtn.title='显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)';
+  const savedDoc=global.document;
+  t.after(()=>{
+    if (savedDoc===undefined) delete global.document;
+    else global.document=savedDoc;
+  });
+  global.document={
+    getElementById:id=>id==='perf-hud'?hud:id==='perf-toggle'?toggleBtn:null,
+    createElement:()=>new TrackedNode(),
+    createElementNS:()=>new TrackedNode()
   };
-  let mode='ok';
-  const ctrl=createHudOverlayController({
-    minIntervalMs:60,
-    capturePage:async rect=>{
-      if (mode==='throw') throw Error('compositor unavailable');
-      if (mode==='empty') return makeImage({width:0,height:0,bitmap:Buffer.alloc(0),empty:true});
-      if (mode==='mismatch') return makeImage({width:rect.width,height:rect.height,bitmap:Buffer.alloc(123)});
-      return makeImage({width:rect.width,height:rect.height,bitmap:Buffer.alloc(rect.width*rect.height*4)});
-    },
-    getViewer:()=>viewer,
-    isAllowed:()=>true
+
+  const dirtyEvents=[];
+  const panel=createPerformancePanel({
+    video:{closest:()=>null,focus(){}},
+    onHudDirty:meta=>dirtyEvents.push(meta||{})
+  });
+  const canvasFx=createMockCanvasFactory();
+  const renderer=createHudCanvasRenderer({createCanvas:canvasFx.createCanvas});
+
+  const wifiCh149={
+    connected:true,status:'optimal',channel:149,band:'5GHz',widthMHz:80,
+    countryCode:'CN',recommendedChannel:149,recommendedWidthMHz:80,region:'CN',awdlActive:false
+  };
+  const wifiCh36={
+    connected:true,status:'off_channel',channel:36,band:'5GHz',widthMHz:160,
+    countryCode:'CN',recommendedChannel:149,recommendedWidthMHz:80,region:'CN',awdlActive:true
+  };
+
+  const makeSample=(n,{ack=6,transit=5,freeze=12}={})=>({
+    transport:'metal',codec:'H265',width:3840,height:2160,drawableWidth:3024,drawableHeight:1898,
+    elapsedMs:2000+n*1000,intervalMs:1000,frames:n*120,fps:120,presentFps:120,receiveFps:120,
+    captureFps:120,encodeFps:120,sendFps:120,mbps:48,sendMbps:48,rtt:3.5,rttP50Ms:3.5,
+    frameAgeMs:14,frameAgeP95Ms:16,ageSamples:120,decodeMs:2.1,encodeMs:5.3,renderMs:3.0,
+    presentWaitMs:3.3,transitMs:3.4,transitP95Ms:transit,mediaAckMs:5.5,mediaAckP95Ms:ack,
+    freezeMaxMs:freeze,clockBoundMs:1.5,presentIntervalMs:8.33,presentIntervalP95Ms:8.8,
+    presentIntervalMaxMs:9.5,presentIntervalSamples:120,visibleAgeP95Ms:20,
+    visibleAgeOver50Pct:0,visibleAgeOver100Pct:0,visibleAgeDurationMs:1000,
+    dropped:0,captureDropped:0,lastFrameAgoMs:4,displaySync:false,
+    powerEfficientEncoder:true,powerEfficientDecoder:true
   });
 
-  // Initial capture succeeds.
-  ctrl.onLayout([0,0,1512,949,1060,60,440,500],true);
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,false);
+  panel.setPlatform('darwin');
+  panel.setTarget({width:3840,height:2160,fps:120},true);
+  panel.setWifiInfo(wifiCh149);
+  panel.toggle(true);
+  // Seed first live sample before entering steady-state fullscreen Direct-to-Display.
+  panel.push(makeSample(1));
+  panel.setCanvasOverlayMode(true);
 
-  // Subsequent capture rejects -> clears native overlay so Viewer.mm falls back to _layer.mask.
-  mode='throw';
-  t.mock.timers.tick(100);
-  ctrl.markDirty();
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,true);
+  // Frozen DOM layoutHints captured while wifiHint was hidden (optimal Ch149).
+  const frozenHints={
+    padX:10,
+    scrollHeight:740,
+    clientHeight:720,
+    sections:{
+      head:{y:8,h:28},
+      meta:{y:42,h:40},
+      wifiHint:null,
+      kpis:{y:88,h:56},
+      charts:{y:150,h:144},
+      pipeline:{y:300,h:58},
+      delays:{y:364,h:180},
+      visibleAge:{y:550,h:57},
+      health:{y:613,h:52},
+      flow:{y:671,h:22}
+    },
+    controls:{
+      vsync:{x:230,y:9,w:78,h:26},
+      export:{x:314,y:9,w:84,h:26},
+      close:{x:404,y:9,w:26,h:26},
+      flowSummary:{x:10,y:671,w:420,h:22}
+    }
+  };
 
-  // Empty image -> clears native overlay.
-  mode='empty';
-  t.mock.timers.tick(100);
-  ctrl.markDirty();
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,true);
+  dirtyEvents.length=0;
+  domMutations=0;
+  trackMutations=true;
 
-  // Mismatched bitmap length -> clears native overlay.
-  mode='mismatch';
-  t.mock.timers.tick(100);
-  ctrl.markDirty();
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,true);
+  // 1. Flip wifiInfo to Ch36 + push genuine AWDL spikes -> triggers wifiHint optimal -> awdl_active!
+  panel.setWifiInfo(wifiCh36);
+  for (let i=2;i<=4;i++) {
+    panel.push(makeSample(i,{ack:68,transit:58,freeze:86}));
+  }
+  const warnSnap=panel.getCanvasSnapshot();
+  assert.equal(warnSnap.wifiHint.visible,true,'awdl_active wifiHint must be active in canvas snapshot');
+  assert.equal(warnSnap.wifiHint.severity,'warn');
+  assert.match(warnSnap.wifiHint.title,/AWDL 离信道卡顿/);
 
-  // Recovery when capture succeeds again.
-  mode='ok';
-  t.mock.timers.tick(100);
-  ctrl.markDirty();
-  await flushMicrotasks();
-  assert.equal(uploads.at(-1).cleared,false);
-  assert.equal(uploads.at(-1).w,440);
-  assert.equal(uploads.at(-1).h,500);
+  // Render on CPU canvas with frozen DOM hints (wifiHint:null) and verify zero vertical overlap with KPIs!
+  const canvas=canvasFx.created[0] || (renderer.isSupported(), canvasFx.created[0]);
+  canvas.texts.length=0;
+  const warnFrame=renderer.render(warnSnap,{rect:[1060,60,440,720],dpr:2,layoutHints:frozenHints});
+  assert.ok(warnFrame && warnFrame.bitmap.byteLength===880*1440*4);
+  const hintTitleDraw=canvas.texts.find(t=>t.text.includes('AWDL 离信道卡顿'));
+  const kpiLabelDraw=canvas.texts.find(t=>t.text==='解码帧率');
+  assert.ok(hintTitleDraw,'CPU canvas must draw wifiHint title');
+  assert.ok(kpiLabelDraw,'CPU canvas must draw KPI card label');
+  assert.ok(hintTitleDraw.y >= 88 && kpiLabelDraw.y > hintTitleDraw.y + 30,
+    `wifiHint (y=${hintTitleDraw.y}) must sit cleanly above shifted KPIs (y=${kpiLabelDraw.y}) with zero overlap`);
+
+  // 2. Recover back to healthy Ch149 optimal (6 clean samples clear AWDL window -> awdl_active -> optimal).
+  panel.setWifiInfo(wifiCh149);
+  for (let i=5;i<=10;i++) {
+    panel.push(makeSample(i,{ack:6,transit:5,freeze:12}));
+  }
+  const okSnap=panel.getCanvasSnapshot();
+  assert.equal(okSnap.wifiHint.visible,false,'wifiHint must clear in canvas snapshot once optimal');
+
+  canvas.texts.length=0;
+  const okFrame=renderer.render(okSnap,{rect:[1060,60,440,720],dpr:2,layoutHints:frozenHints});
+  assert.ok(okFrame);
+  assert.equal(canvas.texts.some(t=>t.text.includes('AWDL')),false,'cleared wifiHint must not render on canvas');
+  const restoredKpiDraw=canvas.texts.find(t=>t.text==='解码帧率');
+  assert.equal(restoredKpiDraw.y,93,'KPIs must return to original y=88+5 when wifiHint disappears');
+
+  // 3. Also test reverse frozen hints (HUD opened WITH wifiHint visible, then wifiHint disappears in fullscreen).
+  const hintsWithBanner={
+    ...frozenHints,
+    sections:{
+      ...frozenHints.sections,
+      wifiHint:{y:88,h:54},
+      kpis:{y:148,h:56}
+    }
+  };
+  canvas.texts.length=0;
+  renderer.render(okSnap,{rect:[1060,60,440,720],dpr:2,layoutHints:hintsWithBanner});
+  const collapsedKpiDraw=canvas.texts.find(t=>t.text==='解码帧率');
+  assert.equal(collapsedKpiDraw.y,93,'KPIs must collapse upward with zero blank hole when hinted wifiHint hides');
+
+  trackMutations=false;
+
+  // Verify ZERO DOM mutations and ZERO structural layout callbacks across ALL optimal <-> awdl_active flips!
+  assert.equal(domMutations,0,'wifiHint flips during canvasOverlayMode must perform ZERO DOM mutations');
+  assert.ok(dirtyEvents.length>=8,'expected non-structural dirty notifications for CPU canvas redraws');
+  assert.equal(dirtyEvents.some(e=>e.structural===true),false,'wifiHint flips must NEVER fire structural:true / media.layout()');
+
+  // 4. Re-trigger awdl_active in canvas mode, then exit canvasOverlayMode -> DOM flushes cleanly!
+  panel.setWifiInfo(wifiCh36);
+  for (let i=11;i<=13;i++) panel.push(makeSample(i,{ack:70,transit:60,freeze:88}));
+  const wifiHintNode=hud.find('perf-wifi-hint');
+  assert.equal(wifiHintNode.hidden,true,'DOM wifiHint stays untouched while in canvasOverlayMode');
+  assert.equal(toggleBtn.dataset.wifiWarn,'','DOM toggleBtn stays untouched while in canvasOverlayMode');
+
+  panel.setCanvasOverlayMode(false);
+  assert.equal(wifiHintNode.hidden,false,'exiting canvasOverlayMode flushes wifiHint to DOM');
+  assert.equal(wifiHintNode.dataset.severity,'warn');
+  assert.equal(toggleBtn.dataset.wifiWarn,'true','exiting canvasOverlayMode flushes toolbar warnBadge to DOM');
 });
 
 function loadNativeVideoWithMockKoffi({includeHudOverlay=true}={}) {
