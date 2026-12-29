@@ -554,6 +554,7 @@ void deleteServiceRegistryConfig() {
 // ---------------------------------------------------------------------------
 
 struct ServiceStatusInfo {
+    bool statusKnown = false;
     bool installed = false;
     bool running = false;
     std::string startType = "unknown";
@@ -597,6 +598,9 @@ ServiceStatusInfo queryServiceStatus() {
     if (scm) {
         ScopedScHandle svc(OpenServiceW(
             scm.get(), kServiceName, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG));
+        if (!svc && GetLastError() == ERROR_ACCESS_DENIED)
+            svc.reset(OpenServiceW(scm.get(), kServiceName, SERVICE_QUERY_STATUS));
+        if (!svc && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) info.statusKnown = true;
         if (svc) {
             info.installed = true;
 
@@ -609,6 +613,7 @@ ServiceStatusInfo queryServiceStatus() {
                     sizeof(ssp),
                     &bytesNeeded)) {
                 info.running = (ssp.dwCurrentState == SERVICE_RUNNING);
+                info.statusKnown = info.running || ssp.dwCurrentState == SERVICE_STOPPED;
             }
 
             info.startType = mapStartType(readStartType(svc.get()));
@@ -625,6 +630,8 @@ std::string formatStatusJsonFields(const ServiceStatusInfo &st) {
     out += st.installed ? "true" : "false";
     out += ",\"running\":";
     out += st.running ? "true" : "false";
+    out += ",\"statusKnown\":";
+    out += st.statusKnown ? "true" : "false";
     out += ",\"startType\":";
     out += jsonQuoteUtf8(st.startType);
     out += ",\"hostPid\":";

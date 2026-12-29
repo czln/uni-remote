@@ -111,6 +111,7 @@
       <div class="notice-strip-inner win-mode-inner">
         <span class="win-mode-copy">
           <svg class="icon" aria-hidden="true"><use id="win-mode-icon" href="#i-alert"/></svg>
+          <strong data-i18n="ui.winMode.localHost">本机被控</strong>
           <span id="win-mode-text" data-i18n="ui.winMode.userNotice">当前为非系统服务模式：遇到 UAC 安全桌面弹窗时无法远程查看或点击，将自动暂停画面并提示控制端。</span>
         </span>
         <button type="button" id="win-mode-switch" class="secondary" data-i18n="ui.winMode.switchBtn">切换系统服务模式</button>
@@ -148,7 +149,7 @@
         <label class="endpoint">
           <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
           <input id="host" aria-label="目标电脑局域网 IP 地址" data-i18n-aria="ui.manual.hostAria" aria-describedby="connect-error" type="text" autocomplete="off" maxlength="32" spellcheck="false" placeholder="输入局域网 IP 地址，可附端口（回车直连）" data-i18n-placeholder="ui.manual.hostPlaceholder" required>
-          <button class="primary" id="connect" type="submit"><span data-i18n="ui.action.connect">连接</span><svg class="icon" aria-hidden="true"><use href="#i-return"/></svg></button>
+          <button class="primary" id="connect" type="submit" aria-describedby="connect-error"><span data-i18n="ui.action.connect">连接</span><svg class="icon" aria-hidden="true"><use href="#i-return"/></svg></button>
         </label>
       </form>
       <p id="connect-error" role="alert" aria-atomic="true"></p>
@@ -250,6 +251,13 @@
                   </span>
                   <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。" data-i18n-aria-desc="ui.advanced.localCursorTooltip">
                 </label>
+                <label class="video-choice" id="swap-ctrl-meta-choice" hidden>
+                  <span class="choice-copy">
+                    <strong data-i18n="ui.advanced.swapCtrlMetaTitle">交换 Ctrl 与 Win 键</strong>
+                    <small data-i18n="ui.advanced.swapCtrlMetaDesc">仅控制 Mac 时生效。Ctrl 对应 Command，Win 对应 Control。</small>
+                  </span>
+                  <input type="checkbox" id="swap-ctrl-meta">
+                </label>
                 <label class="video-choice slot-choice" id="encoder-slots-choice" title="仅用于原生桌面 60/120 FPS 档。2 帧流水优先满帧吞吐，1 帧零排队减少编码器内排队延迟。下次连接生效。" data-i18n-title="ui.advanced.encoderSlotsTooltip">
                   <span class="choice-copy">
                     <strong data-i18n="ui.advanced.encoderSlotsTitle">编码流水</strong>
@@ -265,7 +273,7 @@
                 <label class="video-choice" id="virtual-exclusive-choice" title="使用独立主屏时临时停用被控端的其他物理显示器，断开后自动恢复原布局。仅对 Windows 有效，下次连接生效。" data-i18n-title="ui.advanced.virtualExclusiveTooltip">
                   <span class="choice-copy">
                     <strong data-i18n="ui.advanced.virtualExclusiveTitle">使用独立主屏时关闭物理屏</strong>
-                    <small data-i18n="ui.advanced.virtualExclusiveDesc">临时停用其他物理显示器，断开自动恢复（仅对 Windows 有效）</small>
+                    <small data-i18n="ui.advanced.virtualExclusiveDesc">临时停用被控端的其他物理屏，断开后恢复（仅对 Windows 有效）</small>
                   </span>
                   <input type="checkbox" id="virtual-exclusive" checked aria-description="使用独立主屏时临时停用被控端的其他物理显示器，断开后自动恢复原布局。仅对 Windows 有效，下次连接生效。" data-i18n-aria-desc="ui.advanced.virtualExclusiveTooltip">
                 </label>

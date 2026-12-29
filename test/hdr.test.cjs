@@ -175,7 +175,8 @@ test('shared native headers keep 72B URV1 wire packet untouched and expose exact
 
   const abi = fs.readFileSync(bridgeApiPath, 'utf8');
   assert.match(abi, /UR_BRIDGE_API bool ur_enable_hdr\(UrEndpoint \*endpoint\);/);
-  assert.match(abi, /#ifdef __APPLE__[\s\S]*UR_BRIDGE_API bool ur_display_hdr\(uint32_t display\);[\s\S]*UR_BRIDGE_API bool ur_viewer_hdr\(uint64_t view\);[\s\S]*#endif \/\/ __APPLE__/);
+  assert.match(abi, /#ifdef __APPLE__[\s\S]*UR_BRIDGE_API bool ur_display_hdr\(uint32_t display\);[\s\S]*#endif \/\/ __APPLE__/);
+  assert.match(abi.split('#ifdef __APPLE__')[0], /UR_BRIDGE_API bool ur_viewer_hdr\(uint64_t view\);/);
   assert.match(abi, /#ifdef _WIN32[\s\S]*UR_BRIDGE_API bool ur_win_hdr_supported\(bool virtualDisplay, uint32_t displayId\);[\s\S]*UR_BRIDGE_API bool ur_win_vdd_set_hdr\(bool enable\);[\s\S]*#endif \/\/ _WIN32/);
 });
 

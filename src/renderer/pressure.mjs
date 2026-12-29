@@ -1,7 +1,6 @@
 // Describe concurrent observations only. A gap between stages does not
 // identify a cause or a packet loss percentage. No samples leave the viewer.
-import '../shared/i18n-perf.mjs';
-import { t } from '../shared/i18n.mjs';
+import { perfText } from '../shared/i18n-perf.mjs';
 
 const valid=n=>Number.isFinite(n) && n>=0;
 const capped=fps=>[30,60,120].some(limit=>Math.abs(limit-fps)<=limit*.08);
@@ -11,7 +10,7 @@ function tail(history) {
   let span=0,next,counter;
   for (let i=history.length-1;i>=0 && recent.length<5;i--) {
     const s=history[i];
-    if (!s || typeof s!=='object' || Array.isArray(s)) break;
+    if (!s || typeof s!=='object' || Array.isArray(s) || s.transport!==history.at(-1).transport) break;
     const dt=s.intervalMs??1000;
     if (!valid(dt) || dt<250 || dt>2500 || (span+=dt)>5500) break;
     if (valid(s.elapsedMs)) {
@@ -68,6 +67,7 @@ export function pressureHint(history) {
   if (samples.length<3) return '';
   const last=samples.at(-1),active=rates.map(k=>last[k]).filter(valid);
   if (active.length && Math.max(...active)<=4) return '';
+  const t = key => perfText(last.transport, key);
   const sustained=fn=>fn(last) && samples.filter(fn).length>=3;
   const short=(a,b,limited=true)=>s=>valid(s[a]) && valid(s[b]) && (!limited || !capped(s[b])) &&
     s[a]>=10 && s[a]-s[b]>=6 && s[b]<s[a]*.7;

@@ -31,24 +31,43 @@ export function mapPoint(rect,w,h,x,y,clamp=false) {
   return {x:limit(x),y:limit(y)};
 }
 
-function isDarwinPlatform(platform, getPlatform) {
+function controllerPlatform(platform, getPlatform) {
   const value = typeof getPlatform === 'function' ? getPlatform() : platform;
-  if (typeof value === 'string' && value) return value === 'darwin';
+  if (typeof value === 'string' && value) return value;
   if (typeof navigator === 'object' && navigator &&
       typeof navigator.platform === 'string' && navigator.platform &&
       !/^Node\.js\b/i.test(navigator.userAgent || '')) {
-    return /Mac/i.test(navigator.platform);
+    return /Mac/i.test(navigator.platform) ? 'darwin' : /^Win/i.test(navigator.platform) ? 'win32' : '';
   }
-  return true;
+  return 'darwin';
 }
 
-export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false,platform,getPlatform}={}) {
+const swappedModifiers=new Map([
+  ['ControlLeft','MetaLeft'], ['ControlRight','MetaRight'],
+  ['MetaLeft','ControlLeft'], ['MetaRight','ControlRight']
+]);
+
+// Resolve local shortcuts against physical modifiers before any remap.
+function localShortcut(platform,{code,metaKey,ctrlKey,altKey,shiftKey}) {
+  if (metaKey && code==='Tab') return true;
+  if (platform==='darwin') return metaKey &&
+    (code==='KeyQ' || code==='KeyW' || (ctrlKey && !altKey && !shiftKey && code==='KeyF'));
+  if (platform!=='win32' || ctrlKey) return false;
+  if (metaKey) return shiftKey && !altKey && code==='KeyS'; // Windows snipping tool
+  return altKey && ['Tab','F4','Space','Escape'].includes(code);
+}
+
+export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false,isPaused=()=>false,
+  platform,getPlatform,getPeerPlatform,swapCtrlMeta}={}) {
   const interval=Number.isFinite(moveIntervalMs)&&moveIntervalMs>0?moveIntervalMs:MOVE_INTERVAL_MS;
-  const keys=new Set();
+  // Remember the wire code chosen on the physical down. A release must match
+  // it even if the local preference or a peer label changes in the meantime.
+  const keys=new Map();
   // DOM button indices are left/middle/right, while buttons uses left/right/middle.
   const masks=[1,4,2];
   const ac=new AbortController();
   const {signal}=ac;
+  const page=video.ownerDocument ?? globalThis.document;
   let buttons=0, pointerId=null, timer=null, move=null, lastMoveAt=-Infinity, stopped=false;
   let lastRaw=null, cachedRect=null, rectObserver=null;
   const invalidateRect=()=>{cachedRect=null;};
@@ -73,13 +92,21 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     }
     move=null;
   }
+  function active() {
+    // Windows can deliver wheel/hover messages to an inactive window after
+    // blur. Recheck the host's desktop state on delayed moves as well, since
+    // a UAC pause can leave the viewer focused.
+    if (!isPaused() && !video.inert && !page?.hidden && page?.hasFocus?.()!==false) return true;
+    if (keys.size || pointerId!==null || move) reset();
+    return false;
+  }
   function flush() {
     if (timer!==null) {
       clearTimeout(timer);
       timer=null;
     }
     const pending=move;
-    if (!pending) return;
+    if (!pending || !active()) return;
     move=null;
     lastMoveAt=now();
     send(pending);
@@ -150,6 +177,7 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   }
   video.addEventListener('contextmenu',e=>e.preventDefault(),{signal});
   video.addEventListener('pointerrawupdate',e=>{
+    if (!active()) return;
     if (pointerId!==null && pointerId!==e.pointerId) return;
     if (pointerId===null && e.buttons) return;
     const allowed=isLogin()?1:7;
@@ -161,6 +189,7 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     scheduleMove(p);
   },{signal});
   video.addEventListener('pointermove',e=>{
+    if (!active()) return;
     if (pointerId!==null && pointerId!==e.pointerId) return;
     // The intermediate transitions of a chord arrive as pointermove, not down/up.
     // Never adopt a button that was first pressed outside the image.
@@ -171,11 +200,11 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     }
     const p=point(e);
     if (!p) {
-      if (pointerId!==null && isLogin() && !(e.buttons&1)) reset();
+      if (pointerId!==null && !(e.buttons&buttons)) reset();
       return;
     }
     if (pointerId!==null && updateButtons(e.buttons,p)) {
-      if (!buttons && isLogin()) releaseCapture();
+      if (!buttons) releaseCapture();
       return;
     }
     if (lastRaw && lastRaw.pointerId===e.pointerId) {
@@ -190,18 +219,19 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
     scheduleMove(p);
   },{signal});
   function press(e) {
+    if (!active()) return;
     if (isLogin() && e.button!==0) return e.preventDefault();
     if (pointerId!==null || !masks[e.button]) return;
     const p=point(e); if (!p) return;
     e.preventDefault();
-    video.focus();
+    video.focus({preventScroll:true});
     try {video.setPointerCapture(e.pointerId);} catch {return;}
     pointerId=e.pointerId;
     updateButtons(masks[e.button],p);
   }
   video.addEventListener('pointerdown',press,{signal});
   video.addEventListener('pointerup',e=>{
-    if (pointerId!==e.pointerId) return;
+    if (pointerId!==e.pointerId || !active()) return;
     if (isLogin() && (e.buttons&1)) return;
     const p=point(e); if (!p) return reset();
     e.preventDefault();
@@ -213,27 +243,34 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   video.addEventListener('lostpointercapture',lost,{signal});
   video.addEventListener('wheel',e=>{
     e.preventDefault();
-    if (isLogin()) return;
+    if (!active() || isLogin()) return;
     const p=point(e); if(!p) return;
+    const unit=e.deltaMode===1?16:1;
+    const x=e.deltaX*(e.deltaMode===2?(video.clientWidth ?? getRect().width):unit);
+    const y=e.deltaY*(e.deltaMode===2?(video.clientHeight ?? getRect().height):unit);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || (!x && !y)) return;
+    // Match the host's per-axis validation limit, including page scrolling.
+    const limit=value=>Math.max(-10000,Math.min(10000,value));
     flush();
-    const multiplier=e.deltaMode===1?16:e.deltaMode===2?video.clientHeight:1;
-    send({type:'wheel',dx:e.deltaX*multiplier,dy:e.deltaY*multiplier,...p});
+    send({type:'wheel',dx:limit(x),dy:limit(y),...p});
   },{passive:false,signal});
   function release(code) {
-    if (!keys.delete(code) || (isLogin() && !loginKeys.has(code))) return;
+    const wire=keys.get(code);
+    if (!keys.delete(code) || (isLogin() && !loginKeys.has(wire))) return;
     flush();
-    send({type:'key',code,down:false});
+    send({type:'key',code:wire,down:false});
   }
   function releaseChord() {
     // macOS may omit the keyup of normal keys while Command is held.
-    for (const code of [...keys]) if (!/^(Meta|Shift|Alt|Control)(Left|Right)$/.test(code)) release(code);
+    for (const code of [...keys.keys()]) if (!/^(Meta|Shift|Alt|Control)(Left|Right)$/.test(code)) release(code);
   }
   function key(e,down) {
+    if (!active()) return;
     const code=e.code;
-    const darwin=isDarwinPlatform(platform,getPlatform);
-    const local=e.metaKey && (darwin
-      ? (['KeyQ','KeyW','Tab'].includes(code) || (e.ctrlKey && !e.altKey && !e.shiftKey && code==='KeyF'))
-      : code==='Tab');
+    const source=controllerPlatform(platform,getPlatform);
+    const mac=source==='darwin';
+    const meta=code==='MetaLeft' || code==='MetaRight';
+    const local=localShortcut(source,e);
     if (!local) e.preventDefault();
     if (!code) return;
     // Login sends physical codes. Dropping only the modifier would turn
@@ -242,31 +279,39 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
       // Command never enters the login key set. Release earlier ordinary
       // presses here because their keyup can be swallowed by macOS. The
       // flag also covers focus changes that hid Command's own keydown.
-      if (down && !e.repeat && (e.metaKey || code==='MetaLeft' || code==='MetaRight')) releaseChord();
+      if (mac && down && !e.repeat && (e.metaKey || meta)) releaseChord();
       if (!loginKeys.has(code)) return;
       if (!down) return release(code);
       // Both authentication receivers expect distinct physical transitions.
       if (e.metaKey || e.altKey || e.ctrlKey || e.repeat || keys.has(code)) return;
     }
     if (local) {
-      if (down && !e.repeat && code==='KeyF' && keys.size) reset();
+      if (down && !e.repeat && (code==='KeyF' || source==='win32') && (keys.size || buttons)) reset();
+      if (!down) release(code);
       return;
     }
     // A held key can outlive login or focus. Ignore orphan events before
     // Command recovery so they cannot release keys in the new session.
     if ((!down || e.repeat) && !keys.has(code)) return;
-    if (code==='MetaLeft' || code==='MetaRight') {
-      if (!down && !e.metaKey) releaseChord();
+    if (meta) {
+      if (mac && !down && !e.metaKey) releaseChord();
     } else if (!e.metaKey && (keys.has('MetaLeft') || keys.has('MetaRight'))) {
-      // Recover if the OS swallowed Command-up itself.
-      releaseChord();
+      // Recover a missing Command/Win release. Windows still delivers the
+      // other keys' repeats and releases, even when Win maps to Control.
+      if (mac) releaseChord();
       release('MetaLeft'); release('MetaRight');
     }
     if (!down) return release(code);
-    if (e.metaKey && !e.repeat && keys.has(code)) release(code);
+    if (mac && e.metaKey && !e.repeat && keys.has(code)) release(code);
     flush();
-    keys.add(code);
-    send({type:'key',code,down:true});
+    let wire=keys.get(code);
+    if (!wire) {
+      const swap=source==='win32' && !isLogin() && swappedModifiers.has(code) &&
+        getPeerPlatform?.()==='darwin' && swapCtrlMeta?.()===true;
+      wire=swap ? swappedModifiers.get(code) : code;
+      keys.set(code,wire);
+    }
+    send({type:'key',code:wire,down:true});
   }
   video.addEventListener('keydown',e=>key(e,true),{signal});
   video.addEventListener('keyup',e=>key(e,false),{signal});
@@ -275,9 +320,9 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   window.addEventListener('pagehide',reset,{signal});
   window.addEventListener('resize',invalidateRect,{signal,passive:true});
   window.addEventListener('scroll',invalidateRect,{signal,passive:true});
-  if (typeof document!=='undefined') {
-    document.addEventListener('visibilitychange',()=>{
-      if (document.hidden) reset();
+  if (page) {
+    page.addEventListener('visibilitychange',()=>{
+      if (page.hidden) reset();
     },{signal});
   }
   return reset;

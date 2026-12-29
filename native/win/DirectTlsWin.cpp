@@ -767,7 +767,9 @@ public:
             if (!failReason_) failReason_ = reason ? reason : stopped;
             recvRing_.release();
             clearSendQueuesLocked();
-            wipeSecretsLocked();
+            // The I/O worker can still be inside the application handshake.
+            // It clears both proofs before exit, or the destructor does if
+            // the worker never started.
         }
         signalWake();
         recvCv_.notify_all();
@@ -1451,11 +1453,12 @@ private:
         ScopedMmcssBoost mmcssBoost;
 
         bool ok = server_ ? acceptMatchingPeer() : waitClientConnected();
-        if (ok && !shouldStop()) {
+        ok = ok && !shouldStop();
+        if (ok) {
             qosFlow_.attach(sock_);
             ok = driveTlsHandshake();
         }
-        if (ok) ok = driveAppHandshake();
+        if (ok) ok = !shouldStop() && driveAppHandshake();
 
         if (!ok) {
             failInternal(ioError);
@@ -1465,17 +1468,16 @@ private:
 
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (closed_ || failed_) {
-                cleanupNetworkOnIoThread();
-                return;
-            }
-            handshakeComplete_ = true;
+            ok = !closed_ && !failed_;
+            handshakeComplete_ = ok;
             wipeSecretsLocked();
         }
         recvCv_.notify_all();
         sendCv_.notify_all();
 
-        runMediaLoop();
+        // Cleanup also takes mu_. A cancel racing the last proof must
+        // release it before closing sockets or the owner can never join.
+        if (ok) runMediaLoop();
         cleanupNetworkOnIoThread();
     }
 

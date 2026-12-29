@@ -36,6 +36,7 @@ const {createHudOverlayController}=require('./hud-overlay.cjs');
 const {createWifiProbe}=require('./wifi-probe.cjs');
 const {createServiceHostIpc,createStopEventWatcher,parseStopEventName,isWinSessionLocked}=require('./win-service-host.cjs');
 const {createWinServiceClient,isProcessElevated}=require('./win-service-client.cjs');
+const {createWinViewerLease}=require('./win-viewer-lease.cjs');
 
 const page=path.join(__dirname,'../renderer/index.html');
 const isMac=process.platform==='darwin';
@@ -207,7 +208,18 @@ async function boot() {
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
   const canViewLogin=!!(native && machine?.inventory);
   const canAuthenticate=canViewLogin && machine.canHostLogin===true;
+  let serviceHostState=null,winService=null,viewerLease=null;
+  let serviceChecking=isWin,serviceConfirmed=false,serviceQueryFailed=false,needsLocalReload=false;
+  const serviceActive=()=>state.winService?.mode==='service';
+  function serviceTrust() {
+    if (serviceActive()) return winService?.connected && winService.lastHostStatus || {};
+    // Do not open a potentially stale copy of the sharing pins until the
+    // service status and, after a handoff, the local identity are known.
+    return serviceConfirmed && !serviceQueryFailed && !needsLocalReload ? null : {};
+  }
   const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
+    serviceTrust:isWin ? serviceTrust : undefined,
+    viewerIndependentDisplay:isWin ? native?.directTlsViewer===true : undefined,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
     lockScreen:canViewLogin,hostLockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
@@ -224,14 +236,12 @@ async function boot() {
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,nativeVideo:!!native,
+    nativeViewer:!!native && (!isWin || native.directTlsViewer===true),
     canHostLogin:canAuthenticate,
     nativeAudio:native?.audioViewer===true,
     nativeHdr:native?.hdrViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
     permissions:permissions(),canPost:access.canPost(),wifi:wifiProbe.current(),session:null,error:''};
-  let serviceHostState=null;
-  let winService=null;
-  let needsLocalReload=false;
   if (isWin && !viewerProfile) {
     state.winService={
       supported:false,
@@ -243,7 +253,6 @@ async function boot() {
       error:'',hostError:''
     };
   }
-  const serviceActive=()=>state.winService?.mode==='service';
   if (review && app.commandLine.hasSwitch('review-headless') && native) {
     const target=app.commandLine.getSwitchValue('review-login');
     if (allowed(target)) state.reviewTarget=target+':'+PORT;
@@ -294,7 +303,8 @@ async function boot() {
   local=()=>available() && mode()==='desktop' && !state.session && !firstLogin?.busy;
   canChoose=()=>!hostingChanges && !server && !state.enabled;
   readStartup();
-  const canHost=()=>!viewerProfile && state.enabled && !firstLogin?.busy && mode()!=='blocked';
+  const canHost=()=>!viewerProfile && !serviceActive() && !serviceQueryFailed && !viewerLease?.busy() &&
+    state.enabled && !firstLogin?.busy && mode()!=='blocked';
   wc.on('before-input-event',(_event,key)=>{
     const watching=state.session?.role==='viewer' && state.session.phase==='streaming';
     const localMacShortcut=isMac && key.meta && (
@@ -336,15 +346,25 @@ async function boot() {
     }
   }
   function update(){
+    if (disposed) return;
     if (state.session?.phase==='handoff') {
       activeDisplay=undefined;
       endActivity();
     }
     if (serviceActive() && serviceHostState) {
       mergeServiceState(state,serviceHostState,controller.active);
-    } else {
-      state.trusted=pairing.trusted();
     }
+    if (isWin) {
+      try { state.trusted=pairing.viewerTrusted(); }
+      catch {
+        state.trusted=[];
+        needsLocalReload=true;
+        state.error=t('core.app.reloadTrustedFailed');
+      }
+      state.viewerPending=serviceChecking || viewerLease?.pending===true;
+      state.viewerBusy=!!(state.winService?.busy || (!state.viewerPending && viewerLease?.busy()));
+      state.viewerUnavailable=winViewerIssue();
+    } else state.trusted=pairing.trusted();
     state.addresses=interfaces().map(i=>i.address);
     if (background) {
       const s=state.session;
@@ -414,7 +434,8 @@ async function boot() {
     request:payload=>emit('exportPull',payload),
     notify:(id,message,token)=>emit('exportResult',{id,message,token})
   });
-  const onEnd=(_role,{resuming=false}={})=>{
+  const onEnd=(role,{resuming=false}={})=>{
+    if (role==='viewer' && !resuming) viewerLease?.end();
     hudOverlay?.clear();
     fullscreenTopMonitor?.stop();
     endActivity();
@@ -422,7 +443,7 @@ async function boot() {
     activeDisplay=undefined;
     const savedBounds=preVirtualBounds;
     preVirtualBounds=null;
-    if (platform==='win32') { try { native?.winVddSetHdr?.(false); } catch {} }
+    if (isWin && role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
     const released=primary?.release();
     stopBlocker();
     if(!disposed) {
@@ -599,7 +620,7 @@ async function boot() {
 
   async function enable(value,restore=false) {
     if (viewerProfile || selection?.busy) return;
-    if (serviceActive() && value) return;
+    if ((serviceActive() || serviceQueryFailed) && value) return;
     ++hostingChanges;
     try {
       if (value && needsLocalReload) await reloadLocalPairing();
@@ -773,10 +794,30 @@ async function boot() {
     }
     if (!disposed) {readStartup();update();}
   }
+  function winViewerIssue() {
+    if (native && !state.nativeViewer) return t('main.session.winViewerUnavailable');
+    if (serviceQueryFailed) return t('main.winServiceClient.queryFailed');
+    if (!serviceActive() && needsLocalReload) return t('core.app.reloadTrustedFailed');
+    return viewerLease?.issue() || '';
+  }
   function applyWinServiceStatus(wsStatus,errorText) {
     if (!state.winService) return;
+    serviceQueryFailed=Boolean(wsStatus?.supported && wsStatus.error);
+    if (serviceQueryFailed) {
+      state.winService.error=wsStatus.error;
+      return;
+    }
+    serviceConfirmed=true;
     const running=wsStatus?.running===true;
-    if (running) needsLocalReload=true;
+    if (running) {
+      needsLocalReload=true;
+      if (!serviceActive() && (server || hostingChanges)) {
+        ++listenEpoch;
+        const oldServer=server;
+        server=undefined;
+        stopIncoming(state,oldServer,controller);
+      }
+    }
     state.winService.supported=wsStatus?.supported===true;
     state.winService.installed=wsStatus?.installed===true;
     state.winService.running=running;
@@ -789,11 +830,23 @@ async function boot() {
       if (hadServiceSession) state.session=null;
       if (!server) state.enabled=false;
     }
+    viewerLease?.changed();
   }
   function applyServiceHostSnapshot(snapshot) {
-    if (disposed || !snapshot || !serviceActive()) return;
+    if (disposed || !snapshot || !winService?.connected) return;
+    if (!serviceActive()) {
+      // A service restarted outside the app. Confirm via SCM before
+      // switching roles, and prevent any unreserved viewer from continuing.
+      if (!serviceChecking && !state.winService.busy) {
+        if (controller.active?.view?.role==='viewer') controller.stop(t('main.winServiceHost.notViewerOwner'));
+        void handleWinServiceAction('refresh').catch(()=>{});
+      }
+      return;
+    }
+    snapshot=winService.lastHostStatus || snapshot;
     const prevPairingId=serviceHostState?.session?.phase==='pairing' ? serviceHostState.session.id : null;
     serviceHostState=snapshot;
+    viewerLease?.changed();
     if (snapshot.session?.phase==='pairing' && snapshot.session.id!==prevPairingId &&
         available() && !win.isDestroyed() && !win.isVisible()) {
       win.showInactive();
@@ -801,18 +854,11 @@ async function boot() {
     update();
   }
   function handleServicePipeDisconnect() {
-    if (disposed || !winService || !state.winService || state.winService.busy) return;
-    void winService.queryStatus().then(wsStatus=>{
-      if (disposed || !state.winService || state.winService.busy) return;
-      const wasService=serviceActive();
-      applyWinServiceStatus(wsStatus);
-      if (wasService && !serviceActive()) {
-        if (!controller.active) state.session=null;
-        state.enabled=false;
-        lan?.refresh();
-        update();
-      }
-    }).catch(()=>{});
+    if (disposed || !winService || !state.winService) return;
+    viewerLease?.changed();
+    update();
+    if (state.winService.busy || serviceChecking) return;
+    void handleWinServiceAction('refresh').catch(()=>{});
   }
   async function reloadLocalPairing() {
     if (disposed || controller.active || server) throw Error(t('core.app.reloadTrustedFailed'));
@@ -828,31 +874,43 @@ async function boot() {
       throw Error(t('core.app.reloadTrustedFailed'));
     }
   }
-  async function handleWinServiceAction(action) {
-    if (!winService || !state.winService) return {ok:false,error:t('core.app.winServiceUnsupported')};
-    if (state.winService.busy) return {ok:false,error:t('core.app.winServiceBusy')};
-    if (action==='refresh') {
-      state.winService.error='';
-      const wsStatus=await winService.queryStatus();
+  async function refreshWinService() {
+    serviceChecking=true;
+    update();
+    try {
+      const status=await winService.queryStatus();
+      if (disposed) return {ok:false,error:t('core.app.windowClosed')};
       const wasService=serviceActive();
-      applyWinServiceStatus(wsStatus,wsStatus.error || '');
+      applyWinServiceStatus(status,status.error || '');
+      if (serviceQueryFailed) return {ok:false,error:status.error};
       if (serviceActive()) {
         try {
+          const connected=winService.connected;
           await winService.connectPipe({keepReconnecting:true});
-          void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
-          const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
-          if (snap) serviceHostState=snap;
-        } catch {}
+          if (!connected) void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
+          const snapshot=await winService.sendCommand('status',{},{autoConnect:false,timeoutMs:2500});
+          if (!snapshot || !winService.connected) throw Error();
+          applyServiceHostSnapshot(snapshot);
+        } catch {
+          return {ok:false,error:t('main.winServiceClient.pipeConnectFailed')};
+        }
       } else if (wasService || needsLocalReload) {
         winService.disconnectPipe();
-        try {await reloadLocalPairing();}
-        catch (error) {warn(error.message);return {ok:false,error:error.message};}
+        try { await reloadLocalPairing(); }
+        catch (error) { warn(error.message);return {ok:false,error:error.message}; }
       }
-      lan?.refresh();
-      update();
       return {ok:true,winService:{...state.winService}};
+    } finally {
+      serviceChecking=false;
+      if (!disposed) { lan?.refresh();update(); }
     }
-    const hasActiveSession=()=>Boolean(controller.active || serviceHostState?.session || state.session);
+  }
+  async function handleWinServiceAction(action) {
+    if (!winService || !state.winService) return {ok:false,error:t('core.app.winServiceUnsupported')};
+    if (state.winService.busy || serviceChecking || viewerLease?.pending)
+      return {ok:false,error:t('core.app.winServiceBusy')};
+    if (action==='refresh') return refreshWinService();
+    const hasActiveSession=()=>Boolean(controller.active || serviceHostState?.session || state.session || viewerLease?.busy());
     if (action==='install' || action==='start') {
       if (hasActiveSession()) {
         state.winService.error=t('core.app.winServiceActiveSessionEnable');
@@ -941,6 +999,17 @@ async function boot() {
       onDisconnect:handleServicePipeDisconnect
     });
     state.winService.supported=winService.supported;
+    viewerLease=createWinViewerLease({
+      client:winService,serviceActive,update,warn,
+      async refresh() {
+        const result=await refreshWinService();
+        if (!result.ok) throw Error(result.error);
+      },
+      available:()=>available() && !state.session && !controller.active && !serviceChecking &&
+        !state.winService.busy && !winViewerIssue() && (!recovery || recovery.ready()),
+      connect:({host,port,quality})=>controller.connect(host,port,quality),
+      stop:message=>{ if (controller.active?.view?.role==='viewer') controller.stop(message); }
+    });
   }
   const handleWinServiceIpc=async(event,payload)=>{
     if (disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame) {
@@ -960,7 +1029,8 @@ async function boot() {
   function handle(event,action,payload,id) {
     if(disposed || event.sender!==wc || event.senderFrame!==wc.mainFrame || selection?.busy) return;
     if (recovery && !recovery.ready() && action!=='stop') return;
-    if (state.winService?.busy && ['allow','connect','forget'].includes(action)) return;
+    if ((state.winService?.busy || serviceChecking || viewerLease?.pending) &&
+        ['allow','connect','forget'].includes(action)) return;
     if (viewerProfile && ['loginItem','firstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
     try {
       switch(action) {
@@ -984,6 +1054,8 @@ async function boot() {
           if (id===undefined) void configureFirstLogin(action,payload);
           return;
         case 'stop':
+          if (!id) { viewerLease?.cancelPending(); return; }
+          if (typeof id!=='string') return;
           if (serviceActive() && !controller.active && serviceHostState?.session?.id===id) {
             const cmd=serviceHostState.session.phase==='pairing' ? 'reject' : 'stopSession';
             void winService.sendCommand(cmd,{id}).then(applyServiceHostSnapshot).catch(err=>warn(err.message || t('core.app.winServiceStopSessionFailed')));
@@ -991,6 +1063,7 @@ async function boot() {
           }
           controller.cancel(id); return;
         case 'approve':
+          if (typeof id!=='string' || !id) return;
           if (serviceActive() && !controller.active && serviceHostState?.session?.id===id &&
               serviceHostState.session.phase==='pairing') {
             const args={id,remember:payload===true};
@@ -1064,12 +1137,15 @@ async function boot() {
         case 'forget':
           if(typeof payload==='string') {
             if (serviceActive()) {
-              void winService.sendCommand('forget',{id:payload})
-                .then(snap=>{
-                  try { pairing.forget(payload); } catch {}
-                  applyServiceHostSnapshot(snap);
-                })
-                .catch(err=>warn(err.message || t('core.app.winServiceForgetFailed')));
+              const shared=serviceHostState?.trusted?.some(peer=>peer.id===payload);
+              try { pairing.forget(payload); }
+              catch { warn(t('core.app.winServiceForgetFailed')); }
+              update();
+              if (shared) {
+                void winService.sendCommand('forget',{id:payload})
+                  .then(applyServiceHostSnapshot)
+                  .catch(err=>warn(err.message || t('core.app.winServiceForgetFailed')));
+              }
               return;
             }
             try { pairing.forget(payload);firstLogin?.revoke(payload);readStartup();update(); }
@@ -1102,7 +1178,11 @@ async function boot() {
             return;
           }
           refreshWifi();
-          controller.connect(payload.host,payload.port,payload.quality);
+          if (viewerLease) {
+            const issue=winViewerIssue();
+            if (issue) return warn(issue);
+            void viewerLease.dial(payload).catch(error=>warn(error.message || t('core.app.actionFailedRetry')));
+          } else controller.connect(payload.host,payload.port,payload.quality);
           return;
         default: controller.command(id,action,payload);
       }
@@ -1120,6 +1200,7 @@ async function boot() {
   const handlers=Object.entries(powerEvents).map(([event,change])=>[event,()=>{
     change();
     if (event==='lock-screen' || event==='suspend') {
+      viewerLease?.cancelPending();
       controller.active?.input?.freeze?.();
       controller.stop(t('core.app.lockedOrSleepSharing'));
     }
@@ -1129,12 +1210,20 @@ async function boot() {
   for(const [event,handlePower] of handlers) powerMonitor.on(event,handlePower);
   const displayEvents=['display-removed','display-added','display-metrics-changed'];
   for(const event of displayEvents) screen.on(event,checkEnvironment);
-  const refreshWindowHdr=()=>{
+  let hdrMoveTimer;
+  const checkWindowHdr=()=>{
+    hdrMoveTimer=undefined;
     if (disposed || win.isDestroyed()) return;
     const supported=native?.hdrViewer===true;
     if (state.nativeHdr!==supported) { state.nativeHdr=supported; update(); }
   };
-  if (isMac) win.on('move',refreshWindowHdr);
+  const refreshWindowHdr=()=>{
+    // A Windows HDR query enumerates DXGI outputs. Coalesce move events
+    // during a drag without delaying the actual swap-chain color change.
+    if (!isWin) return checkWindowHdr();
+    if (!hdrMoveTimer) hdrMoveTimer=setTimeout(checkWindowHdr,100);
+  };
+  if (isMac || isWin) win.on('move',refreshWindowHdr);
   win.on('focus',()=>{
     if (disposed) return;
     checkEnvironment();
@@ -1157,6 +1246,7 @@ async function boot() {
   }
   recovery=installUIRecovery({app,win,powerMonitor,trace:status,
     stop:()=>{
+      viewerLease?.cancelPending();
       if (serviceActive() && serviceHostState?.session)
         void stopService(serviceHostState.session).catch(onStopError);
       controller.stop(t('core.app.uiUnresponsiveStopped'));
@@ -1170,14 +1260,14 @@ async function boot() {
       update();
     }
   });
-  wc.on('did-start-loading',()=>controller.stop());
+  wc.on('did-start-loading',()=>{viewerLease?.cancelPending();controller.stop();});
   const onThemeUpdated=()=>{
     if (!disposed && !win.isDestroyed()) win.setBackgroundColor(windowBackground(nativeTheme?.shouldUseDarkColors===true));
   };
   nativeTheme?.on?.('updated',onThemeUpdated);
   const onBeforeQuit=()=>{
     stopBlocker();
-    if (platform==='win32') { try { native?.winVddSetHdr?.(false); } catch {} }
+    if (isWin && controller.active?.view?.role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
     try { primary?.release(); } catch {}
   };
   app.once('before-quit',onBeforeQuit);
@@ -1190,33 +1280,24 @@ async function boot() {
     endActivity();
     ipcMain.off('uni:cmd',handle);
     ipcMain.removeHandler('uni-remote:win-service');
+    viewerLease?.cancelPending();
     winService?.close();
     nativeTheme?.off?.('updated',onThemeUpdated);
     clearInterval(check);
     clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
     for(const event of displayEvents) screen.off(event,checkEnvironment);
-    if (isMac) win.off('move',refreshWindowHdr);
+    if (isMac || isWin) win.off('move',refreshWindowHdr);
+    clearTimeout(hdrMoveTimer);
     controller.stop(); try { primary?.release(); } catch {} server?.close(); lan?.close();
   });
   await win.loadFile(page);
   if (disposed) return;
-  if (winService) {
-    const wsStatus=await winService.queryStatus();
-    if (disposed) return;
-    applyWinServiceStatus(wsStatus,wsStatus.error || '');
-    if (serviceActive()) {
-      try {
-        await winService.connectPipe({keepReconnecting:true});
-        void winService.sendCommand('setLocale',{locale:getLocale()}).catch(()=>{});
-        const snap=await winService.sendCommand('status',{},{timeoutMs:2500});
-        if (!disposed && snap) serviceHostState=snap;
-      } catch {}
-    }
-  }
+  if (winService) await refreshWinService();
+  if (disposed) return;
   lan=discover({identity:{name,platform,id:pairing.id},advertise:()=>!serviceActive() && canHost(),
     update:devices=>{state.devices=devices;update();},warn});
-  if (!viewerProfile && !serviceActive() && pref.read()) await enable(true,true);
+  if (!viewerProfile && !serviceActive() && !serviceQueryFailed && !needsLocalReload && pref.read()) await enable(true,true);
   if (!disposed) rebuildMenu();
   update();
   if (backgroundHost && state.enabled) status('listening');
@@ -1286,7 +1367,7 @@ async function bootWinServiceHost() {
       return consoleMode({lockEvent:lockState,asleep:suspended,disposed,canAuthenticate:false,requiresSession:false});
     } catch {return 'blocked';}
   }
-  const canHost=()=>!disposed && state.enabled && mode()==='desktop';
+  const canHost=()=>!disposed && state.enabled && !ipcServer?.viewerReserved && mode()==='desktop';
 
   function stopBlocker() {
     if (blocker===undefined) return;

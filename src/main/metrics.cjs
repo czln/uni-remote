@@ -201,8 +201,11 @@ function sanitizeControlRtt(raw) {
   return finiteInRange(ms, 0, CONTROL_RTT_MAX_MS);
 }
 
-function validDrawableAxis(size,source) {
-  return Number.isInteger(size) && size>=1 && size<=8192 && Number.isSafeInteger(source) && size<=source;
+function validDrawableAxis(size,source,transport) {
+  // A D3D11 swap chain follows the window size even when the video is upscaled.
+  // Metal still caps the texture at the received dimensions.
+  return Number.isInteger(size) && size>=1 && Number.isSafeInteger(source) && source>=1 &&
+    (transport==='d3d11' ? size<=16384 : size<=8192 && size<=source);
 }
 
 function sanitizeMetrics(input) {
@@ -261,15 +264,16 @@ function sanitizeMetrics(input) {
   if (out.displaySync!=null && !NATIVE_TRANSPORTS.has(out.transport)) return null;
   if (out.drawableWidth!=null || out.drawableHeight!=null) {
     // Compare the already sanitized snapshot, never read a getter twice.
-    if (!validDrawableAxis(out.drawableWidth,out.width) || !validDrawableAxis(out.drawableHeight,out.height)) return null;
+    if (!validDrawableAxis(out.drawableWidth,out.width,out.transport) ||
+        !validDrawableAxis(out.drawableHeight,out.height,out.transport)) return null;
   }
   // Only a complete native host report can fill a previously settled viewer row.
   if (out.hostLateMs!=null && (
     !Number.isInteger(out.hostLateMs) || out.hostLateMs<1 || out.hostLateMs>500 ||
     !NATIVE_TRANSPORTS.has(out.transport) || out.hostSampleId==null || out.hostSampleAgeMs==null || out.hostIntervalMs==null
   )) return null;
-  // The viewer can measure time on screen only with calibrated, continuous
-  // presentations. Missing coverage must never look like a zero-delay sample.
+  // Weight only calibrated, continuous presentation intervals. D3D11 uses
+  // successful Present returns. Missing coverage is not a zero-delay sample.
   const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
     visibleAgeOver100Pct:over100, visibleAgeDurationMs:span}=out;
   if (p95!=null || over50!=null || over100!=null || span!=null) {

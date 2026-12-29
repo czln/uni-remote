@@ -1,5 +1,5 @@
-import '../shared/i18n-perf.mjs';
-import { t, translateKnownMessage } from '../shared/i18n.mjs';
+import { perfText } from '../shared/i18n-perf.mjs';
+import { t as translate, translateKnownMessage } from '../shared/i18n.mjs';
 import {pressureHint} from './pressure.mjs';
 import {evaluateWifiDiagnostics} from './wifi-diagnostics.mjs';
 
@@ -140,7 +140,7 @@ function visiblePercent(v) {
 function hasVisibleAge(s) {
   const {visibleAgeP95Ms:p95, visibleAgeOver50Pct:over50,
     visibleAgeOver100Pct:over100, visibleAgeDurationMs:duration} = s;
-  return s.metal && s.ageSamples >= 1 && s.clockBoundMs != null && s.clockBoundMs >= 0 &&
+  return s.native && s.ageSamples >= 1 && s.clockBoundMs != null && s.clockBoundMs >= 0 &&
     s.presentIntervalSamples >= 1 && s.presentFps > 0 && !s._framesUnchanged &&
     (s.lastFrameAgoMs == null || s.lastFrameAgoMs <= 500) &&
     duration > 0 && duration <= 10000 && p95 != null && p95 >= 0 && p95 <= 10500 &&
@@ -166,7 +166,7 @@ function fmtCount(v) {
   return v == null ? '—' : Math.round(v).toLocaleString('en-US');
 }
 
-function buildInputTiming(s, label) {
+function buildInputTiming(s, label, t) {
   const missed = s.inputSuperseded10s > 0 || s.inputExpired10s > 0;
   const counts = [s.inputMatched10s, s.inputSuperseded10s, s.inputExpired10s, s.inputPending];
   const haveCounts = counts.some(n => n != null);
@@ -240,8 +240,8 @@ function normalizeSample(raw, prev, now=performance.now()) {
     sample[key] = num(raw[key]);
   }
   sample.transport=isNativeTransport(raw.transport) ? raw.transport : null;
-  sample.metal=sample.transport!==null;
-  const displaySync=sample.metal && Object.hasOwn(raw,'displaySync') ? raw.displaySync : null;
+  sample.native=sample.transport!==null;
+  const displaySync=sample.native && Object.hasOwn(raw,'displaySync') ? raw.displaySync : null;
   sample.displaySync=typeof displaySync==='boolean' ? displaySync : null;
   sample.codec = cleanText(raw.codec, 24);
   sample.powerEfficientEncoder = typeof raw.powerEfficientEncoder === 'boolean' ? raw.powerEfficientEncoder : null;
@@ -352,16 +352,16 @@ function buildSeriesGeometry(xs, history, key, yMax) {
 function createTrendChart({titleKey, ariaLabelKey, gradId, stopTopClass, stopBotClass, areaClass, series}) {
   const wrap = el('div', 'perf-chart-block');
   const head = el('div', 'perf-chart-head');
-  const titleNode = el('span', 'perf-chart-title', t(titleKey));
+  const titleNode = el('span', 'perf-chart-title', translate(titleKey));
   const legend = el('div', 'perf-legend');
   const legendVals = {};
   const legendChips = {};
 
   for (const item of series) {
     const chip = el('span', 'perf-legend-item');
-    if (item.titleKey) chip.title = t(item.titleKey);
+    if (item.titleKey) chip.title = translate(item.titleKey);
     const sw = el('span', 'perf-swatch ' + item.swatchClass);
-    const itemLabel = item.labelKey ? t(item.labelKey) : item.label;
+    const itemLabel = item.labelKey ? translate(item.labelKey) : item.label;
     const val = el('span', '', itemLabel + ' —');
     chip.append(sw, val);
     legend.append(chip);
@@ -374,7 +374,7 @@ function createTrendChart({titleKey, ariaLabelKey, gradId, stopTopClass, stopBot
     'class': 'perf-svg',
     viewBox: '0 0 390 42', preserveAspectRatio:'none',
     role: 'img',
-    'aria-label': t(ariaLabelKey)
+    'aria-label': translate(ariaLabelKey)
   });
 
   const defs = svgEl('defs');
@@ -432,18 +432,21 @@ function createTrendChart({titleKey, ariaLabelKey, gradId, stopTopClass, stopBot
   };
 }
 
-function isToggleShortcut(event) {
+function isToggleShortcut(event, windows) {
   return Boolean(
-    (event.ctrlKey || event.metaKey) &&
+    (windows ? event.ctrlKey && !event.metaKey : event.ctrlKey || event.metaKey) &&
     event.shiftKey &&
     (event.code === 'KeyS' || String(event.key || '').toLowerCase() === 's')
   );
 }
 
 export function createPerformancePanel({video, onExport, onResetInput, onSync, onHudDirty, onVisibilityChange} = {}) {
+  let viewerTransport = null;
+  const t = (key, vars) => perfText(viewerTransport, key, vars);
   const stage = document.getElementById('stage');
   const toggleBtn = document.getElementById('perf-toggle');
-  const defaultToggleTitle = () => t('perf.toggleTitle');
+  const isWindows = () => platform === 'win32' || viewerTransport === 'd3d11';
+  const defaultToggleTitle = () => t(isWindows() ? 'perf.toggleTitleWin' : 'perf.toggleTitle');
   const videoEl = video || document.getElementById('remote-video');
   let hud = document.getElementById('perf-hud');
   if (!hud && stage) {
@@ -480,6 +483,20 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   let wifiInfo = null;
   let lastWifiDiag = null;
   let platform = null;
+
+  // The local platform gives us the labels while waiting for the first sample.
+  // Once it arrives, use the viewer backend even when the host OS differs.
+  function updateTransport() {
+    const next = history.length ? history.at(-1).transport
+      : nativeTarget && platform === 'win32' ? 'd3d11' : null;
+    if (viewerTransport === next) return;
+    const labelsChanged = viewerTransport === 'd3d11' || next === 'd3d11';
+    viewerTransport = next;
+    if (labelsChanged) {
+      lastWifiDiag = null;
+      applyStaticLocale();
+    }
+  }
 
   function markHudDirty(meta) {
     if (open && hud && !hud.hidden) onHudDirty?.(meta);
@@ -828,7 +845,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   }
 
   function readSync(sample) {
-    if (!nativeTarget || !sample.metal) {
+    if (!nativeTarget || !sample.native) {
       if (syncVisible) resetSync(false);
       return;
     }
@@ -970,7 +987,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   function computeWifiDiag() {
     const result = !hud || hud.inert
       ? {kind: 'none', severity: 'none', warnBadge: false, chipText: '', chipState: '', title: '', detail: ''}
-      : evaluateWifiDiagnostics(history, wifiInfo, {platform});
+      : evaluateWifiDiagnostics(history, wifiInfo, {platform: isWindows() ? 'win32' : platform});
     const changed = !lastWifiDiag ||
       lastWifiDiag.kind !== result.kind ||
       lastWifiDiag.severity !== result.severity ||
@@ -1026,7 +1043,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
   }
 
   function computeTargetState(sample) {
-    if (!negotiated && !sample?.metal) {
+    if (!negotiated && !sample?.native) {
       if (lastTarget) {
         targetText = t('perf.pipeline.targetReq', lastTarget);
         targetTitle = t('perf.pipeline.targetReqTitle');
@@ -1039,7 +1056,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     const limit = requestedFps > streamFps ? t('perf.pipeline.limitNote', {fps: requestedFps}) : '';
     const format = negotiated ? t('perf.pipeline.format', {width: negotiated.width, height: negotiated.height, fps: streamFps, limit}) : '';
     const note = limit ? t('perf.pipeline.refreshCapNote') : '';
-    if (sample?.metal) {
+    if (sample?.native) {
       const pixels = (w, h) => w > 0 && h > 0 && Number.isInteger(w) && Number.isInteger(h) ? w + '×' + h : '—';
       const receive = pixels(sample.width, sample.height);
       const shown = pixels(sample.drawableWidth, sample.drawableHeight);
@@ -1169,7 +1186,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
             xs: [], formatLegend: fmtMsUnit, seriesDefs: LATENCY_SERIES_STYLE
           }),
           windowText: t('perf.chart.windowEmpty', {max: MAX_HISTORY}),
-          noteText: t('perf.chart.noteCompat'),
+          noteText: viewerTransport === 'd3d11' ? t('perf.chart.noteWaiting') : t('perf.chart.noteCompat'),
           noteTone: ''
         },
         pipeline: {
@@ -1217,7 +1234,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       (s.fps === 0 && (s.presentFps == null || s.presentFps === 0))
     );
 
-    const hint = s.metal ? pressureHint(history) : '';
+    const hint = s.native ? pressureHint(history) : '';
     let statusText = t('perf.status.live'), statusTone = 'ok';
     if (waitingFirstFrame) {
       statusText = t('perf.status.waiting'); statusTone = 'idle';
@@ -1241,15 +1258,15 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
     const resText = hasResolution ? `${Math.round(s.width)} × ${Math.round(s.height)}` : '—';
     const codecText = s.codec ? s.codec : t('perf.meta.codecPlaceholder');
-    const hwText = s.metal && s.powerEfficientEncoder ? t('perf.meta.hwNative')
+    const hwText = s.native && s.powerEfficientEncoder ? t('perf.meta.hwNative')
       : s.powerEfficientEncoder === true ? t('perf.meta.hwEfficient')
       : s.powerEfficientEncoder === false ? t('perf.meta.hwStandard') : t('perf.meta.hwPlaceholder');
-    const decEffText = s.metal && s.powerEfficientDecoder ? t('perf.meta.decNative')
+    const decEffText = s.native && s.powerEfficientDecoder ? t('perf.meta.decNative')
       : s.powerEfficientDecoder === true ? t('perf.meta.decEfficient')
       : s.powerEfficientDecoder === false ? t('perf.meta.decStandard') : t('perf.meta.decPlaceholder');
 
     let limitText = t('perf.meta.limitPlaceholder'), limitMissing = true, limitTone = '', limitTitle = null;
-    if (s.metal) {
+    if (s.native) {
       const backend = transportLabel(s.transport);
       limitText = backend;
       limitMissing = false;
@@ -1282,7 +1299,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     const ageSamplesLabel = s.ageSamples == null
       ? t('perf.kpi.age.samplesMissing')
       : t('perf.kpi.age.samplesCount', {count: s.ageSamples});
-    const kpiAgeTitle = t(s.metal ? 'perf.kpi.age.titleNative' : 'perf.kpi.age.titleCompat', {samples: ageSamplesLabel});
+    const kpiAgeTitle = t(s.native ? 'perf.kpi.age.titleNative' : 'perf.kpi.age.titleCompat', {samples: ageSamplesLabel});
     const kpiAge = {
       label: t('perf.kpi.age.label'),
       val: fmtMs(s.frameAgeMs),
@@ -1305,8 +1322,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       tone: s.rtt != null && s.rtt >= 80 ? 'bad' : s.rtt != null && s.rtt >= 30 ? 'warn' : ''
     };
 
-    const kpiLoss = s.metal
-      ? buildInputTiming(s, kpiLossLabel)
+    const kpiLoss = s.native
+      ? buildInputTiming(s, kpiLossLabel, t)
       : {
         label: kpiLossLabel,
         val: fmtLoss(s.loss),
@@ -1349,7 +1366,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     } else if (waitingFirstFrame) {
       chartNoteText = t('perf.chart.noteWaiting'); chartNoteTone = 'idle';
     } else {
-      chartNoteText = s.metal ? t('perf.chart.noteNative') : t('perf.chart.noteCompat'); chartNoteTone = '';
+      chartNoteText = s.native ? t('perf.chart.noteNative') : t('perf.chart.noteCompat'); chartNoteTone = '';
     }
 
     // Distinct Stage FPS Pipeline
@@ -1371,7 +1388,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     });
 
     // Stage Delays + Visible Age
-    const visibleAgeVisible = Boolean(nativeTarget && s.metal && !inert);
+    const visibleAgeVisible = Boolean(nativeTarget && s.native && !inert);
     const measured = visibleAgeVisible && hasVisibleAge(s);
     const delayCellsAll = refs.delayDefs.map(([key, labelKey]) => {
       const v = s[key];
@@ -1403,7 +1420,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     });
 
     // Flow Details
-    const flowVisible = Boolean(nativeTarget && s.metal && !inert);
+    const flowVisible = Boolean(nativeTarget && s.native && !inert);
     const flowCause = [];
     const flowCells = FLOW_FIELDS.map(([key, labelKey]) => {
       const value = s[key];
@@ -1450,7 +1467,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
     let healthFreezes;
     let healthFreezesTitle = null;
-    if (s.metal) {
+    if (s.native) {
       const paced = s.captureCoalesced > 0 ? t('perf.health.coalesced', {count: fmtCount(s.captureCoalesced)}) : '';
       const prev = history.at(-2);
       const delta = s.hostSampleId > 0 && s.hostSampleId === prev?.hostSampleId + 1 &&
@@ -1607,6 +1624,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
   function structuralKeyOf(snap) {
     return [
+      viewerTransport === 'd3d11' ? 1 : 0,
       snap.controls.sync.visible ? 1 : 0,
       snap.meta.feedback ? 'fb' : 'chips',
       snap.meta.res.missing ? 0 : 1,
@@ -1882,6 +1900,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     history.length = 0;
     nativeTarget = false;
     lastTarget = null;
+    updateTransport();
     setLatestFrame(false, undefined, false);
     setEncoderSlots(undefined, undefined, false);
     resetSync(false);
@@ -1905,7 +1924,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
       return;
     }
     let prev = history.at(-1);
-    if (prev?.metal && isNativeTransport(sample.transport) && previousCorrection?.transport===sample.transport &&
+    if (prev?.native && prev.transport===sample.transport && previousCorrection?.transport===sample.transport &&
         prev.elapsedMs!=null && prev.elapsedMs===previousCorrection.elapsedMs && prev.hostSampleId==null &&
         Number.isSafeInteger(previousCorrection.hostSampleId) && previousCorrection.hostSampleId>0) {
       // A late host report fills a gap in the previous point. Preserve the
@@ -1916,6 +1935,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     const next=normalizeSample(sample, prev);
     readSync(next);
     history.push(next);
+    updateTransport();
     if (history.length > MAX_HISTORY) history.shift();
     if (open) render();
     else renderWifiDiagnostics();
@@ -2006,7 +2026,7 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
 
     for (const type of ['keydown', 'keyup', 'keypress']) {
       hud.addEventListener(type, event => {
-        if (isToggleShortcut(event)) return;
+        if (isToggleShortcut(event, isWindows())) return;
         if (type === 'keydown' && event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
@@ -2060,22 +2080,22 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     }
   }
   function applyTargetLabels() {
-    const metal = nativeTarget;
-    kpiRttLabel = metal ? t('perf.kpi.rtt.labelNative') : t('perf.kpi.rtt.label');
-    kpiLossLabel = metal ? t('perf.kpi.loss.labelNative') : t('perf.kpi.loss.label');
-    healthFreezesLabel = metal ? t('perf.health.freezesNative') : t('perf.health.freezes');
+    const native = nativeTarget;
+    kpiRttLabel = native ? t('perf.kpi.rtt.labelNative') : t('perf.kpi.rtt.label');
+    kpiLossLabel = native ? t('perf.kpi.loss.labelNative') : t('perf.kpi.loss.label');
+    healthFreezesLabel = native ? t('perf.health.freezesNative') : t('perf.health.freezes');
     if (!refs.kpiRtt) return;
     refs.kpiRtt.lbl.textContent = kpiRttLabel;
-    refs.kpiRtt.card.title = metal ? t('perf.kpi.rtt.titleNative') : t('perf.kpi.rtt.title');
+    refs.kpiRtt.card.title = native ? t('perf.kpi.rtt.titleNative') : t('perf.kpi.rtt.title');
     refs.kpiLoss.lbl.textContent = kpiLossLabel;
-    refs.kpiLoss.card.title = metal ? t('perf.kpi.loss.titleNative') : t('perf.kpi.loss.title');
-    refs.hwChip.title = metal ? t('perf.meta.hwTitleNative') : t('perf.meta.hwTitle');
-    refs.decEffChip.title = metal ? t('perf.meta.decTitleNative') : t('perf.meta.decTitle');
+    refs.kpiLoss.card.title = native ? t('perf.kpi.loss.titleNative') : t('perf.kpi.loss.title');
+    refs.hwChip.title = native ? t('perf.meta.hwTitleNative') : t('perf.meta.hwTitle');
+    refs.decEffChip.title = native ? t('perf.meta.decTitleNative') : t('perf.meta.decTitle');
     refs.limitChip.title = t('perf.meta.limitTitle');
-    refs.sessionMeta.title = metal ? t('perf.meta.sessionTitleNative') : t('perf.meta.sessionTitle');
+    refs.sessionMeta.title = native ? t('perf.meta.sessionTitleNative') : t('perf.meta.sessionTitle');
     refs.healthFreezes.lbl.textContent = healthFreezesLabel;
-    refs.healthFreezes.cell.title = metal ? t('perf.health.freezesDescNative') : t('perf.health.freezesDescCompat');
-    refs.kpiFps.card.title = metal ? t('perf.kpi.fps.titleNative') : t('perf.kpi.fps.titleCompat');
+    refs.healthFreezes.cell.title = native ? t('perf.health.freezesDescNative') : t('perf.health.freezesDescCompat');
+    refs.kpiFps.card.title = native ? t('perf.kpi.fps.titleNative') : t('perf.kpi.fps.titleCompat');
   }
 
   function applyStaticLocale() {
@@ -2146,26 +2166,27 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     }
   }
 
-  function setTarget({width,height,fps},metal=false) {
-    nativeTarget = metal === true;
+  function setTarget({width,height,fps},native=false) {
+    nativeTarget = native === true;
     lastTarget = {width, height, fps};
     refs.flow.hidden=true;
     refs.visibleSection.hidden = !nativeTarget || !!hud.inert;
     negotiated=undefined;
     requestedFps=streamFps=fps;
+    updateTransport();
     applyTargetLabels();
     resetSync(nativeTarget && !hud.inert);
     for (const key of ['captureMs','transitMs','renderMs','clockBoundMs','captureQueueMs','transitP95Ms',
       'mediaAckMs','mediaAckP95Ms','targetKbps',
       'rttP50Ms','rttP95Ms','rttMaxMs','rttSamples',
       'presentIntervalMs','presentIntervalP95Ms','presentIntervalMaxMs','presentIntervalSamples']) {
-      refs.delayCells[key].cell.hidden=!metal;
-      if (!metal) hiddenDelayKeys.add(key);
+      refs.delayCells[key].cell.hidden=!native;
+      if (!native) hiddenDelayKeys.add(key);
       else hiddenDelayKeys.delete(key);
     }
     for (const key of ['bufferMs','jitterMs']) {
-      refs.delayCells[key].cell.hidden=metal;
-      if (metal) hiddenDelayKeys.add(key);
+      refs.delayCells[key].cell.hidden=native;
+      if (native) hiddenDelayKeys.add(key);
       else hiddenDelayKeys.delete(key);
     }
     targetText = t('perf.pipeline.targetReq', {width, height, fps});
@@ -2253,6 +2274,8 @@ export function createPerformancePanel({video, onExport, onResetInput, onSync, o
     const value = typeof next === 'string' && next ? next : null;
     if (platform === value) return;
     platform = value;
+    lastWifiDiag = null;
+    updateTransport();
     const changed = renderWifiDiagnostics();
     if (changed) {
       if (open) lastSnapshot = computeModel().snapshot;

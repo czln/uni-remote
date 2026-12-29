@@ -189,9 +189,30 @@ function readOnlyViewer(options) {
   } catch { throw Error(profileError()); }
 }
 
+// Names are display metadata. Only the complete certificate fingerprint can
+// select a peer. Never import approvals belonging to another local identity.
+function savedPins(saved, owner) {
+  const result = new Map();
+  if (saved?.owner !== owner || !Array.isArray(saved.peers)) return result;
+  const conflicts = new Set();
+  for (const peer of saved.peers) {
+    if (!object(peer) || typeof peer.id !== 'string' || !ID.test(peer.id) || peer.id === owner ||
+        !label(peer.name) || !platformSupported(peer.platform) || conflicts.has(peer.id)) continue;
+    if (result.has(peer.id) && result.get(peer.id).platform !== peer.platform) {
+      result.delete(peer.id);
+      conflicts.add(peer.id);
+      continue;
+    }
+    result.set(peer.id, Object.freeze({ id: peer.id, name: peer.name, platform: peer.platform }));
+  }
+  return result;
+}
+
 async function makePairing(config) {
   const { dir, name, platform = process.platform, timeoutMs = 60_000,
-    heartbeatMs = 3000, nativeVideo = false, nativeAudio = false, nativeHdr = false, independentDisplay = false, lockScreen = false, displayHints = false }=config;
+    heartbeatMs = 3000, nativeVideo = false, nativeAudio = false, nativeHdr = false,
+    independentDisplay = false, viewerIndependentDisplay = independentDisplay,
+    lockScreen = false, displayHints = false }=config;
   if (!label(name) || !platformSupported(platform)) throw new Error(t('main.pairing.invalidNameOrPlatform'));
   const viewer=readOnlyViewer(config);
   if (!viewer) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -203,29 +224,61 @@ async function makePairing(config) {
   }
   const { cert, key, id }=localIdentity;
   const trustFile = viewer ? null : path.join(dir, 'trusted.json');
-  const saved = viewer ? null : read(trustFile);
   const sessions = new Set();
-  const pins = viewer ? viewer.pins : new Map();
-  // A new local identity must not inherit the previous identity's peer approvals.
-  if (saved?.owner === id && Array.isArray(saved.peers)) {
-    for (const peer of saved.peers) {
-      if (object(peer) && ID.test(peer.id) && label(peer.name) && platformSupported(peer.platform)) {
-        pins.set(peer.id, Object.freeze({ id: peer.id, name: peer.name, platform: peer.platform }));
-      }
-    }
+  // Only the interactive Windows client supplies this callback. The SYSTEM
+  // host must never read a user's outbound-only approvals.
+  const serviceTrust = !viewer && platform === 'win32' && typeof config.serviceTrust === 'function'
+    ? config.serviceTrust : null;
+  const viewerFile = serviceTrust && path.join(dir, 'viewer-trusted.json');
+  const viewerPins = viewerFile ? savedPins(read(viewerFile), id) : new Map();
+  const revoked = new Set();
+  let pins = viewer ? viewer.pins : serviceTrust ? null : savedPins(read(trustFile), id);
+  function localPins() {
+    // While the service owns sharing, the local copy may predate a revocation.
+    return pins ??= savedPins(read(trustFile), id);
   }
 
-  function updatePin(peerId, peer) {
+  function serviceSnapshot() {
+    if (!serviceTrust) return null;
+    try {
+      const status = serviceTrust();
+      if (status === null) return null;
+      if (object(status) && typeof status.id === 'string' && ID.test(status.id) && Array.isArray(status.trusted)) {
+        const trusted = savedPins({ owner: status.id, peers: status.trusted }, status.id);
+        if (status.id === id) {
+          for (const peerId of revoked) if (!trusted.has(peerId)) revoked.delete(peerId);
+        }
+        const usable = status.viewerLeaseSupported === true && status.viewerReserved === true &&
+          status.viewerOwner === true && !status.session && !status.pairing;
+        return { id: status.id, trusted, usable };
+      }
+    } catch {}
+    // An unavailable service snapshot is distinct from an inactive service.
+    return { id: '', trusted: new Map(), usable: false };
+  }
+
+  function viewerTrusted() {
+    if (viewer && !viewer.valid()) return [];
+    const service = serviceSnapshot();
+    const visible = new Map(service ? service.trusted : localPins());
+    for (const [peerId, peer] of viewerPins) {
+      if (!visible.has(peerId)) visible.set(peerId, { ...peer, viewerOnly: true });
+    }
+    return [...visible.values()];
+  }
+
+  function updatePin(peerId, peer, viewerOnly = false) {
     if (viewer) throw Error(profileOnly());
-    const next = new Map(pins);
+    const current = viewerOnly ? viewerPins : localPins();
+    const next = new Map(current);
     if (peer) next.set(peerId, peer);
     else {
       // Revocation must take effect in memory even if local storage has failed.
-      pins.delete(peerId);
+      current.delete(peerId);
       next.delete(peerId);
     }
-    save(trustFile, { owner: id, peers: [...next.values()] });
-    if (peer) pins.set(peerId, peer);
+    save(viewerOnly ? viewerFile : trustFile, { owner: id, peers: [...next.values()] });
+    if (peer) current.set(peerId, peer);
   }
 
   // No external CA or hostnames. TLS proves possession of both private keys.
@@ -240,17 +293,20 @@ async function makePairing(config) {
     return fingerprint(certificate);
   }) : null;
 
-  const offersDisplay = platformSupported(platform) && !!media && independentDisplay === true;
   const offersAudio = platformSupported(platform) && !!media && nativeAudio === true;
   const offersHdr = platformSupported(platform) && !!media && nativeHdr === true;
   const offersLogin = platform === 'darwin' && !!media && lockScreen === true;
   // A Mac can view a login screen even if its own OS cannot capture one.
   const hostsLogin = offersLogin && config.hostLockScreen !== false;
 
-  function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port}) {
+  function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port,serviceId}) {
+    // The host creates the virtual display. A viewer can request one even
+    // when its own machine has no virtual display driver.
+    const offersDisplay = !!media && (incoming ? independentDisplay : viewerIndependentDisplay) === true;
     const loginCapable = incoming ? hostsLogin : offersLogin;
     const session = new EventEmitter();
     let state = 'tls';
+    let service = null;
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
     let display=false, audio=false, hdr=false, desktopState=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
     let connected=incoming, connectionRefused=false, qosChecked=false;
@@ -294,9 +350,25 @@ async function makePairing(config) {
       return true;
     }
 
-    // A change of console mode invalidates the handshake. Never turn a
-    // pending desktop pairing into a lock-screen connection or vice versa.
+    function activePin() {
+      if (incoming || !serviceTrust) return localPins().get(peerId);
+      const standard = service
+        ? service.id === id && !revoked.has(peerId) && service.trusted.get(peerId)
+        : localPins().get(peerId);
+      const outbound = viewerPins.get(peerId);
+      if (standard && outbound && standard.platform !== outbound.platform) return undefined;
+      return standard || outbound;
+    }
+
+    // A console, service identity or lease change invalidates the handshake.
+    // In particular, never convert an outgoing approval into hosting rights
+    // when the service stops while a pairing dialog is open.
     function sameConsole() {
+      if (serviceTrust) {
+        service = serviceSnapshot();
+        if (service?.id !== serviceId || (service && !service.usable)) return false;
+        if (trustedReconnect && !activePin()) return false;
+      }
       if (!incoming) return true;
       try { return isLocked() === lockedAtStart; } catch { return false; }
     }
@@ -322,6 +394,7 @@ async function makePairing(config) {
 
     function ping() {
       if (state!=='ready') return;
+      if (serviceTrust && !sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
       if (pendingPing !== undefined) {
         if (performance.now() - pendingPing >= heartbeatMs * 3) stop(t('main.pairing.heartbeatTimeout'), false);
         return;
@@ -362,7 +435,9 @@ async function makePairing(config) {
       if (state === 'hello' && msg.type === 'hello' && label(msg.name) && platformSupported(msg.platform) &&
           typeof msg.known === 'boolean') {
         if (viewer && !viewer.valid()) return stop(profileError(),false);
-        const remembered=pinnedAtStart && pins.has(peerId) && msg.known;
+        const pin = pinnedAtStart && activePin();
+        if (serviceTrust && pin && pin.platform !== msg.platform) return stop(t('main.pairing.identityChanged'),false);
+        const remembered=!!pin && msg.known;
         if (viewer && !remembered) return stop(profileOnly(),false);
         negotiated=!!media && platformSupported(msg.platform) && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
@@ -403,7 +478,8 @@ async function makePairing(config) {
       }
       if (state === 'confirm' && msg.type === 'confirmed') {
         if (localConsent.remember && remoteConsent.remember) {
-          try { updatePin(peerId, peer); } catch { return stop(t('main.pairing.saveTrustFailed')); }
+          const viewerOnly = !incoming && (!!service || (viewerPins.has(peerId) && !localPins().has(peerId)));
+          try { updatePin(peerId, peer, viewerOnly); } catch { return stop(t('main.pairing.saveTrustFailed')); }
         }
         return authorize();
       }
@@ -447,13 +523,13 @@ async function makePairing(config) {
         if (socket.alpnProtocol !== ALPN || socket.isSessionReused()) throw new Error();
         peerId = fingerprint(socket.getPeerX509Certificate());
       } catch { return stop(t('main.pairing.peerCertFailed'), false); }
-      if (peerId === id) return stop(t('main.pairing.cannotConnectSelf'), false);
+      if (peerId === id || peerId === serviceId) return stop(t('main.pairing.cannotConnectSelf'), false);
       if (expectedId && expectedId !== peerId) return stop(t('main.pairing.identityChanged'), false);
-      pinnedAtStart=pins.has(peerId);
+      if (!sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
+      pinnedAtStart=!!activePin();
       // Manual addresses may have no discovery ID. Verify the actual TLS
       // identity before exposing any application hello or pairing prompt.
       if (viewer && !pinnedAtStart) return stop(profileOnly(),false);
-      if (!sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
       if (incoming && lockedAtStart && !(hostsLogin && pinnedAtStart)) return stop(t('main.pairing.cannotAccept'),false);
       state = 'hello';
       socket.on('data', onData);
@@ -480,7 +556,7 @@ async function makePairing(config) {
       peerId: { get: () => peerId },
     });
     media?.attach(session,socket,incoming);
-    if ((incoming || viewer) && media) {
+    if ((incoming || viewer || serviceTrust) && media) {
       // The control and media handshakes are separate. A console change
       // between reservation and proof must not expose the previous mode.
       const reserve=session.openVideo;
@@ -508,7 +584,7 @@ async function makePairing(config) {
         return null;
       }
       if (viewer && !viewer.valid()) return null;
-      if (incoming && !sameConsole()) return null;
+      if ((incoming || serviceTrust) && !sameConsole()) return null;
       if (socket.destroyed || typeof socket.exportKeyingMaterial !== 'function') return null;
       const addresses = directAddresses(socket.localAddress, socket.remoteAddress);
       if (!addresses) return null;
@@ -588,20 +664,35 @@ async function makePairing(config) {
 
   return {
     id,
-    trusted: () => viewer && !viewer.valid() ? [] : [...pins.values()],
+    trusted: () => viewer && !viewer.valid() ? [] : [...localPins().values()],
+    viewerTrusted,
     forget(peerId) {
       if (viewer) throw Error(profileOnly());
+      const service = serviceSnapshot();
+      // The caller must also issue the service's forget RPC. Suppress the
+      // old snapshot for outgoing handshakes while that RPC is outstanding.
+      let removed = !!service?.trusted.has(peerId);
+      if (removed && service.id === id) revoked.add(peerId);
       for (const session of sessions) {
         if (session.peerId === peerId) session.close(t('main.pairing.trustRevoked'));
       }
-      if (!pins.has(peerId)) return false;
-      updatePin(peerId, null);
-      return true;
+      let failure;
+      for (const viewerOnly of [true, false]) {
+        try {
+          if (!(viewerOnly ? viewerPins : localPins()).has(peerId)) continue;
+          removed = true;
+          updatePin(peerId, null, viewerOnly);
+        } catch (error) { failure ??= error; }
+      }
+      if (failure) throw failure;
+      return removed;
     },
     listen(config) {
       if (viewer) return Promise.reject(Error(profileOnly()));
+      if (serviceSnapshot()) return Promise.reject(Error(t('main.pairing.systemStateChanged')));
       const { host, port, allowAddress, onSession, isLocked = () => false }=config;
       return new Promise((resolve, reject) => {
+        localPins();
         const server = tls.createServer({ ...options, ALPNProtocols:media ? [ALPN,VIDEO_ALPN] : [ALPN], requestCert: true, handshakeTimeout: Math.min(timeoutMs, 10_000) }, socket => {
           if (!allowAddress(socket.remoteAddress)) return socket.destroy();
           let locked;
@@ -611,7 +702,7 @@ async function makePairing(config) {
             if (!hostsLogin || socket.isSessionReused()) return socket.destroy();
             let peerId;
             try { peerId=fingerprint(socket.getPeerX509Certificate()); } catch { return socket.destroy(); }
-            if (!pins.has(peerId)) return socket.destroy();
+            if (!localPins().has(peerId)) return socket.destroy();
             if (socket.alpnProtocol===VIDEO_ALPN && ![...sessions].some(s =>
               s.ready && s.loginRequired && s.peerId===peerId)) return socket.destroy();
           }
@@ -634,9 +725,12 @@ async function makePairing(config) {
     dial({ host, port, expectedId }) {
       if (viewer) {
         if (!viewer.valid()) throw Error(profileError());
-        if (expectedId!==undefined && !pins.has(expectedId)) throw Error(profileOnly());
+        if (expectedId!==undefined && !localPins().has(expectedId)) throw Error(profileOnly());
       }
-      return makeSession(tls.connect({ ...options, host, port }),{incoming:false,expectedId,host,port});
+      const service = serviceSnapshot();
+      if (service && !service.usable) throw Error(t('main.pairing.systemStateChanged'));
+      if (!service) localPins();
+      return makeSession(tls.connect({ ...options, host, port }),{incoming:false,expectedId,host,port,serviceId:service?.id});
     },
   };
 }

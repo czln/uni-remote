@@ -122,15 +122,18 @@ function parseServiceStatusJson(stdout, supported) {
     appDir: '',
     electronExe: '',
   };
-  if (typeof stdout !== 'string' || !stdout.trim()) return empty;
+  const unknown = () => supported ? { ...empty, error: t('main.winServiceClient.queryFailed') } : empty;
+  if (typeof stdout !== 'string' || !stdout.trim()) return unknown();
   let parsed;
   try {
     const lines = stdout.trim().split(/\r?\n/);
     parsed = JSON.parse(lines[lines.length - 1]);
   } catch {
-    return empty;
+    return unknown();
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+  if (!parsed || typeof parsed.installed !== 'boolean' || typeof parsed.running !== 'boolean' ||
+      (parsed.running && !parsed.installed) ||
+      (Object.hasOwn(parsed, 'statusKnown') && parsed.statusKnown !== true)) return unknown();
   const startType = ['auto', 'manual', 'disabled', 'unknown'].includes(parsed.startType)
     ? parsed.startType : 'unknown';
   return {
@@ -169,6 +172,7 @@ function createWinServiceClient({
   const supported = platform === 'win32' && !!resolvedExe;
 
   let socket = null;
+  let connecting = null;
   let connectPromise = null;
   let nextReqId = 1;
   const pending = new Map();
@@ -211,14 +215,8 @@ function createWinServiceClient({
         maxBuffer: 65536,
       });
       return parseServiceStatusJson(stdout, true);
-    } catch (err) {
-      if (typeof err?.stdout === 'string' && err.stdout.trim()) {
-        return parseServiceStatusJson(err.stdout, true);
-      }
-      return {
-        ...parseServiceStatusJson('', true),
-        error: t('main.winServiceClient.queryFailed'),
-      };
+    } catch {
+      return parseServiceStatusJson('', true);
     }
   }
 
@@ -287,11 +285,26 @@ function createWinServiceClient({
       clearTimeout(entry.timer);
       pending.delete(msg.reqId);
       if (msg.ok === true) {
+        if (entry.viewerCommand && (msg.data?.mode !== 'service' ||
+            msg.data.viewerLeaseSupported !== true ||
+            msg.data.viewerReserved !== (entry.viewerCommand === 'acquireViewer') ||
+            msg.data.viewerOwner !== (entry.viewerCommand === 'acquireViewer'))) {
+          // A legacy or malformed acknowledgement is not proof of ownership.
+          // Drop the socket in case a reservation did take effect.
+          entry.conn.destroy();
+          entry.reject(Error(t('main.winServiceClient.requestFailed')));
+          return;
+        }
         if (msg.data && typeof msg.data === 'object' && msg.data.mode === 'service') {
           lastHostStatus = sanitizeHostStatus(msg.data);
+          entry.resolve(lastHostStatus);
+          return;
         }
         entry.resolve(msg.data);
       } else {
+        if (entry.viewerCommand === 'releaseViewer' && lastHostStatus?.viewerOwner) {
+          entry.conn.destroy();
+        }
         entry.reject(Error(typeof msg.error === 'string' && msg.error
           ? translateKnownMessage(msg.error)
           : t('main.winServiceClient.requestFailed')));
@@ -317,9 +330,10 @@ function createWinServiceClient({
       if (disposed || !socket || socket.destroyed) return;
       void sendCommand('status', {}, { autoConnect: false, timeoutMs: 2000 })
         .then(data => {
-          if (!disposed && data) {
-            lastHostStatus = sanitizeHostStatus(data);
-            onStatus?.(lastHostStatus);
+          // A later push in this same IPC chunk may supersede the poll,
+          // including the socket's reservation ownership.
+          if (!disposed && data && data === lastHostStatus) {
+            onStatus?.(data);
           }
         })
         .catch(() => {});
@@ -331,6 +345,9 @@ function createWinServiceClient({
     if (disposed) return Promise.reject(Error(t('main.winServiceClient.closed')));
     if (keepReconnecting) autoReconnect = true;
     if (socket && !socket.destroyed && socket.writable) return Promise.resolve();
+    // Let the old connection reject outstanding calls and notify its owner
+    // before another connection can replace it.
+    if (socket) return Promise.reject(Error(t('main.winServiceClient.pipeLost')));
     if (connectPromise) return connectPromise;
 
     clearTimeout(reconnectTimer);
@@ -339,16 +356,18 @@ function createWinServiceClient({
     connectPromise = new Promise((resolve, reject) => {
       let settled = false;
       const conn = netModule.createConnection(pipePath);
+      connecting = conn;
       conn.setEncoding('utf8');
       let buffer = '';
 
       conn.once('connect', () => {
-        connectPromise = null;
-        if (disposed) {
+        if (disposed || connecting !== conn) {
           conn.destroy();
           if (!settled) { settled = true; reject(Error(t('main.winServiceClient.closed'))); }
           return;
         }
+        connecting = null;
+        connectPromise = null;
         socket = conn;
         startPollTimer();
         if (!settled) { settled = true; resolve(); }
@@ -362,7 +381,7 @@ function createWinServiceClient({
           return;
         }
         let nl;
-        while ((nl = buffer.indexOf('\n')) !== -1) {
+        while (conn === socket && !conn.destroyed && (nl = buffer.indexOf('\n')) !== -1) {
           const line = buffer.slice(0, nl).trim();
           buffer = buffer.slice(nl + 1);
           if (!line) continue;
@@ -375,7 +394,10 @@ function createWinServiceClient({
       conn.on('error', err => {
         if (!settled) {
           settled = true;
-          connectPromise = null;
+          if (connecting === conn) {
+            connecting = null;
+            connectPromise = null;
+          }
           reject(err);
         }
       });
@@ -384,6 +406,7 @@ function createWinServiceClient({
         const wasActive = socket === conn;
         if (wasActive) {
           socket = null;
+          lastHostStatus = null;
           clearInterval(pollTimer);
           pollTimer = null;
           rejectAllPending(t('main.winServiceClient.pipeLost'));
@@ -391,7 +414,10 @@ function createWinServiceClient({
         }
         if (!settled) {
           settled = true;
-          connectPromise = null;
+          if (connecting === conn) {
+            connecting = null;
+            connectPromise = null;
+          }
           reject(Error(t('main.winServiceClient.pipeConnectFailed')));
         }
         if (autoReconnect && !disposed) scheduleReconnect();
@@ -408,9 +434,13 @@ function createWinServiceClient({
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
     const old = socket;
+    const opening = connecting;
     socket = null;
+    connecting = null;
     connectPromise = null;
+    lastHostStatus = null;
     rejectAllPending(t('main.winServiceClient.pipeDisconnected'));
+    opening?.destroy();
     if (old) {
       try { old.destroy(); } catch {}
     }
@@ -418,26 +448,36 @@ function createWinServiceClient({
 
   async function sendCommand(cmd, args = {}, { timeoutMs = DEFAULT_RPC_TIMEOUT_MS, autoConnect = true } = {}) {
     if (disposed) throw Error(t('main.winServiceClient.closed'));
-    if ((!socket || socket.destroyed) && autoConnect) {
+    const viewerCommand = cmd === 'acquireViewer' || cmd === 'releaseViewer';
+    // Never transport a role change to a newly reconnected service socket.
+    if ((!socket || socket.destroyed) && autoConnect && !viewerCommand) {
       await connectPipe({ keepReconnecting: autoReconnect });
     }
     if (!socket || socket.destroyed || !socket.writable) {
       throw Error(t('main.winServiceClient.notConnected'));
     }
+    if (viewerCommand && lastHostStatus && !lastHostStatus.viewerLeaseSupported) {
+      throw Error(t('main.winServiceHost.unsupportedCmd'));
+    }
+    const conn = socket;
     const reqId = nextReqId++;
-    const payload = { reqId, cmd, ...(args && typeof args === 'object' ? args : {}) };
+    const payload = { ...(args && typeof args === 'object' ? args : {}), reqId, cmd };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(reqId);
+        // The service could have committed the change before the reply was
+        // lost. Disconnect the original socket so the lease cannot leak.
+        if (viewerCommand) conn.destroy();
         reject(Error(t('main.winServiceClient.timeout')));
       }, timeoutMs);
       timer.unref?.();
-      pending.set(reqId, { resolve, reject, timer });
+      pending.set(reqId, { resolve, reject, timer, conn, viewerCommand: viewerCommand ? cmd : null });
       try {
-        socket.write(JSON.stringify(payload) + '\n');
+        conn.write(JSON.stringify(payload) + '\n');
       } catch (err) {
         clearTimeout(timer);
         pending.delete(reqId);
+        if (viewerCommand) conn.destroy();
         reject(err);
       }
     });
@@ -448,9 +488,10 @@ function createWinServiceClient({
     while (!disposed && Date.now() <= deadline) {
       try {
         await connectPipe({ keepReconnecting: false });
+        const conn = socket;
         const data = await sendCommand('status', {}, { timeoutMs: 1500, autoConnect: false });
-        if (data && data.mode === 'service') {
-          lastHostStatus = sanitizeHostStatus(data);
+        if (conn !== socket || conn.destroyed || !conn.writable) return null;
+        if (data?.mode === 'service' && lastHostStatus) {
           autoReconnect = true;
           return lastHostStatus;
         }

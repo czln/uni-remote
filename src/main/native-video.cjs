@@ -10,6 +10,7 @@ const FALLBACK_ZH={
   'main.nativeVideo.err.captureFailed':'无法持续采集主屏，请检查录屏权限和当前显示器。',
   'main.nativeVideo.err.encodeFailed':'硬件编码失败，请降低分辨率或帧率。',
   'main.nativeVideo.err.decodeFailed':'无法用硬件解码当前视频。',
+  'main.nativeVideo.err.decodeFailedWin':'Windows 无法解码当前 HEVC 视频，请检查显卡驱动和 HEVC 视频扩展。',
   'main.nativeVideo.err.d3d11Failed':'D3D11 显示失败，请检查显示器后重新连接。',
   'main.nativeVideo.err.metalFailed':'Metal 显示失败，请检查显示器后重新连接。',
   'main.nativeVideo.err.protocolError':'收到不符合约定的视频数据，已停止会话。',
@@ -54,7 +55,7 @@ function nativeError(code,platform=hostPlatform()) {
   switch (code) {
     case -2: return t('main.nativeVideo.err.captureFailed');
     case -3: return t('main.nativeVideo.err.encodeFailed');
-    case -4: return t('main.nativeVideo.err.decodeFailed');
+    case -4: return t(platform==='win32' ? 'main.nativeVideo.err.decodeFailedWin' : 'main.nativeVideo.err.decodeFailed');
     case -5: return platform==='win32'
       ? t('main.nativeVideo.err.d3d11Failed')
       : t('main.nativeVideo.err.metalFailed');
@@ -151,7 +152,18 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     }
   }
   const hasDirectHost=typeof openDirectHost==='function';
-  const hasDirectViewer=typeof openDirectViewer==='function';
+  // A headless Windows service can load the same DLL but cannot own a viewer.
+  const hasDirectViewer=typeof openDirectViewer==='function' &&
+    (platform!=='win32' || typeof win?.getNativeWindowHandle==='function');
+  function viewerHandle() {
+    try {
+      if (!win || win.isDestroyed?.()) return 0n;
+      // Both supported runtimes are 64-bit. A zero view would mean "host"
+      // on the legacy socket ABI or "any display" to the Mac HDR probe.
+      const handle=win.getNativeWindowHandle();
+      return Buffer.isBuffer(handle) && handle.length===8 ? handle.readBigUInt64LE(0) : 0n;
+    } catch { return 0n; }
+  }
   if (!open && !hasDirectHost && !hasDirectViewer) throw Error(t('main.nativeVideo.missingEntry'));
   try {enableStillRecovery=lib.func('void ur_enable_still_recovery(void *)');} catch {}
   if (responsive) {
@@ -225,8 +237,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       wipeDirect();
       throw Error(t('main.nativeVideo.noLocalCursor'));
     }
-    const handle=viewer ? win.getNativeWindowHandle() : null;
-    const view=!viewer ? 0n : handle.length>=8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0));
+    const view=viewer ? viewerHandle() : 0n;
+    if (viewer && !view) {
+      wipeDirect();
+      throw Error(t('main.nativeVideo.startFailed'));
+    }
     const {width,height,kbps,fps,codec}=format;
     const fd=directMode ? null : Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
@@ -316,10 +331,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     function check(ended=false) {
       if (!pointer) return;
       const result=currentStatus();
-      if (result<0 || ended) {
+      if (result<0 || result===2 || ended) {
         // The session must release held input while it still owns the
         // verified login target. close() remains idempotent on re-entry.
-        const statusCode=loginViewer && !ready && (ended || result===-1)
+        const statusCode=loginViewer && !ready && (ended || result===-1 || result===2)
           ? -9 : (NATIVE_STATUS_CODES.has(result) ? result : -1);
         const err=Error(nativeError(statusCode,platform));
         err.nativeStatus=statusCode;
@@ -519,17 +534,14 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'directTls',{value:hasDirectHost || hasDirectViewer});
   Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
   Object.defineProperty(launch,'audioHost',{value:typeof enableAudio==='function'});
-  Object.defineProperty(launch,'audioViewer',{value:typeof enableAudio==='function' && typeof viewerSetAudio==='function'});
+  Object.defineProperty(launch,'audioViewer',{value:(platform!=='win32' || hasDirectViewer) &&
+    typeof enableAudio==='function' && typeof viewerSetAudio==='function'});
   Object.defineProperty(launch,'hdrHost',{value:typeof enableHdr==='function'});
   Object.defineProperty(launch,'hdrViewer',{get(){
-    if (platform!=='darwin' || !win || typeof enableHdr!=='function' || typeof viewerHdr!=='function') return false;
+    if ((platform!=='darwin' && !(platform==='win32' && hasDirectViewer)) ||
+        typeof enableHdr!=='function' || typeof viewerHdr!=='function') return false;
     try {
-      if (win.isDestroyed?.()) return false;
-      // A null view asks the native diagnostic about *any* connected display.
-      // Negotiate only for the screen currently hosting this Electron window.
-      const handle=win.getNativeWindowHandle();
-      if (!Buffer.isBuffer(handle) || handle.length!==8) return false;
-      const view=handle.readBigUInt64LE(0);
+      const view=viewerHandle();
       return view!==0n && viewerHdr(view)===true;
     } catch { return false; }
   }});

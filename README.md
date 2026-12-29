@@ -4,13 +4,14 @@
 
 **Ultra-low-latency native remote desktop built for LAN.**
 
-Zero accounts, zero cloud relays, and end-to-end hardware acceleration — supporting **macOS ⇄ macOS (bidirectional)** and **macOS → Windows (native Windows host)** for crisp, responsive remote desktop up to **4K 120Hz** across Mac and Windows devices on your local network.
+Control a Windows PC or Mac from either platform on the same LAN. Uni Remote supports HEVC video up to 4K at 120 FPS, system audio, keyboard and mouse control, with no accounts or cloud relays.
 
 | Platform Direction | Status | Notes |
 | :--- | :---: | :--- |
 | **macOS ⇄ macOS** | **Supported** | Apple Silicon Mac (macOS 14+), bidirectional viewer / host |
 | **macOS → Windows** | **Supported** | Apple Silicon Mac viewer connecting to native Windows 10 / 11 (x64) host |
-| **Windows → macOS / Windows** | In Development | Windows viewer is under development |
+| **Windows → Windows** | **0.8.0 viewer preview** | Windows 10 / 11 x64 with D3D11 presentation |
+| **Windows → macOS** | **0.8.0 viewer preview** | Unlocked Mac desktops with optional Ctrl / Win key swap |
 
 ---
 
@@ -19,9 +20,10 @@ Zero accounts, zero cloud relays, and end-to-end hardware acceleration — suppo
 - **End-to-End Native Zero-Copy Hardware Acceleration**:
   - **macOS**: `ScreenCaptureKit → VideoToolbox HEVC (8-bit / 10-bit HDR10) → Direct TLS 1.3 → Metal Direct-to-Display`
   - **Windows Host**: `DXGI Desktop Duplication → D3D11 GPU Color Conversion (automatic SDR tone mapping / HDR10 10-bit P010 passthrough) → Async Hardware HEVC Encoding → Direct TLS 1.3`, supporting **NVIDIA (native async NVENC) · AMD (native async AMF, dynamically loading driver-provided `amfrt64.dll`) · Intel (async Media Foundation hardware encoding)** with zero extra SDKs or static dependencies.
+  - **Windows viewers** use `Direct TLS 1.3 → HEVC decoding (Media Foundation or NVDEC) → D3D11 / DXGI` with SDR, HDR10, tone mapping and WASAPI playback.
   - Video frames flow strictly through native media and graphics pipelines from capture to scanout — never touching JavaScript, browser video, or Canvas.
 - **Optional End-to-End HDR10 Streaming (SDR by Default)**: Toggle **HDR10 High Dynamic Range** (off by default) in bottom-bar **Advanced Settings**. Supports Windows physical HDR displays, automatic HDR10 on Windows 11 24H2+ `UniVdd` (IDDCX 1.10) virtual primary displays (NVENC / AMF / MF 10-bit HEVC Main10), and macOS 15+ physical HDR displays as hosts. On MacBook Pro XDR viewers, Metal outputs linear `RGBA16Float` directly to the display in fullscreen (preserving full-rate 4K 120Hz and low latency, with the live performance HUD mapped to 203 nits). Enabling HDR on a headless Mac virtual primary display automatically falls back to SDR with an on-screen notice.
-- **Native Low-Latency LAN Audio**: Native system audio sync for both **macOS ⇄ macOS** and **macOS → Windows** with no virtual audio driver required (`ScreenCaptureKit` on macOS / `WASAPI` loopback on Windows; native CoreAudio output on the viewer). Streams `48 kHz` 16-bit stereo PCM in 10 ms packets over a 3-lane priority direct link with silence gating. **Sync Audio** is enabled by default in bottom-bar **Advanced Settings**, with a one-click mute toggle in the session toolbar.
+- **System audio** uses ScreenCaptureKit and CoreAudio on Mac and WASAPI on Windows. Audio travels in 10 ms packets of 48 kHz, 16-bit stereo PCM. Audio sync is enabled by default. Use the session toolbar to mute or adjust the volume.
 - **Up to Full-Rate 4K 120Hz & Flexible Presets**: Built-in `1080p`, `2560 × 1600`, `3024 × 1964`, near-4K (`3520 × 1980`), and `4K` (`3840 × 2160`) presets at `30 / 60 / 120 FPS`, scaling smoothly to device codec capabilities and LAN conditions.
 - **True Fullscreen Direct-to-Display & Non-Shifting Floating Top Bar**: Native macOS fullscreen bypasses system window compositing to scan out physical pixels directly. A single-in-flight presentation gate eliminates 2-frame micro-burst drops at 4K 120Hz, and the live performance HUD composites within the same Metal render pass. Moving the pointer to the top edge reveals the floating navigation bar or status banners overlaid cleanly over the video — keeping the remote desktop stationary with zero layout shift, and immediately resuming unobstructed hardware Direct-to-Display once dismissed.
 - **Independent Virtual Primary Display & Windows Physical Display Off**: No HDMI dummy plug needed — automatically creates a virtual primary display matching your target resolution and refresh rate on headless Macs and Windows hosts (via the built-in zero-copy `UniVdd` IDDCX 1.10 virtual display driver) and restores the original display layout on disconnect. Windows hosts can also **automatically turn off physical displays** during a session and restore them on disconnect.
@@ -33,28 +35,18 @@ Zero accounts, zero cloud relays, and end-to-end hardware acceleration — suppo
 
 ## Core Architecture & Highlights
 
-```text
-Windows Host (x64 · SYSTEM Service / UAC)               Mac Viewer (Apple Silicon)
-┌─────────────────────────────────────────────┐         ┌───────────────────────────────────────────────┐
-│ DXGI Capture (Physical / UniVdd 1.10 HDR10) │         │ Direct TLS 1.3 (Native 3-Lane Priority)       │
-│  → D3D11 Color + NVENC / AMF / MF 8/10-bit  │══ LAN ═▶│  → VideoToolbox HEVC + Metal Direct (SDR/HDR) │
-│  → WASAPI Loopback Audio → Direct TLS 1.3   │ TLS 1.3 │  → CoreAudio 48 kHz Native Low-Latency Audio  │
-└─────────────────────────────────────────────┘         └───────────────────────────────────────────────┘
-                                                            ▲
-Mac Host (Apple Silicon)                                    │
-┌─────────────────────────────────────────────┐             │
-│ ScreenCaptureKit (SDR/HDR + System Audio)   │════ LAN ════┘
-│  → VideoToolbox HEVC → Direct TLS 1.3       │   TLS 1.3
-└─────────────────────────────────────────────┘
-```
+| Platform | Host capture and encoding | Viewer decoding and presentation | Audio output |
+| --- | --- | --- | --- |
+| Windows x64 | DXGI, D3D11, NVENC / AMF / Media Foundation | Media Foundation or NVDEC, D3D11 / DXGI | WASAPI |
+| Apple Silicon Mac | ScreenCaptureKit, VideoToolbox | VideoToolbox, Metal | CoreAudio |
 
 - **Fullscreen Direct-to-Display, Non-Shifting Floating Top Bar & Single-In-Flight Presentation Gate**: Native macOS fullscreen bypasses WindowServer compositing. Revealing the top navigation bar or status banners overlays them above the stream with zero layout shift to the remote desktop, returning immediately to unobstructed Direct-to-Display once hidden. A single-in-flight presentation gate prevents 2-frame micro-burst drops at 4K 120Hz, while the live performance HUD renders in the same Metal pass (mapped to 203 nits in HDR mode) without falling back to window compositing.
 - **Optional End-to-End 10-Bit HDR10 Pipeline**: SDR by default. Enabling **HDR10 High Dynamic Range** activates 10-bit HEVC Main10 hardware encoding on Windows physical HDR displays, Windows 11 24H2+ `UniVdd` (IDDCX 1.10) virtual primary displays, and macOS 15+ physical HDR displays. MacBook Pro XDR viewers scan out linear `RGBA16Float` directly via Metal in fullscreen, maintaining full-rate 4K 120Hz and low latency; headless Mac virtual primary displays automatically fall back to SDR with a notice banner.
 - **In-Process Native 3-Lane Direct TLS 1.3**: Audio and video use mutual P-256 certificate authentication and LAN direct I/O inside native dynamic libraries on both ends — bypassing Electron's main thread. Three-lane priority scheduling (Control > Audio > Video) balances high-bitrate video throughput, audio stability, and low CPU overhead.
-- **Driver-Free Native Low-Latency Audio**: Captures `48 kHz` 16-bit stereo PCM (10 ms packets) directly via `ScreenCaptureKit` on macOS and `WASAPI` loopback on Windows without any virtual audio card. Silence gating stops packet transmission during silence, the Mac viewer plays smoothly via a lock-free CoreAudio ring buffer, and audio faults remain fully isolated from the video stream.
+- **Windows presentation** caches the latest image on the GPU for static redraws after resizing or changing monitors. The HUD counts new frames successfully submitted to DXGI. Measuring monitor scanout requires a separate test.
 - **Multi-Vendor Windows GPU Async Hardware Encoding, `UniVdd` Virtual Display & System Service Mode**: Built-in native async NVENC (NVIDIA), native async AMF (AMD, dynamically loading driver-provided `amfrt64.dll`), and async Media Foundation (Intel) encoding paths (all supporting 8-bit SDR and 10-bit HEVC Main10 HDR10) with zero extra SDKs or static dependencies. Built-in `UniVdd` (IDDCX 1.10) creates up to 4K 120Hz virtual primary displays on demand (with automatic HDR10 on Windows 11 24H2+), optionally turns off physical displays during sessions, and restores everything on disconnect. One-click switching between **System Service Mode** (`NT AUTHORITY\SYSTEM` zero-window security isolation with native UAC Secure Desktop support) and **Standard / Administrator Non-Service Mode** (pauses video and notifies the viewer on UAC prompts).
 - **Dual-Mode Encoding Pipeline**: One-click switch in bottom-bar **Advanced Settings** between **2-Frame Pipeline · Max FPS** and **1-Frame Zero-Queue · Min Latency**.
-- **Long-Session Hardware Keepalive & Live Diagnostics**: Automatically keeps hardware encoders in optimal state across extended sessions; press `⌘ + ⇧ + S` to inspect capture, encode, transport, decode, and render timings end-to-end, with automatic detection of macOS Wi-Fi off-channel AWDL jitter when not on Channel 149.
+- **Long-Session Hardware Keepalive & Live Diagnostics**: Automatically keeps hardware encoders in optimal state across extended sessions; press `Ctrl + Shift + S` on Windows or `⌘ + ⇧ + S` on Mac to inspect capture, encode, transport, decode, and render timings end-to-end, with automatic detection of macOS Wi-Fi off-channel AWDL jitter when not on Channel 149.
 
 ---
 
@@ -146,7 +138,15 @@ Mac Host (Apple Silicon)                                    │
 ### System Requirements
 
 - **macOS (Viewer / Host)**: **Apple Silicon Mac (macOS 14+; macOS 15+ for physical HDR display HDR10 hosting)** using an end-to-end native Metal zero-copy video pipeline.
-- **Windows (Host)**: **Windows 10 / 11 (64-bit x64; Windows 11 24H2+ for automatic HDR10 on `UniVdd` IDDCX 1.10 virtual primary displays)**, supporting **NVIDIA (native async NVENC) · AMD (native async AMF, dynamically loading driver-provided `amfrt64.dll`) · Intel (async Media Foundation hardware encoding)** with zero extra SDKs or static dependencies. Windows viewer is under development.
+- **Windows (Host)**: **Windows 10 / 11 (64-bit x64; Windows 11 24H2+ for automatic HDR10 on `UniVdd` IDDCX 1.10 virtual primary displays)**, supporting **NVIDIA (native async NVENC) · AMD (native async AMF, dynamically loading driver-provided `amfrt64.dll`) · Intel (async Media Foundation hardware encoding)** with zero extra SDKs or static dependencies.
+- **Windows viewers** require Windows 10 / 11 x64, D3D11 and HEVC decoding. The viewer prefers a D3D11-capable Media Foundation decoder. On NVIDIA hardware it can also use the driver’s NVDEC interface. Check your graphics driver and HEVC Video Extensions if decoding fails.
+
+### Connecting from Windows
+
+1. Open `Uni Remote.exe` in your Windows desktop session and select a device or enter its address. You can leave local Host Access off. Viewing requires no elevation, system service or local virtual display driver. Unlock a Mac before connecting. The host must support native Direct TLS.
+2. Physical key positions are preserved by default. Win maps to Command on Mac. Enable **Swap Ctrl and Win keys** under **Advanced Settings** to send Command with Ctrl and Control with Win. Windows may handle reserved shortcuts locally.
+3. If this PC already runs the system service, update and restart it or switch to user mode. The logged-in app owns the viewer. The service reserves the connection slot for one session in either direction and keeps your sharing preference on disconnect. New viewer approvals saved in service mode apply only to outbound connections.
+4. For HDR10, move the window to an HDR-enabled monitor before connecting. Start with 1080p at 60 FPS in SDR and adjust for your hardware. See [Windows viewer checks](scripts/win-viewer/README.md) for testing details.
 
 ### Windows Host Notes
 
@@ -156,7 +156,7 @@ Mac Host (Apple Silicon)                                    │
 > - **System Service Mode (Recommended — Full UAC Secure Desktop Support)**: Open top-bar **Trust & Service** on Windows and click **Switch to System Service Mode** (requiring one-time administrator approval). Uni Remote runs via an `NT AUTHORITY\SYSTEM` background service with zero-window security isolation and **automatically inherits existing paired devices**. This mode natively supports remote viewing and clicking of **UAC Secure Desktop prompts**, Task Manager, Device Manager, elevated terminals, and installers — and can be switched back to standard mode or uninstalled in one click anytime.
 > - **Standard / Administrator Mode (Non-Service, Optional)**: Works without installing a Windows service, with an upfront home-screen notice that UAC is unsupported. To interact with elevated windows such as Task Manager or Administrator terminals, right-click `Uni Remote.exe` and select **Run as administrator** (or enable permanently under **Properties → Compatibility**) to bypass Windows UIPI restrictions. When a **UAC Secure Desktop prompt** appears, OS session isolation prevents remote viewing/clicking; the host pauses video automatically and shows a real-time banner on the viewer, resuming cleanly once the UAC prompt is dismissed locally on Windows.
 
-- **Independent Virtual Primary Display (`UniVdd`)**: Run the virtual display driver installer script once in an elevated PowerShell on Windows (`scripts\install-win-vdd.ps1 install`). Then select **Virtual Primary** in the macOS viewer's bottom bar to switch automatically to a zero-copy virtual primary display at your target resolution and refresh rate (up to `4K 120Hz`, with automatic virtual HDR primary on Windows 11 24H2+ + IDDCX 1.10 when HDR10 is enabled), restoring the original display layout on disconnect.
+- **Independent Virtual Primary Display (`UniVdd`)**: Run the virtual display driver installer script once in an elevated PowerShell on Windows (`scripts\install-win-vdd.ps1 install`). Then select **Virtual Primary** in the viewer's bottom bar to switch automatically to a zero-copy virtual primary display at your target resolution and refresh rate (up to `4K 120Hz`, with automatic virtual HDR primary on Windows 11 24H2+ + IDDCX 1.10 when HDR10 is enabled), restoring the original display layout on disconnect.
 - **Turn Off Physical Displays When Using Virtual Primary**: **Disable Physical Displays in Virtual Primary Mode** (Windows hosts only) is checked by default under bottom-bar **Advanced Settings**. When enabled, connecting in Virtual Primary mode temporarily disables physical monitors on Windows and restores them automatically upon disconnect — keeping your screen private and preventing windows from drifting across monitors.
 
 ### First-Time Connection
@@ -164,10 +164,10 @@ Mac Host (Apple Silicon)                                    │
 1. **Prepare the Host & Enable Incoming Access**
    - **Mac Host**: Open Uni Remote, click **Permissions** (shown with a pending count when incomplete) in the top bar, and grant **Screen Recording**, **Accessibility**, and **Local Network** in System Settings. Fully quit and relaunch after granting, then enable the **Host Access** toggle in the top bar.
    - **Windows Host**: Open Uni Remote, allow Private Network access on the initial firewall prompt, and enable the **Host Access** toggle in the top bar. For remote UAC Secure Desktop control, switch to **System Service Mode** in top-bar **Trust & Service**; if staying in Standard / Administrator Mode, running as Administrator is recommended for controlling elevated windows.
-   > When using a Mac strictly as a viewer, Screen Recording / Accessibility permissions and the **Host Access** toggle are not needed.
+   > You can leave Host Access off on a viewer. A Mac viewer does not need Screen Recording or Accessibility permissions.
 
 2. **Discover or Direct-Connect from the Viewer**
-   - Open Uni Remote on a Mac on the same LAN. Nearby Mac and Windows hosts appear automatically under **LAN Devices** — click **Connect**.
+   - Open Uni Remote on Windows or Mac on the same LAN. Nearby Mac and Windows hosts appear automatically under **LAN Devices** — click **Connect**.
    - Or click the LAN IP displayed in the host's top bar to copy it, paste it into the viewer's top address bar, and press Enter.
 
 3. **Mutual 8-Digit Pairing Verification**
@@ -177,7 +177,7 @@ Mac Host (Apple Silicon)                                    │
 4. **Configure Stream Preset & Enter Fullscreen**
    - Select resolution and frame rate in bottom-bar **Stream Spec**, and switch between **Native Primary** and **Virtual Primary** as needed. Open bottom-bar **Advanced Settings** to configure **Latest-Frame Policy**, **Local Cursor**, **Encoding Pipeline**, **Disable Physical Displays in Virtual Primary Mode** (Windows only), **Sync Audio** (enabled by default), and **HDR10 High Dynamic Range** (disabled by default).
    - Switch interface language (**Follow System / English / Simplified Chinese**) and appearance themes (**Follow System / Dark / Light**) anytime in the top-right bar.
-   - Once connected, use the session toolbar to toggle **Mute / Unmute** and enter fullscreen Direct-to-Display (move the pointer to the top edge to reveal the floating top bar with zero layout shift); press `⌘ + ⇧ + S` to toggle the live performance HUD.
+   - Toggle mute or fullscreen from the toolbar. Move the pointer to the top edge to reveal the floating bar. Press `Ctrl + Shift + S` on Windows or `⌘ + ⇧ + S` on Mac to toggle the performance HUD.
 
 ---
 
@@ -208,14 +208,14 @@ When a viewer MacBook connects over 5 GHz Wi-Fi, periodic brief stutters or drop
 - **Lock-Screen Reconnect & Launch at Login (macOS)**: Lock-screen hosting requires macOS 15.2 or later. From a trusted Mac running macOS 14 or later, reconnect to the locked host and confirm the live macOS login screen before enabling keyboard/mouse input to unlock (automatically capped at 1080p / 30 FPS with performance recording disabled during login). Enable **Launch at Login** under top-bar **Trust & Startup**.
 - **Bilingual UI (Follow System / English / Simplified Chinese)**: Switch the interface, native menus, and live performance HUD on the fly from the top-right bar alongside the theme switcher.
 - **Tri-State Appearance Theme**: Switch between **Follow System / Dark / Light** in the top-right bar, synced with native window appearance.
-- **Live Performance HUD & Offline Reports**: Press `⌘ + ⇧ + S` to view frame rate, per-stage timings, Wi-Fi diagnostics, network RTT, and audio buffer metrics; export sanitized CSV logs (performance metrics only — no video frames, IPs, device identities, or input events) and inspect them in the offline report view.
+- **Live Performance HUD & Offline Reports**: Press `Ctrl + Shift + S` on Windows or `⌘ + ⇧ + S` on Mac to view frame rate, per-stage timings, Wi-Fi diagnostics, network RTT, and audio buffer metrics; export sanitized CSV logs (performance metrics only — no video frames, IPs, device identities, or input events) and inspect them in the offline report view.
 - **Pure LAN Encrypted Transport**: Per-device certificates are generated locally; pairing, control, audio, and video are all encrypted over TLS 1.3 with no accounts or cloud services.
 
 ---
 
 ## Current Scope & FAQ
 
-- **Current Scope**: Focused on low-latency audio/video sync and keyboard/mouse control (Windows viewer in development); clipboard sync, file transfer, Wake-on-LAN (WoL), FileVault pre-boot unlock, and WAN traversal are not currently included.
+- **Current scope** covers LAN audio, video, keyboard and mouse control. Windows viewers cannot sign in to a locked Mac. Clipboard sync, file transfer, Wake-on-LAN, FileVault pre-boot unlock and WAN traversal are outside the current scope.
 - **Video pauses on Windows UAC prompts, or cannot click Task Manager / installers**:
   - **Recommended (Full UAC Secure Desktop Support)**: Open top-bar **Trust & Service** on the Windows host and switch in one click to **System Service Mode** (`NT AUTHORITY\SYSTEM` background service with zero-window security isolation, automatically inheriting existing paired devices) to natively view and control UAC Secure Desktop prompts and all elevated windows.
   - **Non-Service Mode (Standard / Administrator Mode)**: If you prefer not to install the system service, run `Uni Remote.exe` as Administrator to prevent Windows UIPI from blocking input to Task Manager, Administrator terminals, Device Manager, and installers. On **UAC Secure Desktop** prompts, video pauses automatically with a real-time viewer banner and resumes cleanly once the prompt is closed locally on Windows.
@@ -241,20 +241,22 @@ npm start                 # Launch development build
 npm run package -- --mac  # Package macOS .app and distribution archive
 ```
 
-### Windows (Native Host & `UniVdd` Driver)
+### Windows (Native Viewer, Host and Optional `UniVdd` Driver)
 
 Requires Windows 10 / 11 (x64), Visual Studio 2022 (C++ Desktop workload), CMake, WDK (when building the virtual display driver), and Node.js `>= 22.16`:
 
 ```powershell
 npm ci                                             # Install dependencies
-cmake -S native/win -B work/build-win -A x64       # Configure Windows native host & system service (requires BORINGSSL_ROOT)
+cmake -S native/win -B work/build-win -A x64       # Configure viewer, host and system service (requires BORINGSSL_ROOT)
 cmake --build work/build-win --config Release      # Build UniVideo.dll and UniRemoteService.exe
+
+# Optional host components for virtual displays and the system service
 .\scripts\build-win-vdd.ps1                        # Build UniVdd (IDDCX 1.10) virtual display driver
 .\scripts\install-win-vdd.ps1 install              # Install UniVdd driver (elevated PowerShell)
 .\scripts\install-win-service.ps1 install -Start   # (Optional) Install & start system service (elevated PowerShell)
 ```
 
-The Release build stages the host DLL and service executable under `work/native`. For a dual-platform release, copy both files from the same revision to the Mac’s `work/native` and run `npm run package -- --sign-development`. Missing or invalid Windows components stop the build.
+The Release build stages the shared viewer and host DLL and service executable under `work/native`. For a dual-platform release, copy both files from the same revision to the Mac’s `work/native` and run `npm run package -- --sign-development`. Missing or invalid Windows components stop the build.
 
 Closing the management window during a service session requests disconnection and keeps the controls available. Quitting the idle window leaves the service listening if remote control is enabled. To prevent new connections, turn off remote control. Switching back to user mode sets the service to manual startup.
 

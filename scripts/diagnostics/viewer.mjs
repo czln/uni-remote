@@ -27,6 +27,8 @@
     metric('解码', 'decodeMs'), metric('解码至呈现', 'renderMs')];
   const rates = [['采集', 'captureFps'], ['编码', 'encodeFps'], ['发送', 'sendFps'],
     ['接收', 'receiveFps'], ['解码', 'fps'], ['呈现', 'presentFps']].map(([n, k]) => metric(n, k, 'FPS', 1));
+  const submissionRates = rates.map(field => field[1]==='presentFps' ? metric('提交','presentFps','FPS',1) : field);
+  const backend = row => row.transport==='d3d11' ? 'D3D11' : row.transport==='metal' ? 'Metal' : '';
   const ages = [metric('画面 P50', 'frameAgeMs'), metric('画面 P95', 'frameAgeP95Ms'),
     metric('媒体 RTT', 'rtt'), metric('控制 RTT', 'controlRtt')];
   const coverage = [metric('近 10 秒匹配','inputMatched10s','次',0),
@@ -305,16 +307,19 @@
     const peaks = fresh.map(r => r.frameAgeP95Ms).filter(finite);
     const dropped = rows.map(r => r.dropped).filter(finite);
     $('status').textContent = rows.length + ' 次会话采样　·　' + duration(rows[0].elapsedMs) + ' – ' + duration(last.elapsedMs);
-    if (last.transport==='metal') {
+    if (backend(last)) {
+      const dxgi=last.transport==='d3d11';
       const key=options.value;
       const capture=key.startsWith('capture');
       const trim=Object.hasOwn(samples,key) ? 2 : 0;
       const {fps,total}=steady(rows,trim);
-      summary('平均呈现帧率',fps,'FPS',duration(total)+(trim?' · 略去前两次采样':' · 有效区间'));
+      summary(dxgi?'平均提交帧率':'平均呈现帧率',fps,'FPS',duration(total)+(trim?' · 略去前两次采样':' · 有效区间'));
       summary('画面延迟 P50',last.frameAgeMs,'ms','P95  '+ms(last.frameAgeP95Ms)+' · 最近 10 秒');
       summary(marker()?'标记至新帧 P50':'输入后首帧 P50',last.inputFrameMs,'ms','P95  '+ms(last.inputFrameP95Ms)+' · 最近 10 秒');
       summary('视频 RTT',last.rtt,'ms','时钟误差估计  '+ms(last.clockBoundMs));
-      if (capture) {
+      if (dxgi) {
+        $('source').textContent='Windows 主控 · D3D11。按实际采样间隔加权，零帧区间计入均值。';
+      } else if (capture) {
         const info = descriptions.get(key);
         const exp = info.experiment;
         let description = info.policy ? '采集策略为「' + info.policy + '」。' : '采集策略未记录。';
@@ -366,7 +371,9 @@
       } else {
         $('source').textContent='按实际采样间隔加权，零帧区间计入均值。';
       }
-      $('meaning').textContent='传输含编码后排队及组帧，解码至呈现含提交至呈现。TCP 重传为连接累计计数。缺测显示为「—」。' +
+      $('meaning').textContent='传输含编码后排队及组帧，' + (dxgi ?
+        '解码至提交含渲染至提交。提交以 DXGI Present 成功返回为准。画面延迟和输入后首帧计时均截止于此，未测显示器扫描时间。' :
+        '解码至呈现含提交至呈现。') + 'TCP 重传为连接累计计数。缺测显示为「—」。' +
         (rows.some(r=>r.hostSampleAgeMs!=null) ? '主机与主控分别计时，同一份主机统计最多使用一次。' :
          '历史记录可能重复显示最近一次的主机采样，主机跳帧不宜逐行相加。');
       if (rows.some(r=>finite(r.mediaAckMs) || finite(r.mediaAckP95Ms) || finite(r.targetKbps))) {
@@ -380,7 +387,9 @@
           '当前等待单独列出。延迟只采用有效匹配样本，缺样无法说明操作是否生效。';
       }
       if (rows.some(r=>r.drawableWidth>0 && r.drawableHeight>0)) {
-        $('meaning').textContent+=' 呈现尺寸取上次实际显示的 Metal 纹理，受窗口缩放影响，无法据此判断物理屏幕的分辨率。';
+        $('meaning').textContent+=dxgi ?
+          ' 输出尺寸取上次成功提交的 D3D11 交换链缓冲区，受窗口缩放影响，无法据此判断物理屏幕的分辨率。' :
+          ' 呈现尺寸取上次实际显示的 Metal 纹理，受窗口缩放影响，无法据此判断物理屏幕的分辨率。';
       }
       return;
     }
@@ -487,7 +496,8 @@
   function detailValue(row, key, unit, digits) {
     if (Array.isArray(key)) return pixelSize(row[key[0]],row[key[1]]);
     const v=row[key];
-    if (key==='displaySync') return v===true ? '开' : v===false ? '关' : '—';
+    if (key==='displaySync' || key==='audioActive') return v===true ? '开' : v===false ? '关' : '—';
+    if (key==='powerEfficientDecoder') return v===true ? '硬件解码' : v===false ? '软件解码' : '—';
     // Match the live HUD. Never round a measured duration away or turn
     // a nonzero tail into zero or a partial tail into the entire window.
     if (key==='visibleAgeOver50Pct' || key==='visibleAgeOver100Pct') {
@@ -538,9 +548,10 @@
       jumpTargets.set(button,index);
       host.append(button);
     }
-    add('最低呈现',r=>r.presentFps,'FPS',true);
+    const dxgi = rows.at(-1).transport==='d3d11';
+    add(dxgi?'最低提交':'最低呈现',r=>r.presentFps,'FPS',true);
     add('最高画面 P95',r=>r.frameAgeP95Ms,'ms');
-    add('最高可见帧龄 P95',r=>r.visibleAgeP95Ms,'ms');
+    add(dxgi?'最高加权帧龄 P95':'最高可见帧龄 P95',r=>r.visibleAgeP95Ms,'ms');
     if(rows.some(r=>finite(r.rttMaxMs))) add('最高视频 RTT',r=>r.rttMaxMs,'ms');
     else add('最高视频 RTT',r=>r.rtt,'ms');
     add('最高独立回显',r=>r.echoMaxMs,'ms');
@@ -567,24 +578,37 @@
       showGroup('画面时间', [...timing, metric('相邻帧间隔', 'presentIntervalMs')]);
       showGroup('各段耗时', stages);
     } else {
-      const metal=row.transport==='metal';
-      const prefix = metal ? '各阶段帧率' : row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
-      showGroup(prefix + '　·　' + (row.codec || '编码未知') + (metal ? ' · Metal' : ''), rates);
-      if (metal) showGroup('画面尺寸与同步',[
-        ['接收视频',['width','height']],['呈现纹理',['drawableWidth','drawableHeight']],
+      const renderer=backend(row), dxgi=row.transport==='d3d11';
+      const prefix = renderer ? '各阶段帧率' : row.width && row.height ? row.width + ' × ' + row.height : '尺寸未知';
+      showGroup(prefix + '　·　' + (row.codec || '编码未知') + (renderer ? ' · '+renderer : ''), dxgi ? submissionRates : rates);
+      if (renderer) showGroup('画面尺寸与同步',[
+        ['接收视频',['width','height']],[dxgi?'输出缓冲区':'呈现纹理',['drawableWidth','drawableHeight']],
         ['垂直同步','displaySync']],
         row.displaySync==null ? null :
-          '垂直同步为采样时读取的 Metal 状态。近 10 秒的统计可能包含切换前的画面。');
+          '垂直同步为采样时读取的 '+renderer+' 状态。近 10 秒的统计可能包含切换前的画面。');
+      if (dxgi) {
+        showGroup('Windows 主控', [
+          ['解码方式','powerEfficientDecoder'], metric('进程 CPU','viewerCpuPct','%'),
+          metric('提交间隔 P99','intervalP99Ms'), metric('最长停顿','freezeMaxMs'),
+          metric('加权帧龄 P50','visibleAgeP50Ms'), metric('加权帧龄 P99','visibleAgeP99Ms'),
+          metric('输入后首帧 P99','inputFrameP99Ms'), metric('主控调度延误','viewerLoopLagMaxMs')
+        ]);
+        if (rows.some(r=>r.audioActive!=null || finite(r.audioRcvPps))) showGroup('主控音频', [
+          ['播放','audioActive'], metric('接收包率','audioRcvPps','包/秒',1), metric('缓冲','audioBufMs'),
+          metric('缓冲不足','audioUnderruns','次',0), metric('缓冲溢出','audioOverruns','次',0)
+        ]);
+      }
       showGroup('画面与网络', [...ages, metric('丢包', 'loss', '%'), metric('丢帧', 'dropped', '帧', 0),
         metric('发出码率', 'sendMbps', 'Mbps'), metric('接收码率', 'mbps', 'Mbps')]);
       showGroup('阶段读数', [metric('编码', 'encodeMs'), metric('组帧', 'assemblyMs'), metric('抖动缓冲', 'bufferMs'),
         metric('解码', 'decodeMs'), metric('接收至解码', 'processingMs'), metric('距上帧', 'lastFrameAgoMs'),
         metric('统计间隔', 'intervalMs'), metric('延迟样本', 'ageSamples', '帧', 0)]);
-      if (metal && rows.some(r=>finite(r.visibleAgeDurationMs))) {
-        showGroup('可见帧龄 · 按停留时间加权',[
+      if (renderer && rows.some(r=>finite(r.visibleAgeDurationMs))) {
+        showGroup(dxgi?'估算帧龄 · 按提交间隔加权':'可见帧龄 · 按停留时间加权',[
           metric('帧龄 P95','visibleAgeP95Ms'),metric('有效时长','visibleAgeDurationMs','ms',1),
           metric('超过 50 ms','visibleAgeOver50Pct','%'),metric('超过 100 ms','visibleAgeOver100Pct','%')],
-          '按画面从采集到被替换的时间估算。近 10 秒只计校时有效的完整显示区间，间隔超过 500 ms 后重新起算。');
+          dxgi?'近 10 秒内按两次 DXGI Present 成功返回的间隔加权。只计校时有效的完整区间，间隔超过 500 ms 后重新起算。' :
+            '按画面从采集到被替换的时间估算。近 10 秒只计校时有效的完整显示区间，间隔超过 500 ms 后重新起算。');
       }
       if (row.echoSamples!=null) showGroup('独立回显 · 本区间',[
         metric('收到回复','echoSamples','次',0), metric('超过 20 ms','echoOver20Ms','次',0),
@@ -605,13 +629,13 @@
         showGroup('主机采样',fields,note);
       }
       if (hasCoverage) showGroup('计时标记',coverage);
-      if (row.transport==='metal') showGroup('原生计时',[
+      if (renderer) showGroup('原生计时',[
         metric('视频 RTT P50','rttP50Ms'),metric('视频 RTT P95','rttP95Ms'),
         metric('视频 RTT 最大值','rttMaxMs'),metric('RTT 样本','rttSamples','次',0),
         metric('源帧至采集回调', 'captureMs'),metric('编码前排队','captureQueueMs'),metric('传输 P95','transitP95Ms'),metric('编码后排队', 'packetQueueMs'),
         metric('帧确认均值','mediaAckMs'),metric('帧确认 P95','mediaAckP95Ms'),metric('编码目标上限','targetKbps','kbps',0),
-        metric('传输估算', 'transitMs'),metric('解码至呈现','presentWaitMs'),
-        metric('提交至呈现','renderMs'),metric('时钟误差估计','clockBoundMs'),
+        metric('传输估算', 'transitMs'),metric(dxgi?'解码至提交':'解码至呈现','presentWaitMs'),
+        metric(dxgi?'渲染至提交':'提交至呈现','renderMs'),metric('时钟误差估计','clockBoundMs'),
         metric('源帧跳过','captureDropped','帧',0),metric('限速合并','captureCoalesced','帧',0),metric(marker()?'标记至新帧 P50':'输入后首帧 P50','inputFrameMs'),
         metric(marker()?'标记至新帧 P95':'输入后首帧 P95','inputFrameP95Ms'),metric(marker()?'计时标记样本':'输入样本','inputSamples','次',0),
         metric('帧间隔 P50','presentIntervalMs'),metric('帧间隔 P95','presentIntervalP95Ms'),
@@ -661,18 +685,19 @@
       button.setAttribute('aria-pressed',String(key===options.value));
     run = native.get(options.value);
     rows = run ? run.frames : options.value === 'custom' ? imported : samples[options.value] || session;
-    hasCoverage = !run && rows.some(r=>r.transport==='metal' && coverage.some(([,key])=>finite(r[key])));
+    const dxgi=rows.at(-1).transport==='d3d11';
+    hasCoverage = !run && rows.some(r=>backend(r) && coverage.some(([,key])=>finite(r[key])));
     scrub.max = String(rows.length - 1);
     scrub.disabled = rows.length < 2;
     overview();
     const hasInput = rows.some(r => finite(r.inputFrameMs) || finite(r.inputFrameP95Ms));
     const input = marker() ? '标记' : '输入';
     const delays = hasInput ? [...ages, metric(input + ' P50', 'inputFrameMs'), metric(input + ' P95', 'inputFrameP95Ms')] : [...ages];
-    if (rows.some(r=>finite(r.visibleAgeP95Ms))) delays.push(metric('可见帧龄 P95','visibleAgeP95Ms'));
+    if (rows.some(r=>finite(r.visibleAgeP95Ms))) delays.push(metric(dxgi?'加权帧龄 P95':'可见帧龄 P95','visibleAgeP95Ms'));
     if (rows.some(r=>finite(r.echoMaxMs))) delays.push(metric('独立回显最大值','echoMaxMs'));
     charts = run
       ? [panel('a', '画面延迟', 'ms', timing), panel('b', '分段耗时', 'ms', stages)]
-      : [panel('a', '各阶段帧率', 'FPS', rates), panel('b', hasInput ? '画面、' + input + '与往返时间' : '画面延迟与往返时间', 'ms', delays)];
+      : [panel('a', '各阶段帧率', 'FPS', dxgi ? submissionRates : rates), panel('b', hasInput ? '画面、' + input + '与往返时间' : '画面延迟与往返时间', 'ms', delays)];
     jumps();
     choose(rows.length - 1);
   }

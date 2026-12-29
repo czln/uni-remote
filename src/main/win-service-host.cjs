@@ -307,8 +307,13 @@ function sanitizeHostStatus(raw) {
         }
       : null;
 
+  const viewerLeaseSupported = src.viewerLeaseSupported === true;
+  const viewerReserved = viewerLeaseSupported && src.viewerReserved === true;
   return {
     mode: 'service',
+    viewerLeaseSupported,
+    viewerReserved,
+    viewerOwner: viewerReserved && src.viewerOwner === true,
     pid: Number.isInteger(src.pid) && src.pid > 0 ? src.pid : process.pid,
     enabled: src.enabled === true,
     listening: src.listening === true,
@@ -327,6 +332,8 @@ function sanitizeHostStatus(raw) {
 
 const CMD_SCHEMAS = {
   status: [],
+  acquireViewer: [],
+  releaseViewer: [],
   setEnabled: ['enabled'],
   setLocale: ['locale'],
   approve: ['id', 'code', 'remember'],
@@ -391,6 +398,11 @@ function validateIpcRequest(msg) {
     if (!allowedFields.has(k)) return { ok: false, error: t('main.winServiceHost.unauthorizedField') };
   }
   switch (cmd) {
+    case 'acquireViewer':
+    case 'releaseViewer':
+      // Never accept a fire-and-forget request for exclusive access.
+      if (reqId === undefined) return { ok: false, error: t('main.winServiceHost.invalidReqId') };
+      return { ok: true, reqId, cmd, args: {} };
     case 'status':
       return { ok: true, reqId, cmd, args: {} };
     case 'setEnabled':
@@ -463,6 +475,9 @@ function createServiceHostIpc({
     applyServiceLocale(dataDir, systemLocale);
   }
   const clients = new Set();
+  // The local GUI socket owns the reservation, never a caller-supplied ID.
+  // Sharing preferences, identity and trust are unaffected by role changes.
+  let viewer = null;
   let closed = false;
   let sidTimer = null;
   let retryTimer = null;
@@ -476,41 +491,82 @@ function createServiceHostIpc({
     } catch {}
   }
 
-  function readSnapshot() {
-    return sanitizeHostStatus(typeof getStatus === 'function' ? getStatus() : {});
+  function rawStatus() {
+    return typeof getStatus === 'function' ? getStatus() : null;
   }
 
-  async function dispatch(req) {
+  function readSnapshot(socket, status = sanitizeHostStatus(rawStatus())) {
+    return {
+      ...status,
+      viewerLeaseSupported: typeof getStatus === 'function',
+      viewerReserved: viewer !== null,
+      viewerOwner: viewer !== null && viewer === socket,
+    };
+  }
+
+  function dropClient(socket) {
+    if (!clients.delete(socket) || viewer !== socket) return;
+    viewer = null;
+    notifyStatus();
+  }
+
+  function disconnectClients() {
+    viewer = null;
+    for (const socket of clients) {
+      try { socket.destroy(); } catch {}
+    }
+    clients.clear();
+  }
+
+  async function dispatch(req, socket) {
+    if (closed || !clients.has(socket) || socket.destroyed || !socket.writable) {
+      throw Error(t('main.winServiceHost.execFailed'));
+    }
     switch (req.cmd) {
+      case 'acquireViewer':
+      case 'releaseViewer': {
+        const acquire = req.cmd === 'acquireViewer';
+        if (!acquire && viewer !== socket) throw Error(t('main.winServiceHost.notViewerOwner'));
+        // No await between testing the live controller and blocking incoming
+        // connections. Include in-progress handshakes and pairing dialogs.
+        const raw = rawStatus();
+        if (!isPlainObject(raw) || raw.session || raw.pairing || (acquire && viewer)) {
+          throw Error(t('main.winServiceHost.viewerBusy'));
+        }
+        const status = sanitizeHostStatus(raw);
+        viewer = acquire ? socket : null;
+        pushStatus(status);
+        return readSnapshot(socket, status);
+      }
       case 'status':
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'setEnabled':
         if (typeof setEnabled !== 'function') throw Error(t('main.winServiceHost.unsupportedSetEnabled'));
         await setEnabled(req.args.enabled);
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'setLocale':
         if (typeof setLocale === 'function') {
           await setLocale(req.args.locale);
         } else {
           setActiveLocale(resolveLocale(req.args.locale, systemLocale));
         }
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'approve':
         if (typeof approve !== 'function') throw Error(t('main.winServiceHost.unsupportedApprove'));
         await approve(req.args);
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'reject':
         if (typeof reject !== 'function') throw Error(t('main.winServiceHost.unsupportedReject'));
         await reject(req.args);
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'stopSession':
         if (typeof stopSession !== 'function') throw Error(t('main.winServiceHost.unsupportedStopSession'));
         await stopSession(req.args);
-        return readSnapshot();
+        return readSnapshot(socket);
       case 'forget':
         if (typeof forget !== 'function') throw Error(t('main.winServiceHost.unsupportedForget'));
         await forget(req.args.id);
-        return readSnapshot();
+        return readSnapshot(socket);
       default:
         throw Error(t('main.winServiceHost.unsupportedCmd'));
     }
@@ -523,6 +579,9 @@ function createServiceHostIpc({
     if (attempt === 0 && lastAppliedSddl === nextSddl && lastAppliedSid === sid) return;
     const result = applyDacl(pipePath, sid, { platform, ffi });
     if (result?.ok) {
+      // A new ACL only applies to future pipe opens. Require existing clients
+      // to reauthenticate when the active Windows account changes.
+      if (lastAppliedSddl && sid !== lastAppliedSid) disconnectClients();
       lastAppliedSid = sid;
       lastAppliedSddl = result.sddl || nextSddl;
       return;
@@ -544,12 +603,8 @@ function createServiceHostIpc({
     clients.add(socket);
     let buffer = '';
     socket.setEncoding('utf8');
-    socket.on('error', () => {
-      clients.delete(socket);
-    });
-    socket.once('close', () => {
-      clients.delete(socket);
-    });
+    socket.on('error', () => dropClient(socket));
+    socket.once('close', () => dropClient(socket));
     socket.on('data', chunk => {
       if (closed || socket.destroyed) return;
       buffer += chunk;
@@ -584,7 +639,7 @@ function createServiceHostIpc({
           continue;
         }
         Promise.resolve()
-          .then(() => dispatch(validated))
+          .then(() => dispatch(validated, socket))
           .then(data => {
             const resp = { ok: true, data };
             if (validated.reqId !== undefined) resp.reqId = validated.reqId;
@@ -618,15 +673,16 @@ function createServiceHostIpc({
     });
   });
 
+  function pushStatus(status) {
+    for (const socket of clients) {
+      writeLine(socket, { event: 'status', data: readSnapshot(socket, status) });
+    }
+  }
+
   function notifyStatus() {
     if (closed || !clients.size) return;
-    const data = readSnapshot();
-    const frame = JSON.stringify({ event: 'status', data }) + '\n';
-    for (const socket of clients) {
-      if (!socket.destroyed && socket.writable) {
-        try { socket.write(frame); } catch {}
-      }
-    }
+    try { pushStatus(sanitizeHostStatus(rawStatus())); }
+    catch (err) { onError?.(err); }
   }
 
   function close() {
@@ -634,10 +690,7 @@ function createServiceHostIpc({
     closed = true;
     clearInterval(sidTimer);
     clearTimeout(retryTimer);
-    for (const socket of clients) {
-      try { socket.destroy(); } catch {}
-    }
-    clients.clear();
+    disconnectClients();
     return new Promise(resolve => {
       try {
         server.close(() => resolve());
@@ -651,6 +704,7 @@ function createServiceHostIpc({
     pipePath,
     ready,
     notifyStatus,
+    get viewerReserved() { return viewer !== null; },
     syncDacl: () => syncDacl(0),
     get lastSddl() { return lastAppliedSddl; },
     close,

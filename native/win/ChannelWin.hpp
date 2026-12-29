@@ -31,6 +31,7 @@ public:
     std::unique_ptr<ur::flash::Freshness> freshness;
 
     bool openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort);
+    bool openDirectViewer(const DirectTlsConfig &cfg);
 
     bool alive() const noexcept {
         return state_.alive();

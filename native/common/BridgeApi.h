@@ -77,21 +77,13 @@ UR_BRIDGE_API void ur_layout(
     UrEndpoint *endpoint,
     double x, double y, double w, double h,
     double hx, double hy, double hw, double hh);
-#ifdef __APPLE__
 UR_BRIDGE_API void ur_layout_overlays(
     UrEndpoint *endpoint, double x, double y, double width, double height,
     double holeX, double holeY, double holeWidth, double holeHeight,
     double chromeX, double chromeY, double chromeWidth, double chromeHeight);
-#endif
 UR_BRIDGE_API void ur_sync(UrEndpoint *endpoint, bool enabled);
 
-// ---------------------------------------------------------------------------
-// macOS-only & Milestone-2-pending C ABI exports (native/mac/Bridge.mm)
-// ---------------------------------------------------------------------------
-#ifdef __APPLE__
-
-// Deliberately omitted on _WIN32 until Milestone 2 viewer support lands so
-// native-video.cjs observes directTlsHost=true and directTlsViewer=false.
+// The view is an NSView* on macOS and the Electron window's HWND on Windows.
 UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
     uint64_t view,
     int w, int h, int fps, int kbps, bool hevc,
@@ -101,8 +93,11 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
     const uint8_t *peerPin, const uint8_t *proof);
 
 UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *endpoint, bool enabled, float volume);
-UR_BRIDGE_API bool ur_display_hdr(uint32_t display);
 UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view);
+
+// macOS-only C ABI exports (native/mac/Bridge.mm).
+#ifdef __APPLE__
+UR_BRIDGE_API bool ur_display_hdr(uint32_t display);
 
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display, int w, int h, int *fd);

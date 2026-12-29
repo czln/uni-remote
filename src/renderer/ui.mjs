@@ -15,6 +15,22 @@ import '../shared/i18n-ui.mjs';
 const $ = id => document.getElementById(id);
 const osName = os => ({darwin: 'macOS', win32: 'Windows'})[os] || t('ui.os.unknown');
 const osIcon = os => ({darwin: 'mac', win32: 'windows'})[os] || 'display';
+const hasNativeViewer = s => s?.nativeVideo === true && s.nativeViewer !== false;
+
+// Older Windows DLLs can host a desktop but cannot display one. A service
+// session can also prevent a new dial without changing any native capability.
+function viewerIssue(s) {
+  if (s?.nativeVideo !== true) return t('ui.error.missingNative');
+  if (typeof s.viewerUnavailable === 'string' && s.viewerUnavailable.trim()) {
+    return translateKnownMessage(s.viewerUnavailable);
+  }
+  if (!hasNativeViewer(s)) return t('ui.error.hostOnly');
+  if (s.viewerBusy === true && s.viewerPending !== true) {
+    return t(s.winService?.busy ? 'ui.trust.winServiceBusyMsg' : 'ui.error.viewerBusy');
+  }
+  return '';
+}
+const canStartViewer = s => s?.viewerPending !== true && !viewerIssue(s);
 const trustedMac = peer => peer?.platform==='darwin' && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
 const validTheme = value => value === 'system' || value === 'dark' || value === 'light';
 const normalizeTheme = value => validTheme(value) ? value : 'system';
@@ -145,6 +161,12 @@ export function createUI(actions) {
   }
   catch { /* Storage may be unavailable. Keep the default for this window. */ }
   if (virtualExclusive) virtualExclusive.checked = preferVirtualExclusive;
+  const swapCtrlMeta = $('swap-ctrl-meta');
+  const swapCtrlMetaKey = 'uni-remote.swapCtrlMeta';
+  let preferSwapCtrlMeta = false;
+  try { preferSwapCtrlMeta = window.localStorage.getItem(swapCtrlMetaKey) === '1'; }
+  catch { /* Storage may be unavailable. Keep the default for this window. */ }
+  if (swapCtrlMeta) swapCtrlMeta.checked = preferSwapCtrlMeta;
   const audioStream = $('audio-stream');
   const audioKey = 'uni-remote.audio';
   let preferAudio = true;
@@ -181,6 +203,7 @@ export function createUI(actions) {
   let advancedPopoverOpen = false;
   let state, toastTimer, hdrNoticeTimer, refreshTimer, loginTimer, pendingDial;
   let inlineIssue = null;
+  let toastInViewer = false, addressToast = false;
   let hdrNoticeKey = '', hdrNoticeDismissedKey = '', uacNoticeOpen = false;
   let addressesKey, devicesKey, trustKey, sessionKey;
   let firstOptionsKey, permissionsOpened=false;
@@ -322,11 +345,26 @@ export function createUI(actions) {
   }
 
   const messageText=text=>String(text || '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300);
-  function notify(text) {
+  function notify(text, {fromAddress=false}={}) {
+    // Clipboard completion may arrive after the user has already connected.
+    if (fromAddress && state?.platform === 'win32' && (state.session || viewerOnly())) return;
     clearTimeout(toastTimer);
+    addressToast = fromAddress;
+    const restoreFocus = !text && toastInViewer && document.activeElement === $('dismiss');
     $('notice').textContent = messageText(text);
     $('toast').hidden = !text;
+    if (toastInViewer) notifyNoticeToggle();
+    if (restoreFocus && !video.inert) video.focus({preventScroll:true});
     if (text) toastTimer = setTimeout(() => notify(''), 6500);
+  }
+
+  function placeToast(inViewer) {
+    if (toastInViewer === inViewer) return;
+    toastInViewer = inViewer;
+    // A native child HWND paints above Chromium. Keep live errors in the
+    // same visible, clickable area as the other top-of-video notices.
+    const target = inViewer ? $('stage').querySelector?.('.stage-top') : document.body;
+    target?.append?.($('toast'));
   }
 
   function notifyNoticeToggle() {
@@ -459,7 +497,7 @@ export function createUI(actions) {
   }
 
   function syncAdvancedPanel() {
-    if (state && (state.nativeVideo !== true || state.session)) advancedPopoverOpen = false;
+    if (state && (!hasNativeViewer(state) || state.session)) advancedPopoverOpen = false;
     $('advanced-panel')?.setAttribute?.('data-open', String(advancedPopoverOpen));
     $('advanced-trigger')?.setAttribute?.('aria-expanded', String(advancedPopoverOpen));
   }
@@ -494,13 +532,13 @@ export function createUI(actions) {
     const text = translateKnownMessage(issue.raw);
     if (!issue.awakeHint) return text;
     const sep = getLocale() === 'zh-CN' ? '' : /[.!?]$/.test(text) ? ' ' : '. ';
-    return text + sep + t('ui.error.connectAwakeHint');
+    return text + sep + t(state?.platform === 'win32' ? 'ui.error.connectAwakeWinHint' : 'ui.error.connectAwakeHint');
   }
 
   // Refresh the message alone on a locale change. Repeating validation here
   // would move focus away from the selector and cancel an in-flight dial.
   function renderConnectionError() {
-    const text = messageText(issueText(inlineIssue));
+    const text = messageText((state && viewerIssue(state)) || issueText(inlineIssue));
     const field = $('connect-error');
     if (field.textContent !== text) field.textContent = text;
   }
@@ -518,10 +556,7 @@ export function createUI(actions) {
     if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface','setAudio'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
     if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
-    if (action==='connect' && state?.nativeVideo!==true) {
-      connectionError({key:'ui.error.missingNative'});
-      return;
-    }
+    if ((action==='connect' || action==='flash') && !canStartViewer(state)) return connectionError();
     let attempt;
     if (action==='connect') {
       connectionError();
@@ -539,7 +574,7 @@ export function createUI(actions) {
   }
 
   function updateFrameLimit() {
-    const native = state?.nativeVideo === true;
+    const native = hasNativeViewer(state);
     const large = $('res-near4k');
     large.hidden = false;
     large.disabled = false;
@@ -577,7 +612,7 @@ export function createUI(actions) {
   function manual(event) {
     event.preventDefault();
     if (state?.session) return;
-    if (state?.nativeVideo !== true) return connectionError({key:'ui.error.missingNative'});
+    if (!canStartViewer(state)) return connectionError();
     const match = $('host').value.trim().match(/^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/);
     const port = Number(match?.[2] || state?.port);
     if (!match || match[1].split('.').some(x => Number(x) > 255 || String(Number(x)) !== x) ||
@@ -605,9 +640,9 @@ export function createUI(actions) {
       if (state.session || viewerOnly()) return;
       try {
         await navigator.clipboard.writeText(address);
-        notify(t('ui.address.copied'));
+        notify(t('ui.address.copied'), {fromAddress:true});
       } catch {
-        notify(t('ui.address.copyUnavailable', { address }));
+        notify(t('ui.address.copyUnavailable', { address }), {fromAddress:true});
       }
     };
     return btn;
@@ -625,6 +660,11 @@ export function createUI(actions) {
     if (trustedList) detail.title = device.id;
     desc.append(name, detail);
     wrap.append(glyph, desc);
+    if (trustedList && device.viewerOnly === true) {
+      const badge = el('span', 'viewer-only', t('ui.device.viewerOnly'));
+      badge.title = t('ui.device.viewerOnlyHint');
+      wrap.append(badge);
+    }
     if (trustedList && viewerOnly()) return wrap;
     const blocked=!trustedList && connectionBlock(device.host,device.port,device);
     if (blocked) {
@@ -636,10 +676,10 @@ export function createUI(actions) {
     if (trustedList) {
       btn.onclick = () => call('forget', device.id);
     } else {
-      btn.disabled = state?.nativeVideo !== true;
+      btn.disabled = !canStartViewer(state);
+      if (btn.disabled) btn.setAttribute('aria-describedby', 'connect-error');
       btn.append(icon('right'));
       btn.onclick = () => {
-        if (state?.nativeVideo !== true) return connectionError({key:'ui.error.missingNative'});
         if (!connectionBlock(device.host,device.port,device)) call('connect', device.host, device.port, quality());
       };
     }
@@ -793,14 +833,20 @@ export function createUI(actions) {
   }
 
   function renderHome(s) {
-    const nativeReady=s.nativeVideo===true;
+    const nativeReady=hasNativeViewer(s);
+    const canDial=canStartViewer(s);
     const lab=nativeReady && s.flashAvailable===true && !s.enabled && !!s.reviewTarget;
     $('flash-lab').hidden=!lab;
-    $('flash-start').disabled=!lab || !!s.session;
+    $('flash-start').disabled=!lab || !canDial || !!s.session;
     $('flash-peer').textContent=lab?s.reviewTarget:'';
     const fullscreen=s.fullscreen===true;
     document.body?.classList?.toggle?.('platform-darwin', s.platform === 'darwin');
+    document.body?.classList?.toggle?.('platform-win32', s.platform === 'win32');
     document.body?.classList?.toggle?.('is-fullscreen', fullscreen);
+    const perfToggle = $('perf-toggle');
+    if (s.platform === 'win32' && (!perfToggle.title || perfToggle.title === t('ui.stage.perfToggleTitle'))) {
+      perfToggle.title = t('ui.stage.winPerfToggleTitle');
+    }
     $('home-exit-fullscreen').hidden=!fullscreen || !!s.session;
     $('fullscreen-icon').setAttribute('href',fullscreen?'#i-contract':'#i-expand');
     const label=fullscreen ? t('ui.topbar.exitFullscreen') : t('ui.topbar.enterFullscreen');
@@ -815,7 +861,9 @@ export function createUI(actions) {
     // Addresses only describe interfaces. A cached beacon can outlive a denial.
     const devices=restricted ? [] : s.devices || [];
     const readonly=viewerOnly();
-    $('connect').disabled=!nativeReady || (readonly && !trusted.length);
+    $('connect').disabled=!canDial || (readonly && !trusted.length);
+    $('connect').setAttribute('aria-busy',String(s.viewerPending===true));
+    renderConnectionError();
     $('viewer-profile').hidden=!readonly;
     $('addresses').hidden=$('access').hidden=readonly;
     $('trust-hint').hidden=readonly;
@@ -850,11 +898,17 @@ export function createUI(actions) {
     const readiness=item ? describePreLogin(s.preLogin) : '';
     $('startup-probe').hidden=!readiness;
     $('startup-probe').textContent=readiness;
-    $('display-mode-row').hidden = s.nativeVideo !== true;
+    $('display-mode-row').hidden = !nativeReady;
+    const swapChoice = $('swap-ctrl-meta-choice');
+    if (swapChoice) swapChoice.hidden = !nativeReady || s.platform !== 'win32';
+    if (swapCtrlMeta) {
+      swapCtrlMeta.disabled = !nativeReady || s.platform !== 'win32' || !!s.session;
+      swapCtrlMeta.checked = preferSwapCtrlMeta;
+    }
     const audioChoice = $('audio-stream-choice');
-    if (audioChoice) audioChoice.hidden = s.nativeAudio !== true;
+    if (audioChoice) audioChoice.hidden = !nativeReady || s.nativeAudio !== true;
     const hdrChoice = $('hdr-stream-choice');
-    if (hdrChoice) hdrChoice.hidden = s.nativeHdr !== true;
+    if (hdrChoice) hdrChoice.hidden = !nativeReady || s.nativeHdr !== true;
     syncAdvancedPanel();
     const postingDenied=s.platform==='darwin' && s.permissions?.input && s.canPost===false;
     const screenMissing=s.platform==='darwin' && !s.permissions?.screen;
@@ -899,7 +953,7 @@ export function createUI(actions) {
       hasAddress ? t('ui.empty.searchingTitle') : t('ui.empty.offlineTitle');
     $('empty-desc').textContent = restricted ? t('ui.empty.restrictedDesc') :
       hasAddress ? t('ui.empty.searchingDesc') : t('ui.empty.offlineDesc');
-    const newDevices = JSON.stringify([getLocale(), nativeReady, ...(readonly ? [devices,trusted.map(peer=>peer.id)] : [devices])]);
+    const newDevices = JSON.stringify([getLocale(), canDial, ...(readonly ? [devices,trusted.map(peer=>peer.id)] : [devices])]);
     if (devicesKey !== newDevices) {
       devicesKey = newDevices;
       $('devices').replaceChildren(...devices.map(device => row(device, false)));
@@ -922,11 +976,11 @@ export function createUI(actions) {
       : state?.platform === 'win32' ? 'D3D11' : 'Metal';
     $('size-stat').textContent = width && height ? width + ' × ' + height : '—';
     $('fps-stat').textContent = format(presentFps) + ' FPS';
-    $('fps-stat').title = t('ui.stage.statFpsTitle', { backend });
+    $('fps-stat').title = backend === 'D3D11' ? t('ui.stage.statD3dFpsTitle') : t('ui.stage.statFpsTitle', { backend });
     $('age-stat').textContent = Number.isFinite(frameAgeMs)
       ? t('ui.stage.statAgeValue', { ms: format(frameAgeMs) })
       : t('ui.stage.statAgeEmpty');
-    $('age-stat').title = t('ui.stage.statAgeTitle', { backend });
+    $('age-stat').title = backend === 'D3D11' ? t('ui.stage.statD3dAgeTitle') : t('ui.stage.statAgeTitle', { backend });
     $('rate-stat').textContent = format(mbps, 1) + ' Mbps';
     $('rtt-stat').textContent = 'RTT ' + format(rtt, rtt < 10 ? 1 : 0) + ' ms';
     $('loss-stat').textContent = backend;
@@ -935,19 +989,21 @@ export function createUI(actions) {
 
   function renderSession(s) {
     const viewer = s?.role === 'viewer';
-    const streaming = s?.phase === 'streaming';
-    const watching = viewer && streaming;
     const authentication = s?.authentication === true;
+    const unsupportedLogin = viewer && authentication && state.platform === 'win32';
+    const streaming = s?.phase === 'streaming' && !unsupportedLogin;
+    const watching = viewer && streaming;
     const first = authentication && s.firstLogin===true;
     const known = authentication && s.peer?.id && state.trusted?.find(device => device.id === s.peer.id);
-    const login = viewer && authentication && s.phase === 'login' && !!known;
+    const login = viewer && authentication && !unsupportedLogin && s.phase === 'login' && !!known;
     const blocked=viewerOnly() && !authentication && (s?.phase==='pairing' || s?.phase==='waiting');
     const pairing = !authentication && !blocked && s?.phase === 'pairing';
     const virtual = !authentication && Boolean(s?.video?.virtual);
     const key = s ? [s.id, s.phase, authentication, login, first, blocked].join(':') : '';
     const changed = key !== sessionKey;
     sessionKey = key;
-    const image=watching && !authentication && state.nativeVideo===true && s.video?.cursorMode==='remote'
+    const uacBlocked = watching && !authentication && !s.trial && s.hostDesktopState === 'uacBlocked';
+    const image=watching && !authentication && !uacBlocked && state.nativeVideo===true && s.video?.cursorMode==='remote'
       ? s.video : null;
     if (changed || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) {
       invalidateVideoRect();
@@ -955,6 +1011,8 @@ export function createUI(actions) {
     }
     pointerImage=image;
     if (s && $('trust').open) $('trust').close();
+    if (s && state.platform === 'win32' && addressToast) notify('');
+    placeToast(watching && state.platform === 'win32');
     $('home').inert = !!s;
     $('overlay').hidden = !s || watching || (authentication && !viewer);
     $('stage').hidden = !watching;
@@ -999,7 +1057,7 @@ export function createUI(actions) {
           ['', t('ui.flash.phaseText'), t('ui.flash.phaseDrag'), t('ui.flash.phaseScroll'), t('ui.flash.phaseMotion')][trial.phase],
           t('ui.flash.fpsTier', { fps: trial.fps })
         ].join(' · ');
-    video.inert = !!trial || (watching && authentication && !control);
+    video.inert = unsupportedLogin || !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
     const viewerHdrBadge = $('viewer-hdr');
     if (viewerHdrBadge) {
@@ -1025,7 +1083,6 @@ export function createUI(actions) {
         }
       }
     }
-    const uacBlocked = watching && !authentication && !trial && s?.hostDesktopState === 'uacBlocked';
     setUacNotice(uacBlocked);
     $('host-virtual').hidden = !(!viewer && streaming && virtual);
     $('open-login').hidden = !login;
@@ -1037,8 +1094,8 @@ export function createUI(actions) {
       if (!s || authentication) stats();
     }
     renderDisplayOptions(s, login);
-    loginCountdown(s, viewer && known && ['login','negotiating','streaming'].includes(s.phase));
-    const titleBar = authentication && viewer ? loginKind+' · Uni Remote' : 'Uni Remote';
+    loginCountdown(s, viewer && !unsupportedLogin && known && ['login','negotiating','streaming'].includes(s.phase));
+    const titleBar = authentication && viewer && !unsupportedLogin ? loginKind+' · Uni Remote' : 'Uni Remote';
     if (document.title !== titleBar) document.title = titleBar;
     if (!watching) $('viewer-name').textContent = $('viewer-name').title = '';
     if (!s) return;
@@ -1071,7 +1128,8 @@ export function createUI(actions) {
         (state.platform==='win32' && state.winService?.mode!=='service') ? t('ui.session.winUacHint') : ''
       ])]
     };
-    const [title, hint] = blocked ? [t('ui.session.blockedTitle'), t('ui.session.blockedHint')]
+    const [title, hint] = unsupportedLogin ? [t('ui.session.winLoginTitle'), t('ui.session.winLoginHint')]
+      : blocked ? [t('ui.session.blockedTitle'), t('ui.session.blockedHint')]
       : labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);
     $('phase-icon').setAttribute('href', streaming ? '#i-display' : '#i-shield');
@@ -1105,14 +1163,16 @@ export function createUI(actions) {
     }
     const previousError = state?.error;
     const prevSystemLocale = state?.systemLocale;
+    const prevPlatform = state?.platform;
     const wasViewer = state?.session?.role==='viewer';
     const switched = state && viewerOnly()!==(next.viewerProfile===true);
     if (switched && $('trust').open) $('trust').close();
     if (switched || next.session) closePopovers();
     const resetDenied=state?.localNetworkDenied===true && next.localNetworkDenied!==true && !pendingDial;
-    const nativeRestored=state?.nativeVideo===false && next.nativeVideo===true && !pendingDial;
+    const nativeRestored=state && !hasNativeViewer(state) && hasNativeViewer(next) && !pendingDial;
     if (switched || resetDenied || nativeRestored || (next.session && !state?.session)) connectionError();
     state = next;
+    if (state.platform !== prevPlatform && !lastStats?.transport) stats(lastStats);
     if (validTheme(next.theme) && next.theme !== lastServerTheme) {
       lastServerTheme = next.theme;
       applyTheme(next.theme, {persist: true, notifyMain: false, silentPersist: true});
@@ -1164,6 +1224,14 @@ export function createUI(actions) {
       preferVirtualExclusive = virtualExclusive.checked;
       try { window.localStorage.setItem(virtualExclusiveKey, preferVirtualExclusive ? '1' : '0'); }
       catch { notify(t('ui.storage.virtualExclusiveFailed')); }
+    };
+  }
+  if (swapCtrlMeta) {
+    swapCtrlMeta.onchange = () => {
+      if (swapCtrlMeta.disabled || state?.platform !== 'win32' || state.session) return;
+      preferSwapCtrlMeta = swapCtrlMeta.checked;
+      try { window.localStorage.setItem(swapCtrlMetaKey, preferSwapCtrlMeta ? '1' : '0'); }
+      catch { notify(t('ui.storage.swapCtrlMetaFailed')); }
     };
   }
   if (audioStream) {
@@ -1228,7 +1296,7 @@ export function createUI(actions) {
   const advancedTrigger = $('advanced-trigger');
   if (advancedTrigger) {
     advancedTrigger.onclick = () => {
-      if (state && (state.nativeVideo !== true || state.session)) return;
+      if (state && (!hasNativeViewer(state) || state.session)) return;
       if (permsPopoverOpen) {
         permsPopoverOpen = false;
         syncPermissionsPanel();
@@ -1361,7 +1429,7 @@ export function createUI(actions) {
   };
   $('open-login').onclick = () => {
     const s = state.session;
-    if (s?.role !== 'viewer' || s.phase !== 'login' || s.authentication !== true || $('open-login').disabled) return;
+    if (state.platform === 'win32' || s?.role !== 'viewer' || s.phase !== 'login' || s.authentication !== true || $('open-login').disabled) return;
     if (!s.peer?.id || !state.trusted?.some(device=>device.id===s.peer.id)) return;
     if (Number.isSafeInteger(s.loginDeadlineMs) && Date.now()>=s.loginDeadlineMs) {
       loginCountdown(s,true);
@@ -1374,7 +1442,7 @@ export function createUI(actions) {
   };
   $('confirm-login-surface').onclick = event => {
     const s = state.session;
-    if (!event?.isTrusted || event.currentTarget!==$('confirm-login-surface') ||
+    if (state.platform === 'win32' || !event?.isTrusted || event.currentTarget!==$('confirm-login-surface') ||
         event.currentTarget.hidden || event.currentTarget.disabled || document.hidden ||
         !document.hasFocus() || !navigator.userActivation?.isActive) return;
     if (s?.role!=='viewer' || s.phase!=='streaming' || s.authentication!==true ||
@@ -1439,8 +1507,15 @@ export function createUI(actions) {
     call('fullscreen',!state.fullscreen);
     if (!video.inert) video.focus({preventScroll:true});
   };
+  $('dismiss').addEventListener('mousedown', event => {
+    if (toastInViewer) event.preventDefault();
+  });
+  $('dismiss').addEventListener('pointerdown', event => {
+    if (toastInViewer) event.stopPropagation();
+  });
   $('dismiss').onclick = () => notify('');
   stats();
   uiReady = true;
-  return {render, stats, video, notify, applyTranslations: (root) => applyTranslations(root)};
+  return {render, stats, video, notify, swapCtrlMeta: () => state?.platform === 'win32' && preferSwapCtrlMeta,
+    applyTranslations: (root) => applyTranslations(root)};
 }

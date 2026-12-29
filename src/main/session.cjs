@@ -100,6 +100,10 @@ class Controller {
   connect(host,port,q,profileName) {
     if (this.active) throw Error(t('main.session.alreadyConnected'));
     if (!this.native) throw Error(t('main.session.missingNativeVideo'));
+    // The first Windows DLL exposed host-only Direct TLS and an inert ur_open.
+    // Reject that configuration before dialling or prompting for a new pairing.
+    if (this.state.platform==='win32' && this.native.directTlsViewer!==true)
+      throw Error(t('main.session.winViewerUnavailable'));
     if (!this.isLocal(host) || !Number.isInteger(port) || port<1024 || port>65535) {
       throw Error(t('main.session.lanOnly'));
     }
@@ -108,6 +112,7 @@ class Controller {
     if (q.hdr===true) settings.hdr=true;
     let expectedId = this.state.devices.find(d=> d.host === host && d.port === port)?.id;
     if (profileName!==undefined) {
+      if (this.state.platform==='win32') throw Error(t('main.session.trialDisabled'));
       if (settings.latestFrame) throw Error(t('main.session.trialNoLatestFrame'));
       if (settings.encoderSlots===1) throw Error(t('main.session.trialNoSingleSlot'));
       if (!this.trialAllowed || !this.native?.trialLib) throw Error(t('main.session.trialDisabled'));
@@ -181,6 +186,7 @@ class Controller {
   }
   attach(link,role,host,settings,port,resume) {
     let requested=settings;
+    const winViewer=role==='viewer' && this.state.platform==='win32';
     // A capability belongs only to this authenticated connection. In particular
     // the new desktop host must advertise it again after login.
     const unsupported=()=>role==='viewer' && requested.width===NEAR_4K[0] &&
@@ -258,7 +264,7 @@ class Controller {
       this.onPair(role);
     });
     function authorizeLogin() {
-      return link.trustedReconnect===true && link.lockScreen===true && link.nativeVideo===true;
+      return !winViewer && link.trustedReconnect===true && link.lockScreen===true && link.nativeVideo===true;
     }
     const canSuggest=()=>this.active===current && link.ready && view.authentication &&
       link.loginRequired===true && !link.firstLogin && link.displayHints===true &&
@@ -309,6 +315,7 @@ class Controller {
       const wantDirectTls=!view.authentication && !current.trial &&
         (this.native?.directTlsViewer ?? this.native?.directTls)===true &&
         typeof link.directMediaMaterial==='function';
+      if (winViewer && !wantDirectTls) return link.close(t('main.session.winViewerDirectRequired'));
       if (wantDirectTls) current.directTlsRequested=true;
       const wantAudio=!view.authentication && !current.trial && requested.audio!==false &&
         this.native?.audioViewer===true && link.nativeAudio===true;
@@ -318,16 +325,22 @@ class Controller {
       if (wantHdr) current.hdrRequested=true;
       const wantDesktopState=!view.authentication && !current.trial && link.desktopState===true;
       if (wantDesktopState) current.desktopStateNegotiated=true;
-      link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
+      // "metal" is the original native HEVC protocol identifier on both
+      // platforms. The local renderer is reported independently in metrics.
+      const sent=link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
         ...(current.trial?{trial:current.trial}:{}),video:'metal',
         ...(wantDirectTls?{directTls:true}:{}),
         ...(wantAudio?{audio:true}:{}),
         ...(wantHdr?{hdr:true}:{}),
         ...(wantDesktopState?{desktopState:true}:{})});
-      this.emit('begin',{id,role,settings,...auth,native:true});
+      if (sent===false) return link.close(t('main.session.cannotOpenNativeVideo'));
+      if (this.active===current) this.emit('begin',{id,role,settings,...auth,native:true});
     };
     link.on('ready',()=>{
       if (this.active!==current) return;
+      if (winViewer && this.native?.directTlsViewer!==true)
+        return link.close(t('main.session.winViewerUnavailable'));
+      if (winViewer && requested?.trial!==undefined) return link.close(t('main.session.trialDisabled'));
       if (requested?.trial && (link.firstLogin || !link.trustedReconnect ||
           !link.independentDisplay || !link.nativeVideo || link.peer?.platform!=='darwin'))
         return link.close(t('main.session.trialMacDesktopOnly'));
@@ -584,7 +597,9 @@ class Controller {
               // The preview is ready. Keep the original two-minute limit,
               // but do not use the first-frame deadline for user consent.
               clearTimeout(current.timeout);
-            } else if (role==='viewer') link.send({type:'watching'});
+            } else if (role==='viewer' && link.send({type:'watching'})===false) {
+              return link.close(t('main.session.cannotOpenNativeVideo'));
+            }
             if (role==='viewer' || current.watching) {
               clearTimeout(current.timeout);
               show('streaming');
@@ -633,6 +648,7 @@ class Controller {
             throw Error(t('main.session.virtualModeNotAppliedViewer'));
           current.gotDescription=true;
           const directPort=msg.directPort;
+          if (winViewer && directPort===undefined) throw Error(t('main.session.winViewerDirectRequired'));
           let directMaterial;
           if (directPort!==undefined) {
             directMaterial=link.directMediaMaterial?.();
@@ -779,7 +795,7 @@ class Controller {
           if (directMaterial && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))
             throw Error(t('main.session.invalidDirectPort'));
           if (this.active!==current || !link.ready) return;
-          link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
+          const sent=link.send({type:'videoReady',format,...(settings.virtual?{virtual:true}:{}),
             ...(latestFrame?{latestFrame:true}:{}),
             ...(encoderSlots===1?{encoderSlots:1}:{}),
             ...(directMaterial?{directPort}:{}),
@@ -789,6 +805,7 @@ class Controller {
             ...(current.trial?{trial:current.trial}:{}),
             ...(cursorMode?{cursorMode}:{}),
             ...(view.authentication?{authentication:true}:{})});
+          if (sent===false) link.close(t('main.session.cannotOpenNativeVideo'));
         }).catch(error=>{resetWinVddHdr();fail(error);});
         return;
       }
@@ -841,8 +858,14 @@ class Controller {
             (msg.state!=='uacBlocked' && msg.state!=='normal')) {
           return link.close(t('main.session.invalidMessage'));
         }
-        if (msg.state==='uacBlocked') view.hostDesktopState='uacBlocked';
-        else delete view.hostDesktopState;
+        if (msg.state==='uacBlocked') {
+          // Release any keys or buttons held before the inaccessible desktop.
+          // The service's interactive secure desktop uses the normal state.
+          const reset=view.hostDesktopState!=='uacBlocked';
+          view.hostDesktopState='uacBlocked';
+          if (reset && link.send({type:'input',event:{type:'reset'}})===false)
+            return link.close(t('main.session.resetInputFailed'));
+        } else delete view.hostDesktopState;
         this.update();
         return;
       }
@@ -911,7 +934,7 @@ class Controller {
           : (typeof payload.volume==='number' && Number.isFinite(payload.volume) &&
              payload.volume>=0 && payload.volume<=1 ? payload.volume : null);
         if (volume===null) return;
-        c.video?.setAudio?.(payload.enabled,volume);
+        if (c.video?.setAudio?.(payload.enabled,volume)!==true) return;
         view.audioMuted=!payload.enabled;
         view.audioVolume=volume;
         this.update();
@@ -919,6 +942,7 @@ class Controller {
     }
     if (action==='input' && view.phase==='streaming') {
       if (c.trial) return;
+      if (view.hostDesktopState==='uacBlocked' && payload?.type!=='reset') return;
       if (view.authentication) {
         if (c.manualLogin && view.loginControl!==true) return;
         if (c.manualLogin && !this.liveLogin(c)) return this.stop(t('main.session.loginAuthExpired'));

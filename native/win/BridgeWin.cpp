@@ -5,6 +5,8 @@
 #include "DisplayWin.hpp"
 #include "HostWin.hpp"
 #include "InputWin.hpp"
+#include "PresenterWin.hpp"
+#include "ViewerWin.hpp"
 
 #include <objbase.h>
 #include <shellapi.h>
@@ -16,6 +18,7 @@
 struct UrEndpoint {
     ur::win::LinkWin link;
     std::unique_ptr<ur::win::HostWin> host;
+    std::unique_ptr<ur::win::ViewerWin> viewer;
     bool started = false;
     bool singleSlot = false;
 };
@@ -24,30 +27,27 @@ UR_BRIDGE_API uint32_t ur_version() {
     return 1;
 }
 
-UR_BRIDGE_API UrEndpoint *ur_open_direct_host(
-    uint32_t display,
+namespace {
+bool directConfig(
     int w, int h, int fps, int kbps, bool hevc,
     const char *localIP, const char *remoteIP,
     const uint8_t *certDer, uint32_t certLen,
     const uint8_t *rawKey, uint32_t rawKeyLen,
     const uint8_t *peerPin, const uint8_t *proof,
-    uint16_t *boundPort) {
-    (void)display;
-    if (!boundPort || !hevc ||
+    ur::DirectTlsConfig &cfg) {
+    if (!hevc ||
         w < 16 || h < 16 || w > 3840 || h > 2160 || (w % 2) != 0 || (h % 2) != 0 ||
         (fps != 30 && fps != 60 && fps != 120) || kbps < 500 || kbps > 160000 ||
         !certDer || !certLen || certLen > ur::direct_tls::maxCertLen ||
         !rawKey || rawKeyLen != ur::direct_tls::rawKeyLen ||
         !peerPin || !proof) {
-        return nullptr;
+        return false;
     }
 
-    ur::DirectTlsConfig cfg{};
     if (!ur::win::parseIPv4HostOrder(localIP, cfg.localIPv4) ||
         !ur::win::parseIPv4HostOrder(remoteIP, cfg.remoteIPv4)) {
-        return nullptr;
+        return false;
     }
-    cfg.port = 0;
     cfg.certDer = certDer;
     cfg.certLen = certLen;
     cfg.rawKey = rawKey;
@@ -55,22 +55,57 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_host(
     cfg.peerPin = peerPin;
     cfg.proof = proof;
 
-    auto link = std::make_shared<ur::win::ChannelWin>(
-        ur::StreamFormat{w, h, fps, kbps, hevc, false}, ur::Diagnostics::desktop);
-    uint16_t port = 0;
-    if (!link->openDirectHost(cfg, &port) || port < 1024) {
-        return nullptr;
-    }
-
-    auto host = std::make_unique<ur::win::HostWin>(link);
-    *boundPort = port;
-    return new UrEndpoint{std::move(link), std::move(host), false, false};
+    return true;
 }
+} // namespace
+
+UR_BRIDGE_API UrEndpoint *ur_open_direct_host(
+    uint32_t display,
+    int w, int h, int fps, int kbps, bool hevc,
+    const char *localIP, const char *remoteIP,
+    const uint8_t *certDer, uint32_t certLen,
+    const uint8_t *rawKey, uint32_t rawKeyLen,
+    const uint8_t *peerPin, const uint8_t *proof,
+    uint16_t *boundPort) try {
+    (void)display;
+    ur::DirectTlsConfig cfg{};
+    if (!boundPort || !directConfig(w, h, fps, kbps, hevc, localIP, remoteIP,
+            certDer, certLen, rawKey, rawKeyLen, peerPin, proof, cfg)) return nullptr;
+    auto ep = std::make_unique<UrEndpoint>();
+    ep->link = std::make_shared<ur::win::ChannelWin>(ur::StreamFormat{w, h, fps, kbps, hevc});
+    uint16_t port = 0;
+    if (!ep->link->openDirectHost(cfg, &port) || port < 1024) return nullptr;
+    ep->host = std::make_unique<ur::win::HostWin>(ep->link);
+    *boundPort = port;
+    return ep.release();
+} catch (...) { return nullptr; }
+
+UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
+    uint64_t view,
+    int w, int h, int fps, int kbps, bool hevc,
+    const char *localIP, const char *remoteIP, uint16_t port,
+    const uint8_t *certDer, uint32_t certLen,
+    const uint8_t *rawKey, uint32_t rawKeyLen,
+    const uint8_t *peerPin, const uint8_t *proof) try {
+    ur::DirectTlsConfig cfg{};
+    if (!view || port < 1024 || ur::win::isRunningAsSystem() ||
+        !directConfig(w, h, fps, kbps, hevc, localIP, remoteIP,
+            certDer, certLen, rawKey, rawKeyLen, peerPin, proof, cfg)) return nullptr;
+    cfg.port = port;
+    auto ep = std::make_unique<UrEndpoint>();
+    ep->link = std::make_shared<ur::win::ChannelWin>(ur::StreamFormat{w, h, fps, kbps, hevc});
+    ep->viewer = std::make_unique<ur::win::ViewerWin>(ep->link);
+    if (!ep->viewer->open(view) || !ep->link->openDirectViewer(cfg)) return nullptr;
+    return ep.release();
+} catch (...) { return nullptr; }
 
 UR_BRIDGE_API void ur_start(UrEndpoint *ep) {
-    if (!ep || ep->started || !ep->host) return;
+    if (!ep || ep->started) return;
     ep->started = true;
-    ep->host->start();
+    try {
+        if (ep->viewer) ep->viewer->start();
+        else if (ep->host) ep->host->start();
+    } catch (...) { ep->link->stop(ur::ioError); }
 }
 
 UR_BRIDGE_API int ur_status(UrEndpoint *ep) {
@@ -85,18 +120,19 @@ UR_BRIDGE_API void ur_close(UrEndpoint *ep) {
     delete ep;
 }
 
-UR_BRIDGE_API int ur_metrics(UrEndpoint *ep, void *out, int capacity) {
+UR_BRIDGE_API int ur_metrics(UrEndpoint *ep, void *out, int capacity) try {
     if (!ep || !ep->link || !out || capacity <= 0) return 0;
     ur::win::TcpTelemetry tcp{};
-    const bool hasTcp = ep->link->queryTcpTelemetry(tcp);
-    const std::string json = ep->link->stats.reportHostJson(hasTcp ? &tcp : nullptr);
+    const bool hasTcp = ep->host && ep->link->queryTcpTelemetry(tcp);
+    const std::string json = ep->viewer ? ep->viewer->report() : ep->link->stats.reportHostJson(hasTcp ? &tcp : nullptr);
     if (json.empty() || json.size() > static_cast<size_t>(capacity)) return 0;
     std::memcpy(out, json.data(), json.size());
     return static_cast<int>(json.size());
-}
+} catch (...) { return 0; }
 
 UR_BRIDGE_API uint32_t ur_input(UrEndpoint *ep, uint32_t marker) {
     if (!ep || !ep->link) return 0;
+    if (ep->viewer) return ep->viewer->input();
     ep->link->stats.posted(marker);
     return 0;
 }
@@ -113,7 +149,7 @@ UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *ep) {
 }
 
 UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *ep) {
-    if (!ep || ep->started || !ep->link || !ep->link->stats.enabled() ||
+    if (!ep || ep->started || !ep->host || !ep->link || !ep->link->stats.enabled() ||
         ep->link->status() != ur::waiting || ep->link->freshness) {
         return false;
     }
@@ -131,30 +167,34 @@ UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *ep) {
 }
 
 UR_BRIDGE_API void ur_enable_still_recovery(UrEndpoint *ep) {
-    // Still recovery is viewer-initiated via heartbeat pulses; host always
-    // supports it automatically when the viewer opts in.
-    (void)ep;
+    if (ep && !ep->started && ep->viewer) ep->viewer->enableStillRecovery();
 }
 
 UR_BRIDGE_API bool ur_enable_audio(UrEndpoint *ep) {
-    if (!ep || ep->started || !ep->host || !ep->link ||
+    if (!ep || ep->started || !ep->link ||
         !ep->link->stats.enabled() || ep->link->status() != ur::waiting) {
         return false;
     }
-    return ep->host->enableAudio();
+    return ep->viewer ? ep->viewer->enableAudio() : ep->host && ep->host->enableAudio();
 }
 
 UR_BRIDGE_API bool ur_enable_hdr(UrEndpoint *ep) {
-    if (!ep || ep->started || !ep->host || !ep->link ||
+    if (!ep || ep->started || !ep->link ||
         !ep->link->stats.enabled() || ep->link->status() != ur::waiting) {
         return false;
     }
-    return ep->host->enableHdr();
+    return ep->viewer ? ep->viewer->enableHdr() : ep->host && ep->host->enableHdr();
 }
 
-// Safe stubs for koffi unconditional / optional bindings on Milestone 1 host DLL.
-// Note: ur_open_direct_viewer is deliberately omitted until Milestone 2 so
-// native-video.cjs sets directTlsHost=true and directTlsViewer=false.
+UR_BRIDGE_API bool ur_viewer_set_audio(UrEndpoint *ep, bool enabled, float volume) {
+    return ep && ep->viewer && ep->viewer->setAudio(enabled, volume);
+}
+
+UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view) {
+    return view && !ur::win::isRunningAsSystem() && ur::win::PresenterWin::supportsHdr(view);
+}
+
+// Windows media sessions always use the authenticated native transport.
 UR_BRIDGE_API UrEndpoint *ur_open(uint64_t, uint32_t, int, int, int, int, bool, int *) {
     return nullptr;
 }
@@ -163,9 +203,20 @@ UR_BRIDGE_API bool ur_tcp(int, uint64_t *) {
     return false;
 }
 
-UR_BRIDGE_API void ur_layout(UrEndpoint *, double, double, double, double, double, double, double, double) {}
+UR_BRIDGE_API void ur_layout(UrEndpoint *ep, double x, double y, double w, double h,
+                             double hx, double hy, double hw, double hh) {
+    if (ep && ep->viewer) ep->viewer->layout(x, y, w, h, hx, hy, hw, hh);
+}
 
-UR_BRIDGE_API void ur_sync(UrEndpoint *, bool) {}
+UR_BRIDGE_API void ur_layout_overlays(UrEndpoint *ep, double x, double y, double w, double h,
+                                      double hx, double hy, double hw, double hh,
+                                      double cx, double cy, double cw, double ch) {
+    if (ep && ep->viewer) ep->viewer->layout(x, y, w, h, hx, hy, hw, hh, cx, cy, cw, ch);
+}
+
+UR_BRIDGE_API void ur_sync(UrEndpoint *ep, bool enabled) {
+    if (ep && ep->viewer) ep->viewer->sync(enabled);
+}
 
 // Windows Independent Virtual Display (VDD + CCD topology) C ABI exports.
 UR_BRIDGE_API bool ur_display_supported() {

@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 async function setup(t, options) {
   const {attachInput, MOVE_INTERVAL_MS} = await import('../src/renderer/pointer.mjs');
   const video = new EventTarget();
+  const page = Object.assign(new EventTarget(), {hidden: false, focused: true, hasFocus() {return this.focused;}});
   const events = [], timers = new Map(), captured = new Set();
   let nowMs = 100, index = 0;
   const globals = {
@@ -27,6 +28,7 @@ async function setup(t, options) {
     });
   }
   Object.assign(video, {
+    ownerDocument: page,
     videoWidth: 1920, videoHeight: 1080, clientHeight: 800,
     getBoundingClientRect: () => ({left: 0, top: 50, width: 800, height: 800}),
     focus() {},
@@ -66,8 +68,258 @@ async function setup(t, options) {
     dispatch(type, {pointerId: 1, buttons, button, clientX: 400, clientY: 450, ...extra});
   const key = (type, code, metaKey = false, repeat = false) =>
     dispatch(type, {code, metaKey, repeat});
-  return {events, timers, captured, dispatch, mouse, key, reset, advance, skew, MOVE_INTERVAL_MS};
+  return {events, timers, captured, dispatch, mouse, key, reset, advance, skew, MOVE_INTERVAL_MS, page, video};
 }
+
+test('Windows viewer keeps physical Ctrl, Win, Alt and Shift by default on both hosts', async t => {
+  let peer='win32';
+  const {events,dispatch}=await setup(t,{getPlatform:()=> 'win32',getPeerPlatform:()=>peer});
+  for (peer of ['win32','darwin']) {
+    for (const [stem,flag] of [['Control','ctrlKey'],['Meta','metaKey'],['Alt','altKey'],['Shift','shiftKey']]) {
+      const code=stem+'Right';
+      dispatch('keydown',{code,[flag]:true});
+      dispatch('keydown',{code:'KeyC',[flag]:true});
+      dispatch('keyup',{code:'KeyC',[flag]:true});
+      dispatch('keyup',{code});
+      assert.deepEqual(events.splice(0).map(e=>[e.code,e.down]),[
+        [code,true],['KeyC',true],['KeyC',false],[code,false]
+      ]);
+    }
+  }
+});
+
+test('Windows Win-up and missing Win-up recovery preserve held keys and repeats on either host',async t=>{
+  let peer='win32';
+  const {key,events}=await setup(t,{
+    platform:'win32',getPeerPlatform:()=>peer,swapCtrlMeta:()=>true
+  });
+  for (peer of ['win32','darwin']) {
+    for (const side of ['Left','Right']) for (const missedUp of [false,true]) {
+      const wire=(peer==='darwin'?'Control':'Meta')+side;
+      key('keydown','KeyA');
+      key('keydown','Meta'+side,true);
+      key('keydown','KeyA',true,true);
+      if (!missedUp) key('keyup','Meta'+side);
+      // A repeat with metaKey=false can be the first evidence of Win-up.
+      key('keydown','KeyA',false,true);
+      key('keyup','KeyA');
+      if (missedUp) key('keyup','Meta'+side);
+      assert.deepEqual(events.splice(0).map(e=>[e.code,e.down]),[
+        ['KeyA',true],[wire,true],['KeyA',true],[wire,false],['KeyA',true],['KeyA',false]
+      ]);
+    }
+  }
+});
+
+test('Ctrl and Command swap only for a Windows viewer of a Mac desktop, with matching releases', async t => {
+  let platform='win32',peer='darwin',swap=true,login=false;
+  const {key,events,dispatch,reset}=await setup(t,{
+    getPlatform:()=>platform,getPeerPlatform:()=>peer,swapCtrlMeta:()=>swap,isLogin:()=>login
+  });
+  for (const side of ['Left','Right']) {
+    swap=true;
+    dispatch('keydown',{code:'Control'+side,ctrlKey:true});
+    dispatch('keydown',{code:'KeyC',ctrlKey:true});
+    dispatch('keyup',{code:'KeyC',ctrlKey:true});
+    swap=false;
+    key('keyup','Control'+side);
+    swap=true;
+    key('keydown','Meta'+side,true);
+    key('keyup','Meta'+side);
+    assert.deepEqual(events.splice(0).map(e=>[e.code,e.down]),[
+      ['Meta'+side,true],['KeyC',true],['KeyC',false],['Meta'+side,false],
+      ['Control'+side,true],['Control'+side,false]
+    ]);
+  }
+  key('keydown','ControlLeft');
+  reset();
+  peer='win32';
+  key('keyup','ControlLeft');
+  key('keydown','ControlLeft',false,true);
+  key('keydown','ControlLeft');
+  key('keyup','ControlLeft');
+  platform='darwin';
+  peer='darwin';
+  key('keydown','ControlLeft');
+  key('keyup','ControlLeft');
+  login=true;
+  platform='win32';
+  key('keydown','ControlRight');
+  key('keyup','ControlRight');
+  key('keydown','MetaLeft',true);
+  key('keyup','MetaLeft');
+  assert.deepEqual(events.map(e=>e.type==='reset'?'reset':[e.code,e.down]),[
+    ['MetaLeft',true],'reset',['ControlLeft',true],['ControlLeft',false],
+    ['ControlLeft',true],['ControlLeft',false]
+  ]);
+});
+
+test('Windows Ctrl+C and blur reach both desktop input adapters with the intended modifier',async t=>{
+  const {createInput}=require('../src/main/input.cjs');
+  let peer='darwin';
+  const {events,dispatch,mouse}=await setup(t,{
+    platform:'win32',getPeerPlatform:()=>peer,swapCtrlMeta:()=>true
+  });
+  // Exercise the wire validator and key tables with in-memory adapters only.
+  const screen={getPrimaryDisplay:()=>({id:2,bounds:{x:0,y:0,width:1280,height:800},scaleFactor:2})};
+  function deliver(host) {
+    dispatch('keydown',{code:'ControlLeft',ctrlKey:true});
+    dispatch('keydown',{code:'KeyC',ctrlKey:true});
+    dispatch('keyup',{code:'KeyC',ctrlKey:true});
+    mouse('pointerdown',1,0);
+    dispatch('blur');
+    for (const event of events.splice(0)) assert.equal(host.handle(event),true);
+  }
+  const mac=[],win=[];
+  const mocks={
+    CGEventCreateKeyboardEvent:(_,code,down)=>({code,down}),
+    CGEventCreateMouseEvent:(_,type,point)=>({type,point}),
+    CGEventSetFlags:(e,flags)=>{e.flags=flags;},
+    CGEventSetIntegerValueField(){},
+    CGEventPost:(_,e)=>mac.push(e),
+    CFRelease(){}
+  };
+  deliver(createInput(screen,{platform:peer,outputReady:()=>true,
+    ffi:{struct:fields=>fields,load:()=>({func:name=>mocks[name]})}
+  }));
+  const command=1<<20;
+  assert.deepEqual(mac,[
+    {code:55,down:true,flags:command},{code:8,down:true,flags:command},{code:8,down:false,flags:command},
+    {type:1,point:{x:640,y:400},flags:command},{type:2,point:{x:640,y:400},flags:command},
+    {code:55,down:false,flags:0}
+  ]);
+  peer='win32';
+  deliver(createInput(screen,{platform:peer,serviceHost:true,outputReady:()=>true,
+    ffi:{load:()=>assert.fail('Unexpected native binding')},
+    nativeVideo:{winInputInit:()=>true,winInputSend:(...args)=>{win.push(args);return 1;}}
+  }));
+  assert.deepEqual(win,[
+    [2,0,29,0,8],[2,0,46,0,8],[2,0,46,0,10],
+    [1,32768,32768,0,0x8003],[1,32768,32768,0,0x8005],[2,0,29,0,10]
+  ]);
+});
+
+test('Windows task switching and window shortcuts stay local and clear captured input', async t => {
+  const {events,mouse,dispatch,captured,advance}=await setup(t,{
+    platform:'win32',getPeerPlatform:()=> 'darwin',swapCtrlMeta:()=>true
+  });
+  for (const code of ['Tab','F4','Space','Escape']) {
+    dispatch('keydown',{code:'AltLeft',altKey:true});
+    mouse('pointerdown',1,0);
+    assert.equal(dispatch('keydown',{code,altKey:true}),false);
+    assert.equal(dispatch('keyup',{code,altKey:true}),false);
+    dispatch('keyup',{code:'AltLeft'});
+    assert.equal(captured.size,0);
+    advance(5);
+    assert.deepEqual(events.splice(0),[
+      {type:'key',code:'AltLeft',down:true},
+      {type:'button',button:0,down:true,x:0.5,y:0.5},
+      {type:'reset'}
+    ]);
+  }
+  dispatch('keydown',{code:'MetaLeft',metaKey:true});
+  assert.equal(dispatch('keydown',{code:'Tab',metaKey:true}),false);
+  dispatch('keyup',{code:'MetaLeft'});
+  assert.deepEqual(events.splice(0),[{type:'key',code:'ControlLeft',down:true},{type:'reset'}]);
+  dispatch('keydown',{code:'MetaRight',metaKey:true});
+  dispatch('keydown',{code:'ShiftLeft',metaKey:true,shiftKey:true});
+  assert.equal(dispatch('keydown',{code:'KeyS',metaKey:true,shiftKey:true}),false);
+  dispatch('keyup',{code:'ShiftLeft',metaKey:true});
+  dispatch('keyup',{code:'MetaRight'});
+  assert.deepEqual(events.splice(0),[
+    {type:'key',code:'ControlRight',down:true},
+    {type:'key',code:'ShiftLeft',down:true},
+    {type:'reset'}
+  ]);
+  assert.equal(dispatch('keydown',{code:'Space',altKey:true,ctrlKey:true}),true);
+  assert.deepEqual(events,[{type:'key',code:'Space',down:true}]);
+});
+
+test('Windows background hover, wheel, keys and queued drag moves cannot resume after loss of focus',async t=>{
+  const {events,mouse,key,captured,advance,page,video}=await setup(t,{platform:'win32'});
+  mouse('pointerdown',1,0);
+  key('keydown','ControlLeft');
+  mouse('pointerrawupdate',1,-1,{clientX:200});
+  mouse('pointerrawupdate',1,-1,{clientX:300});
+  page.focused=false;
+  advance(5);
+  assert.equal(captured.size,0);
+  assert.deepEqual(events.splice(0).map(e=>e.type),['button','key','move','reset']);
+  mouse('pointermove',0,-1);
+  mouse('pointerrawupdate',0,-1);
+  mouse('pointerdown',1,0);
+  mouse('wheel',0,-1,{deltaMode:0,deltaX:0,deltaY:7});
+  key('keydown','KeyT');
+  page.focused=true;
+  key('keyup','ControlLeft');
+  mouse('pointerup',0,0);
+  assert.deepEqual(events,[]);
+  mouse('pointerdown',1,0);
+  page.hidden=true;
+  page.dispatchEvent(new Event('visibilitychange'));
+  mouse('pointerdown',1,0);
+  page.hidden=false;
+  video.inert=true;
+  mouse('pointerdown',1,0);
+  assert.equal(captured.size,0);
+  assert.deepEqual(events.map(e=>e.type),['button','reset']);
+});
+
+test('a UAC pause drops queued input without moving focus or carrying presses into the desktop',async t=>{
+  let paused=false;
+  const {video,events,mouse,key,captured,advance,timers}=await setup(t,{
+    platform:'win32',isPaused:()=>paused
+  });
+  mouse('pointerdown',1,0);
+  key('keydown','ControlLeft');
+  mouse('pointermove',1,-1,{clientX:200});
+  mouse('pointermove',1,-1,{clientX:300});
+  assert.equal(timers.size,1);
+  paused=true;
+  video.focus=video.blur=()=>assert.fail('A pause must not change focus');
+  advance(5);
+  assert.equal(captured.size,0);
+  assert.deepEqual(events.splice(0).map(e=>e.type),['button','key','move','reset']);
+  mouse('pointerdown',1,0);
+  mouse('pointermove',0,-1);
+  mouse('pointerrawupdate',0,-1);
+  mouse('wheel',0,-1,{deltaMode:0,deltaX:1,deltaY:2});
+  key('keydown','KeyA');
+  assert.equal(captured.size,0);
+  paused=false;
+  mouse('pointermove',1,-1);
+  mouse('pointerup',0,0);
+  key('keyup','ControlLeft');
+  key('keydown','KeyA',false,true);
+  key('keyup','KeyA');
+  assert.deepEqual(events,[]);
+  key('keydown','KeyB');
+  key('keyup','KeyB');
+  assert.deepEqual(events,[{type:'key',code:'KeyB',down:true},{type:'key',code:'KeyB',down:false}]);
+});
+
+test('Windows native viewport uses negotiated dimensions, ignores letterboxes and bounds page scrolling',async t=>{
+  const {video,mouse,events}=await setup(t,{platform:'win32'});
+  video.dataset={nativeWidth:'2560',nativeHeight:'1600'};
+  video.clientWidth=1200;
+  video.getBoundingClientRect=()=>({left:20,top:60,width:1200,height:800});
+  const scroll=(extra)=>mouse('wheel',0,-1,{clientX:620,clientY:460,deltaMode:2,deltaX:1,deltaY:-2,...extra});
+  scroll({clientY:72});
+  mouse('pointerdown',1,0,{clientY:72});
+  scroll({deltaX:NaN});
+  scroll({deltaY:Infinity});
+  assert.deepEqual(events,[]);
+  scroll();
+  scroll({deltaX:-9,deltaY:15});
+  mouse('pointerdown',1,0,{clientX:20,clientY:85});
+  mouse('pointerup',0,0,{clientX:1230,clientY:950});
+  assert.deepEqual(events,[
+    {type:'wheel',dx:1200,dy:-1600,x:0.5,y:0.5},
+    {type:'wheel',dx:-10000,dy:10000,x:0.5,y:0.5},
+    {type:'button',button:0,down:true,x:0,y:0},
+    {type:'button',button:0,down:false,x:1,y:1}
+  ]);
+});
 
 test('first pointer move sends immediately, burst coalesces to latest within 2ms window, and resumes immediate after idle', async t => {
   const {mouse, events, timers, advance, MOVE_INTERVAL_MS} = await setup(t);

@@ -14,6 +14,14 @@ bool ChannelWin::openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort)
     return true;
 }
 
+bool ChannelWin::openDirectViewer(const DirectTlsConfig &cfg) {
+    if (direct_ || status() != waiting || !stats.enabled() || cfg.port < 1024) return false;
+    auto tls = DirectTls::create();
+    if (!tls || !tls->openClient(cfg)) return false;
+    direct_ = std::move(tls);
+    return true;
+}
+
 void ChannelWin::stop(int reason) {
     if (state_.transitionStop(reason)) {
         if (direct_) direct_->stop(reason);
@@ -32,7 +40,9 @@ bool ChannelWin::header(Packet &p) {
 
 bool ChannelWin::send(Packet p, const uint8_t *bytes) {
     if (!direct_) return false;
-    if (needsControlTimestamp(p.kind)) {
+    // A still-image heartbeat refers to the most recent ACK. Both must
+    // use one FIFO so a priority ping cannot overtake that ACK.
+    if (p.kind == ack || needsControlTimestamp(p.kind)) {
         const size_t payloadLen = bytes ? static_cast<size_t>(p.size) : 0;
         std::vector<uint8_t> framed(sizeof(Packet) + payloadLen);
         std::lock_guard<std::mutex> lock(controlWriteLock_);
@@ -54,7 +64,7 @@ bool ChannelWin::sendOwned(std::vector<uint8_t> &&framed, bool priority) {
 
     Packet p{};
     std::memcpy(&p, framed.data(), sizeof(p));
-    const bool urgent = priority || needsControlTimestamp(p.kind);
+    const bool urgent = priority || p.kind == ack || needsControlTimestamp(p.kind);
     std::lock_guard<std::mutex> lock(urgent ? controlWriteLock_ : writeLock_);
     if (!state_.alive()) return false;
 

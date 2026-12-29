@@ -4,13 +4,14 @@
 
 **专为局域网打造的超低延迟原生远程桌面。**
 
-零账号、零云端中转、全链路硬件加速——支持 **macOS ⇄ macOS（双向）** 与 **macOS → Windows（Windows 原生被控端）**，让局域网内的 Mac 与 Windows 设备都能拥有清晰锐利、最高 4K 120Hz 跟手顺滑的远程桌面体验。
+在同一局域网内，Windows 和 Mac 都可以作为主控端或被控端。支持最高 4K、120 FPS 的 HEVC 视频、系统声音和键鼠控制，无需账号和云端中转。
 
 | 平台方向 | 支持状态 | 说明 |
 | :--- | :---: | :--- |
 | **macOS ⇄ macOS** | **支持** | Apple Silicon Mac（macOS 14+），双向主控 / 被控 |
 | **macOS → Windows** | **支持** | Apple Silicon Mac 主控连接 Windows 10 / 11（x64）原生被控端 |
-| **Windows → macOS / Windows** | 开发中 | Windows 主控端正在开发中 |
+| **Windows → Windows** | **0.8.0 主控预览** | Windows 10 / 11 x64，使用 D3D11 显示远程桌面 |
+| **Windows → macOS** | **0.8.0 主控预览** | 支持已解锁的 Mac 桌面，可选交换 Ctrl 与 Win 键 |
 
 ---
 
@@ -19,9 +20,10 @@
 - **全链路原生零拷贝硬件加速**：
   - **macOS**：`ScreenCaptureKit → VideoToolbox HEVC（8-bit / 10-bit HDR10）→ Direct TLS 1.3 → Metal Direct-to-Display`
   - **Windows 被控端**：`DXGI Desktop Duplication → D3D11 GPU 色彩转换（SDR 自动色调映射 / HDR10 10-bit P010 直通）→ 异步 HEVC 硬件编码 → Direct TLS 1.3`，支持 **NVIDIA（原生异步 NVENC）· AMD（原生异步 AMF，动态加载驱动自带 `amfrt64.dll`）· Intel（异步 Media Foundation 硬编）**，零额外 SDK 或静态依赖。
+  - **Windows 主控端**使用 `Direct TLS 1.3 → HEVC 解码（Media Foundation 或 NVDEC）→ D3D11 / DXGI`，支持 SDR、HDR10、跨屏色调映射和 WASAPI 音频输出。
   - 画面像素全程在原生媒体与图形管线流转，不经过 JavaScript、浏览器视频或 Canvas。
 - **可选端到端 HDR10 串流（默认 SDR）**：底栏 **「高级设置」** 提供 **「HDR10 高动态范围」** 开关（默认关闭）；支持 Windows 物理 HDR 屏、Windows 11 24H2+ `UniVdd`（IDDCX 1.10）独立主屏自动 HDR10（NVENC / AMF / MF 10-bit HEVC Main10）以及 macOS 15+ 物理 HDR 屏被控；MacBook Pro XDR 端采用 Metal `RGBA16Float` 线性全屏硬件直出（保留 4K 120Hz 满帧与低延迟，性能 HUD 自动按 203 nits 映射）；无屏 Mac 独立主屏开启 HDR 时自动回退 SDR 并弹出提示。
-- **原生低延迟局域网声音传输**：支持 **macOS ⇄ macOS** 与 **macOS → Windows** 原生系统声音同步，免装虚拟声卡（macOS `ScreenCaptureKit` / Windows `WASAPI` 环回采集，主控端 CoreAudio 原生输出）；采用 `48 kHz` 16-bit 立体声 PCM、10 ms 帧包、三车道优先级直连与静音门控，底栏 **「高级设置」** 默认开启 **「同步传输声音」**，会话工具栏支持一键静音。
+- **系统声音**随视频同步传输。Mac 使用 ScreenCaptureKit 采集、CoreAudio 播放，Windows 使用 WASAPI 环回采集与播放。音频为 48 kHz、16 位立体声 PCM，每包 10 ms。默认开启「同步传输声音」，会话内可以静音或调节音量。
 - **最高 4K 120Hz 满帧与多档位规格**：内置 `1080p`、`2560 × 1600`、`3024 × 1964`、近 4K（`3520 × 1980`）与 `4K`（`3840 × 2160`）分辨率，支持 `30 / 60 / 120 FPS` 目标帧率，按设备编解码能力与局域网条件输出。
 - **真全屏硬件直出与无移位悬浮顶栏**：macOS 主控进入原生全屏后绕过系统窗口合成直接扫描输出物理像素；单在途呈现闸门消除 4K 120Hz 2 帧微突发丢弃，实时性能 HUD 在同一 Metal 渲染通道内直接合成。鼠标移至屏顶唤出导航栏或提示横幅时，顶栏悬浮覆盖于画面上方，远端画面原地不动、零布局下移，收起后立即恢复无遮罩全屏硬件直出。
 - **独立主屏与 Windows 关闭物理屏**：无需 HDMI 欺骗器，支持在无屏 Mac 与 Windows 被控端（内置零拷贝 `UniVdd` IDDCX 1.10 虚拟显示器驱动）自动创建匹配目标分辨率与刷新率的独立主屏，断开自动还原；Windows 被控端还支持连接时**自动关闭物理显示器**，断开后自动恢复。
@@ -33,28 +35,18 @@
 
 ## 核心架构与特点
 
-```text
-被控 Windows (x64 · 支持 SYSTEM 服务 / UAC)               主控 Mac (Apple Silicon)
-┌─────────────────────────────────────────────┐           ┌──────────────────────────────────────────────┐
-│ DXGI 桌面采集 (物理屏 / UniVdd 1.10 HDR10)  │           │ Direct TLS 1.3 (原生三车道优先直连)          │
-│   → D3D11 色彩转换 + NVENC/AMF/MF 8/10-bit  │═ 局域网 ═▶│   → VideoToolbox HEVC + Metal 直出 (SDR/HDR) │
-│   → WASAPI 环回音频 → Direct TLS 1.3 直连   │  TLS 1.3  │   → CoreAudio 48 kHz 原生低延迟音频输出      │
-└─────────────────────────────────────────────┘           └──────────────────────────────────────────────┘
-                                                             ▲
-被控 Mac (Apple Silicon)                                     │
-┌────────────────────────────────────────────┐               │
-│ ScreenCaptureKit (SDR/HDR 采集 + 系统音频) │ ═══ 局域网 ═══┘
-│   → VideoToolbox HEVC → Direct TLS 1.3     │    TLS 1.3
-└────────────────────────────────────────────┘
-```
+| 平台 | 被控端采集与编码 | 主控端解码与显示 | 声音输出 |
+| --- | --- | --- | --- |
+| Windows x64 | DXGI、D3D11、NVENC / AMF / Media Foundation | Media Foundation 或 NVDEC、D3D11 / DXGI | WASAPI |
+| Apple Silicon Mac | ScreenCaptureKit、VideoToolbox | VideoToolbox、Metal | CoreAudio |
 
 - **全屏 Direct-to-Display 独占输出、无移位悬浮顶栏与单在途呈现闸门**：进入 macOS 原生全屏后绕过 WindowServer 二次合成；鼠标移至屏顶唤出导航栏或提示横幅时悬浮覆盖于画面上方、远端画面原地不动且零布局下移，收起后立即恢复无遮罩全屏硬件直出；单在途呈现闸门避免 4K 120Hz 下的 2 帧微突发丢弃，实时性能 HUD 在同一 Metal 通道直接合成（HDR 模式下按 203 nits 自动映射），不退回窗口合成。
 - **可选端到端 HDR10 10-bit 管线**：默认 SDR；开启 **「HDR10 高动态范围」** 后，Windows 物理 HDR 屏、Windows 11 24H2+ `UniVdd`（IDDCX 1.10）独立主屏与 macOS 15+ 物理 HDR 屏启用 10-bit HEVC Main10 硬件编码，MacBook Pro XDR 端通过 Metal `RGBA16Float` 线性全屏硬件直出，保留 4K 120Hz 满帧与低延迟；无屏 Mac 独立主屏自动回退 SDR 并弹出提示。
 - **进程内原生三车道 TLS 1.3 直连**：音视频在两端原生动态库中完成 P-256 双向证书认证加密与局域网直连收发，不经过 Electron 主线程中继；三车道发送调度（控制 > 音频 > 视频）兼顾高码率视频吞吐、音频稳定与低 CPU 占用。
-- **原生低延迟免驱动声音传输**：macOS 经 `ScreenCaptureKit`、Windows 经 `WASAPI` 系统环回直接采集 `48 kHz` 16-bit 立体声 PCM（10 ms 帧包），无需安装虚拟声卡；静音门控在无声时停止发包，主控 Mac 通过 CoreAudio 无锁环形缓冲平滑播放，且音频异常完全隔离，不影响画面流。
+- **Windows 画面呈现**采用 GPU 纹理缓存，画面静止时缩放窗口或换屏可直接重绘。性能面板的呈现帧率统计 DXGI 成功提交的新帧，无法代表显示器实际刷新率。
 - **Windows 多厂商 GPU 异步硬编、`UniVdd` 独立主屏与系统服务模式**：内置 NVIDIA 原生异步 NVENC、AMD 原生异步 AMF（动态加载驱动自带 `amfrt64.dll`）与 Intel 异步 Media Foundation 硬件编码路径（均支持 8-bit SDR 与 10-bit HEVC Main10 HDR10），零额外 SDK 或静态依赖；内置 `UniVdd`（IDDCX 1.10）虚拟显示器可按需创建最高 4K 120Hz（Windows 11 24H2+ 自动 HDR10）独立主屏并临时关闭物理屏、断开自动恢复；支持一键切换 **系统服务模式**（`NT AUTHORITY\SYSTEM` 零窗口安全隔离，原生支持 UAC 安全桌面）与 **普通/管理员非服务模式**（遇 UAC 暂停画面并实时横幅提示）。
 - **双模式编码流水**：在底栏 **「高级设置」** 中一键切换 **2 帧流水 · 追帧率** 或 **1 帧零排队 · 追延迟**。
-- **长会话硬件保活与实时诊断**：长时会话自动维持硬件编码器最佳状态；按 `⌘ + ⇧ + S` 查看采集、编码、传输、解码与呈现全链路耗时，并自动识别非 149 信道引起的 macOS Wi-Fi 切频抖动。
+- **长会话硬件保活与实时诊断**：长时会话自动维持硬件编码器最佳状态；按 `Ctrl + Shift + S`（Windows）或 `⌘ + ⇧ + S`（Mac） 查看采集、编码、传输、解码与呈现全链路耗时，并自动识别非 149 信道引起的 macOS Wi-Fi 切频抖动。
 
 ---
 
@@ -146,7 +138,15 @@
 ### 系统要求
 
 - **macOS（主控 / 被控）**：**Apple Silicon Mac（macOS 14 及以上；macOS 15+ 支持物理 HDR 屏被控 HDR10）**，全程采用原生 Metal 零拷贝视频链路。
-- **Windows（被控端）**：**Windows 10 / 11（64 位 x64；Windows 11 24H2+ 支持 `UniVdd` IDDCX 1.10 独立主屏自动 HDR10）**，支持 **NVIDIA（原生异步 NVENC）· AMD（原生异步 AMF，动态加载驱动自带 `amfrt64.dll`）· Intel（异步 Media Foundation 硬编）**，零额外 SDK 或静态依赖；Windows 控制端开发中。
+- **Windows（被控端）**：**Windows 10 / 11（64 位 x64；Windows 11 24H2+ 支持 `UniVdd` IDDCX 1.10 独立主屏自动 HDR10）**，支持 **NVIDIA（原生异步 NVENC）· AMD（原生异步 AMF，动态加载驱动自带 `amfrt64.dll`）· Intel（异步 Media Foundation 硬编）**，零额外 SDK 或静态依赖。
+- **Windows 主控端**需要 Windows 10 / 11 x64、D3D11 和可用的 HEVC 解码器。优先使用支持 D3D11 的 Media Foundation 解码器。NVIDIA 显卡还可通过驱动使用 NVDEC。若无法解码，请检查显卡驱动和 HEVC 视频扩展。
+
+### 从 Windows 发起控制
+
+1. 在登录后的 Windows 桌面打开 `Uni Remote.exe`，选择局域网设备或输入地址。仅作为主控时可以关闭本机「被控」，无需管理员权限、系统服务或本机虚拟显示驱动。连接 Mac 前请先在 Mac 上解锁。主控要求对端支持原生 Direct TLS。
+2. 默认按物理键位转发。控制 Mac 时，Win 对应 Command。可在「高级设置」打开「交换 Ctrl 与 Win 键」，用 Ctrl 发送 Command，用 Win 发送 Control。Windows 保留的系统组合键仍可能由本机处理。
+3. 若本机已启用系统服务，请一并升级并重启服务，或先切到普通模式。服务只负责被控，主控会话由当前用户的应用运行。一次只允许一个方向的会话，断开后原有被控设置保持不变。服务模式下新记住的主控目标只用于向外连接。
+4. 打开 HDR10 前，请将窗口移到已启用 HDR 的显示器。首次测试可先选择 1080p、60 FPS、SDR，再按解码能力调整。有关离屏验证和交互验收，请参阅[主控测试说明](scripts/win-viewer/README.md)。
 
 ### Windows 被控端使用说明
 
@@ -156,18 +156,18 @@
 > - **系统服务模式（推荐，完整支持 UAC 安全桌面）**：在 Windows 端顶栏打开 **「信任与服务」**，点击 **「切换为系统服务模式」**（需一次管理员授权），即由 `NT AUTHORITY\SYSTEM` 后台服务配合零窗口安全隔离运行，**自动继承既有配对设备**。该模式原生支持远程查看与点击 **UAC 安全桌面弹窗**、任务管理器、设备管理器、管理员终端及安装程序等高权限窗口，且随时可一键切回普通模式或卸载服务。
 > - **普通/管理员模式（非系统服务，保留可选）**：无需安装系统服务即可使用，首页顶部会事前提示不支持 UAC。若需操作任务管理器、管理员终端等高权限窗口，请右键 `Uni Remote.exe` 选择 **「以管理员身份运行」**（或在 **属性 → 兼容性** 中永久勾选）以规避 Windows UIPI 拦截；遇到 **UAC 安全桌面弹窗**时，受系统会话隔离限制无法远程查看或点击，被控端会自动暂停画面并在主控端实时弹出横幅提示，在 Windows 本机关闭 UAC 弹窗后画面无损恢复。
 
-- **独立主屏（`UniVdd` 虚拟显示器）**：在 Windows 端以管理员身份运行一次虚拟屏驱动安装脚本（`scripts\install-win-vdd.ps1 install`）后，即可在 macOS 主控端底栏选择 **「独立主屏」**，连接时按目标分辨率与刷新率（最高 `4K 120Hz`；Windows 11 24H2+ 搭配 IDDCX 1.10 驱动支持开启 HDR10 时自动启用虚拟 HDR 主屏）自动切换至零拷贝虚拟主屏，断开后自动还原原有显示器布局。
-- **使用独立主屏时关闭物理屏**：macOS 主控端底栏 **「高级设置」** 中默认勾选 **「使用独立主屏时关闭物理屏」**（仅对 Windows 被控端生效）。启用后，以独立主屏连接 Windows 时会自动临时停用其物理显示器，断开连接后自动恢复物理屏，避免旁人看到屏幕或窗口跨屏。
+- **独立主屏（`UniVdd` 虚拟显示器）**：在 Windows 端以管理员身份运行一次虚拟屏驱动安装脚本（`scripts\install-win-vdd.ps1 install`）后，即可在 主控端底栏选择 **「独立主屏」**，连接时按目标分辨率与刷新率（最高 `4K 120Hz`；Windows 11 24H2+ 搭配 IDDCX 1.10 驱动支持开启 HDR10 时自动启用虚拟 HDR 主屏）自动切换至零拷贝虚拟主屏，断开后自动还原原有显示器布局。
+- **使用独立主屏时关闭物理屏**：主控端底栏 **「高级设置」** 中默认勾选 **「使用独立主屏时关闭物理屏」**（仅对 Windows 被控端生效）。启用后，以独立主屏连接 Windows 时会自动临时停用其物理显示器，断开连接后自动恢复物理屏，避免旁人看到屏幕或窗口跨屏。
 
 ### 首次连接步骤
 
 1. **被控端准备并开启接入**
    - **被控 Mac**：打开 Uni Remote，点击顶栏 **「权限」**（未就绪时显示 **「待授权 (N)」**），依次在系统设置中开启 **屏幕录制**、**辅助功能** 与 **本地网络** 权限；授权后完全退出重开，打开顶栏 **「被控」** 开关。
    - **被控 Windows**：打开 Uni Remote，在首次防火墙提示中允许专用网络访问并打开顶栏 **「被控」** 开关；如需远程操作 UAC 安全桌面，推荐在顶栏 **「信任与服务」** 中一键切换为 **系统服务模式**（若保留普通/管理员模式，建议以管理员身份运行以操作高权限窗口）。
-   > 仅作为主控 Mac 连接其他设备时，无需授予屏幕录制或辅助功能权限，也无需开启「被控」。
+   > 仅作为主控时无需打开本机「被控」。Mac 主控无需授予屏幕录制或辅助功能权限。
 
 2. **主控端发现或直连**
-   - 在同一局域网的 Mac 上打开 Uni Remote，目标 Mac 或 Windows 设备会自动出现在 **「局域网设备」** 列表中，点击 **「连接」** 即可。
+   - 在同一局域网的 Windows 或 Mac 上打开 Uni Remote，目标 Mac 或 Windows 设备会自动出现在 **「局域网设备」** 列表中，点击 **「连接」** 即可。
    - 也可点击被控端顶栏显示的局域网 IP（一键复制），粘贴到主控端顶部地址栏后按回车直连。
 
 3. **8 位配对码双向认证**
@@ -177,7 +177,7 @@
 4. **调整串流规格并进入全屏**
    - 在底栏 **「串流规格」** 中选择分辨率与帧率，按需切换 **「原主屏 / 独立主屏」**；点击底栏 **「高级设置」** 可配置 **最新帧策略**、**本机指针**、**编码流水**、**使用独立主屏时关闭物理屏**（仅 Windows 生效）、**同步传输声音**（默认开启）与 **HDR10 高动态范围**（默认关闭）。
    - 顶栏右上角可随时切换 **界面语言（跟随系统 / English / 简体中文）** 与 **外观主题（跟随系统 / 深色 / 浅色）**。
-   - 连接后可在工具栏一键切换 **静音 / 取消静音**，点击全屏按钮进入全屏直出模式（鼠标移至屏顶悬浮唤出顶栏，远端画面原地不动、零布局下移）；按 `⌘ + ⇧ + S` 开关实时性能 HUD。
+   - 连接后在工具栏切换静音或全屏，将指针移到屏幕顶端可显示悬浮顶栏。使用 `Ctrl + Shift + S`（Windows）或 `⌘ + ⇧ + S`（Mac）开关实时性能面板。
 
 ---
 
@@ -208,14 +208,14 @@
 - **锁屏重连与开机自启（macOS）**：锁屏重连要求被控端运行 macOS 15.2 或更高版本，主控端仍支持 macOS 14 及以上。双方已记住的 Mac 锁屏时也可发起连接，确认看到真实 macOS 登录界面后再启用键鼠输入密码解锁（登录阶段自动限制为 1080p / 30 FPS 并禁用性能记录）。顶栏 **「信任与启动」** 中可开启「登录后启动」。
 - **内置双语界面（跟随系统 / English / 简体中文）**：顶栏右上角外观主题旁一键切换界面语言，主界面、原生菜单与实时性能 HUD 即时同步。
 - **三态外观主题**：顶栏右上角支持 **跟随系统 / 深色 / 浅色** 切换，联动原生窗口外观。
-- **实时性能 HUD 与离线报告**：按 `⌘ + ⇧ + S` 查看帧率、各环节耗时、Wi-Fi 诊断、网络 RTT 与音频缓冲状态；支持一键导出脱敏 CSV（仅含性能指标，不含画面、IP、设备身份或键鼠输入）并在离线报告页回看。
+- **实时性能 HUD 与离线报告**：按 `Ctrl + Shift + S`（Windows）或 `⌘ + ⇧ + S`（Mac） 查看帧率、各环节耗时、Wi-Fi 诊断、网络 RTT 与音频缓冲状态；支持一键导出脱敏 CSV（仅含性能指标，不含画面、IP、设备身份或键鼠输入）并在离线报告页回看。
 - **纯局域网安全通信**：本地生成独立设备证书，配对、控制与音视频均经 TLS 1.3 加密，不依赖账号或任何云端服务。
 
 ---
 
 ## 当前边界与常见问题
 
-- **当前功能范围**：专注低延迟音画同步与键鼠操控，Windows 主控端开发中；暂不包含剪贴板同步、文件传输、远程唤醒（WoL）、FileVault 解锁及公网穿透。
+- **当前功能范围**包括局域网音视频与键鼠操控。Windows 主控暂不支持 macOS 锁屏登录。暂不包含剪贴板同步、文件传输、远程唤醒、FileVault 解锁及公网穿透。
 - **连接 Windows 时遇到 UAC 弹窗画面暂停，或无法操作任务管理器 / 安装程序**：
   - **推荐方案（支持 UAC 安全桌面）**：在 Windows 被控端打开顶栏 **「信任与服务」** 一键切换为 **系统服务模式**（`NT AUTHORITY\SYSTEM` 后台服务 + 零窗口安全隔离，自动继承既有配对设备），即可原生远程查看与点击 UAC 安全桌面及所有高权限窗口。
   - **非服务模式（普通/管理员模式）**：若选择不安装系统服务，请以管理员身份运行 `Uni Remote.exe` 以避免 Windows UIPI 拦截任务管理器、管理员终端、设备管理器与安装程序等高权限窗口操作；遇到 **UAC 安全桌面弹窗**时画面会自动暂停并在主控端弹出横幅提示，在 Windows 本机处理关闭 UAC 弹窗后画面即无损恢复。
@@ -241,14 +241,16 @@ npm start                 # 启动开发版
 npm run package -- --mac  # 打包 macOS .app 与分发包
 ```
 
-### Windows（原生被控端与 `UniVdd` 驱动）
+### Windows（原生主控、被控与可选的 `UniVdd` 驱动）
 
 需要 Windows 10 / 11（x64）、Visual Studio 2022（C++ 桌面工具）、CMake、WDK（编译虚拟屏驱动时）与 Node.js `>= 22.16`：
 
 ```powershell
 npm ci                                             # 安装依赖
-cmake -S native/win -B work/build-win -A x64       # 配置 Windows 原生被控端与系统服务（需指定 BORINGSSL_ROOT）
+cmake -S native/win -B work/build-win -A x64       # 配置 Windows 主控、被控与系统服务（需指定 BORINGSSL_ROOT）
 cmake --build work/build-win --config Release      # 编译 UniVideo.dll 与 UniRemoteService.exe
+
+# 下列步骤仅供需要虚拟屏或系统服务的被控端选用
 .\scripts\build-win-vdd.ps1                        # 编译 UniVdd (IDDCX 1.10) 虚拟显示器驱动
 .\scripts\install-win-vdd.ps1 install              # 管理员 PowerShell 安装 UniVdd 驱动
 .\scripts\install-win-service.ps1 install -Start   # （可选）管理员 PowerShell 安装并启动系统服务

@@ -39,6 +39,7 @@ set(UR_WIN_SDK_LIBS
     d3dcompiler.lib
     mfplat.lib
     mfuuid.lib
+    wmcodecdspuuid.lib
     mf.lib
     ws2_32.lib
     iphlpapi.lib
@@ -52,6 +53,8 @@ set(UR_WIN_SDK_LIBS
     advapi32.lib
     shell32.lib
     wtsapi32.lib
+    comctl32.lib
+    avrt.lib
 )
 
 set(UR_GPU_SOURCES
@@ -63,17 +66,29 @@ set(UR_GPU_SOURCES
     EncoderMf.cpp
 )
 
+set(UR_MEDIA_SOURCES
+    DirectTlsWin.cpp
+    MetricsWin.cpp
+    ChannelWin.cpp
+)
+
+set(UR_VIEWER_SOURCES
+    DecoderMfWin.cpp
+    DecoderNvWin.cpp
+    ViewerMetricsWin.cpp
+    ViewerSurfaceWin.cpp
+    PresenterWin.cpp
+    AudioOutWin.cpp
+    ViewerWin.cpp
+)
+
 set(UR_HOST_SOURCES
     ${UR_GPU_SOURCES}
     AudioWin.cpp
-    DirectTlsWin.cpp
     DisplayWin.cpp
     InputWin.cpp
     UniVddBackend.cpp
-    MetricsWin.cpp
-    ChannelWin.cpp
     HostWin.cpp
-    BridgeWin.cpp
 )
 
 function(ur_configure_msvc_target target_name)
@@ -96,7 +111,7 @@ function(ur_configure_msvc_target target_name)
 endfunction()
 
 # Production shared library: UniVideo.dll (zero test-only loopback overrides).
-add_library(UniVideo SHARED ${UR_HOST_SOURCES})
+add_library(UniVideo SHARED BridgeWin.cpp ${UR_MEDIA_SOURCES} ${UR_HOST_SOURCES} ${UR_VIEWER_SOURCES})
 ur_configure_msvc_target(UniVideo)
 target_compile_definitions(UniVideo PRIVATE UR_WIN_VDD_BACKEND_IMPL)
 target_include_directories(UniVideo PRIVATE "${BORINGSSL_INCLUDE_DIR}")
@@ -140,6 +155,12 @@ ur_configure_msvc_target(WinHostSmoke)
 target_link_libraries(WinHostSmoke PRIVATE ${UR_WIN_SDK_LIBS})
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/service/ServiceTargets.cmake")
+
+option(UR_BUILD_VIEWER_TESTS "Build standalone, synthetic Windows viewer checks" OFF)
+if(UR_BUILD_VIEWER_TESTS)
+    enable_testing()
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/win-viewer/Targets.cmake")
+endif()
 
 # Always restage after an incremental build, even if work/native was removed
 # after configuration. Keep the generator's configuration-specific outputs.

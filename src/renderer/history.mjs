@@ -5,6 +5,18 @@ const HOST_TTL_MS = 2500;
 const PING_TTL_MS = 9500;
 const REPORT_GRACE_MS = 500;
 const isNativeTransport = value => value === 'metal' || value === 'd3d11';
+// Mirror main/metrics.cjs HOST_STATS_KEYS at the browser boundary. In
+// particular, neither a missing nor a late viewer result may be supplied by
+// the peer. The renderer cannot import CommonJS from the sandboxed page.
+const hostKeys = new Set([
+  'captureFps','encodeFps','sendFps','sendMbps','encodeMs','packetQueueMs',
+  'powerEfficientEncoder','limitation','captureMs','captureDropped','captureQueueMs','captureCoalesced',
+  'tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes',
+  'mediaAckMs','mediaAckP95Ms','targetKbps','hostIntervalMs','hostSampleId',
+  'skipOther','skipCredit','skipLatest','skipEncoder','skipAdmission','skipCodec',
+  'packetQueueP95Ms','encodeP95Ms','hostLoopLagMaxMs','relayBlockedMs','tcpPeakBufferedBytes',
+  'hostCpuPct','audioHostActive','audioSendPps','audioSendDropped'
+]);
 const nativePeriod = ms => Number.isFinite(ms) && ms>=750 && ms<=1250;
 const numbered = entry => Number.isSafeInteger(entry.sample.hostSampleId) &&
   nativePeriod(entry.sample.hostIntervalMs);
@@ -15,7 +27,7 @@ const numbered = entry => Number.isSafeInteger(entry.sample.hostSampleId) &&
 // ticks. Neither endpoint sends a wall clock or its boot time.
 function fitsGap(rows, older, newer, t, start, local) {
   const prev=rows.at(-1), base=rows.at(-2);
-  if (!isNativeTransport(prev?.transport) || !isNativeTransport(base?.transport) ||
+  if (prev?.transport!==local.transport || base?.transport!==local.transport ||
       prev.hostSampleId!=null || prev.hostSampleAgeMs!=null || !nativePeriod(prev.intervalMs) ||
       !nativePeriod(local.intervalMs) || !Number.isSafeInteger(base.hostSampleId) ||
       base.hostSampleAgeMs==null || base.hostSampleAgeMs>REPORT_GRACE_MS ||
@@ -44,13 +56,8 @@ export function createHistory(now = () => performance.now()) {
       // The main process already filters host reports. Keep the local layer
       // state and transport authoritative on both merge and late backfill.
       const host=Object.create(null);
-      for (const key of Object.keys(sample)) {
-        if (key!=='displaySync' && key!=='transport' && !key.startsWith('controlRtt') &&
-            !['videoRttMaxMs','viewerLoopLagMaxMs','ackWaitP95Ms','viewerCpuPct',
-              'intervalP99Ms','visibleAgeP50Ms','visibleAgeP99Ms','inputFrameP99Ms','freezeMaxMs',
-              'audioActive','audioRcvPps','audioBufMs','audioUnderruns','audioOverruns']
-              .includes(key)) host[key]=sample[key];
-      }
+      for (const key of Object.keys(sample)) if (hostKeys.has(key)) host[key]=sample[key];
+      if (!Object.keys(host).length) return;
       const id=host.hostSampleId;
       if (id!=null && (!Number.isSafeInteger(id) || id<=lastHostId)) return;
       if (id!=null) lastHostId=id;

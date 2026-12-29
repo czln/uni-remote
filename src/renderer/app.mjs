@@ -75,11 +75,15 @@ export function createFullscreenBar({
   };
   const isAuth = () => Boolean(stage?.classList?.contains?.('authentication') ||
     stage?.classList?.has?.('authentication'));
-  const inBar = node => Boolean(bar && node && (node === bar || bar.contains?.(node)));
+  const stageTop = stage?.querySelector?.('.stage-top');
+  // While a Windows notice is being read or dismissed, auto-hiding the
+  // toolbar would move the button and the native cutout under the pointer.
+  const topControls = () => currentPlatform === 'win32' && stageTop ? stageTop : bar;
+  const inBar = node => Boolean(node && (node === bar || topControls()?.contains?.(node)));
   const hasBarFocus = () => inBar(doc?.activeElement);
   const canAutoHide = () => !externalTopHover && !hasBarFocus();
   const effectiveHideZone = () => {
-    const rect = bar?.getBoundingClientRect?.();
+    const rect = topControls()?.getBoundingClientRect?.();
     const bottom = rect && Number.isFinite(rect.bottom) && rect.bottom > 0
       ? rect.bottom
       : (rect && Number.isFinite(rect.top) && Number.isFinite(rect.height) && rect.height > 0
@@ -340,7 +344,7 @@ export function bootApp() {
     firstPermissions:()=>{if (!session) command('firstPermissions');},
     approve:remember=>command('approve',remember,session?.id),
     openLogin:(id,code=null)=>{
-      if (session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
+      if (platform==='win32' || session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
       if (document.hidden || !document.hasFocus() || !navigator.userActivation?.isActive) return;
       loginRequest=id;
       command('openLogin',code,id);
@@ -366,12 +370,16 @@ export function bootApp() {
     winServiceAction:payload=>{if (!session) return winServiceAction?.(payload);},
     onNoticeToggle:()=>media?.layout?.()
   });
-  const watching=()=>session?.role==='viewer' && session.phase==='streaming';
+  const watching=()=>session?.role==='viewer' && session.phase==='streaming' &&
+    !(platform==='win32' && session.authentication);
   const diagnostics=()=>watching() && !session.authentication;
-  const canUseCanvasHud=()=>hudOverlaySupported===true || (hudOverlaySupported===undefined && platform==='darwin');
+  // Windows draws the DOM controls through cutouts in the child HWND.
+  // Only Metal accepts a composited HUD bitmap.
+  const canUseCanvasHud=()=>platform==='darwin' && hudOverlaySupported!==false;
   const stage=document.getElementById('stage');
   const stageBar=stage?.querySelector?.('.bar');
   const stageTop=stage?.querySelector?.('.stage-top');
+  const toast=document.getElementById('toast');
   const hudCanvas=createHudCanvasRenderer();
   let cachedHudDipRect=null;
   let hudFrameSent=false;
@@ -416,6 +424,7 @@ export function bootApp() {
     if (hdrNotice?.hidden===false) nodes.push(hdrNotice);
     const uacNotice=document.getElementById('uac-notice');
     if (uacNotice?.hidden===false) nodes.push(uacNotice);
+    if (platform==='win32' && toast?.hidden===false && toast.parentElement===stageTop) nodes.push(toast);
     if (!nodes.length) return null;
     let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
     for (const node of nodes) {
@@ -482,12 +491,19 @@ export function bootApp() {
       media?.layout?.();
     }
   });
+  const inputPaused=()=>session?.hostDesktopState==='uacBlocked';
   const reset=attachInput(ui.video,data=>{
-    if (watching() && !session.trial && (!session.authentication || (loginRequest===session.id && media &&
+    if (watching() && !inputPaused() && !session.trial && (!session.authentication || (loginRequest===session.id && media &&
         (data.type==='reset' || session.loginControl===true)))) {
       command('input',data,session.id);
     }
-  },{isLogin:()=>session?.authentication===true,getPlatform:()=>platform});
+  },{
+    isLogin:()=>session?.authentication===true,
+    isPaused:inputPaused,
+    getPlatform:()=>platform,
+    getPeerPlatform:()=>session?.peer?.platform,
+    swapCtrlMeta:()=>ui.swapCtrlMeta()
+  });
   const notifyHudDirty=({structural=false,scroll=false}={})=>{
     if (!diagnostics() || session.trial || !fullscreenBar.isActive() || fullscreenBar.isRevealed() ||
         hasTopOverlay() || !panel.isOpen() || !canUseCanvasHud() || !hudCanvas.isSupported()) return;
@@ -535,6 +551,7 @@ export function bootApp() {
   const exporter=createExportSender(command,message=>panel.exportResult(message));
   window.addEventListener('keydown',e=>{
     if (!watching() || e.code!=='KeyS' || !e.shiftKey || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+    if (platform==='win32' && e.metaKey) return; // Win+Shift+S belongs to Windows.
     e.preventDefault();
     e.stopImmediatePropagation();
     if(!e.repeat && diagnostics()) panel.toggle();
@@ -543,15 +560,21 @@ export function bootApp() {
   function nativeView(id) {
     const video=ui.video;
     const hud=document.getElementById('perf-hud');
-    // DOM coordinates and AppKit points share the same origin after applying
-    // the page zoom. Keep the native content out of the toolbar and HUD.
+    // The native layout ABI takes client-area DIPs. The Windows viewer applies
+    // the current monitor's DPI itself, including after a display change.
     function layout() {
       if (!watching() || id!==session.id || !session.video) return;
       const {width,height}=session.video;
       video.dataset.nativeWidth=String(width);
       video.dataset.nativeHeight=String(height);
       const r=video.getBoundingClientRect();
-      const p=hud.getBoundingClientRect();
+      if (platform==='win32' && !hud.hidden && stageTop) {
+        // Desktop notices can wrap. Measure them before carving the HUD
+        // hole so neither panel obscures the other, even in immersive mode.
+        const top=stageTop.getBoundingClientRect().height;
+        stage.style?.setProperty?.('--viewer-hud-top', Math.max(60, Math.ceil(top)+9)+'px');
+      }
+      const p=hud.hidden ? {x:0,y:0,width:0,height:0} : hud.getBoundingClientRect();
       const topOverlay=computeTopOverlayRect();
       const layoutRect=topOverlay
         ? [r.x,r.y,r.width,r.height,p.x,p.y,p.width,p.height,topOverlay.x,topOverlay.y,topOverlay.w,topOverlay.h]
@@ -585,6 +608,7 @@ export function bootApp() {
     return {layout,stop(){
       observer.disconnect();
       window.removeEventListener('resize',layout);
+      if (platform==='win32') stage?.style?.removeProperty?.('--viewer-hud-top');
       delete video.dataset.nativeWidth;
       delete video.dataset.nativeHeight;
     }};
@@ -637,13 +661,17 @@ export function bootApp() {
         statsDirty=false;
         ui.stats();
       }
+      const wasPaused=inputPaused();
       session=next;
+      // Session has already reset the host. Drop held keys, captured buttons
+      // and pending motion locally before the secure desktop resumes.
+      if (!wasPaused && inputPaused()) reset();
       if (typeof payload.platform==='string' && payload.platform) platform=payload.platform;
       if ('hudOverlay' in payload) hudOverlaySupported=payload.hudOverlay===true;
       exportChunks=payload.exportChunks===true;
       if (!diagnostics()) exporter.cancel();
       if (session?.role==='viewer' && session.authentication &&
-          (!session.peer?.id || !payload.trusted?.some(peer=>peer.id===session.peer.id))) {
+          (platform==='win32' || !session.peer?.id || !payload.trusted?.some(peer=>peer.id===session.peer.id))) {
         loginRequest=undefined;
         command('stop',null,session.id);
       }
@@ -667,7 +695,7 @@ export function bootApp() {
     // history, export callbacks or diagnostics are active on it.
     if(session.authentication || (type==='begin' && payload.authentication)) {
       if (type!=='begin') return;
-      if (session.authentication!==true || payload.authentication!==true || payload.native!==true ||
+      if (platform==='win32' || session.authentication!==true || payload.authentication!==true || payload.native!==true ||
           session.role!=='viewer' || payload.role!=='viewer' || loginRequest!==session.id || media) {
         command('stop',null,session.id);
         return;
@@ -691,6 +719,7 @@ export function bootApp() {
           panel.setTarget(payload.settings,true);
         }
         media=nativeView(payload.id);
+        if (platform==='win32') media.layout();
       }
       catch { command('failure',t('ui.app.videoCreateFailed'),session.id); }
     }

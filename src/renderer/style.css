@@ -534,6 +534,7 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--soft);
 }
 .win-mode-notice.is-user .win-mode-copy { color: var(--ink); }
+.win-mode-copy strong { flex: none; font-weight: 600; }
 .win-mode-notice.is-user .win-mode-copy .icon { color: var(--amber-dot); }
 .win-mode-notice.is-service .win-mode-copy { color: var(--soft); }
 .win-mode-notice.is-service .win-mode-copy .icon { color: var(--green); }
@@ -881,9 +882,18 @@ button[role=switch]:disabled { opacity: 0.45; }
   color: var(--ink);
   font-size: 12px;
 }
-.device button:hover { background: var(--btn-hover); }
+.device button:enabled:hover { background: var(--btn-hover); }
+.device button:disabled { opacity: 0.5; }
 .device button .icon { width: 13px; height: 13px; color: var(--muted); }
 .device .unpaired { color: var(--muted); font-size: 12px; flex: none; }
+.device .viewer-only {
+  flex: none;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
 
 #empty {
   border-radius: 11px;
@@ -1053,6 +1063,11 @@ select:hover { border-color: var(--border-strong); background: var(--btn-hover);
   gap: 11px;
 }
 .popover-panel[data-open="false"] { display: none; }
+body.platform-win32 #advanced-panel {
+  max-height: calc(100dvh - 65px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .popover-head {
   display: flex;
   align-items: center;
@@ -1293,6 +1308,10 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
 }
 #stage.fullscreen-immersive:not(.authentication):not(.bar-revealed) .bar { display: none; }
 #stage.fullscreen-immersive:not(.authentication).bar-revealed .bar { margin-top: var(--fullscreen-bar-inset, 0px); }
+body.platform-win32 #stage #perf-hud {
+  top: var(--viewer-hud-top, 60px);
+  max-height: calc(100dvh - var(--viewer-hud-top, 60px) - 10px);
+}
 .bar {
   flex: none;
   background: #13151a;
@@ -1487,6 +1506,18 @@ video {
 #toast .square { color: #b8c0cf; }
 #toast .square:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
 #notice { -webkit-user-select: text; max-height: 18vh; overflow: auto; }
+body.platform-win32 .stage-top #toast {
+  position: static;
+  transform: none;
+  flex: none;
+  justify-content: center;
+  max-width: none;
+  padding: 4px 14px;
+  border-radius: 0;
+  border-width: 0 0 1px;
+  box-shadow: none;
+  z-index: auto;
+}
 
 @media (max-width: 1180px) {
   .topbar-addresses { max-width: none; overflow: visible; }

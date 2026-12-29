@@ -1,9 +1,48 @@
-import { registerCatalog } from './i18n.mjs';
+import { registerCatalog, t } from './i18n.mjs';
 
 export const catalog = {
   'zh-CN': {
+    // DXGI reports successful submissions. The monitor can still be scanning an earlier frame.
+    'perf.meta.hwTitleNative.d3d11': '被控端报告的编码方式',
+    'perf.meta.decTitleNative.d3d11': '本机解码方式，未报告时显示 —',
+    'perf.meta.decStandard.d3d11': '软件解码',
+    'perf.meta.limitTitleNative.d3d11': '{backend} 只统计 DXGI Present 成功返回的帧。显示器实际刷新时刻未知。TLS 不提供底层丢包率。',
+    'perf.meta.sessionTitleNative.d3d11': '已运行时长 · 累计成功提交帧数',
+    'perf.kpi.fps.titleNative.d3d11': '解码帧率和成功提交帧率，提交以 DXGI Present 成功返回为准。',
+    'perf.kpi.fps.sub.d3d11': '提交 {value}',
+    'perf.kpi.age.titleDefault.d3d11': '近 10 秒从采集回调到 DXGI Present 成功返回的估算耗时，未计入输入投递。',
+    'perf.kpi.age.titleNative.d3d11': '近 10 秒从采集回调到 DXGI Present 成功返回的耗时，按跨机校时估算。未计入输入投递或显示器扫描。有效数据 {samples}',
+    'perf.kpi.input.titleBase.d3d11': '从发送输入计时，到被控端投递后收到采集回调的新帧在本机成功提交。以 DXGI Present 成功返回为准。画面可能已在排队。',
+    'perf.chart.fps.present.d3d11': '提交',
+    'perf.chart.fps.presentTitle.d3d11': '每秒成功返回的 DXGI Present 次数',
+    'perf.chart.noteNative.d3d11': '采集回调至提交成功 · 估算',
+    'perf.pipeline.targetNative.d3d11': '{neg}接收 {receive} · 输出 {shown}',
+    'perf.pipeline.targetNativeTitle.d3d11': '{format}{note}接收为视频尺寸，输出为 {backend} 上次成功提交的交换链缓冲区尺寸，均以像素计。输出随窗口缩放，无法据此推断物理屏幕分辨率。',
+    'perf.stage.present.d3d11': '提交',
+    'perf.stage.presentDesc.d3d11': '每秒成功返回的 DXGI Present 次数，显示器实际刷新时刻未知。',
+    'perf.delay.presentWaitMs.d3d11': '解码至提交',
+    'perf.delay.presentWaitMsDesc.d3d11': '解码完成到 DXGI Present 成功返回的耗时',
+    'perf.delay.renderMs.d3d11': '渲染至提交',
+    'perf.delay.renderMsDesc.d3d11': '从提交渲染任务到 DXGI Present 成功返回的耗时，已计入解码至提交。',
+    'perf.delay.presentIntervalMsDesc.d3d11': '近 10 秒相邻两次 DXGI Present 成功返回的间隔中位数',
+    'perf.delay.presentIntervalP95MsDesc.d3d11': '近 10 秒相邻两次 DXGI Present 成功返回间隔的第 95 百分位',
+    'perf.flow.intervalP99MsDesc.d3d11': '近 10 秒相邻两次 DXGI Present 成功返回间隔的第 99 百分位',
+    'perf.flow.freezeMaxMsDesc.d3d11': '本期相邻两次成功提交之间最长的停顿。',
+    'perf.visible.ariaLabel.d3d11': '按成功提交间隔加权的估算帧龄',
+    'perf.visible.title.d3d11': '帧龄 · 按提交间隔加权',
+    'perf.visible.p95.d3d11': '加权帧龄 P95',
+    'perf.visible.p95Desc.d3d11': '从采集回调起计算帧龄，按两次 DXGI Present 成功返回之间的时长加权。95% 的有效时间内，帧龄不超过此值。未测显示器扫描时间。',
+    'perf.visible.over50Desc.d3d11': '估算帧龄超过 50 ms 的时间占有效时长的比例，包含超过 100 ms 的时间。',
+    'perf.visible.over100Desc.d3d11': '估算帧龄超过 100 ms 的时间占有效时长的比例。',
+    'perf.visible.durationDesc.d3d11': '只累计近 10 秒内校时有效的完整提交间隔。间隔超过 500 ms 后重新统计。静止无新帧时显示 —。',
+    'perf.health.idleDesc.d3d11': '距离最近一次 DXGI Present 成功返回的时间',
+    'perf.pressure.decodedNotPresented.d3d11': '已解码但持续未成功提交',
+    'perf.pressure.presentBelowDecode.d3d11': '提交帧率持续低于解码帧率',
+    'perf.pressure.presentIntervalHigh.d3d11': '提交间隔 P95 持续偏高',
+
     // Panel shell & controls
     'perf.toggleTitle': '显示或隐藏性能面板 (Ctrl/Cmd+Shift+S)',
+    'perf.toggleTitleWin': '显示或隐藏性能面板 (Ctrl+Shift+S)',
     'perf.hudAriaLabel': '性能调试面板',
     'perf.title': '性能调试',
     'perf.exportCsv': '导出 CSV',
@@ -340,8 +379,46 @@ export const catalog = {
   },
 
   en: {
+    'perf.meta.hwTitleNative.d3d11': 'Encoder mode reported by the host',
+    'perf.meta.decTitleNative.d3d11': 'Local decoder mode. A dash means the mode is unknown.',
+    'perf.meta.decStandard.d3d11': 'SW Dec',
+    'perf.meta.limitTitleNative.d3d11': '{backend} counts successful DXGI Present returns. Monitor scanout time is unknown. TLS does not expose packet loss.',
+    'perf.meta.sessionTitleNative.d3d11': 'Elapsed time · Total successful frame submissions',
+    'perf.kpi.fps.titleNative.d3d11': 'Decode FPS and successful DXGI Present calls per second.',
+    'perf.kpi.fps.sub.d3d11': 'Out {value}',
+    'perf.kpi.age.titleDefault.d3d11': 'Estimated capture callback to successful DXGI Present return over the last 10 s. Excludes input delivery.',
+    'perf.kpi.age.titleNative.d3d11': 'Clock-calibrated estimate from capture callback to successful DXGI Present return over the last 10 s. Excludes input delivery and monitor scanout. Valid samples {samples}',
+    'perf.kpi.input.titleBase.d3d11': 'Time from sending input to a successful DXGI Present return for a frame whose capture callback followed host input delivery. The frame may already have been queued.',
+    'perf.chart.fps.present.d3d11': 'Submit',
+    'perf.chart.fps.presentTitle.d3d11': 'Successful DXGI Present returns per second',
+    'perf.chart.noteNative.d3d11': 'Capture to submission · est.',
+    'perf.pipeline.targetNative.d3d11': '{neg}In {receive} · Out {shown}',
+    'perf.pipeline.targetNativeTitle.d3d11': '{format}{note}In shows received video dimensions. Out shows the last successfully submitted {backend} swap-chain buffer size in pixels. It scales with the window. Physical display resolution is unknown.',
+    'perf.stage.present.d3d11': 'Submit',
+    'perf.stage.presentDesc.d3d11': 'Successful DXGI Present returns per second. Monitor scanout time is unknown.',
+    'perf.delay.presentWaitMs.d3d11': 'Decode→Out',
+    'perf.delay.presentWaitMsDesc.d3d11': 'Time from decode completion to successful DXGI Present return',
+    'perf.delay.renderMs.d3d11': 'Render→Out',
+    'perf.delay.renderMsDesc.d3d11': 'Time from render submission to successful DXGI Present return, included in Decode→Out',
+    'perf.delay.presentIntervalMsDesc.d3d11': 'Median interval between successful DXGI Present returns over the last 10 s',
+    'perf.delay.presentIntervalP95MsDesc.d3d11': '95th percentile interval between successful DXGI Present returns over the last 10 s',
+    'perf.flow.intervalP99MsDesc.d3d11': '99th percentile interval between successful DXGI Present returns over the last 10 s',
+    'perf.flow.freezeMaxMsDesc.d3d11': 'Longest pause between successful submissions in this reporting period.',
+    'perf.visible.ariaLabel.d3d11': 'Estimated frame age weighted by submission intervals',
+    'perf.visible.title.d3d11': 'Frame Age · Submission-Weighted',
+    'perf.visible.p95.d3d11': 'Age P95',
+    'perf.visible.p95Desc.d3d11': 'Age from capture callback weighted by time between successful DXGI Present returns. Age stays at or below this value for 95% of valid time. Monitor scanout is unmeasured.',
+    'perf.visible.over50Desc.d3d11': 'Share of valid time with estimated age over 50 ms, including time over 100 ms.',
+    'perf.visible.over100Desc.d3d11': 'Share of valid time with estimated age over 100 ms.',
+    'perf.visible.durationDesc.d3d11': 'Counts complete, clock-calibrated submission intervals over the last 10 s. Resets after a gap over 500 ms. Shows — when static.',
+    'perf.health.idleDesc.d3d11': 'Time since the last successful DXGI Present return',
+    'perf.pressure.decodedNotPresented.d3d11': 'No successful frame submissions',
+    'perf.pressure.presentBelowDecode.d3d11': 'Submission FPS below decode FPS',
+    'perf.pressure.presentIntervalHigh.d3d11': 'Submission interval P95 elevated',
+
     // Panel shell & controls
     'perf.toggleTitle': 'Show or hide performance panel (Ctrl/Cmd+Shift+S)',
+    'perf.toggleTitleWin': 'Show or hide performance panel (Ctrl+Shift+S)',
     'perf.hudAriaLabel': 'Performance diagnostics panel',
     'perf.title': 'Performance',
     'perf.exportCsv': 'Export CSV',
@@ -679,5 +756,11 @@ export const catalog = {
 };
 
 registerCatalog(catalog);
+
+// Both the canvas snapshot and the DOM HUD need the viewer's timing semantics.
+export function perfText(transport, key, vars) {
+  if (transport === 'd3d11' && Object.hasOwn(catalog.en, key + '.d3d11')) key += '.d3d11';
+  return t(key, vars);
+}
 
 export default catalog;

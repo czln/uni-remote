@@ -296,7 +296,7 @@ test('resolveFormat handles Windows fractional DPI scaling and 3840x2160 @ 120Hz
   }
 });
 
-test('Controller negotiates Direct TLS with host-only Windows native component without requesting viewer directTls', async () => {
+test('Controller keeps hosting with a host-only Windows DLL but refuses outgoing sessions', async () => {
   const hostNative = Object.assign(
     opts => ({ stop() {}, directTls: !!opts.directTls, directPort: 56789 }),
     { directTls: true, directTlsHost: true, directTlsViewer: false, localCursor: true },
@@ -315,7 +315,7 @@ test('Controller negotiates Direct TLS with host-only Windows native component w
     pairing: { trusted: () => [peer] },
     isLocal: () => true,
     native: hostNative,
-    state: { enabled: true },
+    state: { enabled: true, platform: 'win32' },
     emit() {},
     update() {},
     async prepare() {
@@ -342,7 +342,7 @@ test('Controller negotiates Direct TLS with host-only Windows native component w
   assert.equal(hostLink.openVideoCalls, 0);
   hostCtrl.stop();
 
-  // As viewer on a host-only DLL, Controller must NOT advertise directTls:true.
+  // Attaching a link directly must not bypass the outbound capability check.
   const viewerLink = Object.assign(new EventEmitter(), {
     peer, peerId: peer.id, ready: true, nativeVideo: true, lockScreen: false,
     independentDisplay: false, trustedReconnect: true, loginRequired: false, firstLogin: false,
@@ -356,7 +356,7 @@ test('Controller negotiates Direct TLS with host-only Windows native component w
     pairing: { trusted: () => [peer] },
     isLocal: () => true,
     native: hostNative,
-    state: { enabled: false },
+    state: { enabled: false, platform: 'win32' },
     emit() {},
     update() {},
     async prepare() { throw Error('unexpected'); },
@@ -365,8 +365,9 @@ test('Controller negotiates Direct TLS with host-only Windows native component w
   });
   viewerCtrl.attach(viewerLink, 'viewer', '192.168.0.110', { width: 1920, height: 1080, fps: 60 }, PORT);
   viewerLink.emit('ready');
-  const startMsg = viewerLink.sent.find(m => m.type === 'start');
-  assert.equal(startMsg?.directTls, undefined);
+  assert.equal(viewerCtrl.active, null);
+  assert.ok(viewerLink.closed);
+  assert.deepEqual(viewerLink.sent, []);
   viewerCtrl.stop();
 });
 

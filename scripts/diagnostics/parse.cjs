@@ -16,8 +16,9 @@ function parseSession(text, schema) {
   const audioRates = {audioSendPps:2000,audioRcvPps:2000};
   const nativeTransport = t => t === 'metal' || t === 'd3d11';
   const nativeStart = CSV_COLUMNS.indexOf('hostCpuPct');
-  const validAxis = (size,source) => Number.isInteger(size) && size >= 1 && size <= 8192 &&
-    Number.isSafeInteger(source) && size <= source;
+  const validAxis = (size,source,transport) => Number.isInteger(size) && size >= 1 &&
+    Number.isSafeInteger(source) && source >= 1 &&
+    (transport==='d3d11' ? size<=16384 : size<=8192 && size<=source);
   const v14 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('freezeMaxMs')+1);
   const v13 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('controlRttCount')+1);
   const v12 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('displaySync')+1);
@@ -112,7 +113,8 @@ function parseSession(text, schema) {
     if ((row.displaySync != null || row.audioHostActive != null || row.audioActive != null) &&
         !nativeTransport(row.transport)) fail();
     if (row.drawableWidth != null || row.drawableHeight != null) {
-      if (!validAxis(row.drawableWidth,row.width) || !validAxis(row.drawableHeight,row.height)) fail();
+      if (!validAxis(row.drawableWidth,row.width,row.transport) ||
+          !validAxis(row.drawableHeight,row.height,row.transport)) fail();
     }
     if (row.hostLateMs!=null && (
       !Number.isInteger(row.hostLateMs) || row.hostLateMs<1 || row.hostLateMs>500 ||
