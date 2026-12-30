@@ -1336,6 +1336,26 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); }
 
 /* ==================== Streaming Stage ==================== */
 #stage { background: #090b0e; color: #f0f1f4; display: flex; flex-direction: column; }
+#desktop-transition {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #dce8ff;
+  font-size: 14px;
+  pointer-events: none;
+}
+#desktop-transition::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border: 2px solid #354361;
+  border-top-color: #a7c9ff;
+  border-radius: 50%;
+}
 .stage-top {
   flex: none;
   display: flex;
@@ -1614,6 +1634,7 @@ body.platform-win32 .stage-top #toast {
   #stage.authentication .peer { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: no-preference) {
+  #desktop-transition::before { animation: spin .8s linear infinite; }
   .busy .icon { animation: spin 0.65s ease-in-out; }
   #win-service-row.is-busy #win-service-refresh .icon { animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }

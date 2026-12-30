@@ -13,6 +13,12 @@
 #include "AdaptiveRate.hpp"
 #ifdef UR_WINDOW_PREVIEW
 #include "preview/MacWindow.h"
+#ifdef UR_SYSTEM_LOGIN_ONLY
+#define UR_LOGIN_NOTICE
+#include "first-login/NoticeTransition.hpp"
+#else
+#include <os/log.h>
+#endif
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 #include "LoginVisibility.hpp"
@@ -40,6 +46,14 @@
 #endif
 
 namespace {
+#if defined(UR_LOGIN_NOTICE) || defined(UR_MAC_LOCKED_STREAM)
+bool captureRevoked(NSError *error) {
+    if (![error.domain isEqualToString:SCStreamErrorDomain]) return false;
+    if (error.code==SCStreamErrorUserDeclined || error.code==SCStreamErrorUserStopped) return true;
+    if (@available(macOS 15.0,*)) return error.code==SCStreamErrorSystemStoppedStream;
+    return false;
+}
+#endif
 uint64_t displayUS(uint64_t ticks) {
     mach_timebase_info_data_t ratio;
     mach_timebase_info(&ratio);
@@ -122,12 +136,15 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #ifndef UR_FIXTURE
 - (void)installFilter:(SCContentFilter *)filter configuration:(SCStreamConfiguration *)config;
 #endif
+#ifdef UR_LOGIN_NOTICE
+- (void)replaceNoticeStream;
+#endif
 @end
 
 @implementation URHost {
     ur::Link _link;
     CGDirectDisplayID _display;
-    bool _authentication;
+    std::atomic<bool> _authentication;
 #ifdef UR_DESKTOP_ALLOWED_CACHE
     ur::desktop::Target _desktopTarget;
 #endif
@@ -135,8 +152,23 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // Immutable once init returns. The capture queue and writer independently
     // revalidate this exact binding, including the current console and TCC.
     std::optional<preview::Source> _windowSource;
-    bool _controlConfirmed; // main thread only
+    std::atomic<bool> _controlConfirmed;
     dispatch_source_t _windowGuard;
+#ifdef UR_LOGIN_NOTICE
+    ur::login::NoticeTransition _notice;
+    std::atomic<uint64_t> _queuedVideo;
+#else
+    // Published once before starting the stream. Keep it out of the
+    // primary window binding and the input target selection.
+    std::optional<preview::Wallpaper> _lockedWallpaper;
+    std::atomic<bool> _hasWallpaper;
+#ifdef UR_MAC_LOCKED_STREAM
+    SCDisplay *_boundOutput;
+    SCStreamConfiguration *_boundConfig;
+    uint32_t _boundVendor,_boundModel,_boundSerial;
+    uint64_t _desktopAfter;
+#endif
+#endif
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
     bool _localCursor;
@@ -224,10 +256,21 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     _display=display;
     _authentication=authentication;
 #ifdef UR_DESKTOP_ALLOWED_CACHE
-    if (!authentication) {
+    if (!authentication
+#ifdef UR_MAC_LOCKED_STREAM
+        || link->lockedStream
+#endif
+        ) {
         if (!NSThread.isMainThread) return nil;
         _desktopTarget=ur::desktop::bind(display);
         if (!ur::desktop::valid(_desktopTarget)) return nil;
+#ifdef UR_MAC_LOCKED_STREAM
+        if (link->lockedStream) {
+            _boundVendor=CGDisplayVendorNumber(display);
+            _boundModel=CGDisplayModelNumber(display);
+            _boundSerial=CGDisplaySerialNumber(display);
+        }
+#endif
     }
 #endif
     _adaptive=!authentication;
@@ -255,8 +298,15 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     return YES;
 }
 - (BOOL)useSingleSlotEncoder {
-    if (!NSThread.isMainThread || _authentication || _started || _singleSlot || _encoder || _stream ||
-        !_link->stats.enabled() || _link->status()!=ur::waiting) return NO;
+    if (!NSThread.isMainThread || _started || _singleSlot || _encoder || _stream ||
+        _link->status()!=ur::waiting) return NO;
+    if (_authentication || !_link->stats.enabled()) {
+#ifdef UR_MAC_LOCKED_STREAM
+        if (!_link->lockedStream) return NO;
+#else
+        return NO;
+#endif
+    }
 #ifdef UR_FLASH_LAB
     if (_link->trial) return NO;
 #endif
@@ -293,6 +343,12 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!NSThread.isMainThread || !link || link->stats.enabled() ||
         source.role!=role || preview::checkBoundWindow(source)!=1) return nil;
     const auto format=link->format;
+#ifdef UR_MAC_LOCKED_STREAM
+    if (link->lockedStream) {
+        if (!source.output || !source.output->id || source.strategy!=preview::Strategy::currentMain ||
+            !format.hevc || format.hdr || source.output->id!=CGMainDisplayID()) return nil;
+    } else
+#endif
     if (!format.hevc || format.hdr || format.fps!=30 || format.kbps!=40000 ||
         preview::previewSize(source.window.bounds)!=preview::Size{format.width,format.height}) return nil;
     if ((self=[self initWithLink:link display:(source.output ? source.output->id : 0)
@@ -306,6 +362,139 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     _controlConfirmed=true;
     return YES;
 }
+#ifdef UR_LOGIN_NOTICE
+- (uint64_t)loginInputFloor { return _notice.inputFloor(); }
+#endif
+
+- (BOOL)checkLoginBinding {
+#ifdef UR_LOGIN_NOTICE
+    const auto expected=_notice.expected(*_windowSource);
+    const auto result=preview::checkBoundWindow(expected);
+    if (result==1) return YES;
+    if (result!=preview::boundNoticeDismissed || _link->status()!=ur::running) return NO;
+    // The timer, a frame, the writer or the user's next input can notice
+    // dismissal first. Suspend input immediately, schedule just one rebuild.
+    if (_notice.begin()) dispatch_async(_queue,^{ [self replaceNoticeStream]; });
+    return YES;
+#else
+    return preview::checkBoundWindow(*_windowSource)==1 &&
+        (!_hasWallpaper.load() || preview::checkWallpaper(*_lockedWallpaper,*_windowSource));
+#endif
+}
+#endif
+
+#ifdef UR_MAC_LOCKED_STREAM
+- (BOOL)sameLockedDisplay {
+    return _link->alive() && !_modeEnded.load() && ur::desktop::valid(_desktopTarget) &&
+        !CGDisplayIsInMirrorSet(_display) && _boundVendor==CGDisplayVendorNumber(_display) &&
+        _boundModel==CGDisplayModelNumber(_display) && _boundSerial==CGDisplaySerialNumber(_display);
+}
+- (BOOL)verifiedDesktop {
+    return [self sameLockedDisplay] && ur_owns_desktop();
+}
+// May run on the capture queue, writer, or main thread. A failed login
+// observation stops new frames; only the authenticated controller can resume.
+- (uint64_t)holdLockedVideo {
+    auto gate=_link->lockedStream.get();
+    if (!gate || !_controlConfirmed || !_authentication || ![self sameLockedDisplay] ||
+        !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) return 0;
+    if (gate->held()) return gate->boundary();
+    const auto next=gate->hold();
+    if (!next) return 0;
+    __weak URHost *weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),_queue,^{
+        URHost *host=weakSelf;
+        if (host && host->_link->alive() && !host->_link->lockedStream->ready())
+            host->_link->stop(ur::noCapture);
+    });
+    return next;
+}
+
+- (void)applyDesktopFilter {
+    if (![self verifiedDesktop] || !_boundOutput || _boundOutput.displayID!=_display ||
+        !CGRectEqualToRect(_boundOutput.frame,_desktopTarget.frame) ||
+        !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) {
+        _link->stop(ur::noCapture);return;
+    }
+    if (@available(macOS 15.2,*)) {
+        SCContentFilter *desktop=[[SCContentFilter alloc] initWithDisplay:_boundOutput excludingWindows:@[]];
+        if (desktop.style!=SCShareableContentStyleDisplay || desktop.includedDisplays.count!=1 ||
+            desktop.includedDisplays.firstObject.displayID!=_display) { _link->stop(ur::noCapture);return; }
+        // No old callbacks are admitted during either update. On the far
+        // side of the fence force an IDR on the same VT compression session.
+        _desktopAfter=mach_absolute_time();
+        [_stream updateContentFilter:desktop completionHandler:^(NSError *error) {
+            dispatch_async(self->_queue,^{
+                auto link=self->_link;
+                if (!link->alive()) return;
+                if (error || ![self verifiedDesktop] || !self->_encoder || !self->_stream ||
+                    !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) {
+                    link->stop(ur::noCapture);return;
+                }
+                self->_latest.discard();
+                self->_encoder->sync();
+                self->_adaptive=true;
+                self->_rate.reset(link->format.kbps,link->format.fps);
+                self->_authentication=false;
+                if (!link->lockedStream->resumeHost(self->_latest.index())) { link->stop(ur::noCapture);return; }
+                link->stats.beginDesktop();
+                link->stats.setHostAudioEnabled(self->_audioEnabled);
+                link->stats.setHostAudioActive(self->_audioEnabled);
+                self->_audioActive=self->_audioEnabled;
+                os_log(OS_LOG_DEFAULT,"Uni Remote switched locked capture in place");
+            });
+        }];
+    } else _link->stop(ur::noCapture);
+}
+
+- (void)applyDesktopConfiguration {
+    if (![self verifiedDesktop] || !_stream || !_boundConfig) { _link->stop(ur::noCapture);return; }
+    if (!_boundConfig.showsCursor && !_boundConfig.capturesAudio) { [self applyDesktopFilter];return; }
+    [_stream updateConfiguration:_boundConfig completionHandler:^(NSError *error) {
+        dispatch_async(self->_queue,^{
+            if (!self->_link->alive()) return;
+            if (!error) { [self applyDesktopFilter];return; }
+            // Audio is optional on a desktop. Retry the same capture without
+            // audio once, never after a system or operator stop.
+            if (captureRevoked(error) || !self->_audioEnabled || ![self verifiedDesktop] ||
+                !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) {
+                self->_link->stop(ur::noCapture);return;
+            }
+            self->_audioEnabled=false;
+            self->_boundConfig.capturesAudio=NO;
+            [self->_stream removeStreamOutput:self type:SCStreamOutputTypeAudio error:nil];
+            [self applyDesktopConfiguration];
+        });
+    }];
+}
+
+- (BOOL)continueOnDesktop:(uint64_t)first localCursor:(BOOL)local audio:(BOOL)audio {
+    if (!NSThread.isMainThread || !_authentication || !_controlConfirmed || !_link->lockedStream ||
+        !_link->lockedStream->held() || _link->lockedStream->boundary()!=first ||
+        ![self verifiedDesktop]) return NO;
+    _controlConfirmed=false;
+    dispatch_async(_queue,^{
+        auto config=self->_boundConfig;
+        if (![self verifiedDesktop] || !self->_stream || !config) { self->_link->stop(ur::noCapture);return; }
+        self->_latest.discard();
+        config.showsCursor=!local;
+        if (audio) {
+            auto qos=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
+            self->_audioQueue=dispatch_queue_create("local.uniremote.audio.capture",qos);
+            NSError *error=nil;
+            self->_audioEnabled=[self->_stream addStreamOutput:self type:SCStreamOutputTypeAudio
+                sampleHandlerQueue:self->_audioQueue error:&error];
+            if (self->_audioEnabled) {
+                config.capturesAudio=YES;
+                config.excludesCurrentProcessAudio=YES;
+                config.sampleRate=ur::audioSampleRate;
+                config.channelCount=ur::audioChannels;
+            }
+        }
+        [self applyDesktopConfiguration];
+    });
+    return YES;
+}
 #endif
 
 - (BOOL)allowed {
@@ -313,6 +502,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     return !_authentication;
 #else
     if (_modeEnded.load(std::memory_order_acquire)) return NO;
+#ifdef UR_MAC_LOCKED_STREAM
+    if (_link->lockedStream && _link->lockedStream->held()) return NO;
+#endif
 #ifdef UR_DESKTOP_ALLOWED_CACHE
     const uint64_t epoch=!_authentication ? gDesktopAllowedEpoch.load(std::memory_order_acquire) : 0;
     const uint64_t checkedAt=epoch ? ur::nowUS() : 0;
@@ -332,9 +524,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         return NO;
     }
 #ifdef UR_WINDOW_PREVIEW
-    if (_windowSource) {
-        if (_authentication && _link->alive() && preview::checkBoundWindow(*_windowSource)==1)
+    if (_windowSource && _authentication) {
+        if (_authentication && _link->alive() && [self checkLoginBinding])
             return !_modeEnded.load(std::memory_order_acquire) && _link->alive();
+#ifdef UR_MAC_LOCKED_STREAM
+        if (_link->lockedStream && (_link->lockedStream->held() ||
+            _link->lockedStream->desktop() || [self holdLockedVideo])) return NO;
+#endif
         _modeEnded.store(true,std::memory_order_release);
         _link->stop(ur::noCapture);
         return NO;
@@ -345,7 +541,11 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         !_authentication ? ur::desktop::valid(_desktopTarget) :
 #endif
         CGMainDisplayID()==_display;
-    if (!ur_console_matches(_authentication) || !displayMatches) {
+    if (!ur_console_matches(_authentication) || !displayMatches
+#ifdef UR_MAC_LOCKED_STREAM
+        || (_link->lockedStream && ![self verifiedDesktop])
+#endif
+        ) {
         _modeEnded.store(true,std::memory_order_release);
 #ifdef UR_DESKTOP_ALLOWED_CACHE
         _allowedEpoch.store(0,std::memory_order_release);
@@ -394,9 +594,16 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #ifdef UR_WINDOW_PREVIEW
     if (_windowSource) {
         // Never redirect an event to the desktop, another PID or a new window.
+#ifdef UR_MAC_LOCKED_STREAM
+        if (_link->lockedStream && _link->lockedStream->held()) return 0;
+#endif
         if (!NSThread.isMainThread || !_controlConfirmed || !_authentication ||
-            _modeEnded.load() || !ur_console_matches(true) || !CGPreflightPostEventAccess() ||
-            preview::checkBoundWindow(*_windowSource)!=1) return 0;
+            _modeEnded.load() || !ur_console_matches(true) || !CGPreflightPostEventAccess()) return 0;
+#ifdef UR_LOGIN_NOTICE
+        if (![self allowed] || _notice.inputFloor()==ur::login::NoticeTransition::paused) return 0;
+#else
+        if (![self checkLoginBinding]) return 0;
+#endif
         return _windowSource->window.pid;
     }
 #endif
@@ -411,13 +618,21 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     _started=true;
 #endif
 #ifdef UR_DESKTOP_ALLOWED_CACHE
-    if (!_authentication) ensureDesktopAllowedGuard();
+    if (!_authentication
+#ifdef UR_MAC_LOCKED_STREAM
+        || _link->lockedStream
+#endif
+        ) ensureDesktopAllowedGuard();
 #endif
     if (![self allowed]) { _link->stop(ur::noCapture); return; }
 #ifdef UR_DESKTOP_BYTE_CREDIT
     {
         const auto& f=_link->format;
-        bool eligible=!_authentication && f.hevc && (f.fps==60 || f.fps==120);
+        bool eligible=!_authentication;
+#ifdef UR_MAC_LOCKED_STREAM
+        eligible=eligible || bool(_link->lockedStream);
+#endif
+        eligible=eligible && f.hevc && (f.fps==60 || f.fps==120);
 #ifdef UR_FLASH_LAB
         if (_link->trial) eligible=false;
 #endif
@@ -459,7 +674,11 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 #ifdef UR_ENCODER_WAKE_ACTIVE
         const auto& output=self->_link->format;
-        if (singleSlot || ur::EncoderWake::supported(output.width,output.height,output.fps,output.hevc,self->_authentication)) {
+        bool loginOnly=self->_authentication;
+#ifdef UR_MAC_LOCKED_STREAM
+        if (self->_link->lockedStream) loginOnly=false;
+#endif
+        if (singleSlot || ur::EncoderWake::supported(output.width,output.height,output.fps,output.hevc,loginOnly)) {
             dispatch_queue_t captureQueue=self->_queue;
             self->_encoder->wakeOnCapacity([weakSelf,captureQueue] {
                 // Copy a weak reference into the block itself. The std::function
@@ -494,7 +713,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #ifdef UR_DESKTOP_KEEPALIVE
         {
             const auto& output=self->_link->format;
-            bool keepalive=ur::EncoderKeepalive::supported(output.hevc,self->_authentication);
+            bool keepalive=ur::EncoderKeepalive::supported(output.hevc,loginOnly);
 #ifdef UR_FLASH_LAB
             if (self->_link->trial) keepalive=false;
 #endif
@@ -576,6 +795,42 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 }
 #endif
 
+#ifdef UR_LOGIN_NOTICE
+// Capture queue only. Retiring the old SCStream gives the new filter a
+// fresh first frame even on a stationary login screen. Keep the encoder,
+// channel, transport and the viewer's explicit control confirmation.
+- (void)replaceNoticeStream {
+    if (!_link->alive() || ![self allowed]) return;
+    if (!_stream || !_windowGuard || !_encoder || !_notice.rebuilding()) {
+        _link->stop(ur::noCapture);
+        return;
+    }
+    SCStream *old=_stream;
+    _stream=nil;
+    _latest.discard();
+    [old removeStreamOutput:self type:SCStreamOutputTypeScreen error:nil];
+    __weak URHost *weakSelf=self;
+    // Bound only the filter transition, never the user's time to sign in.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),_queue,^{
+        URHost *host=weakSelf;
+        if (host && host->_link->alive() &&
+            ur::login::NoticeTransition::discardInput(host->_notice.inputFloor(),host->_acked.load()))
+            host->_link->stop(ur::noCapture);
+    });
+    [old stopCaptureWithCompletionHandler:^(NSError *error) {
+        URHost *host=weakSelf;
+        if (!host || !host->_link->alive()) return;
+        if (captureRevoked(error)) { host->_link->stop(ur::noCapture); return; }
+        if (![host allowed]) return;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *content,NSError *error) {
+                URHost *live=weakSelf;
+                if (live) dispatch_async(live->_queue,^{ [live configure:error ? nil : content]; });
+            }];
+    }];
+}
+#endif
+
 #ifndef UR_FIXTURE
 - (void)configure:(SCShareableContent*)content {
     if (!_link->alive()) return;
@@ -584,11 +839,54 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (_windowSource) {
         if (![self allowed]) return;
         SCStreamConfiguration *config=nil;
-        SCContentFilter *filter=preview::restrictedFilter(content,*_windowSource,&config);
+#ifdef UR_LOGIN_NOTICE
+        const auto expected=_notice.expected(*_windowSource);
+#else
+        const auto& expected=*_windowSource;
+#endif
+        SCContentFilter *filter=preview::restrictedFilter(content,expected,&config);
+#ifndef UR_LOGIN_NOTICE
+        if (filter && expected.role==preview::Role::lockedAqua) {
+            filter=preview::addLockedWallpaper(content,expected,filter,_lockedWallpaper);
+            _hasWallpaper.store(_lockedWallpaper.has_value());
+            os_log(OS_LOG_DEFAULT,"Uni Remote locked wallpaper included: %{public}d",int(_hasWallpaper.load()));
+        }
+#endif
+#ifdef UR_MAC_LOCKED_STREAM
+        if (_link->lockedStream && filter && config) {
+            if (@available(macOS 15.2,*)) {
+                _boundOutput=filter.includedDisplays.firstObject;
+                if (_boundOutput.displayID!=_display || ![self sameLockedDisplay]) {
+                    _link->stop(ur::noCapture);return;
+                }
+                _boundConfig=config;
+                config.width=format.width;
+                config.height=format.height;
+                config.scalesToFit=YES;
+                config.shouldBeOpaque=YES;
+                config.colorMatrix=kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+                config.colorSpaceName=kCGColorSpaceITUR_709;
+                config.queueDepth=_link->freshness ? 4 : 5;
+                config.minimumFrameInterval=_pacer.configure(format.fps,self.sourceHz,false)
+                    ? kCMTimeZero : CMTimeMake(1,format.fps);
+                os_log(OS_LOG_DEFAULT,"Uni Remote shared lock capture %{public}d x %{public}d at %{public}d",
+                    format.width,format.height,format.fps);
+            } else { _link->stop(ur::noCapture);return; }
+        }
+#endif
         if (!filter || !config || config.width!=size_t(format.width) ||
             config.height!=size_t(format.height) || ![self allowed]) {
             _link->stop(ur::noCapture);return;
         }
+#ifdef UR_LOGIN_NOTICE
+        if (_notice.rebuilding()) {
+            if (_stream || expected.window.notice) { _link->stop(ur::noCapture);return; }
+            _encoder->sync();
+            _notice.installed(_latest.index());
+            [self installFilter:filter configuration:config];
+            return;
+        }
+#endif
         // A stationary login window may emit no more samples. Revoke its
         // channel on changes even if neither the reader nor writer wakes.
         __weak URHost *weakSelf=self;
@@ -811,6 +1109,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #ifdef UR_DESKTOP_AUDIO
 - (void)handleAudioSample:(CMSampleBufferRef)sample {
     if (!_audioActive.load(std::memory_order_acquire) || !_link->alive()) return;
+#ifdef UR_MAC_LOCKED_STREAM
+    if (_link->lockedStream && !_link->lockedStream->ready()) return;
+#endif
     if (![self allowedForWriter:NO]) return;
     if (!sample || !CMSampleBufferIsValid(sample) || !CMSampleBufferDataIsReady(sample)) return;
     const CMItemCount rawCount=CMSampleBufferGetNumSamples(sample);
@@ -1012,6 +1313,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
 
 - (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+#ifdef UR_LOGIN_NOTICE
+    if (stream!=_stream || _notice.rebuilding()) return;
+#endif
 #ifdef UR_DESKTOP_AUDIO
     if (type==SCStreamOutputTypeAudio) {
         [self handleAudioSample:sample];
@@ -1044,19 +1348,46 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!attr[SCStreamFrameInfoStatus]) return;
     NSInteger status=[attr[SCStreamFrameInfoStatus] integerValue];
 #endif
-    if (status==SCFrameStatusStopped || status==SCFrameStatusSuspended) { _link->stop(ur::noCapture); return; }
+    if (status==SCFrameStatusStopped || status==SCFrameStatusSuspended) {
+#ifdef UR_MAC_LOCKED_STREAM
+        // A temporary suspension while loginwindow disappears may precede
+        // the console signal. Never ignore a stop or restart a revoked stream.
+        if (status==SCFrameStatusSuspended && _link->lockedStream &&
+            (_link->lockedStream->held() || [self holdLockedVideo])) return;
+#endif
+#ifdef UR_LOGIN_NOTICE
+        if ([self allowed] && _notice.rebuilding()) return;
+#endif
+        _link->stop(ur::noCapture); return;
+    }
     if (status!=SCFrameStatusComplete && !(_authentication && status==SCFrameStatusBlank)) return;
     // Lock/unlock can arrive between a capture callback and the AppKit
     // notification. Never let the previous screen mode cross that boundary.
     if (![self allowed]) return;
+#ifdef UR_MAC_LOCKED_STREAM
+    if (_link->lockedStream && _link->lockedStream->desktop() && !_link->lockedStream->ready() &&
+        [attr[SCStreamFrameInfoDisplayTime] unsignedLongLongValue]<_desktopAfter) return;
+#endif
+#ifdef UR_LOGIN_NOTICE
+    if (_notice.rebuilding()) return;
+#endif
     auto image=status==SCFrameStatusComplete ? CMSampleBufferGetImageBuffer(sample) : nullptr;
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
     if (_authentication) {
         // A "complete" SCK frame can still be solid black. Neither that
         // frame nor an explicit Blank may enter CaptureSlot or the encoder.
         using Action=ur::LoginCaptureGuard::Action;
-        const auto action=_loginCapture.observe(ur::loginDetail(image));
+        const bool highResolution=
+#ifdef UR_MAC_LOCKED_STREAM
+            bool(_link->lockedStream);
+#else
+            false;
+#endif
+        const auto action=_loginCapture.observe(ur::loginDetail(image,highResolution));
         if (action!=Action::encode) {
+#ifdef UR_MAC_LOCKED_STREAM
+            if (action==Action::stop && [self holdLockedVideo]) return;
+#endif
             if (action==Action::stop) _link->stop(ur::blankLogin);
             if (action==Action::startDeadline) {
                 // A static surface can send one blank followed only by idle.
@@ -1081,7 +1412,19 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (image) [self capture:image time:displayUS([attr[SCStreamFrameInfoDisplayTime] unsignedLongLongValue])];
 #endif
 }
-- (void)stream:(SCStream*)stream didStopWithError:(NSError*)error { _link->stop(ur::noCapture); }
+- (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
+#ifdef UR_LOGIN_NOTICE
+    // A user or system stop is authoritative even during filter replacement.
+    if (captureRevoked(error)) { _link->stop(ur::noCapture); return; }
+    dispatch_async(_queue,^{
+        if (stream!=self->_stream || !self->_link->alive()) return;
+        if ([self allowed] && self->_notice.rebuilding()) return;
+        self->_link->stop(ur::noCapture);
+    });
+#else
+    _link->stop(ur::noCapture);
+#endif
+}
 
 - (void)capture:(CVPixelBufferRef)image time:(uint64_t)display {
     const auto now=ur::nowUS();
@@ -1244,6 +1587,12 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 
 - (void)pump {
     if (!_encoder || !_link->alive()) return;
+#ifdef UR_LOGIN_NOTICE
+    if (_notice.rebuilding()) return;
+#endif
+#ifdef UR_MAC_LOCKED_STREAM
+    if (_link->lockedStream && _link->lockedStream->held()) return;
+#endif
     if (_encoder->failed()) { _link->stop(ur::noEncoder); return; }
     // Legacy and authentication sessions release the source as soon as the
     // encoder completes. An opted-in desktop retains just the newest slot.
@@ -1277,10 +1626,24 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     // A stalled connection must not accumulate hundreds of milliseconds of
     // frames. Keep at most one fresh unencoded image while awaiting credit.
     const uint64_t bound=_link->format.fps>60 ? 5 : 3;
-    const auto acknowledged=_acked.load(),encoded=_encoded.load();
+    const auto acknowledged=_acked.load();
+#ifdef UR_LOGIN_NOTICE
+    // Reserve credit for encoder callbacks until the serial writer either
+    // discards their old source or assigns the next gapless wire sequence.
+    const auto queued=_queuedVideo.load();
+    const auto encoded=_encoded.load()+queued;
+#elif defined(UR_MAC_LOCKED_STREAM)
+    const auto queued=_link->lockedStream ? _link->lockedStream->queued.load() : 0;
+    const auto encoded=_encoded.load()+queued;
+#else
+    const auto encoded=_encoded.load();
+#endif
     bool baseAllowed=encoded-acknowledged<bound;
 #ifdef UR_DESKTOP_BYTE_CREDIT
     if (_byteCredit) baseAllowed=_byteCredit->admit(tick);
+#ifdef UR_MAC_LOCKED_STREAM
+    if (queued>=bound) baseAllowed=false;
+#endif
 #endif
     bool allowed=baseAllowed;
 #ifdef UR_FLASH_LAB
@@ -1425,7 +1788,14 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     link->stats.encode(frame);
     auto data=std::make_shared<ur::Frame>(std::move(frame));
     ur::Packet p{.kind=ur::video};
+#ifdef UR_LOGIN_NOTICE
+    ++_queuedVideo;
+#elif defined(UR_MAC_LOCKED_STREAM)
+    if (link->lockedStream) ++link->lockedStream->queued;
+    else p.seq=++_encoded;
+#else
     p.seq=++_encoded;
+#endif
     // SCStream's display timestamp can refer to a *future* refresh. Pair
     // input with the same host callback boundary used for frame age.
     p.input=link->stats.afterInput(data->capture);
@@ -1456,9 +1826,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         trial->published=p.seq;
     }
 #endif
-    if (!_authentication) _confirm.remember(p.seq,p.encoded,p.size,data->index);
+    if (!_authentication && p.seq) _confirm.remember(p.seq,p.encoded,p.size,data->index);
 #ifdef UR_DESKTOP_BYTE_CREDIT
-    if (_byteCredit) _byteCredit->record(p.seq,ur::nowUS(),sizeof(p)+p.size);
+    if (_byteCredit && p.seq) _byteCredit->record(p.seq,ur::nowUS(),sizeof(p)+p.size);
 #endif
 #ifdef UR_DESKTOP_RECOVERY_HOST
     const bool refresh=_refreshAttempt.load()==data->index;
@@ -1466,7 +1836,45 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     const bool refresh=false;
 #endif
     dispatch_async(_writer,^{
-        if (![self allowedForWriter:refresh]) return;
+        if (![self allowedForWriter:refresh]) {
+#ifdef UR_MAC_LOCKED_STREAM
+            if (link->lockedStream) --link->lockedStream->queued;
+#endif
+            return;
+        }
+#ifdef UR_LOGIN_NOTICE
+        auto packet=p;
+        packet.seq=self->_encoded.load()+1;
+        using Frame=ur::login::NoticeTransition::Frame;
+        const auto decision=self->_notice.frame(data->index,packet.sets[0]!=0,packet.seq);
+        if (decision!=Frame::send) {
+            --self->_queuedVideo;
+            if (decision==Frame::invalid) link->stop(ur::noEncoder);
+            else dispatch_async(self->_queue,^{ [self pump]; });
+            return;
+        }
+        self->_encoded=packet.seq;
+        --self->_queuedVideo;
+#elif defined(UR_MAC_LOCKED_STREAM)
+        auto packet=p;
+        if (auto gate=link->lockedStream.get()) {
+            using Decision=ur::LockedStream::Decision;
+            const auto result=gate->reserve(data->index,p.sets[0]!=0,packet.seq);
+            if (result!=Decision::send) {
+                --gate->queued;
+                if (result==Decision::invalid) link->stop(ur::noEncoder);
+                else dispatch_async(self->_queue,^{ [self pump]; });
+                return;
+            }
+            self->_encoded=packet.seq;
+            --gate->queued;
+            if (gate->desktopFrame(packet.seq))
+                self->_confirm.remember(packet.seq,p.encoded,p.size,data->index);
+            if (self->_byteCredit) self->_byteCredit->record(packet.seq,ur::nowUS(),sizeof(p)+p.size);
+        }
+#else
+        const auto& packet=p;
+#endif
 #ifdef UR_DESKTOP_RECOVERY_HOST
         if (refresh) {
             if (![self mayRefresh]) return;
@@ -1474,7 +1882,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
             if (!ur::StillSource::remaining(p.capture,ur::nowUS())) { link->stop(ur::stalled); return; }
         }
 #endif
-        if (link->send(p,data->bytes.data())) {
+        if (link->send(packet,data->bytes.data())) {
 #ifdef UR_FLASH_LAB
             if (auto trial=link->trial.get()) {
                 trial->stats.count("sent");
@@ -1482,7 +1890,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
                 trial->stats.sample("writeMs",(ur::nowUS()-p.encoded)/1000.0);
             }
 #endif
-            link->stats.sent(p,ur::nowUS());
+            link->stats.sent(packet,ur::nowUS());
             link->ready();
         }
     });
@@ -1513,6 +1921,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #endif
             const auto stamp=_authentication ? std::optional<ur::ConfirmClock::Entry>{} : _confirm.take(p.seq,now);
             _acked=p.seq;
+#ifdef UR_MAC_LOCKED_STREAM
+            if (_link->lockedStream) _link->lockedStream->ready(p.seq);
+#endif
             if (stamp) _link->stats.acknowledged(stamp->encoded,now);
             dispatch_async(_queue,^{
 #ifdef UR_DESKTOP_LATEST_FRAME

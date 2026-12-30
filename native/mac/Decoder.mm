@@ -93,7 +93,8 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
         t->stats.sample("assemblyMs",(arrival-first)/1000.0);
     }
 #endif
-    if (still) still->received(p.seq);
+    const bool trackStill=still && link->stats.enabled();
+    if (trackStill) still->received(p.seq);
     link->stats.receive(p,first,arrival);
     CMSampleBufferRef sample=nullptr;
     CMSampleTimingInfo time={kCMTimeInvalid,CMTimeMake((int64_t)p.seq,link->format.fps),kCMTimeInvalid};
@@ -140,7 +141,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
 #ifdef UR_FLASH_LAB
                     if (link->trial) link->trial->stats.count("decoderDropped");
 #endif
-                    if (still) still->finished(seq,false,nowUS());
+                    if (trackStill) still->finished(seq,false,nowUS());
                     link->stats.skip();
                     link->stats.recordViewerDropDecode();
                     return;
@@ -157,7 +158,7 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
                     return;
                 }
 #endif
-                if (still) still->finished(seq,true,timing.decoded);
+                if (trackStill) still->finished(seq,true,timing.decoded);
                 link->stats.decode(timing,first);
                 display(Image(CVPixelBufferRetain(img),CVPixelBufferRelease),timing,seq);
             }
@@ -169,6 +170,12 @@ bool Decoder::accept(const Packet &p,uint64_t first,CMBlockBufferRef block,size_
 }
 
 bool Decoder::readFrame(const Packet& p,uint64_t first) {
+#ifdef UR_MAC_LOCKED_STREAM
+    if (link->lockedStream && link->lockedStream->desktopFrame(p.seq) && !link->stats.enabled()) {
+        if (p.seq!=link->lockedStream->boundary() || !p.sets[0] || p.input) return false;
+        link->stats.beginDesktop();
+    }
+#endif
     // A login session cannot have a desktop input-timing marker.
     if (p.input && !link->stats.enabled()) return false;
     if (p.sets[0] && !configure(p)) return false;
@@ -248,6 +255,11 @@ void Decoder::run() {
         uint64_t first=nowUS();
         if (first-epoch>1000000) { epoch=first; videoCtrlMessages=0; audioMessages=0; }
         if (p.kind==audio) {
+#ifdef UR_MAC_LOCKED_STREAM
+            if (link->lockedStream && (!link->lockedStream->audio || !link->stats.enabled())) {
+                link->stop(badMessage);return;
+            }
+#endif
             if (++audioMessages>512) { link->stop(badMessage); return; }
             if (!onAudio || !p.validAudio() || p.seq<=lastAudioSeq) { link->stop(badMessage); return; }
             lastAudioSeq=p.seq;

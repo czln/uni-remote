@@ -97,21 +97,21 @@ async function fixture(test,application=false) {
     assert(Number.isInteger(port) && port>0 && port<65536);
     const base={host:'127.0.0.1',port,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',
       rejectUnauthorized:false,...viewer.keys};
-    async function receiveFrame(socket,{staged=false,fill=0x5a}={}) {
+    async function receiveFrame(socket,{staged=false,fill=0x5a,sequence=1n}={}) {
       if (!staged) await expect('START');
       await until(()=>socket.readableLength>=104 || socket.closed,'fixture frame');
       const frame=socket.read(104);
       assert(frame && frame.length===104);
       assert.equal(frame.readUInt32LE(0),0x31565255);
       assert.equal(frame.readUInt32LE(4),1);
-      assert.equal(frame.readBigUInt64LE(8),1n);
+      assert.equal(frame.readBigUInt64LE(8),sequence);
       assert.equal(frame.readUInt32LE(60),32);
       assert.equal(frame.readBigUInt64LE(64),0n);
       assert(frame.subarray(72).equals(Buffer.alloc(32,fill)));
       const ack=Buffer.alloc(72);
       ack.writeUInt32LE(0x31565255,0);
       ack.writeUInt32LE(2,4);
-      ack.writeBigUInt64LE(1n,8);
+      ack.writeBigUInt64LE(sequence,8);
       socket.write(ack.subarray(0,13));
       socket.write(ack.subarray(13));
       await expect('ACK');
@@ -383,6 +383,9 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     assert.equal(stops,1);
     assert.equal(resumes,0);
     assert.equal(dials.length,1);
+    assert.equal(dials[0].ready,true,'discarding obsolete video must preserve the signed control session');
+    assert.equal(state.session.video,undefined);
+    assert.equal(state.session.loginControl,undefined);
     // Only the fixture controller can supply this extra ownership signal.
     // The real console API is absent from this binary.
     command('O');await expect('OWNER');
@@ -577,6 +580,46 @@ async function run() {
   if (process.argv[3]==='--anonymous-xpc') {
     for (const mode of ['W','P','M']) await fixture(context=>previewRoundTrip(context,mode));
   }
+  await fixture(async({control,expect,command,receiveFrame})=>{
+    command('Q');await expect('NOTICE');
+    const notice=await control();
+    notice.send(start);await expect('PREPARE');
+    assert.deepEqual(await notice.next(),{type:'message',payload:{type:'videoReady',
+      authentication:true,systemNotice:true,format:{width:1920,height:1080,fps:30,kbps:40000,codec:'H265'}}});
+    const socket=await notice.open();
+    notice.send(confirmedWatching);
+    for (const down of [true,false]) {
+      notice.send({type:'input',event:{type:'button',button:0,down,x:.5,y:.4}});
+      await expect(down?'PRESS':'RELEASE');
+    }
+    // Deliberately withhold the fresh keyframe's ACK. In-flight events
+    // must neither reach the login field nor trigger a desktop handoff.
+    notice.send(move);await expect('STALE_INPUT');
+    notice.send({type:'input',event:{type:'key',code:'Tab',down:true}});
+    await expect('STALE_INPUT');
+    await notice.barrier();
+    await receiveFrame(socket,{staged:true,fill:0x77,sequence:2n});
+    for (const down of [true,false]) {
+      notice.send({type:'input',event:{type:'button',button:0,down,x:.5,y:.9}});
+      await expect(down?'PRESS':'RELEASE');
+    }
+    for (const down of [true,false]) {
+      notice.send({type:'input',event:{type:'key',code:'Tab',down}});
+      await expect(down?'TAB_DOWN':'TAB_UP');
+    }
+    notice.send(move);await expect('MOVE');
+    command('I');await expect('DENY_INPUT');
+    notice.send(move);await expect('INPUT_REFUSED');
+    await until(()=>socket.closed,'notice stream closed');
+    await notice.barrier();
+    command('G');await expect('GONE');
+    await notice.barrier();
+    command('O');await expect('OWNER');
+    assert.deepEqual(await notice.next(),{type:'message',payload:{type:'consoleReady'}});
+    notice.send({type:'consoleConfirmed'});
+    await notice.closed();
+    console.log('PASS notice dismissal keeps both links, fences input until fresh ACK, then allows login and verified handoff');
+  });
   await fixture(delayedStartup);
   await fixture(applicationClient,true);
   await fixture(ctx=>applicationClient(ctx,true),'windows');
@@ -646,6 +689,8 @@ async function run() {
     const denied=await control();
     denied.send(start);
     await expect('REFUSED');
+    assert.deepEqual(await denied.next(),{type:'message',payload:{type:'failure',
+      message:'Could not verify a usable macOS login window; connection stopped.'}});
     await denied.closed();await expect('CANCELLED');
     const again=await control();
     await again.prepare();
@@ -657,8 +702,10 @@ async function run() {
     await until(()=>held.closed,'lost input privilege stops the stream');
     again.send(move);await again.barrier();
     assert.equal(markers.length,0,'no input after permission failure');
-    again.bye();await again.closed();await expect('CLOSED');
-    console.log('PASS prepare refused, fresh reconnect and lost input permission');
+    assert.deepEqual(await again.next(),{type:'message',payload:{type:'failure',
+      message:'System state changed. Please reconnect.'}});
+    await again.closed();await expect('CLOSED');
+    console.log('PASS input refusal stops media and ends a stalled handoff even with live control');
     command('H');await expect('DEFER');
     const delayed=await control();
     delayed.send(start);await expect('PREPARE');

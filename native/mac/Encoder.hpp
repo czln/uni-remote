@@ -53,6 +53,10 @@ public:
         submitted=false;
     }
     void accept() { submitted=true; }
+#if defined(UR_SYSTEM_LOGIN_ONLY) || defined(UR_WINDOW_PREVIEW)
+    // Keep the monotonically increasing attempt number across filters.
+    void discard() { image.reset();submitted=false;retries=0; }
+#endif
     void complete(uint64_t index) {
         if (submitted && attempt==index) image.reset();
     }

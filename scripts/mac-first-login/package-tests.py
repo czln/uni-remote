@@ -107,10 +107,16 @@ class Policy(unittest.TestCase):
 
     def test_signature_verification_commands(self):
         broker_team, entitlements = "GOODTEAM01", b""
+        marker = b"  sectname __cgpreloginapp\n    segname __CGPreLoginApp\n"
+        roles = {pkg.AGENT: marker, pkg.BROKER: b""}
         checks = []
         def command(tool, *args):
             if tool == "/usr/bin/lipo":
                 return subprocess.CompletedProcess(args, 0, b"arm64\n")
+            if tool == "/usr/bin/otool":
+                self.assertEqual(args[0], "-l")
+                return subprocess.CompletedProcess(args, 0, b"  sectname __text\n    segname __TEXT\n" +
+                                                   roles[str(args[1].relative_to(FIXTURE))])
             self.assertEqual(tool, "/usr/bin/codesign")
             if "--verify" in args:
                 checks.append(args)
@@ -127,6 +133,12 @@ class Policy(unittest.TestCase):
                 self.assertIn("anchor apple generic", args[-2])
                 self.assertIn('subject.OU] = "GOODTEAM01"', args[-2])
                 self.assertIn('subject.CN] = "Apple Development: "*', args[-2])
+            for agent, broker in [(b"", b""), (marker*2, b""), (marker, marker),
+                                  (marker.replace(b"__CGPreLoginApp", b"__DATA"), b"")]:
+                roles[pkg.AGENT], roles[pkg.BROKER] = agent, broker
+                with self.assertRaises(ValueError):
+                    pkg.verify_signatures(FIXTURE)
+            roles[pkg.AGENT], roles[pkg.BROKER] = marker, b""
             broker_team = "OTHERTEAM2"
             with self.assertRaises(ValueError):
                 pkg.verify_signatures(FIXTURE)

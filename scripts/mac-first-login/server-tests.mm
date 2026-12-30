@@ -66,13 +66,15 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 - (void)deferStart;
 - (void)finishStart:(BOOL)accepted;
 - (void)denyNextPrepare;
+- (void)showNextNotice;
 - (void)denyNextInput;
 @end
 
 @implementation FixtureSurface {
     uint64_t _current,_closed;
     int _source;
-    bool _started,_delayed,_denyPrepare,_denyInput,_ending;
+    bool _started,_delayed,_denyPrepare,_denyInput,_ending,_notice;
+    uint64_t _noticeFloor;
     dispatch_block_t _held;
     bool _deferStart;
     NSMutableArray *_starts;
@@ -97,6 +99,11 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     assert(!_current && !_held && !_delayed);
     _denyPrepare=true;
     mark("DENY_PREPARE");
+}
+- (void)showNextNotice {
+    assert(!_current && !_held && !_delayed);
+    _notice=true;
+    mark("NOTICE");
 }
 - (void)denyNextInput {
     assert(_current && _started);
@@ -131,18 +138,18 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 }
 
 - (void)prepare:(uint64_t)session displayMode:(uint32_t)mode
-          reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
+          reply:(URSurfaceReply)reply {
     assert(!_current && session>_closed);
     if (_denyPrepare) {
         _denyPrepare=false;
         mark("REFUSED");
-        reply(nil,0,0);
+        reply(nil,0,0,NO);
         return;
     }
     // Exercise a standby challenge without registering or waking a display.
     if (mode==7) {
         mark("SLEEPING");
-        reply(nil,0,URNeedsWake);
+        reply(nil,0,URNeedsWake,NO);
         return;
     }
     if (mode&URConfirmedWake) {
@@ -158,19 +165,49 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     mark(mode==10?"PREPARE_NEAR120":mode==9?"PREPARE_NEAR60":
          mode==8?"PREPARE_4K120":mode?"PREPARE_DISPLAY":"PREPARE");
     NSFileHandle *pipe=[[NSFileHandle alloc] initWithFileDescriptor:pair[1] closeOnDealloc:YES];
+    if (_notice) {
+        reply(pipe,1920,1080,YES);
+        return;
+    }
 #if UR_TEST_ANONYMOUS_XPC
     if (_card) {
         assert(mode==0 && !_delayed);
         const auto dimensions=_card->prepare(session);
         assert(dimensions.width && dimensions.height);
-        reply(pipe,dimensions.width,dimensions.height);
+        reply(pipe,dimensions.width,dimensions.height,NO);
         return;
     }
 #endif
     if (_delayed) {
         _delayed=false;
-        _held=^{ reply(pipe,1920,1080); };
-    } else reply(pipe,1920,1080);
+        _held=^{ reply(pipe,1920,1080,NO); };
+    } else reply(pipe,1920,1080,NO);
+}
+
+- (void)sendMarker:(uint64_t)sequence {
+    // A transport packet with 32 fixed marker bytes. Distinguish a second
+    // frame on this same connection from a cancelled session's bytes.
+    ur::Packet header{.kind=ur::video,.seq=sequence,.capture=10,.submit=20,.encoded=30,
+                      .sets={4,4,4},.size=32};
+    uint8_t bytes[sizeof(header)+32];
+    memcpy(bytes,&header,sizeof(header));
+    memset(bytes+sizeof(header),sequence==2?0x77:_starts.count?0xa5:0x5a,32);
+    assert(send(_source,bytes,sizeof(bytes),MSG_NOSIGNAL)==sizeof(bytes));
+}
+
+- (void)awaitACK:(uint64_t)sequence session:(uint64_t)session {
+    const int fd=dup(_source);
+    assert(fd>=0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
+        ur::Packet ack{};
+        ssize_t n=recv(fd,&ack,sizeof(ack),MSG_WAITALL);
+        close(fd);
+        if (n>0) {
+            ur::Packet expected{.kind=ur::ack,.seq=sequence};
+            assert(n==sizeof(ack) && !memcmp(&ack,&expected,sizeof(ack)));
+            dispatch_async(dispatch_get_main_queue(),^{ if (self->_current==session) mark("ACK"); });
+        }
+    });
 }
 
 - (void)start:(uint64_t)session reply:(void (^)(BOOL))reply {
@@ -184,18 +221,7 @@ extern "C" bool URFirstTestConsoleOwner(void) {
         assert(result==Send::sent);
     } else
 #endif
-    {
-        // A syntactically valid transport packet with 32 fixed marker bytes.
-        // There is no actual image and the test viewer never decodes the body.
-        ur::Packet header{.kind=ur::video,.seq=1,.capture=10,.submit=20,.encoded=30,
-                          .sets={4,4,4},.size=32};
-        uint8_t bytes[sizeof(header)+32];
-        memcpy(bytes,&header,sizeof(header));
-        // A second queued response gets a different body so that mistakenly
-        // replaying a cancelled session's bytes cannot pass the positive test.
-        memset(bytes+sizeof(header),_starts.count?0xa5:0x5a,32);
-        assert(send(_source,bytes,sizeof(bytes),MSG_NOSIGNAL)==sizeof(bytes));
-    }
+    [self sendMarker:1];
     if (_deferStart) {
         _deferStart=false;
         if (!_starts) _starts=[NSMutableArray array];
@@ -205,23 +231,36 @@ extern "C" bool URFirstTestConsoleOwner(void) {
         mark("START");
         reply(YES);
     }
-    const int fd=dup(_source);
-    assert(fd>=0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
-        ur::Packet ack{};
-        ssize_t n=recv(fd,&ack,sizeof(ack),MSG_WAITALL);
-        close(fd);
-        if (n>0) {
-            ur::Packet expected{.kind=ur::ack,.seq=1};
-            assert(n==sizeof(ack) && !memcmp(&ack,&expected,sizeof(ack)));
-            dispatch_async(dispatch_get_main_queue(),^{ if (self->_current==session) mark("ACK"); });
-        }
-    });
+    [self awaitACK:1 session:session];
 }
 
 - (void)input:(uint64_t)session action:(uint32_t)action key:(uint32_t)key
-            x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
-    assert(_current==session && _started && !key);
+            x:(double)x y:(double)y acknowledged:(uint64_t)frame reply:(void (^)(BOOL))reply {
+    assert(_current==session && _started);
+    if (frame<_noticeFloor) {
+        assert(frame==1);
+        mark("STALE_INPUT");
+        reply(YES);return;
+    }
+    if (_noticeFloor) assert(frame==2);
+    if (action==uint32_t(URAction::keyDown) || action==uint32_t(URAction::keyUp)) {
+        assert(key==48 && !x && !y);
+        mark(action==uint32_t(URAction::keyDown)?"TAB_DOWN":"TAB_UP");
+        reply(YES);return;
+    }
+    assert(!key);
+    if (action==uint32_t(URAction::press) || action==uint32_t(URAction::release)) {
+        assert(x==.5 && y==(_notice?.4:.9));
+        if (_notice && action==uint32_t(URAction::release)) {
+            assert(frame==1);
+            _notice=false;
+            _noticeFloor=2;
+            [self sendMarker:2];
+            [self awaitACK:2 session:session];
+        }
+        mark(action==uint32_t(URAction::press)?"PRESS":"RELEASE");
+        reply(YES);return;
+    }
 #if UR_TEST_ANONYMOUS_XPC
     if (_card) { mark("PREVIEW_BLOCKED");reply(NO);return; }
 #endif
@@ -258,6 +297,8 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     _card.reset();
 #endif
     _started=false;
+    _notice=false;
+    _noticeFloor=0;
     _denyInput=false;
     if (_ending) [self finish];
 }
@@ -305,6 +346,7 @@ int main(int argc,char **) {
                 [grant revoke];
             }
             else if (event=='D') [surface denyNextPrepare];
+            else if (event=='Q') [surface showNextNotice];
             else if (event=='I') [surface denyNextInput];
             else if (event=='O') {
                 fixtureConsoleOwner=true;

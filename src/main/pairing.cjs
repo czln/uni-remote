@@ -341,6 +341,7 @@ async function makePairing(config) {
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
     let display=false, audio=false, hdr=false, desktopState=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
     let displayRecovery=false, mediaEpoch=Buffer.alloc(0);
+    let unlockContinuation=false, unlockToken, continued=false, lockedCapture, lockedMediaOpened=false;
     let connected=incoming, connectionRefused=false, connectUnavailable=false, qosChecked=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
@@ -396,7 +397,9 @@ async function makePairing(config) {
         if (trustedReconnect && activePin()?.platform !== peer?.platform) return false;
       }
       if (!incoming) return true;
-      try { return isLocked() === lockedAtStart; } catch { return false; }
+      try {
+        return isLocked()===lockedAtStart && (!continued || config.ownsDesktop()===true);
+      } catch { return false; }
     }
 
     function sendHello() {
@@ -420,6 +423,10 @@ async function makePairing(config) {
         ...(!incoming && loginCapable && platform==='win32' && pinnedAtStart &&
           activePin()?.platform==='win32' && {windowsLoginViewer:true}),
         ...(incoming && lockedAtStart && windowsHost && {windowsLock:true}),
+        // Only the locked host advertises this. In particular, keep the
+        // viewer hello compatible with the strict system login service.
+        ...(incoming && unlockContinuation && {unlockContinuation:true}),
+        ...(incoming && lockedCapture && {lockedCapture}),
         ...(incoming && lockedAtStart && {loginRequired:true}) });
     }
 
@@ -495,6 +502,15 @@ async function makePairing(config) {
         trustedReconnect=remembered;
         loginRequired=requiresLogin;
         firstLogin=requiresLogin && !incoming && msg.firstLogin===true;
+        unlockContinuation=requiresLogin && !firstLogin && !serviceTrust && config.unlockContinuation===true &&
+          platform==='darwin' && msg.platform==='darwin' &&
+          (incoming ? typeof config.ownsDesktop==='function' : msg.unlockContinuation===true);
+        if (unlockContinuation && config.lockedCapture===true) {
+          // A host can advertise its own display route. No display ID or
+          // window identifier can be requested by the controller.
+          const route=incoming ? config.captureRoute?.() : msg.lockedCapture;
+          if (route==='primary' || (display && route==='headless')) lockedCapture=route;
+        }
         audio=!incoming && negotiated && !requiresLogin && msg.audio===true;
         hdr=!incoming && negotiated && !requiresLogin && msg.hdr===true;
         desktopState=!incoming && negotiated && !requiresLogin && msg.desktopState===true;
@@ -590,6 +606,8 @@ async function makePairing(config) {
       lockScreen: { get: () => login },
       trustedReconnect: { get: () => trustedReconnect },
       loginRequired: { get: () => loginRequired },
+      unlockContinuation: { get: () => unlockContinuation },
+      lockedCapture: { get: () => loginRequired && unlockContinuation ? lockedCapture : undefined },
       firstLogin: { get: () => firstLogin },
       windowsLock: { get: () => loginRequired && (incoming ? windowsHost : peer?.platform==='win32') },
       connectionRefused: { get: () => connectionRefused },
@@ -631,6 +649,40 @@ async function makePairing(config) {
       return write({ type: 'message', payload });
     };
     session.close = reason => stop(typeof reason === 'string' && reason ? reason : t('main.pairing.connectionEnded'));
+    // End only the login media lifetime. Both ends recheck the actual TLS
+    // peer and the current directional pin. Only the host can establish
+    // that this same logged-in account has regained its unlocked desktop.
+    function mayContinueUnlock() {
+      if (!unlockContinuation || state!=='ready' || !loginRequired || firstLogin ||
+          !trustedReconnect || socket.destroyed || !peerId || peer?.id!==peerId ||
+          !trustedLoginPeer(peerId,incoming?'host':'viewer','darwin')) return false;
+      try { return !incoming || (isLocked()===false && config.ownsDesktop()===true); }
+      catch { return false; }
+    }
+    session.offerUnlockedDesktop=()=>{
+      if (!incoming || unlockToken || !mayContinueUnlock()) return null;
+      unlockToken=randomUUID();
+      return {token:unlockToken,audio:offersAudio,hdr:offersHdr,displayRecovery:config.displayRecovery===true};
+    };
+    session.beginUnlockEpoch=offer=>{
+      if (!mayContinueUnlock() || !object(offer) || Object.keys(offer).length!==4 ||
+          typeof offer.token!=='string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(offer.token) ||
+          !['audio','hdr','displayRecovery'].every(k=>typeof offer[k]==='boolean') ||
+          (incoming && (!unlockToken || offer.token!==unlockToken))) return false;
+      // The old stream and its exporter material must not be reusable by
+      // the new decoder. Leave a failed transition terminal.
+      unlockContinuation=loginRequired=lockedAtStart=canSuggest=false;
+      continued=true;
+      if (!session.resetDesktopMedia?.(offer.token)) {
+        stop(t('main.pairing.systemStateChanged'),false);
+        return false;
+      }
+      mediaEpoch=Buffer.from(offer.token,'ascii');
+      displayRecovery=config.displayRecovery===true && offer.displayRecovery;
+      audio=!incoming && offer.audio;
+      hdr=!incoming && offer.hdr;
+      return true;
+    };
     session.beginDisplayEpoch = token => {
       if (state!=='ready' || !displayRecovery || loginRequired || firstLogin || !sameConsole() ||
           typeof token!=='string' || !/^[a-f0-9-]{36}$/.test(token) ||
@@ -638,8 +690,8 @@ async function makePairing(config) {
       mediaEpoch=Buffer.from(token,'ascii');
       return true;
     };
-    session.directMediaMaterial = () => {
-      if (state !== 'ready' || loginRequired || firstLogin || !peerId || !ID.test(peerId) || peerId === id) {
+    const directMaterial = context => {
+      if (state !== 'ready' || firstLogin || !peerId || !ID.test(peerId) || peerId === id) {
         return null;
       }
       if (viewer && !viewer.valid()) return null;
@@ -651,7 +703,7 @@ async function makePairing(config) {
       if (!identityMaterial) return null;
       let proof;
       try {
-        proof = socket.exportKeyingMaterial(32, DIRECT_MEDIA_EXPORTER, mediaEpoch);
+        proof = socket.exportKeyingMaterial(32, DIRECT_MEDIA_EXPORTER, context);
       } catch {
         identityMaterial.rawKey.fill(0);
         return null;
@@ -674,6 +726,13 @@ async function makePairing(config) {
         peerPin,
         proof,
       };
+    };
+    session.directMediaMaterial=()=>loginRequired ? null : directMaterial(mediaEpoch);
+    session.lockedMediaMaterial=()=>{
+      if (!session.lockedCapture || lockedMediaOpened || !trustedReconnect ||
+          !trustedLoginPeer(peerId,incoming?'host':'viewer','darwin')) return null;
+      lockedMediaOpened=true;
+      return directMaterial(Buffer.from('locked-display-v1','ascii'));
     };
     sessions.add(session);
     timer = setTimeout(() => {

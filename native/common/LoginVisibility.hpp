@@ -9,8 +9,10 @@ namespace ur {
 // A conservative blank-frame guard, never evidence of a password field,
 // system identity or successful authentication. Inspect luma in place and
 // return only a boolean. Ignore padding, compression noise and flat bars.
-inline bool loginHasDetail(const uint8_t *plane,size_t stride,size_t width,size_t height) noexcept {
-    if (!plane || width<16 || height<16 || width>1920 || height>1080 || stride<width ||
+inline bool loginHasDetail(const uint8_t *plane,size_t stride,size_t width,size_t height,
+                           bool highResolution=false) noexcept {
+    if (!plane || width<16 || height<16 || width>(highResolution?3840u:1920u) ||
+        height>(highResolution?2160u:1080u) || stride<width ||
         stride>std::numeric_limits<size_t>::max()/height) return false;
     const size_t dx=std::max<size_t>(1,width/320),dy=std::max<size_t>(1,height/180);
     const size_t x0=width/16,y0=height/16;

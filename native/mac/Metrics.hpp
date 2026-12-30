@@ -38,6 +38,9 @@ struct ViewerDiagSnapshot {
 
 class Metrics {
     const Diagnostics mode;
+#if defined(UR_WINDOW_PREVIEW) && !defined(UR_SYSTEM_LOGIN_ONLY)
+    std::atomic<bool> unlocked{false};
+#endif
     using Samples = std::vector<double>;
     struct Counts : HostCounts {
         unsigned received=0, decoded=0, presented=0;
@@ -98,7 +101,21 @@ class Metrics {
 public:
     explicit Metrics(StreamFormat format,Diagnostics diagnostics=Diagnostics::desktop)
         : mode(diagnostics),format(format),targetKbps(format.kbps),lastReport(enabled()?nowUS():0) {}
-    bool enabled() const noexcept { return mode==Diagnostics::desktop; }
+    bool enabled() const noexcept {
+#if defined(UR_WINDOW_PREVIEW) && !defined(UR_SYSTEM_LOGIN_ONLY)
+        return mode==Diagnostics::desktop || unlocked.load();
+#else
+        return mode==Diagnostics::desktop;
+#endif
+    }
+#if defined(UR_WINDOW_PREVIEW) && !defined(UR_SYSTEM_LOGIN_ONLY)
+    void beginDesktop() {
+        std::lock_guard lock(mutex);
+        if (enabled()) return;
+        lastReport=nowUS();
+        unlocked=true;
+    }
+#endif
     void capture(uint64_t display,uint64_t arrival,bool skipped,bool coalesced=false,
                  SkipCause cause=SkipCause::other);
     void encode(const Frame& frame);

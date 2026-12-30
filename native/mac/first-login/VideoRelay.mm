@@ -145,6 +145,9 @@ struct Frames {
     [self receiveFeedback];
 }
 
+// Read on the same serial queue that validates consecutive video ACKs.
+- (uint64_t)acknowledged { return _frames.acked; }
+
 - (void)forwardVideo {
     if (_stopped || _readPaused) return;
     ssize_t n;

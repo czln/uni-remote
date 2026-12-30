@@ -41,8 +41,8 @@ constexpr uint64_t next=first+1;
     NSFileHandle *_other;
 }
 - (void)prepare:(uint64_t)generation displayMode:(uint32_t)mode
-    reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
-    if (!generation || generation<=_last || _active) {reply(nil,0,0);return;}
+    reply:(URSurfaceReply)reply {
+    if (!generation || generation<=_last || _active) {reply(nil,0,0,NO);return;}
     CHECK(generation==first || generation==next);
     CHECK(mode==(generation==next?7U:0U));
     int fds[2];
@@ -53,7 +53,7 @@ constexpr uint64_t next=first+1;
     _last=_active=generation;
     _steps=0;
     sendByte(_other.fileDescriptor,41);
-    reply(handle,960,540);
+    reply(handle,960,540,generation==next);
 }
 - (void)start:(uint64_t)generation reply:(void (^)(BOOL))reply {
     if (!generation || generation!=_active || _started) {reply(NO);return;}
@@ -62,9 +62,9 @@ constexpr uint64_t next=first+1;
     reply(YES);
 }
 - (void)input:(uint64_t)generation action:(uint32_t)action key:(uint32_t)key
-    x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
+    x:(double)x y:(double)y acknowledged:(uint64_t)frame reply:(void (^)(BOOL))reply {
     if (!_started || generation!=_active) {reply(NO);return;}
-    CHECK(!key);
+    CHECK(!key && frame==0x100000000ULL+_steps);
     if (_steps==0) CHECK(action==uint32_t(URAction::move) && x==.25 && y==.75);
     else CHECK(_steps==1 && action==uint32_t(URAction::reset) && x==0 && y==0);
     _steps++;
@@ -142,30 +142,32 @@ static void run(bool closeClient) {
     waitFor(ready);
     id<URFirstSurface> remote=[registrar.peer remoteObjectProxyWithErrorHandler:failure];
     __block NSFileHandle *channel=nil;
-    void (^accepted)(NSFileHandle *,uint32_t,uint32_t)=^(NSFileHandle *pipe,uint32_t width,uint32_t height){
-        CHECK(pipe && width==960 && height==540);
+    __block BOOL expectedNotice=NO;
+    URSurfaceReply accepted=^(NSFileHandle *pipe,uint32_t width,uint32_t height,BOOL notice){
+        CHECK(pipe && width==960 && height==540 && notice==expectedNotice);
         channel=pipe;
         dispatch_semaphore_signal(ready);
     };
-    void (^rejected)(NSFileHandle *,uint32_t,uint32_t)=^(NSFileHandle *pipe,uint32_t width,uint32_t height){
-        CHECK(!pipe && !width && !height);
+    URSurfaceReply rejected=^(NSFileHandle *pipe,uint32_t width,uint32_t height,BOOL notice){
+        CHECK(!pipe && !width && !height && !notice);
         dispatch_semaphore_signal(ready);
     };
     auto yes=^(BOOL ok){CHECK(ok);dispatch_semaphore_signal(ready);};
     auto no=^(BOOL ok){CHECK(!ok);dispatch_semaphore_signal(ready);};
     for (uint64_t generation=first;generation<=next;++generation) {
+        expectedNotice=generation==next;
         [remote prepare:generation displayMode:(generation==next?7U:0U) reply:accepted];
         waitFor(ready);
         receive(channel.fileDescriptor,41);
         sendByte(channel.fileDescriptor,42);
-        [remote input:generation action:uint32_t(URAction::reset) key:0 x:0 y:0 reply:no];
+        [remote input:generation action:uint32_t(URAction::reset) key:0 x:0 y:0 acknowledged:0 reply:no];
         [remote start:generation reply:yes];
         waitFor(ready);waitFor(ready);
         // Queue without waiting. A stale close/input must not affect the current generation.
         [remote close:generation-1];
-        [remote input:generation-1 action:uint32_t(URAction::reset) key:0 x:0 y:0 reply:no];
-        [remote input:generation action:uint32_t(URAction::move) key:0 x:.25 y:.75 reply:yes];
-        [remote input:generation action:uint32_t(URAction::reset) key:0 x:0 y:0 reply:yes];
+        [remote input:generation-1 action:uint32_t(URAction::reset) key:0 x:0 y:0 acknowledged:0 reply:no];
+        [remote input:generation action:uint32_t(URAction::move) key:0 x:.25 y:.75 acknowledged:0x100000000ULL reply:yes];
+        [remote input:generation action:uint32_t(URAction::reset) key:0 x:0 y:0 acknowledged:0x100000001ULL reply:yes];
         waitFor(ready);waitFor(ready);waitFor(ready);
         if (generation==first) {
             [remote close:first];

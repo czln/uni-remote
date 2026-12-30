@@ -1040,6 +1040,12 @@ export function createUI(actions) {
     const unsupportedLogin = viewer && authentication && state.platform === 'win32' && !canViewLogin(state);
     const streaming = s?.phase === 'streaming' && !unsupportedLogin;
     const watching = viewer && streaming;
+    // The native layer stays mounted during in-place unlock. A legacy
+    // replacement or redial has no live layer and uses the waiting panel.
+    const switching = viewer && state.platform==='darwin' && s.peer?.platform==='darwin' &&
+      (s.phase==='handoff' || s.phase==='negotiating') &&
+      (s.desktopTransition==='verifying' || s.desktopTransition==='opening');
+    const inStage = watching || switching;
     const first = authentication && s.firstLogin===true;
     const known = authentication && s.peer?.id && state.trusted?.find(device => device.id === s.peer.id);
     const login = viewer && authentication && !unsupportedLogin && s.phase === 'login' && !!known;
@@ -1061,26 +1067,34 @@ export function createUI(actions) {
     if (s && state.platform === 'win32' && addressToast) notify('');
     placeToast(watching && state.platform === 'win32');
     $('home').inert = !!s;
-    $('overlay').hidden = !s || watching || (authentication && !viewer);
-    $('stage').hidden = !watching;
-    $('stage').classList.toggle('authentication', authentication);
+    $('overlay').hidden = !s || inStage || (authentication && !viewer);
+    $('stage').hidden = !inStage;
+    $('stage').classList.toggle('authentication', authentication || switching);
+    const transition=$('desktop-transition');
+    const keepPicture=switching && s.keepPicture===true;
+    transition.hidden=!switching || keepPicture;
+    const nextLabel=switching ? t(s.desktopTransition==='opening' ? 'ui.stage.openingDesktop' : 'ui.stage.verifyingLogin') : '';
+    if (transition.textContent!==nextLabel) transition.textContent=nextLabel;
     const windowsSource=authentication && s.peer?.platform==='win32' && s.windowsLock===true;
+    const notice = first && viewer && s.systemNotice===true;
     const loginKind = first ? t('ui.stage.loginKindFirst') : t(windowsSource?'ui.stage.loginKindWindows':'ui.stage.loginKindSystem');
     $('login-kind').textContent = loginKind;
     $('stage').setAttribute('aria-label', authentication ? loginKind : t('ui.stage.remoteDesktop'));
     video.setAttribute('aria-label', authentication ? t('ui.stage.videoLoginAria') : t('ui.stage.videoAria'));
-    $('session-metrics').hidden = authentication;
-    $('perf-toggle').hidden = authentication;
-    $('perf-toggle').disabled = authentication;
-    $('perf-hud').inert = authentication;
-    $('viewer-login').hidden = !(watching && authentication);
+    $('session-metrics').hidden = authentication || switching;
+    $('perf-toggle').hidden = authentication || switching;
+    $('perf-toggle').disabled = authentication || switching;
+    $('perf-hud').inert = authentication || switching;
+    $('viewer-login').hidden = !(inStage && authentication);
     const loginStream = watching && authentication && !!known && state.nativeVideo===true;
     const control = loginStream && s.loginControl===true;
     const preview = loginStream && !control;
+    $('login-input-hint').textContent=t(notice?'ui.stage.noticeHint':'ui.stage.loginInputHint');
+    $('login-control-on').textContent=keepPicture?nextLabel:t(notice?'ui.stage.noticeControl':'ui.stage.loginControlOn');
     $('login-input-hint').hidden = !preview;
     $('confirm-login-surface').hidden = !preview;
     $('confirm-login-surface').disabled = !preview;
-    $('login-control-on').hidden = !control;
+    $('login-control-on').hidden = !control && !keepPicture;
     // Keep pointer capture and held keys out of a view-only login stream.
     const trial=watching && !authentication && s.trial;
     const audioBtn=$('audio-toggle');
@@ -1105,7 +1119,7 @@ export function createUI(actions) {
           ['', t('ui.flash.phaseText'), t('ui.flash.phaseDrag'), t('ui.flash.phaseScroll'), t('ui.flash.phaseMotion')][trial.phase],
           t('ui.flash.fpsTier', { fps: trial.fps })
         ].join(' · ');
-    video.inert = unsupportedLogin || !!trial || (watching && authentication && !control);
+    video.inert = switching || unsupportedLogin || !!trial || (watching && authentication && !control);
     $('viewer-virtual').hidden = !(watching && virtual);
     const viewerHdrBadge = $('viewer-hdr');
     if (viewerHdrBadge) {
@@ -1147,13 +1161,13 @@ export function createUI(actions) {
     loginCountdown(s, viewer && !unsupportedLogin && known && ['login','negotiating','streaming'].includes(s.phase));
     const titleBar = authentication && viewer && !unsupportedLogin ? loginKind+' · Uni Remote' : 'Uni Remote';
     if (document.title !== titleBar) document.title = titleBar;
-    if (!watching) $('viewer-name').textContent = $('viewer-name').title = '';
+    if (!inStage) $('viewer-name').textContent = $('viewer-name').title = '';
     if (!s) return;
     const name = known?.name || s.peer?.name || s.host;
-    if (watching) {
+    if (inStage) {
       $('viewer-name').textContent = trial?'':name;
       $('viewer-name').title = name;
-      if (changed && !authentication && !trial) video.focus({preventScroll:true});
+      if (watching && changed && !authentication && !trial) video.focus({preventScroll:true});
       return;
     }
     const shortcutHint = s.shortcut

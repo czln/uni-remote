@@ -77,9 +77,9 @@ bool permitted(LAN local,uint32_t peer) {
     Session _session;
     std::vector<LAN> _bound;
     LAN _local;
-    uint64_t _nextRecheck,_epoch,_lastPing,_nextAttempt,_nextBeacon;
+    uint64_t _nextRecheck,_epoch,_lastPing,_nextAttempt,_nextBeacon,_checkSurfaceAfter;
     unsigned _inflight,_sends;
-    bool _leaving,_closed;
+    bool _leaving,_closed,_closing;
 }
 - (instancetype)initWithAccess:(UREnrollment *)grant surface:(id<URFirstSurface>)surface ended:(dispatch_block_t)ended {
     if (!grant || !surface || !ended || getuid()!=geteuid() || getuid()<501) return nil;
@@ -100,7 +100,11 @@ bool permitted(LAN local,uint32_t peer) {
     _relay=nil;
     [_pipe closeAndReturnError:nil];
     _pipe=nil;
-    if (_video) nw_connection_cancel(_video);
+    // The pre-login video is no longer displayable. A graceful, server-first
+    // FIN can keep the shared port reserved for ~30s on a LAN interface,
+    // preventing the desktop app from taking over. Discard only this stream.
+    // The authenticated control link still carries the console confirmation.
+    if (_video) nw_connection_force_cancel(_video);
     _video=nil;
     _proof=nil;
     _inflight=0;
@@ -116,6 +120,8 @@ bool permitted(LAN local,uint32_t peer) {
     _controller=nil;
     _wakeChallenge=nil;
     _requestedMode=0;
+    _checkSurfaceAfter=0;
+    _closing=false;
     _sends=0;
     _line.length=0;
     if (_leaving && !_closed) [self shutdown];
@@ -159,7 +165,12 @@ bool permitted(LAN local,uint32_t peer) {
 - (BOOL)beginTransition {
     [self stopMedia];
     if (_session.phase==Phase::leaving) return YES;
-    if (_session.phase!=Phase::viewing || !_session.advance(Phase::leaving,monotonicMS())) return NO;
+    const auto now=monotonicMS();
+    if (_session.phase!=Phase::viewing || !_session.advance(Phase::leaving,now)) return NO;
+    // The media pipe may close before XPC goes away on a real sign-in.
+    // A rejected input or a dismissed notice can also end just the pipe.
+    // In that case heartbeats must not strand the viewer in handoff.
+    if (!_leaving && _surface) _checkSurfaceAfter=now+2000;
     return YES;
 }
 
@@ -167,7 +178,7 @@ bool permitted(LAN local,uint32_t peer) {
     return ticket && !_closed && _session.token==ticket && _session.alive(monotonicMS());
 }
 
-- (void)send:(NSDictionary *)message {
+- (void)send:(NSDictionary *)message closeAfterSend:(BOOL)closeAfterSend {
     if (!_control || ![self valid:_session.token] || _sends>=32) { [self drop];return; }
     NSMutableData *line=[[NSJSONSerialization dataWithJSONObject:message options:0 error:nil] mutableCopy];
     if (!line || line.length>4096) { [self drop];return; }
@@ -177,12 +188,22 @@ bool permitted(LAN local,uint32_t peer) {
     nw_connection_send(_control,copyBytes(line.bytes,line.length),NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,true,^(nw_error_t error) {
         if (ticket!=self->_session.token) return;
         if (self->_sends) self->_sends--;
-        if (error) [self drop];
+        if (error || closeAfterSend) [self drop];
     });
+}
+
+- (void)send:(NSDictionary *)message {
+    [self send:message closeAfterSend:NO];
 }
 
 - (void)sendPayload:(NSDictionary *)payload {
     [self send:@{@"type":@"message",@"payload":payload}];
+}
+
+- (void)failAndClose:(NSString *)reason {
+    _closing=true;
+    [self send:@{@"type":@"message",@"payload":@{@"type":@"failure",@"message":reason}}
+        closeAfterSend:YES];
 }
 
 - (void)prepare:(uint32_t)displayMode {
@@ -194,7 +215,7 @@ bool permitted(LAN local,uint32_t peer) {
     }
     if (!retry) _requestedMode=displayMode;
     const auto ticket=_session.token;
-    [_surface prepare:ticket displayMode:displayMode reply:^(NSFileHandle *pipe,uint32_t width,uint32_t height) {
+    [_surface prepare:ticket displayMode:displayMode reply:^(NSFileHandle *pipe,uint32_t width,uint32_t height,BOOL notice) {
         dispatch_async(dispatch_get_main_queue(),^{
             if (ticket!=self->_session.token) { [pipe closeAndReturnError:nil];return; }
             if (!pipe && !width && !retry && self->_surface && [self->_grant stillAuthorized] &&
@@ -203,8 +224,14 @@ bool permitted(LAN local,uint32_t peer) {
                 [self sendPayload:@{@"type":@"wakeRequired",@"token":self->_wakeChallenge.UUIDString.lowercaseString}];
                 return;
             }
-            if (!pipe && !width && height==URMissingPhysical) {
-                [self sendPayload:@{@"type":@"failure",@"message":@"No physical display detected. Select Virtual Primary and reconnect."}];
+            if (!pipe && !width && (height==URMissingPhysical || height==0) &&
+                self->_surface && [self->_grant stillAuthorized]) {
+                // Only the enrolled, authenticated controller receives a fixed
+                // failure. Do not disclose process names or window metadata.
+                NSString *reason=height==URMissingPhysical ?
+                    @"No physical display detected. Select Virtual Primary and reconnect." :
+                    @"Could not verify a usable macOS login window; connection stopped.";
+                [self failAndClose:reason];
                 return;
             }
             if (!pipe || !self->_surface || width<16 || height<16 || width>1920 || height>1080 ||
@@ -214,13 +241,16 @@ bool permitted(LAN local,uint32_t peer) {
                 [self drop];return;
             }
             self->_pipe=pipe;
-            [self sendPayload:@{@"type":@"videoReady",@"authentication":@YES,
-                @"format":@{@"width":@(width),@"height":@(height),@"fps":@30,@"kbps":@40000,@"codec":@"H265"}}];
+            NSMutableDictionary *ready=[@{@"type":@"videoReady",@"authentication":@YES,
+                @"format":@{@"width":@(width),@"height":@(height),@"fps":@30,@"kbps":@40000,@"codec":@"H265"}} mutableCopy];
+            if (notice) ready[@"systemNotice"]=@YES;
+            [self sendPayload:ready];
         });
     }];
 }
 
 - (void)message:(URDecoded)event {
+    if (_closing) return;
     const auto now=monotonicMS();
     if (!_session.heard(now)) { [self drop];return; }
     if (event.kind==URWireKind::bye) { [self drop];return; }
@@ -258,7 +288,8 @@ bool permitted(LAN local,uint32_t peer) {
         const auto ticket=_session.token;
         _inflight++;
         // Only fixed, checked primitives are passed to the GUI-side agent.
-        [_surface input:ticket action:uint32_t(event.action) key:event.key x:event.x y:event.y reply:^(BOOL ok) {
+        [_surface input:ticket action:uint32_t(event.action) key:event.key x:event.x y:event.y
+            acknowledged:[_relay acknowledged] reply:^(BOOL ok) {
             dispatch_async(dispatch_get_main_queue(),^{
                 if (self->_session.token!=ticket || self->_session.phase!=Phase::viewing) return;
                 if (self->_inflight) self->_inflight--;
@@ -487,6 +518,13 @@ bool permitted(LAN local,uint32_t peer) {
 #endif
     if (!_control) return;
     if (!_session.alive(now)) { [self drop];return; }
+    if (_closing) return;
+    if (!_leaving && _surface && _session.phase==Phase::leaving &&
+        _checkSurfaceAfter && now>=_checkSurfaceAfter && !consoleBelongsToOwner()) {
+        if (![_grant stillAuthorized]) { [self shutdown];return; }
+        [self failAndClose:@"System state changed. Please reconnect."];
+        return;
+    }
     if (_leaving && _session.phase==Phase::leaving && consoleBelongsToOwner() && [_grant stillAuthorized]) {
         if (!_session.advance(Phase::confirmed,now)) { [self shutdown];return; }
         [self sendPayload:@{@"type":@"consoleReady"}];

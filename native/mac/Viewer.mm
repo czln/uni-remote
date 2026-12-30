@@ -703,6 +703,30 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 
 - (void)enableStillRecovery { _still=std::make_shared<ur::StillFeedback>(); }
 
+#ifdef UR_MAC_LOCKED_STREAM
+- (BOOL)continueOnDesktop:(uint64_t)first audio:(BOOL)audio {
+    if (!NSThread.isMainThread || !_link->lockedStream || !_link->alive()) return NO;
+    {
+        std::lock_guard lock(_mutex);
+        if (!_streaming || !_login || !_login->visible() ||
+            !_link->lockedStream->resumeViewer(first,_seq)) return NO;
+        _login.reset();
+        _latest.reset();
+        _presentGate.reset();
+        _presentGate.setEnabled(!_displaySyncEnabled);
+    }
+    // Preserve the existing Metal layer. Queued login callbacks may finish
+    // but only a presented desktop sequence can reopen input.
+    if (audio && _audio) {
+        _audioEnabled=true;
+        (void)_audio->start();
+        _link->lockedStream->audio=true;
+    }
+    [self syncPromotionLock];
+    return YES;
+}
+#endif
+
 #ifdef UR_DESKTOP_AUDIO
 - (BOOL)enableAudio {
     if (!NSThread.isMainThread || _login || _streaming || _audioEnabled ||
@@ -894,10 +918,13 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     std::shared_ptr<ur::AudioOutMac> audio;
     {
         std::lock_guard lock(_mutex);
+#ifdef UR_MAC_LOCKED_STREAM
+        if (_link->lockedStream) _audio=std::make_shared<ur::AudioOutMac>();
+#endif
         audio=_audio;
     }
     // Fail-soft: leaves active=false if no output device exists so video never fails.
-    if (audio) (void)audio->start();
+    if (audio && _audioEnabled) (void)audio->start();
 #endif
     auto link=_link;
     auto global=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
@@ -908,7 +935,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     const auto first=still ? dispatch_time(DISPATCH_TIME_NOW,period*NSEC_PER_MSEC) : DISPATCH_TIME_NOW;
     dispatch_source_set_timer(_pulse,first,period*NSEC_PER_MSEC,5*NSEC_PER_MSEC);
     dispatch_source_set_event_handler(_pulse,^{
-        if (!link->send(still ? still->heartbeat(ur::nowUS()) : ur::Packet{.kind=ur::ping})) return;
+        if (!link->send(still && link->stats.enabled() ? still->heartbeat(ur::nowUS()) : ur::Packet{.kind=ur::ping})) return;
         // Keep a single heartbeat timer. Desktop reports request a period
         // that drifts relative to 1 s sampling and common Wi-Fi scan cycles.
         const auto next=link->stats.heartbeatMs();
@@ -925,7 +952,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     dispatch_async(global,^{
         // Move the desktop timer's initial pulse here so it always precedes
         // the first video ACK on the same socket, including a static screen.
-        if (still && !link->send(still->heartbeat(ur::nowUS()))) return;
+        if (still && link->stats.enabled() && !link->send(still->heartbeat(ur::nowUS()))) return;
 #ifdef UR_DESKTOP_AUDIO
         ur::OnAudio onAudio;
         if (audio) {
@@ -1146,13 +1173,18 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 }
 
 - (void)publish:(ur::Image)image stamp:(ur::Timing)stamp seq:(uint64_t)seq {
-    const bool usable=!_login || ur::loginDetail(image.get());
     std::lock_guard lock(_mutex);
+#ifdef UR_MAC_LOCKED_STREAM
+    if (_link->lockedStream && _link->lockedStream->desktop() && !_link->lockedStream->desktopFrame(seq)) return;
+    const bool highResolution=bool(_link->lockedStream);
+#else
+    const bool highResolution=false;
+#endif
     if (seq<=_seq) { _link->stats.skip(); _link->stats.recordViewerDropOutOfOrder(); return; }
     if (_login) {
         if (!_link->alive()) return;
         using Action=ur::LoginVisibility::Action;
-        const auto action=_login->decoded(seq,usable);
+        const auto action=_login->decoded(seq,ur::loginDetail(image.get(),highResolution));
         if (action!=Action::draw) {
             _seq=seq;
             _latest.reset();
@@ -1165,7 +1197,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
                     URViewer *viewer=weakSelf;
                     if (!viewer) return;
                     std::lock_guard guard(viewer->_mutex);
-                    if (viewer->_login->expire(seq)) viewer->_link->stop(ur::blankLogin);
+                    if (viewer->_login && viewer->_login->expire(seq)) viewer->_link->stop(ur::blankLogin);
                 });
             }
             return;
@@ -1195,7 +1227,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     uint64_t guardTimeoutMs=0;
     bool fullscreenFill=false;
     bool hudOnly=false;
-    bool hdr=false;
+    bool hdr=false,login=false;
     id<MTLRenderPipelineState> pipe=nil;
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
     bool directFullscreen=false;
@@ -1217,6 +1249,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     {
         std::unique_lock lock(_mutex);
         _enqueued=false;
+        login=_login.has_value();
         const bool haveLatest=bool(_latest);
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_RENDER_COMPARE)
         const bool haveHudRedraw=!haveLatest && _hudRedraw &&
@@ -1342,7 +1375,7 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     [enc setFragmentTexture:CVMetalTextureGetTexture(uv) atIndex:1];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 #if !defined(UR_SYSTEM_LOGIN_ONLY)
-    if (directFullscreen && !_login && !isTrial && hudTex && hudPipe &&
+    if (directFullscreen && !login && !isTrial && hudTex && hudPipe &&
         !NSIsEmptyRect(hudHole) && !NSIsEmptyRect(hudRect) &&
         boundsSize.width>0 && boundsSize.height>0 && output.width>0 && output.height>0) {
         const double ow=double(output.width);
@@ -1379,7 +1412,6 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     if (!hudOnly) {
         stamp.submitted=ur::nowUS();
         __weak URViewer *weakSelf=self;
-        const bool login=_login.has_value();
         [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
             if (!link->alive()) return;
 #ifdef UR_RENDER_COMPARE
@@ -1394,9 +1426,12 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
                     URViewer *viewer=weakSelf;
                     if (!viewer) return;
                     std::lock_guard lock(viewer->_mutex);
-                    if (viewer->_login->presented(seq)) link->ready();
+                    if (viewer->_login && viewer->_login->presented(seq)) link->ready();
                     return;
                 }
+#ifdef UR_MAC_LOCKED_STREAM
+                if (link->lockedStream) link->lockedStream->ready(seq);
+#endif
                 if (cbNowUS>=shown) link->stats.recordViewerCbLagUS(cbNowUS-shown);
                 link->stats.present(stamp,shown);
 #ifdef UR_FLASH_LAB

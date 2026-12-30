@@ -97,8 +97,7 @@ static bool parseIPv4HostOrder(const char *ip,uint32_t &out) {
     return true;
 }
 
-// Desktop-only in-process mutual TLS 1.3 media endpoints (zero socketpair).
-// Login/authentication sessions never use this path.
+// The ordinary desktop entry points never accept a login stream.
 UR_BRIDGE_API UrEndpoint *ur_open_direct_host(uint32_t display,int w,int h,int fps,int kbps,bool hevc,
                                               const char *localIP,const char *remoteIP,
                                               const uint8_t *certDer,uint32_t certLen,
@@ -152,6 +151,64 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(uint64_t view,int w,int h,int fp
         if (!session) { link->stop(); return nullptr; }
         return new UrEndpoint{link,session,false,false};
     }
+}
+
+// Negotiated Mac-to-Mac locked Aqua only. No system login agent, unverified
+// display, HDR, audio, statistics, or desktop filter at this entry point.
+UR_BRIDGE_API UrEndpoint *ur_open_locked_stream(uint64_t view,uint32_t display,int w,int h,int fps,int kbps,
+    const char *localIP,const char *remoteIP,uint16_t port,const uint8_t *cert,uint32_t certLen,
+    const uint8_t *key,uint32_t keyLen,const uint8_t *pin,const uint8_t *proof,uint16_t *boundPort,
+    bool singleSlot,bool latest) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !boundPort || bool(view)==bool(display) ||
+            (view ? (port<1024 || singleSlot || latest) : port!=0) ||
+            w<16 || h<16 || w>3840 || h>2160 || w%2 || h%2 ||
+            (fps!=30 && fps!=60 && fps!=120) || ((singleSlot || latest) && fps==30) ||
+            (kbps!=40000 && kbps!=60000 && kbps!=100000) ||
+            !cert || !certLen || certLen>16384 || !key || keyLen!=97 || !pin || !proof) return nullptr;
+        ur::DirectTlsConfig cfg{};
+        if (!parseIPv4HostOrder(localIP,cfg.localIPv4) || !parseIPv4HostOrder(remoteIP,cfg.remoteIPv4))
+            return nullptr;
+        cfg.port=port;
+        cfg.certDer=cert; cfg.certLen=certLen;
+        cfg.rawKey=key; cfg.rawKeyLen=keyLen;
+        cfg.peerPin=pin; cfg.proof=proof;
+        auto link=std::make_shared<ur::Channel>(ur::StreamFormat{w,h,fps,kbps,true},ur::Diagnostics::disabled);
+        link->lockedStream=std::make_unique<ur::LockedStream>();
+        if (view) {
+            if (!link->openDirectViewer(cfg)) return nullptr;
+            URViewer *viewer=[[URViewer alloc] initWithLink:link view:(__bridge NSView*)(void*)(uintptr_t)view];
+            if (!viewer) { link->stop(); return nullptr; }
+            [viewer requireLoginSurface];
+            [viewer enableStillRecovery];
+            return new UrEndpoint{link,viewer,false,true};
+        }
+        const auto source=preview::takeLockedDisplay(display,w,h);
+        if (!source) return nullptr;
+        URHost *host=[[URHost alloc] initWithLink:link previewSource:*source];
+        if (!host || (singleSlot && ![host useSingleSlotEncoder])) return nullptr;
+        if (latest) link->freshness=std::make_unique<ur::flash::Freshness>();
+        if (!link->openDirectHost(cfg,boundPort) || *boundPort<1024) return nullptr;
+        return new UrEndpoint{link,host,true,true,false,singleSlot};
+    }
+}
+UR_BRIDGE_API uint64_t ur_hold_locked_stream(UrEndpoint *e) {
+    if (!NSThread.isMainThread || !e || !e->started || !e->host || !e->authentication ||
+        !e->link->lockedStream || e->link->status()!=ur::running) return 0;
+    return [(URHost *)e->session holdLockedVideo];
+}
+UR_BRIDGE_API bool ur_resume_locked_stream(UrEndpoint *e,uint64_t first,bool localCursor,bool audio) {
+    if (!NSThread.isMainThread || !e || !e->started || !e->authentication ||
+        !e->link->lockedStream || e->link->status()!=ur::running || first<2) return false;
+    const bool ok=e->host
+        ? [(URHost *)e->session continueOnDesktop:first localCursor:localCursor audio:audio]
+        : [(URViewer *)e->session continueOnDesktop:first audio:audio];
+    if (ok) e->authentication=false;
+    return ok;
+}
+UR_BRIDGE_API bool ur_desktop_frame_ready(UrEndpoint *e) {
+    return NSThread.isMainThread && e && e->started && !e->authentication && e->link->lockedStream &&
+        e->link->status()==ur::running && e->link->lockedStream->ready();
 }
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)

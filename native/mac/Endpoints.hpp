@@ -25,6 +25,13 @@ namespace preview { struct Source; }
 #ifdef UR_WINDOW_PREVIEW
 - (instancetype)initWithLink:(ur::Link)link previewSource:(const preview::Source&)source;
 - (BOOL)confirmLoginSurface;
+#ifdef UR_MAC_LOCKED_STREAM
+- (uint64_t)holdLockedVideo;
+- (BOOL)continueOnDesktop:(uint64_t)first localCursor:(BOOL)local audio:(BOOL)audio;
+#endif
+#ifdef UR_SYSTEM_LOGIN_ONLY
+- (uint64_t)loginInputFloor;
+#endif
 #endif
 - (pid_t)loginOwnerPID;
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
@@ -44,6 +51,9 @@ namespace preview { struct Source; }
 
 @interface URViewer : NSObject<URSession>
 - (instancetype)initWithLink:(ur::Link)link view:(NSView*)view;
+#ifdef UR_MAC_LOCKED_STREAM
+- (BOOL)continueOnDesktop:(uint64_t)first audio:(BOOL)audio;
+#endif
 - (void)enableStillRecovery;
 - (void)setDisplaySync:(BOOL)enabled;
 #ifdef UR_FLASH_LAB

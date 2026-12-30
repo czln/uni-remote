@@ -95,7 +95,7 @@
 // XPC calls arrive on a private serial queue. Confine all fixture state to
 // the same main queue as its test commands, including delayed replies.
 - (void)prepare:(uint64_t)session displayMode:(uint32_t)mode
-    reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
+    reply:(URSurfaceReply)reply {
     assert(NSXPCConnection.currentConnection==_agent);
     dispatch_async(dispatch_get_main_queue(),^{ [self->_fixture prepare:session displayMode:mode reply:reply]; });
 }
@@ -104,10 +104,10 @@
     dispatch_async(dispatch_get_main_queue(),^{ [self->_fixture start:session reply:reply]; });
 }
 - (void)input:(uint64_t)session action:(uint32_t)action key:(uint32_t)key
-    x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
+    x:(double)x y:(double)y acknowledged:(uint64_t)frame reply:(void (^)(BOOL))reply {
     assert(NSXPCConnection.currentConnection==_agent);
     dispatch_async(dispatch_get_main_queue(),^{
-        [self->_fixture input:session action:action key:key x:x y:y reply:reply];
+        [self->_fixture input:session action:action key:key x:x y:y acknowledged:frame reply:reply];
     });
 }
 - (void)close:(uint64_t)session {

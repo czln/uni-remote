@@ -40,7 +40,7 @@ function channel(flags={}) {
   return link;
 }
 
-function fixture(t,role='viewer',flags={},request=desktop) {
+function fixture(t,role='viewer',flags={},request=desktop,manualLoginConfirmation=false) {
   const link=channel(flags);
   const state={enabled:true,devices:[],session:null};
   const f={link,state,pins:[{id:peerId}],dials:[],events:[],prepared:[],ends:[],phases:[],inputs:0,releases:0,
@@ -53,7 +53,7 @@ function fixture(t,role='viewer',flags={},request=desktop) {
     get phase(){return state.session?.phase;},
   };
   f.c=new Controller({
-    state,update(){f.phases.push(state.session?.phase);},onPair(){},
+    state,manualLoginConfirmation,update(){f.phases.push(state.session?.phase);},onPair(){},
     onEnd(...args){f.ends.push(args);},isLocal:ip=>ip===host,canResume:()=>f.available,
     pairing:{trusted:()=>f.pins,dial(args){
       const next=f.dials.length===0?link:channel({loginRequired:false});
@@ -78,6 +78,46 @@ function viewingLogin(t,flags={}) {
   assert.equal(f.phase,'streaming');
   return f;
 }
+
+test('a visible notice preserves normal login input and requires independent desktop confirmation',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const mediaFirst of [false,true]) {
+    const f=fixture(t,'viewer',{firstLogin:true},desktop,true);
+    f.command('openLogin');
+    f.link.receive({...authReady,systemNotice:true});
+    f.video.onReady();
+    assert.equal(f.state.session.systemNotice,true);
+    assert.equal(f.state.session.loginControl,false);
+    f.command('input',event);
+    assert.deepEqual(f.link.sent,[independentAuthStart]);
+    f.command('confirmLoginSurface',null);
+    assert.equal(f.state.session.loginControl,true);
+    const inputs=[event,...[true,false].map(down=>({type:'button',button:0,down,x:.5,y:.9})),
+      ...[true,false].map(down=>({type:'key',code:'Tab',down}))];
+    for (const input of inputs) f.command('input',input);
+    assert.deepEqual(f.link.sent.slice(1),[{type:'watching',loginControl:true},
+      ...inputs.map(event=>({type:'input',event}))]);
+    if (mediaFirst) {
+      f.link.emit('loginMediaEnded');
+      assert.equal(f.phase,'handoff');
+      assert.ok(!f.link.sent.some(e=>e.type==='consoleConfirmed'));
+    }
+    f.link.receive({type:'consoleReady'});
+    assert.ok(f.link.sent.some(e=>e.type==='consoleConfirmed'));
+    assert.equal(f.dials.length,1);
+    f.c.stop();
+  }
+});
+
+test('a notice cannot be announced by an ordinary locked session or an unconfirmed client',t=>{
+  for (const [firstLogin,manual,flag] of [[false,true,true],[true,false,true],[true,true,1]]) {
+    const f=fixture(t,'viewer',{firstLogin},desktop,manual);
+    f.command('openLogin');
+    f.link.receive({...authReady,systemNotice:flag});
+    assert.equal(f.state.session,null);
+    assert.equal(f.link.opens,0);
+  }
+});
 
 test('only the current viewer can open the system login surface, with no early video or diagnostics',t=>{
   const f=fixture(t);

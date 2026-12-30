@@ -8,7 +8,7 @@ const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../src/main/native-video.cjs'),'utf8');
 
 function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=true,flashLab=false,
-    visibility=()=>true,status=()=>1,missingVisibility=false}={}) {
+    visibility=()=>true,status=()=>1,missingVisibility=false,desktopReady=()=>false}={}) {
   const events=[];
   const timers=new Map();
   const poll=()=>{for (const [id,ms] of timers) if (ms===20) id();};
@@ -33,6 +33,16 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
     return (...args)=>{
       if (name==='ur_version') return version;
       events.push(name);
+      if (name==='ur_open_locked_stream') {
+        assert.equal(args.length,18);
+        const viewer=args[0]!==0n;
+        assert.equal(args[1],viewer?0:1);
+        assert.equal(args[8],viewer?15999:0);
+        assert.deepEqual(args.slice(2,6),[3840,2160,120,100000]);
+        assert.deepEqual(args.slice(-2),[!viewer,!viewer]);
+        if (!viewer) args[15].writeUInt16LE(15999);
+        return 42;
+      }
       if (['ur_open','ur_open_login','ur_open_login_viewer'].includes(name)) {
         args.at(-1).writeInt32LE(92);
         return 42;
@@ -42,6 +52,9 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
       if (name==='ur_use_latest_frame') return latest();
       if (name==='ur_login_visible' || name==='ur_login_source_ready') return visibility();
       if (name==='ur_status') return status();
+      if (name==='ur_hold_locked_stream') return 12n;
+      if (name==='ur_resume_locked_stream') return args[1]===12;
+      if (name==='ur_desktop_frame_ready') return desktopReady();
       if (name==='ur_flash_enable') return true;
       if (name==='ur_flash_visibility') return 7;
     };
@@ -50,6 +63,7 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
   vm.runInNewContext(source,{module:mod,Buffer,require(name) {
     if (name==='koffi') return {load:()=>lib};
     if (name==='node:net') return {Socket:Pipe};
+    if (name==='./relay-pressure.cjs') return {observeRelay:()=>({stop(){}})};
     if (name==='node:fs') return {closeSync:fd=>events.push('close '+fd)};
     if (name==='node:path' || name==='node:os') return {};
     throw Error('unexpected dependency');
@@ -59,6 +73,43 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
     format:{width:1920,height:1080,fps:30,codec:'H265',kbps:40000},...opts});
   return {launch,events,open,poll};
 }
+
+for (const role of ['host','viewer']) test('Mac locked bridge keeps one endpoint through the first desktop frame on '+role,()=>{
+  let ready=false;
+  const {launch,events,poll}=fixture({desktopReady:()=>ready});
+  const format={width:3840,height:2160,fps:120,codec:'H265',kbps:100000};
+  const keys=()=>({localAddress:'127.0.0.1',remoteAddress:'127.0.0.1',certDer:Buffer.alloc(1,1),
+    peerPin:Buffer.alloc(32,1),rawKey:Buffer.alloc(97,1),proof:Buffer.alloc(32,1)});
+  const opts={role,format,sourceHz:120,displayId:1,authentication:true,directPort:role==='viewer'?15999:undefined,
+    lockedCapture:{latestFrame:true,encoderSlots:1},onReady:()=>events.push('login')};
+  for (const bad of [{audio:true},{hdr:true},{localCursor:true},{trialMode:1},{authentication:false}]) {
+    const directTls=keys();
+    assert.throws(()=>launch({...opts,directTls,...bad}));
+    assert.ok(directTls.rawKey.every(x=>!x) && directTls.proof.every(x=>!x));
+  }
+  assert.deepEqual(events,[]);
+  const directTls=keys();
+  const video=launch({...opts,directTls});
+  assert.ok(directTls.rawKey.every(x=>!x) && directTls.proof.every(x=>!x));
+  const desktop={role,format,authentication:false,audio:true,onReady:()=>events.push('desktop')};
+  assert.equal(video.resumeDesktop(12,desktop),false);
+  poll();
+  assert.equal(video.loginVisible(),true);
+  assert.equal(video.holdForUnlock(),role==='host'?12:0);
+  assert.equal(video.resumeDesktop(12,{...desktop,format:{...format,width:1920}}),false);
+  assert.equal(video.resumeDesktop(12,desktop),true);
+  assert.equal(video.loginVisible(),false);
+  assert.equal(video.resumeDesktop(12,desktop),false);
+  poll();
+  assert.ok(!events.includes('desktop'));
+  ready=true;
+  poll();
+  video.stop();
+  video.stop();
+  assert.deepEqual(events.filter(x=>x==='login' || x==='desktop' ||
+    /^(ur_open|ur_start|ur_close|ur_resume)/.test(x)),
+    ['ur_open_locked_stream','ur_start','login','ur_resume_locked_stream','desktop','ur_close']);
+});
 
 test('latest frame starts on the host before transfer, independently of cursor and lab flags',()=>{
   for (const fps of [60,120]) {

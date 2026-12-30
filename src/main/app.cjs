@@ -228,6 +228,17 @@ async function boot() {
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
     lockScreen:canViewLogin,winLoginViewer,hostLockScreen:canAuthenticate,
+    unlockContinuation:isMac,
+    lockedCapture:isMac && native?.lockedCapture===true,
+    captureRoute:()=>{
+      try {
+        const physical=machine?.physicalState?.();
+        if (physical===1 && primary && machine.physicallyDetached?.()) return 'headless';
+        if (physical===2 && output.ready()) return 'primary';
+      } catch { /* Untested display layouts retain the separate preview. */ }
+    },
+    ownsDesktop:isMac && typeof machine?.ownsDesktop==='function'
+      ? ()=>canHost() && mode()==='desktop' && machine.ownsDesktop() : undefined,
     displayHints:typeof machine?.display?.reusable==='function'};
   const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
   let canChoose=()=>false;
@@ -443,7 +454,7 @@ async function boot() {
     request:payload=>emit('exportPull',payload),
     notify:(id,message,token)=>emit('exportResult',{id,message,token})
   });
-  const onEnd=(role,{resuming=false}={})=>{
+  const onEnd=(role,{resuming=false,keepDisplay=false}={})=>{
     if (role==='viewer' && !resuming) viewerLease?.end();
     // A topology reset retires only this stream. Keep the original window position.
     hudOverlay?.clear();
@@ -454,7 +465,7 @@ async function boot() {
     const savedBounds=preVirtualBounds;
     if (!resuming) preVirtualBounds=null;
     if (isWin && role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
-    const released=primary?.release();
+    const released=keepDisplay ? null : primary?.release();
     stopBlocker();
     if(!disposed) {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
@@ -489,14 +500,14 @@ async function boot() {
     if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     if (authentication && (!saved.link.loginRequired || !saved.link.trustedReconnect))
       throw Error(t('core.app.loginTrustedOnly'));
-    if (saved.reconfigured) await settleHostDisplays({screen,primary,machine,alive:inSession});
+    if (saved.reconfigured && !saved.carried) await settleHostDisplays({screen,primary,machine,alive:inSession});
     const independentLogin=authentication && mayCreateLoginDisplay===true && !!loginMode && !!primary;
     const route=isMac ? await macDisplayRoute({machine,independent:needsLayout || independentLogin,alive:inSession}) : null;
     if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     const detachedLogin=authentication && route==='headless';
     const extension=!authentication && route==='extension';
-    // A login always starts with a verified loginwindow, never a full
-    // desktop. The fresh desktop connection chooses its own display again.
+    // The display owner can outlive a locked window binding. Capture remains
+    // restricted until both peers have verified the console transition.
     let provision=false;
     permissionEpoch++;
     state.permissions=permissions();
@@ -531,7 +542,24 @@ async function boot() {
         provision=await prepareDetachedLogin({machine,authorized,mode:loginMode,trace})!==null;
         if (!authorized() || loginWindow) throw Error(t('core.app.detachedSessionExpired'));
       }
-      // Desktop quality is negotiated on the new TLS connection after login.
+      let lockedDisplay;
+      if (saved.lockedCapture) {
+        if (saved.lockedCapture.route==='headless' && detachedLogin && independentLogin) {
+          // Acquire the desktop-owned screen once. Never let the login-only
+          // window lease close it during the authenticated media switch.
+          if (!preVirtualBounds && !win.isDestroyed() && !win.isMinimized()) preVirtualBounds=win.getBounds();
+          trace('acquiring',1);
+          lockedDisplay=await primary.acquire(loginMode,()=>stillAuthorized() && machine.physicallyDetached());
+          if (!primary.valid() || !sameScreen(lockedDisplay,selectedDisplay(route)))
+            throw Error(t('main.outputPolicy.changed'));
+          lockedDisplay={...lockedDisplay,displayFrequency:primary.verifiedHz??lockedDisplay.displayFrequency};
+          trace('acquired',1);
+          provision=false;
+        } else if (saved.lockedCapture.route==='primary' && route==='physical' && !independentLogin) {
+          lockedDisplay=selectedDisplay(route);
+        }
+        if (!lockedDisplay?.id || !authorized()) throw Error(t('core.app.loginWindowExpired'));
+      }
       const loginOutput=detachedLogin ? {...machine.loginOutput,detached:true} : machine?.loginOutput;
       const prepareLogin=async()=>{
         const extensionLogin=route==='extension' && sleeping(machine);
@@ -541,14 +569,17 @@ async function boot() {
         }
         if (!authorized() || loginWindow) throw Error(t('core.app.loginAlreadyPreparing'));
         loginWindow=createWindowLease({authorized,loginOutput,prepareLoginWindow:machine?.prepareLoginWindow,
-          outputBound:detachedLogin ? ()=>machine.detachedDrawable() :
+          outputBound:lockedDisplay ? ()=>sameScreen(lockedDisplay,selectedDisplay(route)) &&
+              (!detachedLogin || primary.valid()) :
+            detachedLogin ? ()=>machine.detachedDrawable() :
             extensionLogin ? ()=>!!primary.currentExtension() : ()=>routeMatches(machine,route) && output.ready(),
           mode:provision?loginMode:null,extension:extensionLogin,trace});
         return loginWindow.prepare();
       };
       display=await tryExtension({machine,authorized:stillAuthorized,acquire:prepareLogin,
         cleanup:()=>{endActivity();return primary?.release();},wake});
-      if (!authorized() || display.id!==0 || !loginWindow?.bound() || !sourceReady())
+      if (!authorized() || display.id!==0 || !loginWindow?.bound() || !sourceReady() ||
+          (lockedDisplay && !sameScreen({...display,id:lockedDisplay.id,scaleFactor:lockedDisplay.scaleFactor},lockedDisplay)))
         throw Error(t('core.app.loginWindowExpired'));
       const bound=loginWindow;
       const input=createInput(screen,{displayId:0,loginSurface:display,
@@ -563,7 +594,7 @@ async function boot() {
         loginOwner:()=>saved.video?.loginOwner?.()??0});
       activeDisplay=display;
       win.setTitle(t('core.app.titleSystemLogin'));
-      return {input,display,virtual:false};
+      return {input,display:lockedDisplay??display,virtual:false};
     }
     if (route==='headless') {
       if (!output.ready() && machine.bareConsole?.()!==true) {
@@ -579,8 +610,17 @@ async function boot() {
       preVirtualBounds=win.getBounds();
     }
     const acquire=()=>selectHostDisplay({screen,primary,settings,alive,macRoute:route});
-    display=extension ? await tryExtension({machine,authorized:stillAuthorized,acquire,
-      cleanup:()=>primary.release(),wake}) : await acquire();
+    if (saved.carried) {
+      const pinned=saved.carried.display;
+      if (!machine?.ownsDesktop?.() || !pinned || !sameScreen(pinned,selectedDisplay(route)) ||
+          (needsLayout ? route!=='headless' || !primary?.valid() : route!=='physical') ||
+          saved.carried.route!==(needsLayout?'headless':'primary'))
+        throw Error(t('main.outputPolicy.changed'));
+      display=pinned;
+    } else {
+      display=extension ? await tryExtension({machine,authorized:stillAuthorized,acquire,
+        cleanup:()=>primary.release(),wake}) : await acquire();
+    }
     const hz=primary?.verifiedHz;
     if (saved.trial && (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())) {
       throw Error(t('core.app.trial4k120Failed'));

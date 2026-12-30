@@ -14,6 +14,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "Metrics.hpp"
+#if defined(UR_WINDOW_PREVIEW) && defined(UR_DIRECT_TLS)
+#define UR_MAC_LOCKED_STREAM
+#include "LockedStream.hpp"
+#endif
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && \
     !defined(UR_COMPARE) && !defined(UR_RENDER_COMPARE)
 #define UR_DESKTOP_LATEST_FRAME
@@ -39,6 +43,10 @@ public:
     // main thread before any worker queue starts.
     StreamFormat format;
     Metrics stats;
+#ifdef UR_MAC_LOCKED_STREAM
+    // Set before opening TLS. Immutable ownership once workers start.
+    std::unique_ptr<LockedStream> lockedStream;
+#endif
 #ifdef UR_DESKTOP_LATEST_FRAME
     // Allocated before start only for an opted-in host. Once running, all
     // policy updates are confined to its serial capture queue.
@@ -64,6 +72,12 @@ public:
     int openPair();
 #endif
 #ifdef UR_DIRECT_TLS
+    bool directEligible() const {
+#ifdef UR_MAC_LOCKED_STREAM
+        if (lockedStream) return !stats.enabled() && !lockedStream->desktop();
+#endif
+        return stats.enabled();
+    }
     bool openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort);
     bool openDirectViewer(const DirectTlsConfig &cfg);
     bool isDirectTls() const noexcept { return direct != nullptr; }

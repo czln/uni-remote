@@ -208,7 +208,19 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     } catch { /* An ordinary build deliberately omits experimental symbols. */ }
   }
   const endpointPointers=new WeakMap();
-  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,onDesktopState,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio,hdr})=>{
+  let lockedStream;
+  if (version===1 && platform==='darwin' && hasDirectViewer && hasDirectHost) {
+    try {
+      const api={
+        open:lib.func('void *ur_open_locked_stream(uint64_t,uint32_t,int,int,int,int,const char *,const char *,uint16_t,const uint8_t *,uint32_t,const uint8_t *,uint32_t,const uint8_t *,const uint8_t *,void *,bool,bool)'),
+        hold:lib.func('uint64_t ur_hold_locked_stream(void *)'),
+        resume:lib.func('bool ur_resume_locked_stream(void *,uint64_t,bool,bool)'),
+        ready:lib.func('bool ur_desktop_frame_ready(void *)')
+      };
+      if (Object.values(api).every(f=>typeof f==='function')) lockedStream=api;
+    } catch { /* Older native libraries use the isolated login channel. */ }
+  }
+  const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,onDesktopState,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio,hdr,lockedCapture})=>{
     const viewer=role==='viewer';
     const directMode=directTls!==undefined;
     const windowsLogin=platform==='win32' && authentication===true;
@@ -218,6 +230,17 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (Buffer.isBuffer(directTls.rawKey)) directTls.rawKey.fill(0);
       if (Buffer.isBuffer(directTls.proof)) directTls.proof.fill(0);
     };
+    const unified=lockedCapture!==undefined;
+    if (unified && (!lockedStream || !lockedCapture || !directMode || authentication!==true ||
+        (!viewer && (!Number.isInteger(displayId) || displayId<=0 || displayId>0xffffffff)) ||
+        !openLoginViewer || !(viewer ? loginVisible : loginSourceReady) ||
+        audio || hdr || localCursor || latestFrame || encoderSlots!==undefined || trialMode!==undefined ||
+        !Number.isInteger(format.width) || !Number.isInteger(format.height) || format.width%2 || format.height%2 ||
+        format.width<16 || format.height<16 || format.width>3840 || format.height>2160 ||
+        ![30,60,120].includes(format.fps) || ![40000,60000,100000].includes(format.kbps) || format.codec!=='H265')) {
+      wipeDirect();
+      throw Error(t('main.nativeVideo.invalidLoginParams'));
+    }
     if (directMode) {
       const roleDirect=viewer ? hasDirectViewer : hasDirectHost;
       const validDirect=directTls && typeof directTls==='object' &&
@@ -226,7 +249,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         Buffer.isBuffer(directTls.rawKey) && directTls.rawKey.length===97 &&
         Buffer.isBuffer(directTls.peerPin) && directTls.peerPin.length===32 &&
         Buffer.isBuffer(directTls.proof) && directTls.proof.length===32;
-      if (!validDirect || authentication!==false || trialMode!==undefined || !roleDirect ||
+      if (!validDirect || (!unified && authentication!==false) || trialMode!==undefined || !roleDirect ||
           (role!=='host' && role!=='viewer') || socket!==undefined ||
           (viewer && (!Number.isInteger(directPort) || directPort<1024 || directPort>65535))) {
         wipeDirect();
@@ -282,16 +305,24 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       throw Error(t('main.nativeVideo.noIsolatedLogin'));
     if (authentication && !(viewer ? loginVisible : loginSourceReady))
       throw Error(t('main.nativeVideo.cannotVerifyLogin'));
-    if (authentication && (authentication!==true || (!viewer && role!=='host') ||
+    if (authentication && !unified && (authentication!==true || (!viewer && role!=='host') ||
         fps!==30 || kbps!==40000 || codec!=='H265' || !Number.isInteger(width) ||
         !Number.isInteger(height) || width<16 || height<16 || width%2 || height%2 ||
         width>1920 || height>1080)) throw Error(t('main.nativeVideo.invalidLoginParams'));
     const owner=login && !windowsHost && lib.func('int ur_login_owner(void *)');
-    const confirm=windowsHost ? winHost.confirm : login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
+    const confirm=windowsHost ? winHost.confirm : login && (displayId===0 || unified) && lib.func('bool ur_confirm_login_window(void *)');
     let pointer, boundPort=0;
     if (directMode) {
       try {
-        if (viewer) {
+        if (unified) {
+          const outPort=Buffer.alloc(2);
+          pointer=lockedStream.open(view,viewer?0:displayId>>>0,width,height,fps,kbps,
+            directTls.localAddress,directTls.remoteAddress,viewer?directPort:0,
+            directTls.certDer,directTls.certDer.length,directTls.rawKey,directTls.rawKey.length,
+            directTls.peerPin,directTls.proof,outPort,
+            !viewer && lockedCapture.encoderSlots===1,!viewer && lockedCapture.latestFrame===true);
+          if (pointer && !viewer) boundPort=outPort.readUInt16LE();
+        } else if (viewer) {
           pointer=openDirectViewer(view,width,height,fps,kbps,codec==='H265',
             directTls.localAddress,directTls.remoteAddress,directPort,
             directTls.certDer,directTls.certDer.length,
@@ -321,7 +352,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     }
     if (!pointer) throw Error(t('main.nativeVideo.startFailed'));
     let pipe,poll,timer,pendingReport,relay,loginMedia,ready=false,lastDesktopState=0;
-    const loginViewer=viewer && authentication===true;
+    let loginViewer=viewer && authentication===true,beginReports;
     function visible() {
       if (!pointer || !authentication) return false;
       try {return (loginViewer ? loginVisible : loginSourceReady)(pointer)===true;} catch {return false;}
@@ -381,6 +412,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         try {return onError(err);} finally {stop();}
       }
       if (result===1 && !ready) {
+        if (unified && !authentication && !lockedStream.ready(pointer)) return;
         // A drawable may have been occluded before the main thread's poll.
         // Wait for a visible present, bounded by the session's initial deadline.
         if (authentication && !visible()) return;
@@ -440,10 +472,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         }
         socket.pipe(pipe).pipe(socket);
       }
-      if (!viewer && !authentication && Number.isFinite(sourceHz) && sourceHz>0)
+      if (!viewer && (!authentication || unified) && Number.isFinite(sourceHz) && sourceHz>0)
         lib.func('void ur_source_hz(void *, double)')(pointer,sourceHz);
-      // This also guards the pre-login and ordinary lock-screen viewers.
-      // Their relay permits only the original, zero-padded ping and ACK.
+      // The separate login relay permits only the original ping and ACK.
+      // A carried endpoint enables recovery after its first desktop IDR.
       if (viewer && authentication===false) enableStillRecovery?.(pointer);
       if (audio===true && authentication===false && trialMode===undefined && enableAudio) {
         try { enableAudio(pointer); } catch { /* Audio is non-fatal to video. */ }
@@ -462,34 +494,53 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
           bytes=>winLogin.receive(pointer,bytes,bytes.length),
           out=>winLogin.feedback(pointer,out,out.length),()=>check(true),windowsHost);
       }
-      const buffer=authentication?null:Buffer.alloc(4096);
-      if (!authentication) timer=setInterval(()=>{
-        check();
-        if (!pointer || authentication) return;
-        const size=metrics(pointer,buffer,buffer.length);
-        if (!size) return;
-        let sample;
-        try {sample=JSON.parse(buffer.toString('utf8',0,size));} catch {return;}
-        if (readBuffered()!==undefined) {
-          const fields=['tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes'];
-          for (const [i,key] of fields.entries()) {
-            const n=Number(counters.readBigUInt64LE(i*8));
-            if (Number.isSafeInteger(n)) sample[key]=n;
+      beginReports=()=>{
+        const buffer=Buffer.alloc(4096);
+        timer=setInterval(()=>{
+          check();
+          if (!pointer || authentication) return;
+          const size=metrics(pointer,buffer,buffer.length);
+          if (!size) return;
+          let sample;
+          try {sample=JSON.parse(buffer.toString('utf8',0,size));} catch {return;}
+          if (readBuffered()!==undefined) {
+            const fields=['tcpPackets','tcpRetransmits','tcpRetransmitBytes','tcpBufferedBytes'];
+            for (const [i,key] of fields.entries()) {
+              const n=Number(counters.readBigUInt64LE(i*8));
+              if (Number.isSafeInteger(n)) sample[key]=n;
+            }
           }
-        }
-        relay?.sample(sample);
-        // Wait briefly for the matching host report on the control path.
-        // Only the diagnostic event is deferred. Decoder credit, presentation,
-        // input and the actual measurement timestamps stay on the fast path.
-        if (!viewer) onSample(sample);
-        else pendingReport=setTimeout(()=>{if (pointer) onSample(sample);},80);
-      },1000);
+          relay?.sample(sample);
+          // Wait briefly for the matching host report on the control path.
+          // Only the diagnostic event is deferred. Decoder credit, presentation,
+          // input and the actual measurement timestamps stay on the fast path.
+          if (!viewer) onSample(sample);
+          else pendingReport=setTimeout(()=>{if (pointer) onSample(sample);},80);
+        },1000);
+      };
+      if (!authentication) beginReports();
     } catch (error) {
       stop();
       throw error;
     }
     const sessionHandle={
       stop,
+      ...(unified?{
+        holdForUnlock(){
+          return !viewer && pointer && authentication && ready ? Number(lockedStream.hold(pointer)) : 0;
+        },
+        resumeDesktop(first,options){
+          if (!pointer || !authentication || !ready || !Number.isSafeInteger(first) || first<2 ||
+              options.role!==role || options.authentication!==false || options.hdr===true ||
+              !['width','height','fps','kbps','codec'].every(key=>options.format[key]===format[key]) ||
+              !lockedStream.resume(pointer,first,options.localCursor===true,options.audio===true)) return false;
+          authentication=loginViewer=ready=false;
+          ({onReady,onError,onSample}=options);
+          relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe:null,socket:{}});
+          beginReports();
+          return true;
+        }
+      }:{}),
       ...(directMode ? {directTls:true,...(!viewer?{directPort:boundPort}:{})} : {}),
       ...(trialMode===undefined?{}:{
         visibility() {
@@ -545,7 +596,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         } catch { return 0; }
       },
       input(mark=0) {
-        if (!pointer || authentication || !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
+        if (!pointer || authentication || (unified && !ready) ||
+            !Number.isInteger(mark) || mark<0 || mark>0xffffffff) return 0;
         return input(pointer,mark);
       },
       sync(enabled) { if (pointer && viewer && !authentication && typeof enabled==='boolean') sync(pointer,enabled); },
@@ -594,6 +646,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
   Object.defineProperty(launch,'directTlsHost',{value:hasDirectHost});
   Object.defineProperty(launch,'directTlsViewer',{value:hasDirectViewer});
+  Object.defineProperty(launch,'lockedCapture',{value:!!lockedStream});
   Object.defineProperty(launch,'loginHost',{value:hasWinHost});
   Object.defineProperty(launch,'winLoginAvailable',{value:()=>hasWinHost && winHost.available()===true});
   Object.defineProperty(launch,'loginViewer',{get(){

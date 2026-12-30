@@ -1305,7 +1305,7 @@ std::shared_ptr<DirectTls> DirectTls::create() {
 }
 
 bool Channel::openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort) {
-    if (fd >= 0 || direct || status() != waiting || !stats.enabled() || !boundPort) return false;
+    if (fd >= 0 || direct || status() != waiting || !boundPort || !directEligible()) return false;
     auto tls = DirectTls::create();
     if (!tls || !tls->openServer(cfg, boundPort)) return false;
     direct = std::move(tls);
@@ -1313,7 +1313,7 @@ bool Channel::openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort) {
 }
 
 bool Channel::openDirectViewer(const DirectTlsConfig &cfg) {
-    if (fd >= 0 || direct || status() != waiting || !stats.enabled()) return false;
+    if (fd >= 0 || direct || status() != waiting || !directEligible()) return false;
     auto tls = DirectTls::create();
     if (!tls || !tls->openClient(cfg)) return false;
     direct = std::move(tls);

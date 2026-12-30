@@ -112,6 +112,22 @@ SCContentFilter *ur_login_filter(SCShareableContent *content,SCDisplay *source,p
 }
 
 #ifndef UR_SYSTEM_LOGIN_ONLY
+// A locked Aqua host can continue only on its own unlocked console. The
+// login selector already matched this process's UID while the user was locked.
+UR_CONSOLE bool ur_owns_desktop() {
+    @autoreleasepool {
+        NSDictionary *state=CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *uid=state[(__bridge id)kCGSessionUserIDKey];
+        id locked=state[@"CGSSessionScreenIsLocked"];
+        return getuid()>=501 && getuid()==geteuid() && uid &&
+            CFGetTypeID((__bridge CFTypeRef)uid)==CFNumberGetTypeID() &&
+            !CFNumberIsFloatType((__bridge CFNumberRef)uid) && uid.longLongValue==getuid() &&
+            state[(__bridge id)kCGSessionOnConsoleKey]==(__bridge id)kCFBooleanTrue &&
+            state[(__bridge id)kCGSessionLoginDoneKey]==(__bridge id)kCFBooleanTrue &&
+            (!locked || locked==(__bridge id)kCFBooleanFalse);
+    }
+}
+
 UR_CONSOLE int ur_console_inventory(bool begin) {
     if (!begin) return probe.load();
     @autoreleasepool {

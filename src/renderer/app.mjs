@@ -334,8 +334,8 @@ export function bootApp() {
   const {command,listen,winServiceAction}=window.uni;
   let session,media,history,loginRequest,exportChunks,platform,hudOverlaySupported,panel;
   let loginAllowed=false;
-  // A preview approval belongs to one authenticated link. The desktop
-  // handoff creates a new link, even when the peer is the same Mac.
+  // A preview approval belongs to one login stream. A desktop handoff
+  // always changes the local session id, even on the same control socket.
   const loginMatches=()=>loginAllowed && !!loginRequest && loginRequest.id===session?.id &&
     loginRequest.peer===session.peer?.id &&
     (platform!=='win32' || (loginRequest.started===session.loginStartedMs &&

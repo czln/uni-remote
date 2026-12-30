@@ -70,6 +70,10 @@ function macConsole(packaged) {
       if (result<0) return {available:false,reason:['pending','unavailable','denied','not-locked'][-result-1]||'unknown'};
       return {available:true,primary:!!(result&1),loginWindow:!!(result&2),signedByApple:!!(result&4),covering:!!(result&8),verifiedOwner:!!(result&16)};
     }};
+    try {
+      const ownsDesktop=lib.func('bool ur_owns_desktop()');
+      base.ownsDesktop=()=>ownsDesktop()===true;
+    } catch { /* An older library keeps the fresh-connection handoff. */ }
     // The inventory is also used by the viewer. Only a host needs the
     // restricted window selector, bound from this exact production/dev library.
     try {

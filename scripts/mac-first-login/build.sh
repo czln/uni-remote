@@ -25,8 +25,28 @@ if [[ ! -d "$sdk" ]]; then sdk=$(xcrun --sdk macosx --show-sdk-path); fi
 cc=(xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations
     -isysroot "$sdk" -arch arm64 -mmacosx-version-min=14.4 -fobjc-arc -fvisibility=hidden -Inative/mac -I"$module")
 swift=(xcrun swiftc -sdk "$sdk" -target arm64-apple-macosx14.4 -O -warnings-as-errors -module-cache-path "$out/SwiftCache")
-"${cc[@]}" -DUR_SYSTEM_LOGIN_ONLY -DUR_WINDOW_PREVIEW=1 "$module"/{PeerCode,Agent,Wire}.mm \
-    native/mac/preview/MacWindow.mm native/mac/{Host,Encoder,Channel,Metrics,Console}.mm \
+agent_cc=("${cc[@]}" -DUR_SYSTEM_LOGIN_ONLY -DUR_WINDOW_PREVIEW=1)
+objects="$dir/agent-objects"
+mkdir "$objects"
+for source in "$module"/{PeerCode,Agent,Wire}.mm native/mac/preview/MacWindow.mm \
+    native/mac/{Host,Encoder,Channel,Metrics,Console}.mm; do
+    "${agent_cc[@]}" -c "$source" -o "$objects/$(basename "$source" .mm).o"
+done
+# Keep session posting out of every other module, especially keyboard
+# delivery. The click adapter cannot create keys, warp a cursor or use AX
+# actions. Its only event constructors are for the two left-button edges.
+nm -uj "$objects"/*.o > "$dir/core-imports"
+"${agent_cc[@]}" -c "$module/SessionClick.mm" -o "$objects/SessionClick.o"
+nm -uj "$objects/SessionClick.o" > "$dir/click-imports"
+if grep -qx _CGEventPost "$dir/core-imports" ||
+   grep -Eq '^_(CGEventCreate(KeyboardEvent|ScrollWheelEvent.*)?|CGEventPostTo.*|CGEventSetType|CGWarp.*|AXUIElement(PerformAction|SetAttributeValue|PostKeyboardEvent))$' "$dir/click-imports" ||
+   grep -Eq 'kCGHIDEventTap|kCGAnnotatedSessionEventTap' "$module/SessionClick.mm"; then
+    echo 'Unexpected login event delivery path' >&2
+    exit 1
+fi
+grep -qx _CGEventPost "$dir/click-imports"
+grep -qx _AXUIElementCopyElementAtPosition "$dir/click-imports"
+"${agent_cc[@]}" "$objects"/*.o \
     -framework Foundation -framework AppKit -framework ApplicationServices -framework Security \
     -framework CoreGraphics -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -framework IOKit -o "$agent"
@@ -40,7 +60,7 @@ done
 # Build guards cover the complete, direct imports of each executable.
 nm -uj "$agent" > "$dir/agent-symbols"
 nm -uj "$dir/$broker" > "$dir/broker-symbols"
-if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|CGEventPost|CGEventTapCreate|CGConfigure.*|CGDisplaySetDisplayMode|exec.*|system|popen)$' "$dir/agent-symbols" ||
+if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|CGEventTapCreate.*|CGWarp.*|AXUIElement(PerformAction|SetAttributeValue|PostKeyboardEvent)|CGConfigure.*|CGDisplaySetDisplayMode|exec.*|system|popen)$' "$dir/agent-symbols" ||
    grep -Eq '^_(CGEvent.*|CGWindow.*|CGDisplay.*|AX.*|exec.*|system|popen|OBJC_CLASS_\$_(SCStream|NSApplication))$' "$dir/broker-symbols"; then
     echo 'Unexpected cross-process capability' >&2
     exit 1

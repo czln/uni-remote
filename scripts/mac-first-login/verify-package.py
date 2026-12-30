@@ -13,8 +13,8 @@ from xml.etree import ElementTree
 HERE = Path(__file__).resolve().parent
 OUT = HERE.parents[1] / "work/first-login"
 PKG = "Uni-Remote-First-Login.pkg"
-VERSION = "1.0.9"
-BUILD = "10"
+VERSION = "1.0.10"
+BUILD = "21"
 ID = "local.uniremote.firstlogin"
 BASE = f"PrivilegedHelperTools/{ID}"
 APP = f"{BASE}/UniLoginAgent.app"
@@ -106,6 +106,12 @@ def verify_signatures(root):
         item, identifier = root / obj, ID + "." + suffix
         require(run("/usr/bin/lipo", "-archs", root / executable).stdout.strip() == b"arm64",
                 "只接受 arm64 原生二进制程序")
+        layout = run("/usr/bin/otool", "-l", root / executable).stdout.decode()
+        sections = re.findall(r"^\s*sectname (\S+)\s+segname (\S+)$", layout, re.M)
+        require(sections and [(name, segment) for name, segment in sections
+                              if name == "__cgpreloginapp" or segment == "__CGPreLoginApp"] ==
+                ([("__cgpreloginapp", "__CGPreLoginApp")] if suffix == "agent" else []),
+                "登录前图形代理标记缺失、重复或出现在错误的组件中")
         result = run("/usr/bin/codesign", "-dvvv", "--entitlements", "-", item)
         require(not result.stdout or plistlib.loads(result.stdout) == {}, "助手不能携带额外授权")
         team = signed_identity(result.stderr.decode(), identifier)

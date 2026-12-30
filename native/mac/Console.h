@@ -5,6 +5,9 @@
 extern "C" {
 #endif
 int ur_console_flags(void);
+#ifndef UR_SYSTEM_LOGIN_ONLY
+bool ur_owns_desktop(void);
+#endif
 bool ur_console_matches(bool authentication);
 // Read only. Never ask powerd to declare remote user activity.
 int ur_output_state(void);

@@ -16,3 +16,12 @@ if nm -uj "$out/check" | grep -E '_getifaddrs|_SCDynamicStoreCopyConsoleUser|_CG
     exit 1
 fi
 "$out/check"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -mmacosx-version-min=14.4 -isysroot "$sdk" -O2 \
+  -arch arm64 -fobjc-arc -Inative/mac -Inative/mac/first-login -DUR_SYSTEM_LOGIN_ONLY -DUR_WINDOW_PREVIEW=1 \
+  scripts/mac-first-login/session-click-tests.mm -framework Foundation -framework CoreGraphics -o "$out/click"
+nm -uj "$out/click" > "$out/click-imports"
+if grep -Eq '^_(AX.*|CGEventPost.*|CGWarp.*|CGEventTap.*|CGEventCreateKeyboardEvent|CGDisplay.*|CGWindow.*|CGSession.*|NSApplication.*|ur_console.*|socket)$' "$out/click-imports"; then
+    echo 'Unexpected live session interface in click fixture' >&2
+    exit 1
+fi
+"$out/click"

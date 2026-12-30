@@ -13,5 +13,6 @@
                         ended:(dispatch_block_t)ended;
 - (instancetype)init NS_UNAVAILABLE;
 - (void)start;
+- (uint64_t)acknowledged;
 - (void)stop;
 @end

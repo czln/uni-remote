@@ -12,15 +12,24 @@
 #include "preview/Headless.h"
 #include "Endpoints.hpp"
 #include "LoginInput.hpp"
+#include "LoginClick.hpp"
+#include "NoticeTransition.hpp"
 #include "PeerCode.h"
 #include "Surface.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <os/log.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
+// Declare the role on the signed LoginWindow executable itself, never on
+// the network service or a shared library. WindowServer consults this
+// Mach-O section independently of launchd's LimitLoadToSessionType.
+[[gnu::used,gnu::section("__CGPreLoginApp,__cgpreloginapp")]]
+constexpr unsigned char loginWindowRole=0;
+
 bool permitted() {
     return ur_console_matches(true) && CGPreflightScreenCaptureAccess() &&
            CGPreflightPostEventAccess() && AXIsProcessTrusted();
@@ -87,11 +96,13 @@ CGDirectDisplayID loginOutput() {
     uint64_t _wakeTicket;
     bool _detached;
     IOPMAssertionID _activity;
-    void (^_pending)(NSFileHandle *,uint32_t,uint32_t);
+    URSurfaceReply _pending;
     preview::LoginOutput _headless;
     unsigned _windowRetries;
     CGDirectDisplayID _display;
     CGRect _bounds;
+    preview::Window _window;
+    ur::login::LoginPointer _pointer;
     ur::Link _link;
     URHost *_host;
     URLoginInput _input;
@@ -117,31 +128,56 @@ CGDirectDisplayID loginOutput() {
          (URDrawableTarget([self selectedOutput]) && (!_display || [self selectedOutput]==_display)));
 }
 
-- (BOOL)send:(URAction)action key:(uint32_t)key x:(double)x y:(double)y
-    shift:(bool)shift drag:(bool)drag {
-    // Revalidate the specific signed system target immediately before delivery.
-    // A disappearing surface cannot redirect an event to the user desktop.
-    if (!_host || !_confirmed || !permitted() || !URDrawableTarget(_display) || _display!=[self selectedOutput] ||
-        !CGRectEqualToRect(_bounds,CGDisplayBounds(_display))) return NO;
-    CGEventRef event=nullptr;
+- (BOOL)inputBound {
+    // loginOwnerPID rechecks the signed login window, any notice, and
+    // their exact position in the current frame's window stack.
+    return _host && _confirmed && _window.pid>1 && permitted() &&
+        URDrawableTarget(_display) && _display==[self selectedOutput] &&
+        CGRectEqualToRect(_bounds,CGDisplayBounds(_display)) &&
+        (!_headless.live() || _headless.matches(_display)) && [_host loginOwnerPID]==_window.pid &&
+        (!_window.notice || ![_host loginInputFloor]);
+}
+
+- (BOOL)send:(URAction)action key:(uint32_t)key x:(double)x y:(double)y shift:(bool)shift {
+    // Keys and drags stay pinned to the verified login process. In
+    // particular, the session click path cannot receive a keyboard event.
     if (action==URAction::keyDown || action==URAction::keyUp) {
         if (!URLoginKey(key)) return NO;
-        event=CGEventCreateKeyboardEvent(nullptr,CGKeyCode(key),action==URAction::keyDown);
-    } else {
-        const CGPoint point=CGPointMake(_bounds.origin.x+std::min(_bounds.size.width-1,std::floor(x*_bounds.size.width)),
-                                       _bounds.origin.y+std::min(_bounds.size.height-1,std::floor(y*_bounds.size.height)));
-        const auto type=action==URAction::press ? kCGEventLeftMouseDown :
-            action==URAction::release ? kCGEventLeftMouseUp : drag?kCGEventLeftMouseDragged:kCGEventMouseMoved;
-        event=CGEventCreateMouseEvent(nullptr,type,point,kCGMouseButtonLeft);
-        if (event && action!=URAction::move) CGEventSetIntegerValueField(event,kCGMouseEventClickState,1);
+        auto event=CGEventCreateKeyboardEvent(nullptr,CGKeyCode(key),action==URAction::keyDown);
+        if (!event) return NO;
+        CGEventSetFlags(event,shift?kCGEventFlagMaskShift:0);
+        const bool bound=[self inputBound];
+        if (bound) CGEventPostToPid(_window.pid,event);
+        CFRelease(event);
+        return bound;
     }
-    if (!event) return NO;
-    CGEventSetFlags(event,shift?kCGEventFlagMaskShift:0);
-    const pid_t target=[_host loginOwnerPID];
-    const bool deliver=target>1 && (!_headless.live() || _headless.matches(_display)) && URDrawableTarget(_display);
-    if (deliver) CGEventPostToPid(target,event);
-    CFRelease(event);
-    return deliver;
+    const auto point=preview::pointerPoint(_window.bounds,x,y);
+    if (!point || ![self inputBound]) return NO;
+    return _pointer.handle(_window,action,*point,shift,ur::nowUS(),
+        [self](URAction type,preview::PointerPoint p,bool shifted) {
+            const auto kind=type==URAction::press ? kCGEventLeftMouseDown :
+                type==URAction::release ? kCGEventLeftMouseUp : kCGEventLeftMouseDragged;
+            auto event=CGEventCreateMouseEvent(nullptr,kind,CGPointMake(p.x,p.y),kCGMouseButtonLeft);
+            if (!event) return false;
+            if (type!=URAction::move) CGEventSetIntegerValueField(event,kCGMouseEventClickState,1);
+            CGEventSetFlags(event,shifted?kCGEventFlagMaskShift:0);
+            const bool ok=[self inputBound];
+            if (ok) CGEventPostToPid(self->_window.pid,event);
+            CFRelease(event);
+            return ok;
+        },[self](const ur::login::Click& click) {
+            const auto ticket=self->_ticket,started=ur::nowUS();
+            return ur::login::submitSessionClick(self->_window,click,^bool{
+                return ticket && self->_ticket==ticket && self->_playing && self->_link &&
+                    self->_link->status()==ur::running && [self inputBound] && ur::nowUS()-started<500000;
+            });
+        });
+}
+
+- (void)cancelPendingClick {
+    if (_pointer.needsRelease()) return;
+    _pointer.clear();
+    _input.cancelPointer();
 }
 
 - (void)finish:(uint64_t)ticket {
@@ -149,24 +185,25 @@ CGDirectDisplayID loginOutput() {
     _ticket=0;_playing=false;
     auto pending=_pending;
     _pending=nil;
+    [self cancelPendingClick];
     if (!permitted() || !URDrawableTarget(_display) || (_headless.live() && !_headless.matches(_display)))
         _input.clear();
-    else _input.reset([self](URAction type,uint32_t key,double x,double y,bool shift,bool drag) {
-        return [self send:type key:key x:x y:y shift:shift drag:drag];
+    else _input.reset([self](URAction type,uint32_t key,double x,double y,bool shift,bool) {
+        return [self send:type key:key x:x y:y shift:shift];
     });
     _confirmed=false;
     [_host stop];
     _host=nil;
     if (_link) _link->stop();
     _link.reset();
-    _display=0;_bounds=CGRectZero;
+    _display=0;_bounds=CGRectZero;_window={};_pointer.clear();
     _headless.stop();
     [self releaseActivity];
     if (pending && _canOfferWake && permitted() && URReadPhysicalState()==URPhysicalSleeping &&
         CGMainDisplayID()==_sleepingMain) {
         _wakeTicket=ticket;
-        pending(nil,0,URNeedsWake);
-    } else if (pending) pending(nil,0,0);
+        pending(nil,0,URNeedsWake,NO);
+    } else if (pending) pending(nil,0,0,NO);
     _canOfferWake=false;
 }
 
@@ -196,7 +233,11 @@ CGDirectDisplayID loginOutput() {
         return;
     }
     if (!choice.source || !choice.source->output || choice.source->output->id!=display ||
-        preview::checkBoundWindow(*choice.source)!=1) return [self finish:ticket];
+        preview::checkBoundWindow(*choice.source)!=1) {
+        os_log_error(OS_LOG_DEFAULT,"Uni Remote login selection failed (reason %{public}u)",
+                     unsigned(choice.reason));
+        return [self finish:ticket];
+    }
     const auto bounds=choice.source->window.bounds;
     const auto size=preview::previewSize(bounds);
     if (!size || bounds.x!=std::trunc(bounds.x) || bounds.y!=std::trunc(bounds.y) ||
@@ -204,6 +245,7 @@ CGDirectDisplayID loginOutput() {
         return [self finish:ticket];
     _display=display;
     _bounds=CGRectMake(bounds.x,bounds.y,bounds.w,bounds.h);
+    _window=choice.source->window;
     if ([self selectedOutput]!=display || !CGRectEqualToRect(_bounds,CGDisplayBounds(display)))
         return [self finish:ticket];
     _link=std::make_shared<ur::Channel>(
@@ -216,7 +258,7 @@ CGDirectDisplayID loginOutput() {
     if (!_host || ![self valid:ticket]) return [self finish:ticket];
     auto reply=_pending;
     _pending=nil;
-    reply(pipe,size->width,size->height);
+    reply(pipe,size->width,size->height,_window.notice.has_value());
 }
 
 - (void)selectOutput:(uint64_t)ticket attempts:(int)attempts {
@@ -273,19 +315,18 @@ CGDirectDisplayID loginOutput() {
     });
 }
 
-- (void)prepare:(uint64_t)ticket displayMode:(uint32_t)mode
-    reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
+- (void)prepare:(uint64_t)ticket displayMode:(uint32_t)mode reply:(URSurfaceReply)reply {
     dispatch_async(dispatch_get_main_queue(),^{
         const bool wake=(mode&URConfirmedWake)!=0;
         const auto selected=mode&~URConfirmedWake;
         if (!self->_registered || self->_ending || self->_ticket || !ticket ||
             ticket<=self->_lastTicket || selected>URLoginModeCount || !permitted() ||
             (wake && (!self->_wakeTicket || self->_wakeTicket!=self->_lastTicket ||
-                      self->_sleepingMain!=CGMainDisplayID()))) {reply(nil,0,0);return;}
+                      self->_sleepingMain!=CGMainDisplayID()))) {reply(nil,0,0,NO);return;}
         self->_wakeTicket=0;
         const auto state=URReadPhysicalState();
-        if (!selected && state==URPhysicalDetached) {reply(nil,0,URMissingPhysical);return;}
-        if (state==URPhysicalUnknown || state==URPhysicalNoMain) {reply(nil,0,0);return;}
+        if (!selected && state==URPhysicalDetached) {reply(nil,0,URMissingPhysical,NO);return;}
+        if (state==URPhysicalUnknown || state==URPhysicalNoMain) {reply(nil,0,0,NO);return;}
         self->_detached=state==URPhysicalDetached;
         self->_canOfferWake=!wake && state==URPhysicalSleeping;
         self->_sleepingMain=CGMainDisplayID();
@@ -340,21 +381,35 @@ CGDirectDisplayID loginOutput() {
     });
 }
 
+- (BOOL)discardNoticeInput:(uint64_t)frame {
+    return ur::login::NoticeTransition::reconcile(_window,[_host loginInputFloor],frame,[self] {
+        // Do not synthesize a release, replay a click, or inherit modifiers
+        // from the two-window surface. The signed login PID stays pinned.
+        self->_pointer.clear();
+        self->_input.clear();
+    });
+}
+
 - (void)input:(uint64_t)ticket action:(uint32_t)action key:(uint32_t)key
-    x:(double)x y:(double)y reply:(void (^)(BOOL))reply {
+    x:(double)x y:(double)y acknowledged:(uint64_t)frame reply:(void (^)(BOOL))reply {
     dispatch_async(dispatch_get_main_queue(),^{
         if (![self valid:ticket] || !self->_playing || !self->_link ||
             self->_link->status()!=ur::running || !self->_host) { reply(NO);return; }
+        if ([self discardNoticeInput:frame]) { reply(YES);return; }
+        if (URAction(action)==URAction::reset) [self cancelPendingClick];
         // Only the registered broker can call this endpoint. It requires
         // the viewer's explicit watching confirmation before forwarding input.
         // A reset or malformed event cannot confirm a new surface.
-        bool ok=self->_input.handle(URAction(action),key,x,y,[self](URAction type,uint32_t k,double u,double v,bool shift,bool drag) {
+        bool ok=self->_input.handle(URAction(action),key,x,y,[self](URAction type,uint32_t k,double u,double v,bool shift,bool) {
             if (!self->_confirmed) {
                 if (![self->_host confirmLoginSurface]) return false;
                 self->_confirmed=true;
             }
-            return bool([self send:type key:k x:u y:v shift:shift drag:drag]);
+            return bool([self send:type key:k x:u y:v shift:shift]);
         });
+        // The notice may have disappeared during the AX hit test. Recheck
+        // the binding without retrying the event or requesting a handoff.
+        if (!ok && self->_window.notice && ![self inputBound] && [self discardNoticeInput:frame]) ok=true;
         if (!ok) [self finish:ticket];
         reply(ok);
     });
@@ -396,6 +451,12 @@ CGDirectDisplayID loginOutput() {
         dispatch_async(dispatch_get_main_queue(),^{
             if (!accepted || !permitted()) { [self end];return; }
             self->_registered=true;
+            // Non-interactive capability check, once per agent. A private
+            // state table probes WindowServer access without creating or
+            // posting any input, querying keyboard state or opening a UI.
+            auto probe=CGEventSourceCreate(kCGEventSourceStatePrivate);
+            os_log(OS_LOG_DEFAULT,"Uni Remote login event source available: %{public}d",int(probe!=nullptr));
+            if (probe) CFRelease(probe);
         });
     }];
 }

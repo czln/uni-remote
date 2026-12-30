@@ -21,7 +21,8 @@ public:
         clear();
         return ok;
     }
-    void clear() { held.reset();button=false;lastX=lastY=0; }
+    void cancelPointer() { button=false;lastX=lastY=0; }
+    void clear() { held.reset();cancelPointer(); }
     template<typename Emit> bool handle(URAction action,uint32_t key,double x,double y,const Emit& emit) {
         if (action==URAction::reset) return !key && x==0 && y==0 && reset(emit);
         if (action==URAction::keyDown || action==URAction::keyUp) {

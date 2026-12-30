@@ -1,6 +1,7 @@
 // Pure-C++ offline unit tests for preview::classifyOverlay.
 // Zero Apple framework dependencies; assertions must remain enabled.
 #include "preview/OverlayPolicy.hpp"
+#include "preview/Wallpaper.hpp"
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -159,12 +160,51 @@ void testLockScreenNotificationRejected() {
            OverlayKind::none);
 }
 
+void testLockedWallpaper() {
+    using namespace preview;
+    constexpr int64_t desktop=-2147483623;
+    constexpr Rect bounds{-1920,0,1920,1080};
+    const Source original{Role::lockedAqua,501,Output{1,bounds,true,true,false,false},
+                          Window{11,101,bounds,true,true,true},Strategy::existingOutput};
+    const Wallpaper wallpaper{{22,102,bounds},desktop-2};
+    assert(wallpaper.eligible(original,desktop));
+    auto source=original;
+    source.strategy=Strategy::currentMain;
+    assert(wallpaper.eligible(source,desktop));
+    source.role=Role::loginWindow;
+    assert(!wallpaper.eligible(source,desktop));
+    source=original;source.output.reset();
+    assert(!wallpaper.eligible(source,desktop));
+    source=original;source.window.verified=false;
+    assert(!wallpaper.eligible(source,desktop));
+    source=original;source.output->bounds.x++;
+    assert(!wallpaper.eligible(source,desktop));
+    source=original;source.window.owner=Owner::securityAgent;
+    assert(!wallpaper.eligible(source,desktop));
+    for (const auto wrong:{desktop-3,desktop-1,desktop+1,kDockLayer,kCursorLayer}) {
+        auto bad=wallpaper;bad.layer=wrong;
+        assert(!bad.eligible(original,desktop));
+    }
+    auto changed=wallpaper;changed.target.bounds.x++;
+    assert(!changed.eligible(original,desktop));
+    changed=wallpaper;changed.target.pid=original.window.pid;
+    assert(!changed.eligible(original,desktop));
+    const auto login=original.window.login(),wall=wallpaper.target;
+    const Target both[]{wall,login},reverse[]{login,wall},duplicate[]{wall,wall},third[]{login,wall,login};
+    assert(wallpaper.matchesFilter(original,both) && wallpaper.matchesFilter(original,reverse));
+    assert(!wallpaper.matchesFilter(original,duplicate) && !wallpaper.matchesFilter(original,third));
+    assert(!wallpaper.matchesFilter(original,{both,1}));
+    assert(!original.window.matchesFilter(both));
+    assert(pointerOwner(login,{},PointerPoint{-200,50})==login.pid);
+}
+
 } // namespace
 
 int main() {
     testSystemCursor();
     testLockScreenNotificationAllowed();
     testLockScreenNotificationRejected();
-    std::puts("PASS OverlayPolicy classifyOverlay unit tests");
+    testLockedWallpaper();
+    std::puts("PASS overlay and restricted lock wallpaper policy");
     return 0;
 }

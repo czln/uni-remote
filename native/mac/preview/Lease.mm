@@ -123,13 +123,35 @@ extern "C" __attribute__((visibility("default"))) int ur_prepare_window(int acti
     }
 }
 
-std::optional<preview::Source> preview::takePreparedWindow(int width,int height) {
+namespace {
+std::optional<preview::Source> takeSource() {
     if (!NSThread.isMainThread || !slot.reported || slot.status!=1 || !slot.source) return {};
     const auto choice=*slot.source;
     const auto deadline=slot.deadline;
     slot.clear(-17);
-    if (now()>=deadline || previewSize(choice.window.bounds)!=Size{width,height} ||
-        choice.role!=Role::lockedAqua || checkBoundWindow(choice)!=1) return {};
+    if (now()>=deadline || choice.role!=Role::lockedAqua || checkBoundWindow(choice)!=1) return {};
     if (headless.live() && (!choice.output || !headless.matches(choice.output->id))) return {};
     return choice;
+}
+}
+std::optional<preview::Source> preview::takePreparedWindow(int width,int height) {
+    auto source=takeSource();
+    if (!source || previewSize(source->window.bounds)!=Size{width,height}) return {};
+    return source;
+}
+
+std::optional<preview::Source> preview::takeLockedDisplay(CGDirectDisplayID display,int width,int height) {
+    // The desktop display owner outlives this short window lease. Do not
+    // inherit a login-only display, an extension, or an arbitrary new main.
+    auto source=takeSource();
+    if (!source || headless.live() || !source->output || source->strategy!=Strategy::currentMain ||
+        source->output->id!=display || display!=CGMainDisplayID() ||
+        source->window.bounds!=source->output->bounds) return {};
+    auto mode=CGDisplayCopyDisplayMode(display);
+    if (!mode) return {};
+    const auto w=CGDisplayModeGetPixelWidth(mode),h=CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    if (width<16 || height<16 || width>3840 || height>2160 || size_t(width)>w || size_t(height)>h ||
+        std::abs(double(width)*h-double(height)*w)>2*double(std::max(w,h))) return {};
+    return source;
 }

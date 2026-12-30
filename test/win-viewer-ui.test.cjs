@@ -424,6 +424,37 @@ async function loginFixture(t) {
   return {...fx,id,activation,update,click,start,stream};
 }
 
+test('a notice leaves the visible login form interactive after confirmation',async t=>{
+  const {get,video,update,click,start,stream,calls}=await loginFixture(t);
+  const notice={firstLogin:true,systemNotice:true};
+  update({firstLogin:true});
+  start();
+  stream(notice);
+  assert.equal(get('login-kind').textContent,'macOS 首次登录');
+  assert.match(get('login-input-hint').textContent,/系统提示/);
+  assert.equal(get('confirm-login-surface').hidden,false);
+  fire(video,'keydown',{code:'KeyZ'});
+  assert.equal(calls('input').length,0);
+  click('confirm-login-surface');
+  stream({...notice,loginControl:true});
+  assert.match(get('login-control-on').textContent,/键鼠已启用/);
+  video.setPointerCapture=()=>{};
+  const point={button:0,pointerId:1,clientX:640,clientY:713.5};
+  fire(video,'pointerdown',{...point,buttons:1});
+  fire(video,'pointerup',{...point,buttons:0});
+  fire(video,'keydown',{code:'KeyZ'});
+  fire(video,'keyup',{code:'KeyZ'});
+  assert.deepEqual(calls('input').map(([,e])=>e),[
+    {type:'button',button:0,down:true,x:.5,y:.9},
+    {type:'button',button:0,down:false,x:.5,y:.9},
+    {type:'key',code:'KeyZ',down:true},
+    {type:'key',code:'KeyZ',down:false}
+  ]);
+  stream({firstLogin:true,loginControl:false});
+  assert.equal(get('login-kind').textContent,'macOS 首次登录');
+  assert.doesNotMatch(get('login-input-hint').textContent,/系统提示/);
+});
+
 for (const opts of [{platform:'win32'},{platform:'darwin'},{platform:'darwin',viewerProfile:true}]) {
   test('a live wake challenge requires a real click in '+JSON.stringify(opts),async t=>{
     const {update,click,calls,activation,get,id,start}=await loginFixture(t);
@@ -446,6 +477,78 @@ for (const opts of [{platform:'win32'},{platform:'darwin'},{platform:'darwin',vi
     assert.equal(calls('wakeDisplay').length,1);
   });
 }
+
+for (const firstLogin of [false,true]) test('Mac keeps the remote stage inert until desktop video, firstLogin='+firstLogin,async t=>{
+  const {get,render,begin,video,calls}=await fixture(t);
+  const show=session=>render({platform:'darwin',canViewLogin:true,session,fullscreen:true});
+  const locked={id:'login',role:'viewer',host:mac.host,peer:mac,phase:'handoff',
+    authentication:true,firstLogin,desktopTransition:'verifying'};
+  show(locked);
+  const waiting=()=>{
+    assert.equal(get('stage').hidden,false);
+    assert.equal(get('overlay').hidden,true);
+    assert.equal(get('viewer-name').textContent,mac.name);
+    assert.equal(get('desktop-transition').hidden,false);
+    assert.equal(get('confirm-login-surface').hidden,true);
+    assert.equal(get('login-control-on').hidden,true);
+    assert.equal(get('perf-toggle').hidden,true);
+    assert.equal(video.inert,true);
+    fire(video,'keydown',{code:'KeyA'});
+    fire(video,'keyup',{code:'KeyA'});
+    assert.equal(calls('input').length,0);
+  };
+  waiting();
+  assert.match(get('desktop-transition').textContent,/确认登录/);
+  if (firstLogin) {
+    show({...locked,id:'next',desktopTransition:'opening'});
+    waiting();
+  }
+  const active=desktop(mac);
+  show({...active,phase:'negotiating',desktopTransition:'opening',video:undefined});
+  begin(active);
+  waiting();
+  assert.match(get('desktop-transition').textContent,/进入桌面/);
+  show(active);
+  assert.equal(get('stage').hidden,false);
+  assert.equal(get('overlay').hidden,true);
+  assert.equal(get('desktop-transition').hidden,true);
+  assert.equal(get('perf-toggle').hidden,false);
+  assert.equal(video.inert,false);
+  assert.equal(calls('stop').length,0);
+  show(locked);
+  get('end').onclick();
+  assert.equal(calls('stop').at(-1)?.[2],locked.id);
+});
+
+test('in-place Mac unlock keeps the layer visible and the stage inert until the desktop is presented',async t=>{
+  const {get,render,video,calls,begin}=await fixture(t);
+  const show=session=>render({platform:'darwin',canViewLogin:true,session,fullscreen:true});
+  const active=desktop(mac);
+  for (const desktopTransition of ['verifying','opening']) {
+    const verifying=desktopTransition==='verifying';
+    show({...active,authentication:verifying,desktopTransition,keepPicture:true,video:undefined,
+      id:verifying?'locked':active.id,phase:verifying?'handoff':'negotiating'});
+    assert.equal(get('stage').hidden,false);
+    assert.equal(get('overlay').hidden,true);
+    assert.equal(get('desktop-transition').hidden,true);
+    assert.equal(get('confirm-login-surface').hidden,true);
+    assert.equal(get('login-control-on').hidden,false);
+    assert.match(get('login-control-on').textContent,verifying?/确认登录/:/进入桌面/);
+    assert.equal(get('perf-toggle').hidden,true);
+    assert.equal(video.inert,true);
+    fire(video,'keydown',{code:'KeyA'});
+    fire(video,'keyup',{code:'KeyA'});
+    assert.equal(calls('input').length,0);
+  }
+  begin(active);
+  show(active);
+  assert.equal(get('login-control-on').hidden,true);
+  assert.equal(video.inert,false);
+  assert.equal(calls('stop').length,0);
+  show({...active,phase:'negotiating',desktopTransition:'opening',keepPicture:true});
+  get('end').onclick();
+  assert.equal(calls('stop').at(-1)?.[2],active.id);
+});
 
 test('Windows previews a remembered Mac, explicitly enables input and clears authentication on handoff',async t=>{
   const {id,activation,update,get,click,start,stream,calls,layout,video,hud,resize,listener,canvasAttempts,render,begin}=await loginFixture(t);
