@@ -5,8 +5,7 @@ const {allowed,PORT} = require('./discovery.cjs');
 const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
 const {resolveFormat,validateFormat,loginFrameUnavailableMessage,isLoginFrameUnavailable}=require('./native-video.cjs');
 const {t,translateKnownMessage}=require('../shared/i18n-main.mjs');
-const LOGIN_MS=120000, HANDOFF_MS=8000, REDIAL_MS=450;
-const DESKTOP_START_MS=30000, DESKTOP_ATTEMPTS=16, MAX_REDIAL_MS=2000;
+const REDIAL_MS=450, MAX_REDIAL_MS=2000;
 const NEAR_4K=[3520,1980];
 const near4kError=()=>t('main.session.near4kUnsupported');
 const HDR_FALLBACK_REASONS=new Set(['mac-virtual','host-sdr']);
@@ -130,8 +129,24 @@ class Controller {
     if (!this.state.enabled || this.active || !this.isLocal(host)) return session.close(t('main.session.cannotAcceptNow'));
     this.attach(session,'host',host);
   }
-  // One authenticated connection owns this permission. Recheck both clocks
-  // because the main loop may not yet have delivered its expiration timer.
+  trustedLoginPeer(peerId,role,platform) {
+    try {
+      if (typeof this.pairing.trustedLoginPeer==='function')
+        return this.pairing.trustedLoginPeer(peerId,role,platform)===true;
+      // Windows can have separate, outbound-only pins while SYSTEM hosts.
+      // A list of ordinary sharing approvals is insufficient in that mode.
+      return this.state.platform!=='win32' && this.pairing.trusted().some(peer=>peer.id===peerId);
+    } catch {return false;}
+  }
+  canControlLogin(video) {
+    if (!loginVisible(video)) return false;
+    // Windows reports the first present before Chromium has published the
+    // login viewport. Require its unmasked, foreground surface for input.
+    if (this.state.platform!=='win32') return true;
+    try {return video?.loginCanControl?.()===true;} catch {return false;}
+  }
+  // Consent belongs to one live, authenticated connection. Operator time
+  // is independent of the heartbeat and of the media setup watchdog.
   liveLogin(c) {
     const {link,view}=c;
     try {
@@ -140,8 +155,8 @@ class Controller {
         link.ready && link.loginRequired===true && link.trustedReconnect===true &&
         link.nativeVideo===true && link.lockScreen===true && !!c.loginPeer && link.peerId===c.loginPeer &&
         (view.role==='viewer' ? c.requested : view.role==='host' && this.state.enabled && c.offered) &&
-        this.now()<c.loginExpires && Date.now()<view.loginDeadlineMs &&
-        this.pairing.trusted().some(peer=>peer.id===c.loginPeer);
+        c.loginStarted===view.loginStartedMs &&
+        this.trustedLoginPeer(c.loginPeer,view.role,link.peer?.platform);
     } catch {return false;}
   }
   confirmedLogin(c) {
@@ -153,24 +168,15 @@ class Controller {
   }
   mayResume(host,handoff) {
     try {
-      if (handoff.firstLogin) {
+      if (handoff.addresses!==undefined) {
         // Discovery can veto an address change, never redirect a retry.
-        if (this.state.devices.some(d=>d.id===handoff.target
+        if (this.state.devices?.some(d=>d.id===handoff.target
           ? d.host!==host || d.port!==handoff.port : d.host===host && d.port===handoff.port)) return false;
         if (handoff.addresses!==JSON.stringify([...(this.state.addresses||[])].sort())) return false;
       }
-      return this.now()<handoff.expires && this.canResume() && this.isLocal(host) &&
-        this.pairing.trusted().some(p=>p.id===handoff.target);
+      return this.canResume() && this.isLocal(host) &&
+        this.trustedLoginPeer(handoff.target,'viewer',handoff.peer?.platform);
     } catch {return false;}
-  }
-  limitHandoff(handoff,ms) {
-    clearTimeout(handoff.deadline);
-    handoff.expires=this.now()+ms;
-    handoff.deadline=setTimeout(()=>{
-      if (this.active?.handoff!==handoff) return;
-      this.stop(this.active.loginFrameLost ? loginFrameUnavailableMessage() :
-        handoff.firstLogin ? t('main.session.desktopStartTimeout') : t('main.session.loginHandoffTimeout'));
-    },ms);
   }
   finish(current,message) {
     if (this.active!==current) return;
@@ -184,7 +190,7 @@ class Controller {
     this.onEnd(current.view.role);
     this.update();
   }
-  attach(link,role,host,settings,port,resume) {
+  attach(link,role,host,settings,port,resume,reconfigured=false) {
     let requested=settings;
     const winViewer=role==='viewer' && this.state.platform==='win32';
     // A capability belongs only to this authenticated connection. In particular
@@ -195,7 +201,13 @@ class Controller {
     const view=resume ? {id,role,host,phase:'handoff',authentication:true,peer:resume.peer,
         ...(resume.firstLogin?{firstLogin:true}:{})}
       : {id,role,host,phase:'connecting',peer:{name:host,platform:''}};
-    const current=this.active={id,link,view,handoff:resume};
+    const current=this.active={id,link,view,handoff:resume,reconfigured};
+    const handlers=[];
+    const listen=(name,handler)=>{handlers.push([name,handler]);link.on(name,handler);};
+    const retire=()=>{
+      for (const [name,handler] of handlers) link.off(name,handler);
+      handlers.length=0;
+    };
     const canTrial=(name,selected)=>this.active===current && !!this.native?.trialLib &&
       !view.authentication && this.trialAllowed?.(role,link)===true &&
       require('./flash-profile.cjs').eligible(link,selected,name);
@@ -211,12 +223,13 @@ class Controller {
       current.winVddHdrArmed=false;
       try { this.native?.winVddSetHdr?.(false); } catch {}
     };
-    link.on('close',reason=>{
+    listen('close',reason=>{
       if (this.active!==current) return;
+      current.waitWake?.(false);
+      current.waitWake=null;
       delete view.loginControl;
       delete view.hostDesktopState;
       clearTimeout(current.timeout);
-      clearTimeout(current.authDeadline);
       const released=releaseOnClose(current.input,current.resetFailed);
       if (role==='viewer' && view.authentication && current.video?.loginBlank?.()) current.loginFrameLost=true;
       current.video?.stop();
@@ -224,16 +237,13 @@ class Controller {
       if (!released) return this.finish(current,t('main.session.releaseInputFailed'));
       const handoff=current.handoff;
       const initial=current.resume && role==='viewer' && link.peerId && handoff;
-      const retry=resume?.firstLogin && handoff===resume && !current.cancelled &&
-        !link.peerId && link.connectionRefused===true;
+      const retry=resume && handoff===resume && !current.cancelled &&
+        !link.peerId && (link.connectionRefused===true || link.connectUnavailable===true);
       if (!initial && !retry)
         return this.finish(current,current.loginFrameLost && !current.localStop ? loginFrameUnavailableMessage() :
           current.remoteError || (current.localStop ? '' : reason));
-      if (retry && handoff.attempts>=DESKTOP_ATTEMPTS)
-        return this.finish(current,t('main.session.desktopStartTimeout'));
-
-      // No media or credentials cross this boundary. Keep one cancellable
-      // handoff and one deadline even if the desktop service is still starting.
+      // Only transport failures before a peer speaks are retryable. A changed
+      // pin, an explicit refusal or a re-lock always ends the handoff.
       const pending=this.active={id,link,view,handoff,waiting:true};
       if (initial) {
         this.pendingResume=id;
@@ -243,7 +253,7 @@ class Controller {
       }
       this.update();
       if (this.active!==pending) return;
-      const backoff=Math.min(MAX_REDIAL_MS,REDIAL_MS*2**handoff.attempts);
+      const backoff=Math.min(MAX_REDIAL_MS,REDIAL_MS*2**Math.min(3,handoff.attempts));
       handoff.redial=setTimeout(()=>{
         if (this.active!==pending) return;
         if (!this.mayResume(host,handoff))
@@ -256,16 +266,27 @@ class Controller {
         } catch {this.finish(pending,t('main.session.unlockedReconnect'));}
       },backoff);
     });
-    link.on('pair',({code,peer})=>{
+    listen('pair',({code,peer})=>{
       if (requested?.trial) return link.close(t('main.session.trialNoNewPair'));
       if (resume) return link.close(t('main.session.trustChangedCancelResume'));
       if (unsupported()) return link.close(near4kError());
       show('pairing',peer,code);
       this.onPair(role);
     });
-    function authorizeLogin() {
-      return !winViewer && link.trustedReconnect===true && link.lockScreen===true && link.nativeVideo===true;
-    }
+    const authorizeLogin=()=>{
+      if (link.trustedReconnect!==true || link.lockScreen!==true || link.nativeVideo!==true) return false;
+      if (this.state.platform==='win32' || link.peer?.platform==='win32') {
+        const viewer=role==='viewer';
+        const windowsSource=viewer ? link.peer?.platform==='win32' : this.state.platform==='win32';
+        const source=windowsSource
+          ? link.windowsLock===true && !link.firstLogin && (viewer || this.native?.loginHost===true)
+          : (viewer ? link.peer?.platform==='darwin' : this.state.platform==='darwin' && !link.firstLogin);
+        return source && (!winViewer || this.native?.loginViewer===true) &&
+          this.manualLoginConfirmation && typeof this.pairing?.trustedLoginPeer==='function' &&
+          !!link.peerId && link.peer?.id===link.peerId && this.trustedLoginPeer(link.peerId,role,link.peer.platform);
+      }
+      return true;
+    };
     const canSuggest=()=>this.active===current && link.ready && view.authentication &&
       link.loginRequired===true && !link.firstLogin && link.displayHints===true &&
       link.independentDisplay===true && authorizeLogin();
@@ -277,6 +298,20 @@ class Controller {
         if (current.trial) return link.close(t('main.session.trialNoFirstFrame'));
         link.close(t('main.session.noFirstFrame'));
       },current.trial && !view.authentication ? 85000 : 25000);
+    };
+    current.askWake=()=>{
+      if (this.active!==current || !link.ready || role!=='host' || view.phase!=='negotiating' ||
+          current.waitWake || current.gotDescription || this.state.platform!=='darwin' || !this.state.enabled)
+        return Promise.resolve(false);
+      clearTimeout(current.timeout);
+      current.wakeToken=randomUUID();
+      return new Promise(resolve=>{
+        current.waitWake=resolve;
+        if (link.send({type:'wakeRequired',token:current.wakeToken})===false) {
+          current.waitWake=null;
+          resolve(false);
+        }
+      });
     };
     const startViewer=()=>{
       if (this.active!==current || !link.ready || role!=='viewer' || current.requested) return;
@@ -315,7 +350,7 @@ class Controller {
       const wantDirectTls=!view.authentication && !current.trial &&
         (this.native?.directTlsViewer ?? this.native?.directTls)===true &&
         typeof link.directMediaMaterial==='function';
-      if (winViewer && !wantDirectTls) return link.close(t('main.session.winViewerDirectRequired'));
+      if (winViewer && !view.authentication && !wantDirectTls) return link.close(t('main.session.winViewerDirectRequired'));
       if (wantDirectTls) current.directTlsRequested=true;
       const wantAudio=!view.authentication && !current.trial && requested.audio!==false &&
         this.native?.audioViewer===true && link.nativeAudio===true;
@@ -327,7 +362,9 @@ class Controller {
       if (wantDesktopState) current.desktopStateNegotiated=true;
       // "metal" is the original native HEVC protocol identifier on both
       // platforms. The local renderer is reported independently in metrics.
+      current.reconfigurable=!view.authentication && !current.trial && link.displayRecovery===true;
       const sent=link.send({type:'start',settings,stats:!view.authentication,...auth,...fallback,
+        ...(current.reconfigurable?{displayRecovery:true}:{}),
         ...(current.trial?{trial:current.trial}:{}),video:'metal',
         ...(wantDirectTls?{directTls:true}:{}),
         ...(wantAudio?{audio:true}:{}),
@@ -336,7 +373,7 @@ class Controller {
       if (sent===false) return link.close(t('main.session.cannotOpenNativeVideo'));
       if (this.active===current) this.emit('begin',{id,role,settings,...auth,native:true});
     };
-    link.on('ready',()=>{
+    const ready=()=>{
       if (this.active!==current) return;
       if (winViewer && this.native?.directTlsViewer!==true)
         return link.close(t('main.session.winViewerUnavailable'));
@@ -348,6 +385,7 @@ class Controller {
         return link.close(t('main.session.firstLoginNeedsTrust'));
       if (resume) {
         if (link.peerId!==resume.target || !link.trustedReconnect || !link.nativeVideo ||
+            (winViewer && (link.peer?.platform!==resume.peer?.platform || link.peer.id!==resume.target)) ||
             link.loginRequired || !this.mayResume(host,resume))
           return link.close(t('main.session.sessionUnverifiedCancelResume'));
         clearTimeout(resume.deadline);
@@ -363,18 +401,18 @@ class Controller {
         if (!authorizeLogin()) return link.close(t('main.session.lockScreenNeedsTrust'));
         if (unsupported()) return link.close(near4kError());
         view.authentication=true;
+        if (link.windowsLock===true) view.windowsLock=true;
         if (link.firstLogin===true) {
           view.firstLogin=true;
           current.addresses=JSON.stringify([...(this.state.addresses||[])].sort());
         }
-        view.loginDeadlineMs=Date.now()+LOGIN_MS;
+        view.loginStartedMs=Date.now();
         if (this.manualLoginConfirmation) {
           current.manualLogin=true;
           current.loginPeer=link.peerId;
-          current.loginExpires=this.now()+LOGIN_MS;
+          current.loginStarted=view.loginStartedMs;
           view.loginControl=false;
         }
-        current.authDeadline=setTimeout(()=>link.close(t('main.session.loginTimeout')),LOGIN_MS);
         if (role==='viewer') current.openLogin=code=>{
           if (code!=null) {
             const option=current.choices?.find(r=>r.code===code);
@@ -399,22 +437,105 @@ class Controller {
       else {
         show('negotiating');
         startDeadline();
-        this.onPair(role);
+        if (!reconfigured) this.onPair(role);
       }
-    });
-    link.on('latency',raw=>{
+    };
+    listen('ready',ready);
+    listen('latency',raw=>{
       if (this.active!==current || !link.ready || view.authentication || role!=='viewer') return;
       const ms=sanitizeControlRtt(raw);
       if (ms!==null) this.emit('controlRtt',{id,ms});
     });
-    link.on('loginMediaEnded',()=>{
+    listen('loginMediaEnded',()=>{
       if (this.active!==current) return;
       if (role==='viewer' && view.authentication && !current.mediaReady && current.gotDescription)
         return this.stop(loginFrameUnavailableMessage());
       this.endLoginMedia(role==='viewer' && current.video?.loginBlank?.()===true);
     });
-    link.on('message',msg=>{
+    // Keep the authenticated control link, including a one-time approval.
+    // The viewer's acknowledgement drains input sent for the old coordinate
+    // space before the host accepts a new start and new media proof.
+    const rebuild=token=>{
+      if (this.active!==current || !link.ready || !current.reconfigurable || view.authentication ||
+          !link.beginDisplayEpoch?.(token)) return this.stop(t('main.session.sessionUnverifiedCancelResume'));
+      this.onEnd(role,{resuming:true});
       if (this.active!==current || !link.ready) return;
+      if (role==='viewer' && link.send({type:'displayResetAck',token})===false)
+        return this.stop(t('main.session.cannotOpenNativeVideo'));
+      retire();
+      this.attach(link,role,host,requested,port,null,true);
+    };
+    const pause=()=>{
+      if (current.resetting) return;
+      current.resetting=true;
+      clearTimeout(current.timeout);
+      // Release keys while the original source is still valid on a media
+      // interruption. A changed output or console has already frozen input.
+      const released=releaseOnClose(current.input,current.resetFailed);
+      current.input?.freeze?.();
+      if (!released) return this.stop(t('main.session.releaseInputFailed'));
+      const video=current.video;
+      current.video=null;
+      current.input=null;
+      delete view.video;
+      view.phase='reconfiguring';
+      this.update();
+      video?.stop();
+    };
+    current.recoverDisplay=()=>{
+      if (this.active!==current || !link.ready || !current.reconfigurable ||
+          view.authentication || !(current.mediaReady || (role==='host' && current.offered)) || current.trial) return false;
+      if (current.resetting) return true;
+      if (role==='host') {
+        current.resetToken=randomUUID();
+        if (link.send({type:'displayReset',token:current.resetToken})===false) return false;
+      } else if (link.send({type:'displayInterrupted'})===false) return false;
+      pause();
+      return true;
+    };
+    listen('desktopMediaEnded',()=>{
+      if (this.active!==current || !link.ready || current.resetting) return;
+      if (!current.mediaReady || !current.recoverDisplay()) this.stop(t('main.mediaTls.interrupted'));
+    });
+    listen('message',msg=>{
+      if (this.active!==current || !link.ready) return;
+      if (current.reconfigurable && !view.authentication) {
+        if (role==='viewer' && msg.type==='displayReset' && typeof msg.token==='string' &&
+            /^[a-f0-9-]{36}$/.test(msg.token)) {
+          pause();
+          return rebuild(msg.token);
+        }
+        if (role==='host' && msg.type==='displayResetAck' && current.resetting && msg.token===current.resetToken)
+          return rebuild(msg.token);
+        if (role==='host' && msg.type==='displayInterrupted' && current.offered) {
+          if (!current.recoverDisplay()) this.stop(t('main.mediaTls.interrupted'));
+          return;
+        }
+        if (current.resetting && msg.type!=='failure') return;
+      }
+      if (role==='viewer' && msg.type==='wakeRequired' && link.peer?.platform==='darwin' &&
+          view.phase==='negotiating' && current.requested && !current.gotDescription &&
+          typeof msg.token==='string' && /^[a-f0-9-]{36}$/.test(msg.token)) {
+        clearTimeout(current.timeout);
+        current.acceptWake=()=>{
+          if (this.active!==current || !link.ready || view.phase!=='wake' ||
+              (view.authentication && !authorizeLogin())) return;
+          current.acceptWake=null;
+          show('negotiating');
+          startDeadline();
+          if (link.send({type:'wakeConfirmed',token:msg.token})===false) this.stop(t('main.outputPolicy.sleep'));
+        };
+        show('wake');
+        return;
+      }
+      if (role==='host' && msg.type==='wakeConfirmed' && current.waitWake && msg.token===current.wakeToken &&
+          !current.gotDescription && view.phase==='negotiating') {
+        const complete=current.waitWake;
+        current.waitWake=current.wakeToken=null;
+        startDeadline();
+        complete(true);
+        return;
+      }
       const fail = error=>{
         if (this.active!==current) return;
         link.send({type:'failure',message:error.message});
@@ -532,16 +653,11 @@ class Controller {
         current.loginFrameLost=false;
         this.endLoginMedia();
         if (this.active!==current || !link.ready) return;
-        if (view.firstLogin) {
-          // The boot service has positively confirmed console ownership. Only
-          // now may the signed-in user's separate desktop service take longer.
-          const handoff=current.handoff;
-          handoff.firstLogin=true;
-          handoff.port=port;
-          handoff.addresses=current.addresses;
-          if (!this.mayResume(host,handoff)) return link.close(t('main.session.cannotVerifyDesktopResume'));
-          this.limitHandoff(handoff,DESKTOP_START_MS);
-        }
+        const handoff=current.handoff;
+        handoff.firstLogin=!!view.firstLogin;
+        handoff.port=port;
+        handoff.addresses=current.addresses??JSON.stringify([...(this.state.addresses||[])].sort());
+        if (!this.mayResume(host,handoff)) return link.close(t('main.session.cannotVerifyDesktopResume'));
         if (link.send({type:'consoleConfirmed'})===false) return link.close(t('main.session.cannotConfirmLoginState'));
         current.resume=true;
         current.localStop=true;
@@ -560,7 +676,7 @@ class Controller {
         link.send({type:'hostDesktopState',state:next});
       };
       const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort,audio,hdr)=>{
-        const alive=()=>this.active===current && link.ready;
+        const alive=()=>this.active===current && link.ready && !current.resetting;
         const hostPlatform=this.state?.platform || process.platform;
         const makeOptions=extra=>({role,format,
           ...(latestFrame?{latestFrame:true}:{}),
@@ -579,6 +695,8 @@ class Controller {
           ...extra,
           onError:error=>{
             if (!alive()) return;
+            if (!view.authentication && current.mediaReady && [-1,-2].includes(error?.nativeStatus) &&
+                current.recoverDisplay()) return;
             if (role==='viewer' && view.authentication && isLoginFrameUnavailable(error)) {
               if (!current.mediaReady) return this.stop(loginFrameUnavailableMessage());
               return this.endLoginMedia(true);
@@ -594,8 +712,7 @@ class Controller {
             if (role==='viewer' && !view.authentication && !current.trial) link.sampleDesktopRtt?.();
             if (current.manualLogin) {
               if (!this.liveLogin(current)) return this.stop(t('main.session.loginAuthExpired'));
-              // The preview is ready. Keep the original two-minute limit,
-              // but do not use the first-frame deadline for user consent.
+              // The preview is ready. Human confirmation has no timer.
               clearTimeout(current.timeout);
             } else if (role==='viewer' && link.send({type:'watching'})===false) {
               return link.close(t('main.session.cannotOpenNativeVideo'));
@@ -615,8 +732,13 @@ class Controller {
           current.video=this.native(makeOptions({directTls,...(directPort?{directPort}:{})}));
           return current.video?.directPort;
         }
+        if (view.authentication && !authorizeLogin()) throw Error(t('main.session.trustExpired'));
         const opened=link.openVideo(socket=>{
           if (!alive()) return socket.destroy();
+          if (view.authentication && !authorizeLogin()) {
+            socket.destroy();
+            return link.close(t('main.session.trustExpired'));
+          }
           try {
             const options=makeOptions({socket});
             if (current.trial) {
@@ -644,11 +766,14 @@ class Controller {
           if ((msg.authentication===true)!==!!view.authentication || (msg.virtual===true)!==!!settings.virtual)
             throw Error(t('main.session.displayTypeMismatch'));
           const format=validateFormat(settings,msg.format);
+          if (view.authentication && format.kbps!==40000)
+            throw Error(t('main.nativeVideo.invalidLoginParams'));
           if (settings.virtual && (format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps))
             throw Error(t('main.session.virtualModeNotAppliedViewer'));
           current.gotDescription=true;
           const directPort=msg.directPort;
-          if (winViewer && directPort===undefined) throw Error(t('main.session.winViewerDirectRequired'));
+          if (winViewer && !view.authentication && directPort===undefined)
+            throw Error(t('main.session.winViewerDirectRequired'));
           let directMaterial;
           if (directPort!==undefined) {
             directMaterial=link.directMediaMaterial?.();
@@ -696,6 +821,7 @@ class Controller {
       }
       if (role==='host' && msg.type==='start' && !current.starting) {
         current.starting=true;
+        current.reconfigurable=!view.authentication && !msg.trial && link.displayRecovery===true && msg.displayRecovery===true;
         current.statsRequested=!view.authentication && msg.stats===true;
         if (!!view.authentication!==(msg.authentication===true)) return fail(Error(t('main.session.recheckSystemState')));
         let loginMode;
@@ -754,6 +880,7 @@ class Controller {
             return;
           }
           current.input=source.input;
+          current.displayChanged=source.displayChanged;
           const format=resolveFormat(settings,source.display);
           if (settings.virtual) {
             if (!source.virtual || format.width!==settings.width || format.height!==settings.height || format.fps!==settings.fps)
@@ -847,7 +974,13 @@ class Controller {
           }
         } catch (err) {
           if (view.authentication) this.endLoginMedia();
-          else fail(err);
+          else {
+            // An input turn can observe a hot plug before Electron's event.
+            // Drop that event and recover only a verified topology change.
+            let changed=false;
+            try {changed=current.displayChanged?.()===true;} catch {}
+            if (!changed || !current.recoverDisplay()) fail(err);
+          }
         }
         return;
       }
@@ -881,7 +1014,11 @@ class Controller {
       }
       link.close(t('main.session.invalidMessage'));
     });
-    this.update();
+    if (reconfigured) ready();
+    else this.update();
+  }
+  recoverDisplay() {
+    return this.active?.recoverDisplay?.()===true;
   }
   command(id,action,payload) {
     const c=this.active;
@@ -890,19 +1027,24 @@ class Controller {
     if (action==='approve' && view.phase==='pairing' && link.approve(payload===true)) {
       view.phase='waiting'; this.update(); return;
     }
-    if (!link.ready || view.phase==='handoff') return;
+    if (!link.ready || view.phase==='handoff' || c.resetting) return;
+    if (action==='wakeDisplay' && payload===null && view.role==='viewer' && view.phase==='wake') {
+      c.acceptWake?.();return;
+    }
     if (action==='openLogin' && view.authentication && view.phase==='login' && view.role==='viewer') {
       c.openLogin?.(payload); return;
     }
     if (action==='confirmLoginSurface') {
       if (!c.manualLogin || payload!==null || view.role!=='viewer' || view.phase!=='streaming' ||
           c.confirming || view.loginControl===true) return;
-      if (!this.liveLogin(c) || !loginVisible(c.video)) return this.stop(loginFrameUnavailableMessage());
+      if (this.state.platform==='win32' && this.liveLogin(c) && c.video?.loginLayoutPending?.()===true)
+        return this.update(); // Require a fresh click after the redraw.
+      if (!this.liveLogin(c) || !this.canControlLogin(c.video)) return this.stop(loginFrameUnavailableMessage());
       c.confirming=true;
       let sent=false;
       try {sent=link.send({type:'watching',loginControl:true})!==false;} catch {}
       if (this.active!==c) return;
-      if (!sent || view.phase!=='streaming' || !this.liveLogin(c) || !loginVisible(c.video))
+      if (!sent || view.phase!=='streaming' || !this.liveLogin(c) || !this.canControlLogin(c.video))
         return this.stop(t('main.session.loginSurfaceConfirmFailed'));
       view.loginControl=true;
       this.update();
@@ -949,7 +1091,16 @@ class Controller {
         // A reset contains no user data and may be needed after focus loss.
         // Never forward renderer-supplied fields on this privileged path.
         if (payload?.type==='reset') return link.send({type:'input',event:{type:'reset'}});
-        if (!c.mediaReady || !loginVisible(c.video)) return this.endLoginMedia(true);
+        // A new window size needs a successful present of its own. Never
+        // queue input for later playback or treat a resize as an unlock.
+        if (this.state.platform==='win32' && c.mediaReady && c.video?.loginLayoutPending?.()===true) {
+          if (c.loginInputPaused) return;
+          c.loginInputPaused=true;
+          if (link.send({type:'input',event:{type:'reset'}})===false) this.stop(t('main.session.resetInputFailed'));
+          return;
+        }
+        c.loginInputPaused=false;
+        if (!c.mediaReady || !this.canControlLogin(c.video)) return this.endLoginMedia(true);
         return link.send({type:'input',event:payload});
       }
       const mark=c.native && payload?.type!=='reset' && c.video?.input?.();
@@ -973,18 +1124,17 @@ class Controller {
       if (!released) return this.stop(loginFrameUnavailableMessage());
     }
     delete c.view.video;
-    delete c.view.loginDeadlineMs;
-    clearTimeout(c.authDeadline);
+    delete c.view.loginStartedMs;
     if (!releaseOnClose(c.input,c.resetFailed)) return this.stop(t('main.session.loginInputReleaseFailed'));
     c.input=null;
     const video=c.video;
     c.video=null;
     video?.stop();
     if (this.active!==c) return;
-    // Losing video alone never proves a successful sign-in. Both modes
-    // get the same short deadline until the trusted host confirms it.
+    // Losing video alone never proves a successful sign-in.
     c.handoff={target:c.link.peerId,peer:c.view.peer,...(c.manualLogin?{confirmed:true}:{})};
-    this.limitHandoff(c.handoff,HANDOFF_MS);
+    // Only the trusted consoleReady event can begin redial. While waiting,
+    // keep observing the original link and let either side cancel.
     this.update();
   }
   consoleReady() {

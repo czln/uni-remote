@@ -447,7 +447,7 @@ test('all POSIX shell scripts pass /bin/sh -n syntax checks and enforce rollback
   assert(SCRIPTS.swapLaunch.includes('exit 33'));
   assert(SCRIPTS.swapLaunch.includes('exit 34'));
   assert(SCRIPTS.swapLaunch.includes('/usr/bin/open -g -n'));
-  assert(SCRIPTS.swapLaunch.includes('--background-host --detached-host'));
+  assert.match(SCRIPTS.swapLaunch,/--args --background-host\s*$/m);
   assert(SCRIPTS.swapLaunch.includes('/private/tmp/uni-login-review.$token'));
   assert(SCRIPTS.swapLaunch.includes('UR_SELF="$$" UR_EXE="$exe" /usr/bin/awk'));
 

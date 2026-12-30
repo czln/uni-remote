@@ -1,6 +1,5 @@
-// Only the signed Aqua host can explicitly opt in to recovering a console
-// whose physical cable has been removed while WindowServer was asleep.
-// Never used by the standby path, GUI diagnostics or the privileged agent.
+// Only the signed-in Aqua host can recover a detached console. A request
+// for an independent display is checked again against live hardware here.
 #if !defined(UR_WINDOW_PREVIEW) || defined(UR_SYSTEM_LOGIN_ONLY)
 #error "Detached console refresh is only for a signed-in Aqua host"
 #endif
@@ -14,38 +13,13 @@ namespace {
 IOPMAssertionID held=kIOPMNullAssertionID;
 uint32_t generation=0;
 
-// After locking, macOS can keep its no-monitor 'unkn'/'virt' placeholder
-// active while supplying only blank loginwindow frames. Never extend this
-// exception to another virtual screen, a built-in panel or a real sink.
-bool soleFallback() {
-    CGDirectDisplayID ids[2]{};
-    uint32_t n=0;
-    if (!NSThread.isMainThread || CGGetOnlineDisplayList(2,ids,&n)!=kCGErrorSuccess ||
-        n!=1 || !ids[0] || ids[0]!=CGMainDisplayID()) return false;
-    const auto d=ids[0];
-    if (!CGDisplayIsOnline(d) || !CGDisplayIsActive(d) || CGDisplayIsAsleep(d) ||
-        CGDisplayIsBuiltin(d) || CGDisplayIsInMirrorSet(d) ||
-        CGDisplayVendorNumber(d)!=0x756e6b6e || CGDisplayModelNumber(d)!=0x76697274) return false;
-    return CGGetActiveDisplayList(2,ids,&n)==kCGErrorSuccess && n==1 && ids[0]==d &&
-        CGMainDisplayID()==d && ur_physically_detached();
-}
-
-bool permitted() {
-    if (!NSThread.isMainThread || !ur_console_matches(true) ||
+bool permitted(bool locked) {
+    if (!NSThread.isMainThread || !ur_console_matches(locked) ||
         getuid()<501 || getuid()!=geteuid() ||
-        ![NSProcessInfo.processInfo.arguments containsObject:@"--detached-host"] ||
+        URReadPhysicalState()!=URPhysicalDetached ||
         !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) return false;
-    if (soleFallback()) return true;
-    // Otherwise require no drawable screen and at most one stale ID.
-    CGDirectDisplayID ids[2]{};
-    uint32_t count=0;
-    if (CGGetActiveDisplayList(2,ids,&count)!=kCGErrorSuccess || count ||
-        CGGetOnlineDisplayList(2,ids,&count)!=kCGErrorSuccess || count>1) return false;
-    if (count && (!ids[0] || CGMainDisplayID()!=ids[0] || !CGDisplayIsOnline(ids[0]) ||
-                  CGDisplayIsBuiltin(ids[0]) || CGDisplayIsInMirrorSet(ids[0]) ||
-                  CGDisplayIsActive(ids[0]) || !CGDisplayIsAsleep(ids[0]))) return false;
-    if (!count && CGMainDisplayID()) return false;
-    return ur_physically_detached();
+    if (URDetachedFallback()) return locked;
+    return URDormantDetachedOutput();
 }
 void closeActivity(uint32_t token) {
     if (!token || token!=generation || held==kIOPMNullAssertionID) return;
@@ -56,13 +30,13 @@ void closeActivity(uint32_t token) {
 }
 
 extern "C" __attribute__((visibility("default"))) bool ur_detached_fallback() {
-    return soleFallback();
+    return NSThread.isMainThread && URDetachedFallback();
 }
-extern "C" __attribute__((visibility("default"))) uint32_t ur_detached_refresh() {
+static uint32_t activity(CFStringRef reason) {
     @autoreleasepool {
-        if (held!=kIOPMNullAssertionID || !permitted()) return 0;
+        if (held!=kIOPMNullAssertionID) return 0;
         IOPMAssertionID assertion=kIOPMNullAssertionID;
-        if (IOPMAssertionDeclareUserActivity(CFSTR("Uni Remote detached login"),
+        if (IOPMAssertionDeclareUserActivity(reason,
             kIOPMUserActiveRemote,&assertion)!=kIOReturnSuccess || assertion==kIOPMNullAssertionID) return 0;
         held=assertion;
         if (++generation==0) ++generation;
@@ -72,6 +46,21 @@ extern "C" __attribute__((visibility("default"))) uint32_t ur_detached_refresh()
         });
         return token;
     }
+}
+extern "C" __attribute__((visibility("default"))) uint32_t ur_detached_refresh() {
+    return permitted(true) ? activity(CFSTR("Uni Remote detached login")) : 0;
+}
+extern "C" __attribute__((visibility("default"))) uint32_t ur_detached_desktop_refresh() {
+    return permitted(false) ? activity(CFSTR("Uni Remote detached desktop")) : 0;
+}
+// Called only for a fresh, explicit wake choice on the current connection.
+// Re-check the display and console after the human confirmation.
+extern "C" __attribute__((visibility("default"))) uint32_t ur_wake_physical(uint32_t main,bool locked) {
+    if (!NSThread.isMainThread || !ur_console_matches(locked) ||
+        !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess() ||
+        main!=CGMainDisplayID() || URReadPhysicalState()!=URPhysicalSleeping ||
+        main!=CGMainDisplayID()) return 0;
+    return activity(CFSTR("Uni Remote approved display wake"));
 }
 extern "C" __attribute__((visibility("default"))) void ur_detached_finish(uint32_t token) {
     if (NSThread.isMainThread) closeActivity(token);

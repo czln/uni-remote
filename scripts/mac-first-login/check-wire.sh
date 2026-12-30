@@ -7,17 +7,20 @@ node - <<'NODE'
 const fs=require('node:fs');
 const assert=require('node:assert/strict');
 const source=fs.readFileSync('src/main/input.cjs','utf8');
+const pointer=fs.readFileSync('src/renderer/pointer.mjs','utf8');
+const allowed=new Set(pointer.match(/const loginKeys=new Set\(`([\s\S]*?)`/)[1].trim().split(/\s+/));
 const expected=new Map();
 for (const [,names,values] of source.matchAll(/row\('([^']+)',\s*\[([\d,\s]+)\]/g)) {
     const namesByIndex=names.split(' '),numbers=values.split(',').map(Number);
     assert.equal(namesByIndex.length,numbers.length);
     namesByIndex.forEach((name,i)=>{
-        if (!/^(Control|Alt|Meta|F\d|Page|Home|End|Insert)/.test(name)) expected.set(name,numbers[i]);
+        if (allowed.has(name)) expected.set(name,numbers[i]);
     });
 }
 const native=fs.readFileSync('native/mac/first-login/Wire.mm','utf8');
 const entries=[...native.matchAll(/\{\s*@"(\w+)"\s*,\s*(\d+)\s*\}/g)].map(([,k,v])=>[k,Number(v)]);
-assert.equal(expected.size,76);
+assert.equal(allowed.size,76);
+assert.equal(expected.size,allowed.size);
 assert.equal(entries.length,expected.size);
 assert.equal(new Set(entries.map(pair=>pair[1])).size,expected.size);
 assert.deepEqual(new Map(entries),expected);

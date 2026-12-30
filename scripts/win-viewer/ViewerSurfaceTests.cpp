@@ -33,6 +33,7 @@ int main() {
         const HWND child = surface.handle();
         assert(child && GetParent(child) == parent);
         assert(!IsWindowVisible(child) && !IsWindowEnabled(child));
+        assert(!surface.loginSurfaceReady(false) && !surface.loginSurfaceReady(true));
         const auto style = GetWindowLongPtrW(child, GWL_EXSTYLE);
         assert((style & WS_EX_NOACTIVATE) && (style & WS_EX_TRANSPARENT));
         const auto initial = surface.size();
@@ -48,8 +49,14 @@ int main() {
         assert(!PtInRegion(mask, 900, 25));  // full-screen toolbar
         assert(PtInRegion(mask, 400, 400));
         DeleteObject(mask);
+        // A valid, unmasked login layout cannot turn a hidden parent into
+        // an authorized preview or an interactive window.
+        surface.layout(0, 51 * dip, 1280 * dip, 669 * dip, 0, 0, 0, 0);
+        const auto preview = surface.size();
+        assert(preview.revision > sized.revision);
+        assert(!surface.loginSurfaceReady(false) && !surface.loginSurfaceReady(true));
         surface.layout(0, 0, 1280 * dip, 720 * dip, 0, 0, 0, 0);
-        assert(surface.size().revision > sized.revision);
+        assert(surface.size().revision > preview.revision);
 
         // DXGI can synchronously query the child while the UI joins the
         // render thread. WM_NULL is a no-op sent only to this private HWND.
@@ -62,9 +69,11 @@ int main() {
         if (i) {
             assert(DestroyWindow(parent));
             assert(!surface.handle() && !surface.size().width && !surface.size().height);
+            assert(!surface.loginSurfaceReady(false) && !surface.loginSurfaceReady(true));
         }
         surface.close();
         surface.close();
+        assert(!surface.loginSurfaceReady(false) && !surface.loginSurfaceReady(true));
         assert(!IsWindow(child));
     }
     std::puts("PASS hidden video surface, input transparency, mask, UI join and parent teardown");

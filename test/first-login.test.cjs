@@ -23,6 +23,21 @@ function setup(t) {
   return {settings,state,dir};
 }
 
+test('one explicit confirmation for each trusted Mac or Windows controller',async t=>{
+  const {settings,state}=setup(t);
+  const second='c'.repeat(64);
+  state.trusted.push({id:second,platform:'win32',name:'PC'});
+  await settings.change(peer);
+  await settings.change(second);
+  assert.deepEqual(settings.read().enabledPeers,[peer,second]);
+  assert.equal(state.dialogs.length,2);
+  settings.revoke(peer);
+  assert.equal(settings.read().enabledPeer,second);
+  assert.ok(settings.active());
+  settings.revoke(second);
+  assert.equal(settings.active(),false);
+});
+
 test('enrollment requires the foreground, system readiness and a separate confirmation for a trusted Mac',async t=>{
   for (const field of ['installed','enabled','approved','ready','foreground','yes']) {
     const {settings,state}=setup(t);
@@ -34,7 +49,7 @@ test('enrollment requires the foreground, system readiness and a separate confir
   }
   const {settings,state}=setup(t);
   for (const value of [1,{},'z'.repeat(64),'c'.repeat(64)]) await settings.change(value);
-  state.trusted[0].platform='win32';
+  state.trusted[0].platform='unsupported';
   await settings.change(peer);
   assert.equal(state.dialogs.length,0);
   state.trusted[0].platform='darwin';

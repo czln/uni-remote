@@ -26,7 +26,7 @@ int positive(std::string_view arg) {
 // Sample (width/8,height/2) and (7*width/8,height/2) for stable dark
 // and bright neutral gray. The center stripe traverses the panel in 24 frames.
 template<class T>
-void draw(CVPixelBufferRef image, int width, int height, int frame) {
+void draw(CVPixelBufferRef image, int width, int height, int frame, std::string_view mode) {
     constexpr bool hdr = sizeof(T) == 2;
     constexpr T dark = hdr ? 128 << 6 : 32;
     constexpr T bright = hdr ? 573 << 6 : 210;
@@ -47,6 +47,15 @@ void draw(CVPixelBufferRef image, int width, int height, int frame) {
     const auto uvs = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
     for (int row = 0; row < height; ++row) {
         auto *p = reinterpret_cast<T *>(y + row * ys);
+        if (mode == "blank") {
+            std::fill_n(p, width, T{16});
+            continue;
+        }
+        if (mode == "detail") {
+            for (int col = 0; col < width; ++col)
+                p[col] = ((row / 48 + col / 48) % 2) ? bright : dark;
+            continue;
+        }
         std::fill(p, p + left, dark);
         std::fill(p + left, p + right, middle);
         std::fill(p + x, p + x + bar, stripe);
@@ -57,7 +66,7 @@ void draw(CVPixelBufferRef image, int width, int height, int frame) {
     }
 }
 
-bool generate(FILE *output, const ur::StreamFormat &fmt, int count) {
+bool generate(FILE *output, const ur::StreamFormat &fmt, int count, std::string_view mode) {
     std::atomic<bool> failed{false};
     std::mutex writeLock;
     uint64_t written = 0;
@@ -93,8 +102,8 @@ bool generate(FILE *output, const ur::StreamFormat &fmt, int count) {
                 CVPixelBufferRelease(image);
                 return false;
             }
-            if (fmt.hdr) draw<uint16_t>(image, fmt.width, fmt.height, i);
-            else draw<uint8_t>(image, fmt.width, fmt.height, i);
+            if (fmt.hdr) draw<uint16_t>(image, fmt.width, fmt.height, i, mode);
+            else draw<uint8_t>(image, fmt.width, fmt.height, i, mode);
             CVPixelBufferUnlockBaseAddress(image, 0);
             const auto t = ur::nowUS();
             const auto deadline = t + 2'000'000;
@@ -127,8 +136,8 @@ int main(int argc, char **argv) {
         const std::string_view mode = argc == 7 ? argv[6] : "";
         if (width < 16 || width > 3840 || height < 16 || height > 2160 || ((width | height) & 1) ||
             (fps != 30 && fps != 60 && fps != 120) || !frames || frames > 36000 ||
-            (mode != "sdr" && mode != "hdr")) {
-            std::fprintf(stderr, "Usage: GenerateMac <new-file> <width> <height> <fps> <frames> <sdr|hdr>\n");
+            (mode != "sdr" && mode != "hdr" && mode != "detail" && mode != "blank")) {
+            std::fprintf(stderr, "Usage: GenerateMac <new-file> <width> <height> <fps> <frames> <sdr|hdr|detail|blank>\n");
             return 64;
         }
         FILE *output = std::fopen(argv[1], "wbx");
@@ -137,7 +146,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         const int kbps = width * height > 4400000 ? (fps > 60 ? 100000 : 60000) : (fps > 60 ? 60000 : 40000);
-        const bool ok = generate(output, {width, height, fps, kbps, true, mode == "hdr"}, frames);
+        const bool ok = generate(output, {width, height, fps, kbps, true, mode == "hdr"}, frames, mode);
         if (std::fclose(output) || !ok) {
             std::remove(argv[1]);
             std::fprintf(stderr, "Failed to produce a complete HEVC sequence\n");

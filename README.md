@@ -10,8 +10,8 @@ Control a Windows PC or Mac from either platform on the same LAN. Uni Remote sup
 | :--- | :---: | :--- |
 | **macOS ⇄ macOS** | **Supported** | Apple Silicon Mac (macOS 14+), bidirectional viewer / host |
 | **macOS → Windows** | **Supported** | Apple Silicon Mac viewer connecting to native Windows 10 / 11 (x64) host |
-| **Windows → Windows** | **0.8.0 viewer preview** | Windows 10 / 11 x64 with D3D11 presentation |
-| **Windows → macOS** | **0.8.0 viewer preview** | Unlocked Mac desktops with optional Ctrl / Win key swap |
+| **Windows → Windows** | **Viewer preview** | Windows 10 / 11 x64 with D3D11 presentation |
+| **Windows → macOS** | **0.8.3 viewer preview** | Mac desktops and lock-screen access on remembered Macs, with optional Ctrl / Win key swap |
 
 ---
 
@@ -26,7 +26,7 @@ Control a Windows PC or Mac from either platform on the same LAN. Uni Remote sup
 - **System audio** uses ScreenCaptureKit and CoreAudio on Mac and WASAPI on Windows. Audio travels in 10 ms packets of 48 kHz, 16-bit stereo PCM. Audio sync is enabled by default. Use the session toolbar to mute or adjust the volume.
 - **Up to Full-Rate 4K 120Hz & Flexible Presets**: Built-in `1080p`, `2560 × 1600`, `3024 × 1964`, near-4K (`3520 × 1980`), and `4K` (`3840 × 2160`) presets at `30 / 60 / 120 FPS`, scaling smoothly to device codec capabilities and LAN conditions.
 - **True Fullscreen Direct-to-Display & Non-Shifting Floating Top Bar**: Native macOS fullscreen bypasses system window compositing to scan out physical pixels directly. A single-in-flight presentation gate eliminates 2-frame micro-burst drops at 4K 120Hz, and the live performance HUD composites within the same Metal render pass. Moving the pointer to the top edge reveals the floating navigation bar or status banners overlaid cleanly over the video — keeping the remote desktop stationary with zero layout shift, and immediately resuming unobstructed hardware Direct-to-Display once dismissed.
-- **Independent Virtual Primary Display & Windows Physical Display Off**: No HDMI dummy plug needed — automatically creates a virtual primary display matching your target resolution and refresh rate on headless Macs and Windows hosts (via the built-in zero-copy `UniVdd` IDDCX 1.10 virtual display driver) and restores the original display layout on disconnect. Windows hosts can also **automatically turn off physical displays** during a session and restore them on disconnect.
+- **Independent Virtual Primary Display & Windows Physical Display Off**: Adds an extended display beside an existing Mac primary. Creates a matching virtual primary on headless Macs and Windows hosts (via the built-in zero-copy `UniVdd` IDDCX 1.10 virtual display driver) and restores the original display layout on disconnect. Windows hosts can also **automatically turn off physical displays** during a session and restore them on disconnect.
 - **Windows System Service Mode (Full UAC Secure Desktop Support) & Non-Service Mode**: In Windows top-bar **Trust & Service**, switch with one click between **System Service Mode** (`NT AUTHORITY\SYSTEM` background service with zero-window security isolation, native viewing and clicking of UAC Secure Desktop prompts and elevated windows, automatically inheriting existing paired devices) and **Standard / Administrator Mode** (optional non-service mode with an upfront UAC notice; pauses video automatically on UAC Secure Desktop prompts with a real-time viewer banner and resumes cleanly once closed).
 - **Switchable Encoding Pipeline**: Switch on demand in bottom-bar **Advanced Settings** between **2-Frame Pipeline · Max FPS** for high-motion smoothness and **1-Frame Zero-Queue · Min Latency** for tightest responsiveness.
 - **Zero-Config Secure LAN Direct Connection, Bilingual UI & Tri-State Theme**: Automatic LAN discovery, mutual 8-digit pairing verification, and end-to-end TLS 1.3 encryption; includes a built-in **Bilingual UI (Follow System / English / Simplified Chinese)** switcher and **Follow System / Dark / Light** appearance themes in the top-right bar.
@@ -143,12 +143,24 @@ Control a Windows PC or Mac from either platform on the same LAN. Uni Remote sup
 
 ### Connecting from Windows
 
-1. Open `Uni Remote.exe` in your Windows desktop session and select a device or enter its address. You can leave local Host Access off. Viewing requires no elevation, system service or local virtual display driver. Unlock a Mac before connecting. The host must support native Direct TLS.
+1. Open `Uni Remote.exe` in your Windows desktop session and select a device or enter its address. You can leave local Host Access off. Viewing requires no elevation, system service or local virtual display driver. Desktop connections require native Direct TLS on the host.
 2. Physical key positions are preserved by default. Win maps to Command on Mac. Enable **Swap Ctrl and Win keys** under **Advanced Settings** to send Command with Ctrl and Control with Win. Windows may handle reserved shortcuts locally.
 3. If this PC already runs the system service, update and restart it or switch to user mode. The logged-in app owns the viewer. The service reserves the connection slot for one session in either direction and keeps your sharing preference on disconnect. New viewer approvals saved in service mode apply only to outbound connections.
 4. For HDR10, move the window to an HDR-enabled monitor before connecting. Start with 1080p at 60 FPS in SDR and adjust for your hardware. See [Windows viewer checks](scripts/win-viewer/README.md) for testing details.
 
+**Unlocking a remembered Mac** requires a Mac running macOS 15.2 or later. Pair while the Mac is unlocked, verify the code and choose to remember each other on both devices. Leave the Mac user signed in with Host Access enabled. When the Mac is locked, connect from macOS or Windows and select **View System Login**. Verify the Mac login screen, choose **Login Screen Visible — Enable Input**, then type the password in the system password field. If you lose the picture, stop typing and reconnect. The desktop reconnects automatically after unlock.
+
+**First graphical sign-in after a Mac restart** requires the [first-login components](scripts/mac-first-login/README.md) and their macOS permissions on the host. Enable **Launch at Login** and authorize each remembered Mac or Windows viewer separately in **Trust & Startup**. Each authorization can be revoked individually. The components run at the macOS login window. FileVault disk unlock at pre-boot is outside their reach.
+
+The Mac [checks its displays](docs/mac-unattended.md) at connection and again after unlock. When both peers support display recovery, a layout change pauses input, releases the old stream and reopens the selected desktop mode after the new layout settles.
+
+- **Physical Primary** shares the existing physical primary, including a MacBook’s built-in panel. Select Virtual Primary if no physical screen is attached.
+- **Virtual Primary** adds a temporary extended display alongside a physical primary and preserves the original layout. Only the extension is streamed after unlock. On a headless Mac it creates a virtual primary. Temporary displays are released on disconnect. Both displays share one user session, applications, pointer and keyboard focus.
+- **Sleeping secondary displays** leave an active primary available for sharing. Virtual Primary tries an extension first. Uni Remote asks before requesting a physical wake. Registering a display in macOS can itself wake an attached TV.
+
 ### Windows Host Notes
+
+**Windows lock screen access** requires System Service Mode. Mutually remembered Mac and Windows viewers can request the lock screen of a signed-in console user. Verify the Windows sign-in screen before enabling input. Windows authenticates the user. Uni Remote then reconnects with the requested desktop settings. This flow requires an existing console session.
 
 > [!IMPORTANT]
 > **Windows hosts support two operating modes: System Service Mode (recommended, full UAC support) and Standard / Administrator Mode**
@@ -205,7 +217,7 @@ When a viewer MacBook connects over 5 GHz Wi-Fi, periodic brief stutters or drop
 
 ## Additional Features
 
-- **Lock-Screen Reconnect & Launch at Login (macOS)**: Lock-screen hosting requires macOS 15.2 or later. From a trusted Mac running macOS 14 or later, reconnect to the locked host and confirm the live macOS login screen before enabling keyboard/mouse input to unlock (automatically capped at 1080p / 30 FPS with performance recording disabled during login). Enable **Launch at Login** under top-bar **Trust & Startup**.
+- **Lock-screen reconnect** keeps sign-in video at up to 1080p / 30 FPS with audio, HDR and performance recording disabled. On a live connection you can take your time to sign in. After the host confirms the transition, the viewer retries the same trusted desktop until it connects or you cancel. Changes to trust, identity or network can end the handoff.
 - **Bilingual UI (Follow System / English / Simplified Chinese)**: Switch the interface, native menus, and live performance HUD on the fly from the top-right bar alongside the theme switcher.
 - **Tri-State Appearance Theme**: Switch between **Follow System / Dark / Light** in the top-right bar, synced with native window appearance.
 - **Live Performance HUD & Offline Reports**: Press `Ctrl + Shift + S` on Windows or `⌘ + ⇧ + S` on Mac to view frame rate, per-stage timings, Wi-Fi diagnostics, network RTT, and audio buffer metrics; export sanitized CSV logs (performance metrics only — no video frames, IPs, device identities, or input events) and inspect them in the offline report view.
@@ -215,7 +227,7 @@ When a viewer MacBook connects over 5 GHz Wi-Fi, periodic brief stutters or drop
 
 ## Current Scope & FAQ
 
-- **Current scope** covers LAN audio, video, keyboard and mouse control. Windows viewers cannot sign in to a locked Mac. Clipboard sync, file transfer, Wake-on-LAN, FileVault pre-boot unlock and WAN traversal are outside the current scope.
+- **Current scope** covers LAN audio, video, keyboard and mouse control. Clipboard sync, file transfer, Wake-on-LAN, FileVault pre-boot unlock and WAN traversal are outside the current scope.
 - **Video pauses on Windows UAC prompts, or cannot click Task Manager / installers**:
   - **Recommended (Full UAC Secure Desktop Support)**: Open top-bar **Trust & Service** on the Windows host and switch in one click to **System Service Mode** (`NT AUTHORITY\SYSTEM` background service with zero-window security isolation, automatically inheriting existing paired devices) to natively view and control UAC Secure Desktop prompts and all elevated windows.
   - **Non-Service Mode (Standard / Administrator Mode)**: If you prefer not to install the system service, run `Uni Remote.exe` as Administrator to prevent Windows UIPI from blocking input to Task Manager, Administrator terminals, Device Manager, and installers. On **UAC Secure Desktop** prompts, video pauses automatically with a real-time viewer banner and resumes cleanly once the prompt is closed locally on Windows.

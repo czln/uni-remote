@@ -42,8 +42,8 @@ export const catalog = {
     'main.firstLogin.savedPendingReboot': '已保存授权，系统登录窗口的权限和实际键鼠仍待重启验证。',
     'main.firstLogin.checkBeforeGrant': '授权前会单独核对登录组件在当前桌面的权限。',
     'main.firstLogin.cancel': '取消',
-    'main.firstLogin.allowMac': '允许这台 Mac',
-    'main.firstLogin.confirmMessage': '允许这台已配对的 Mac 请求首次登录窗口？',
+    'main.firstLogin.allowMac': '允许这台设备',
+    'main.firstLogin.confirmMessage': '允许这台已配对设备请求首次登录窗口？',
     'main.firstLogin.confirmDetail': '{name} · {idPrefix}\n\n重启后，这台设备可以查看 macOS 登录窗口并向其发送键鼠操作。仍需由你在系统窗口中认证。此功能处于实机测试阶段，系统可能拒绝输入。',
     'main.firstLogin.permScreen': '屏幕录制',
     'main.firstLogin.permInput': '辅助功能或事件投递',
@@ -113,7 +113,7 @@ export const catalog = {
     'main.input.primaryChanged': '主显示器已更换，已停止控制。请确认主屏后重新连接。',
 
     'main.loginEnrollment.recordUnavailable': '首次登录授权记录不可用，请检查应用数据目录的所有者、权限和文件。',
-    'main.loginEnrollment.cannotEnable': '无法启用首次登录，请确认本机已就绪且对方是已记住的 Mac。',
+    'main.loginEnrollment.cannotEnable': '无法启用首次登录，请确认本机已就绪且对方是已记住的 Mac 或 Windows 设备。',
     'main.loginEnrollment.revokeExistingFirst': '请先撤销现有的首次登录授权。',
 
     'main.loginItem.separateProfile': '当前使用独立的配对资料。登录后启动会使用默认身份，请用默认身份打开应用后设置。',
@@ -136,7 +136,7 @@ export const catalog = {
     'main.mediaTls.negotiationFailed': '视频协商失败',
     'main.mediaTls.interrupted': '视频连接已中断，请重新连接。',
 
-    'main.nativeVideo.loginFrameUnavailable': '未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。',
+    'main.nativeVideo.loginFrameUnavailable': '未收到清晰的系统登录画面，已停止输入。请勿盲输密码。',
     'main.nativeVideo.err.connectionLost': '视频连接中断，请检查网络后重新连接。',
     'main.nativeVideo.err.captureFailed': '无法持续采集主屏，请检查录屏权限和当前显示器。',
     'main.nativeVideo.err.encodeFailed': '硬件编码失败，请降低分辨率或帧率。',
@@ -168,6 +168,11 @@ export const catalog = {
     'main.nativeVideo.enableHdrFailed': '无法启用 HDR10 视频模式，请关闭 HDR 后重新连接。',
     'main.nativeVideo.trialReportUnavailable': '对照采样不可用。',
 
+    'main.outputPolicy.noPhysical': '未检测到物理显示器，请选择「独立主屏」重新连接。',
+    'main.outputPolicy.wakeFailed': 'Mac 已收到唤醒请求，显示器仍未就绪。请检查显示器连接后重试。',
+    'main.outputPolicy.changed': '显示器连接状态已变化，请重新连接。',
+    'main.outputPolicy.noPhysicalMain': '已检测到显示器，但当前主屏不是可用的实体屏。请检查主屏和镜像设置。',
+    'main.virtualDisplay.extensionFailed': '无法在保留原有显示布局的情况下创建独立扩展屏，已停止连接。',
     'main.outputPolicy.sleep': '被控 Mac 的显示输出正在休眠。为避免点亮物理屏幕，已停止采集和键鼠输入。',
     'main.outputPolicy.unknown': '无法确认被控 Mac 的显示输出状态。为避免点亮物理屏幕，已停止连接。',
     'main.outputPolicy.layout': '当前无法安全切换独立主屏。为避免唤醒外接显示器，未更改显示布局。',
@@ -414,8 +419,8 @@ export const catalog = {
     'main.firstLogin.savedPendingReboot': 'Authorization saved. Login window permissions and live keyboard/mouse input still require verification after restart.',
     'main.firstLogin.checkBeforeGrant': 'Login agent permissions on the current desktop will be checked separately before authorizing.',
     'main.firstLogin.cancel': 'Cancel',
-    'main.firstLogin.allowMac': 'Allow This Mac',
-    'main.firstLogin.confirmMessage': 'Allow this paired Mac to request the first-login window?',
+    'main.firstLogin.allowMac': 'Allow This Device',
+    'main.firstLogin.confirmMessage': 'Allow this paired device to request the first-login window?',
     'main.firstLogin.confirmDetail': '{name} · {idPrefix}\n\nAfter a restart, this device can view the macOS login window and send keyboard and mouse input to it. You still authenticate in the system window. This feature is in hardware testing and macOS may reject input.',
     'main.firstLogin.permScreen': 'Screen Recording',
     'main.firstLogin.permInput': 'Accessibility or event posting',
@@ -485,7 +490,7 @@ export const catalog = {
     'main.input.primaryChanged': 'Primary display changed; control stopped. Confirm your primary display and reconnect.',
 
     'main.loginEnrollment.recordUnavailable': 'First-login authorization record is unavailable. Check the owner, permissions, and files in the app data directory.',
-    'main.loginEnrollment.cannotEnable': 'Unable to enable first login. Confirm this device is ready and the peer is a remembered Mac.',
+    'main.loginEnrollment.cannotEnable': 'Unable to enable first login. Confirm this device is ready and the peer is a remembered Mac or Windows PC.',
     'main.loginEnrollment.revokeExistingFirst': 'Revoke the existing first-login authorization first.',
 
     'main.loginItem.separateProfile': 'Using a separate pairing profile. Start at Login uses the default identity; reopen the app with the default identity to configure it.',
@@ -508,7 +513,7 @@ export const catalog = {
     'main.mediaTls.negotiationFailed': 'Video negotiation failed',
     'main.mediaTls.interrupted': 'Video connection was interrupted. Please reconnect.',
 
-    'main.nativeVideo.loginFrameUnavailable': 'No visible macOS login screen was received; input stopped. Do not enter your password blindly.',
+    'main.nativeVideo.loginFrameUnavailable': 'The system sign-in screen is unavailable. Input has stopped. Wait for a visible sign-in screen before entering your password.',
     'main.nativeVideo.err.connectionLost': 'Video connection interrupted. Check your network and reconnect.',
     'main.nativeVideo.err.captureFailed': 'Unable to keep capturing the primary display. Check Screen Recording permissions and the active display.',
     'main.nativeVideo.err.encodeFailed': 'Hardware encoding failed. Try lowering the resolution or frame rate.',
@@ -540,6 +545,11 @@ export const catalog = {
     'main.nativeVideo.enableHdrFailed': 'Unable to enable HDR10 video mode. Disable HDR and reconnect.',
     'main.nativeVideo.trialReportUnavailable': 'Benchmark sample report is unavailable.',
 
+    'main.outputPolicy.noPhysical': 'No physical display detected. Select Virtual Primary and reconnect.',
+    'main.outputPolicy.wakeFailed': 'The Mac received the wake request but its display is still unavailable. Check the display connection and retry.',
+    'main.outputPolicy.changed': 'Display connections changed. Please reconnect.',
+    'main.outputPolicy.noPhysicalMain': 'A display is connected, but the physical primary is unavailable. Check your primary display and mirroring settings.',
+    'main.virtualDisplay.extensionFailed': 'Could not create an extended desktop while preserving the current display layout. Connection stopped.',
     'main.outputPolicy.sleep': 'The host Mac display output is asleep. Capture and keyboard/mouse input stopped to avoid waking the physical screen.',
     'main.outputPolicy.unknown': 'Unable to verify the host Mac display output state. Connection stopped to avoid waking the physical screen.',
     'main.outputPolicy.layout': 'Cannot safely switch to Virtual Primary right now. Display layout was left unchanged to avoid waking external monitors.',

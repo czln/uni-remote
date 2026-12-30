@@ -120,7 +120,7 @@ CGDisplayModeRef mode(ID id) {
 #define CGDisplayIsBuiltin(i) (simulated::screens.at(i).builtin)
 #define CGDisplayIsInMirrorSet(i) (simulated::screens.at(i).mirror)
 #define CGDisplayRotation(i) (simulated::screens.at(i).rotation)
-#define CGDisplayVendorNumber(i) (simulated::screens.at(i).remote ? 0x5552U : 1U)
+#define CGDisplayVendorNumber(i) (simulated::screens.at(i).remote ? 0x5552U : simulated::screens.at(i).fallback ? 0x756e6b6eU : 1U)
 #define CGDisplayModelNumber(i) (simulated::screens.at(i).remote ? 0x1001U : simulated::screens.at(i).fallback ? 0x76697274U : simulated::screens.at(i).model)
 #define CGDisplaySerialNumber(i) (simulated::screens.at(i).serial)
 #define CGDisplayCopyDisplayMode(i) simulated::mode(i)
@@ -662,6 +662,110 @@ static void retainedAfterError() {
         assert(transactions==expected); // polling never retries the move
     }
 }
+static void automaticRouting() {
+    idleMain=primaryOverride=0;
+    modes.clear();
+    screens.clear();
+    external=URExternalClear;
+    assert(URReadPhysicalState()==URPhysicalDetached);
+    screens[1]=physical();
+    screens[1].fallback=true;
+    assert(URReadPhysicalState()==URPhysicalDetached && URDetachedFallback() && !URDormantDetachedOutput());
+    external=URExternalHDMI;
+    assert(!URDetachedFallback());
+    external=URExternalClear;
+    sleepScenario();
+    // The same stale sleeping record on a Mac mini, before/after unplug.
+    assert(URReadPhysicalState()==URPhysicalDetached && URDormantDetachedOutput() && !URDetachedFallback());
+    external=URExternalHDMI;
+    assert(URReadPhysicalState()==URPhysicalSleeping && !URDormantDetachedOutput());
+    assert(!ur_display_open_headless(3840,2160,60) && URCanExtendDesktop());
+    const int before=transactions;
+    allowCreation=true;
+    auto extension=ur_display_open_extension(1,3840,2160,60);
+    allowCreation=false;
+    assert(extension);
+    screens[8]=remote(1920);
+    assert(ur_display_extension_state(extension)==1 && ur_display_valid(extension));
+    assert(!URDrawableTarget(1) && URDrawableTarget(8) && ur_display_extension_bound(extension));
+    assert(primary()==1 && screens[1].asleep && transactions==before);
+    const auto token=ur_display_retire(extension);
+    screens.erase(8);
+    assert(ur_display_restore_state(token)==1 && primary()==1 && screens[1].asleep && transactions==before);
+    external=URExternalUnknown;
+    assert(URReadPhysicalState()==URPhysicalUnknown);
+    screens={{1,physical()}};
+    idleMain=0;
+    external=URExternalClear;
+    assert(URReadPhysicalState()==URPhysicalUnknown);
+    screens[1]=panel();
+    assert(URReadPhysicalState()==URPhysicalReady);
+    screens[1].asleep=true;
+    assert(URReadPhysicalState()==URPhysicalSleeping);
+    screens[1]=panel();
+    external=URExternalHDMI;
+    assert(URReadPhysicalState()==URPhysicalReady && URCanExtendDesktop());
+    screens[2]=physical(1920);
+    screens[2].active=false;screens[2].asleep=true;
+    assert(URReadPhysicalState()==URPhysicalReady && URDrawableTarget(1));
+    screens.erase(2);
+    screens[1]=remote(0);
+    external=URExternalConnected;
+    assert(URReadPhysicalState()==URPhysicalSleeping);
+    screens[2]=physical(1920);
+    assert(URReadPhysicalState()==URPhysicalNoMain);
+    external=URExternalClear;
+}
+static void parallelExtension() {
+    const int moves=transactions;
+    ur::desktop::Target previous{};
+    for (bool builtin:{true,false}) {
+        external=builtin ? URExternalClear : URExternalHDMI;
+        screens={{1,builtin ? panel() : physical()}};
+        modes={{1,{1920,1080,60.}}};
+        assert(URReadPhysicalState()==URPhysicalReady);
+        assert(!ur_display_open_headless(3840,2160,60));
+        assert(!ur_display_open_extension(2,3840,2160,60));
+        allowCreation=true;
+        auto holder=ur_display_open_extension(1,3840,2160,60);
+        allowCreation=false;
+        assert(holder && !ur_display_valid(holder) && ur_display_extension_state(holder)==0);
+        screens[8]=remote(-1920);
+        assert(ur_display_extension_state(holder)==1 && ur_display_valid(holder));
+        assert(ur_display_promote(holder)==-1 && primary()==1 && ur_display_extension_bound(holder));
+        const auto target=ur::desktop::bind(8);
+        assert(ur::desktop::valid(target) && !ur::desktop::valid(previous));
+        assert(!ur::desktop::valid(ur::desktop::bind(1)) && !ur::desktop::valid(ur::desktop::bind(9)));
+        screens[8].frame.origin.y=1;
+        assert(!ur_display_valid(holder) && !ur_display_extension_bound(holder));
+        screens[8]=remote(-1920);
+        screens[8].serial++;
+        assert(!ur_display_valid(holder) && !ur_display_extension_bound(holder));
+        screens[8]=remote(-1920);
+        screens[8].mirror=true;
+        assert(!ur_display_valid(holder) && !ur::desktop::valid(target));
+        screens[8]=remote(-1920);
+        modes[1].hz=120;
+        assert(!ur_display_valid(holder));
+        modes[1].hz=60;
+        screens[2]=physical(1920);
+        assert(!ur_display_valid(holder));
+        screens.erase(2);
+        screens[1].frame.size.width=1280;
+        assert(!ur_display_valid(holder));
+        screens[1].frame.size.width=1920;
+        primaryOverride=8;
+        assert(!ur_display_valid(holder) && !ur_display_extension_bound(holder));
+        primaryOverride=0;
+        assert(ur_display_valid(holder));
+        const auto token=ur_display_retire(holder);
+        assert(!ur::desktop::valid(target) && ur_display_restore_state(token)==2);
+        screens.erase(8);
+        assert(primary()==1 && ur_display_restore_state(token)==1 && transactions==moves);
+        previous=target;
+    }
+    external=URExternalClear;
+}
 int main() {
     @autoreleasepool {
         fresh();
@@ -678,6 +782,8 @@ int main() {
         externalChange();
         restoreFailure();
         retainedAfterError();
+        automaticRouting();
+        parallelExtension();
         puts("Display restoration tests passed (simulated topology)");
     }
 }

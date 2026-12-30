@@ -1,5 +1,6 @@
 'use strict';
 const {t}=require('../shared/i18n-main.mjs');
+const {setTimeout:delay}=require('node:timers/promises');
 // Display selection never grants input, capture or device trust. The host
 // repeats its session and permission checks once the chosen mode settles.
 // Append only. Each size owns a 60/120 Hz pair of bits in UniDisplayMode
@@ -41,13 +42,44 @@ function currentPrimary(screen) {
   } catch {return null;}
 }
 
-async function selectHostDisplay({screen,primary,settings,alive,authentication=false,mayCreateLoginDisplay=false,loginMode,sleepLease}) {
+// Display removal, primary changes and scale notifications arrive separately.
+// Let the OS settle before making a fresh selection. The session owns
+// cancellation and the normal media-setup watchdog. Never reuse the sample.
+async function settleHostDisplays({screen,primary,machine,alive,wait=delay}) {
+  if (primary?.restoring) await primary.restoring;
+  let previous,unchanged=0;
+  while (alive()) {
+    let sample;
+    try {
+      const physical=machine?.physicalState?.();
+      const main=currentPrimary(screen);
+      const all=screen.getAllDisplays?.()??(main?[main]:[]);
+      if (Array.isArray(all) && (main || !machine || physical===1 || physical===3))
+        sample=JSON.stringify([physical,main?.id,machine?.display?.extensionMain?.(),
+          all.map(d=>[d.id,d.scaleFactor,d.displayFrequency,d.rotation,d.bounds.x,d.bounds.y,d.bounds.width,d.bounds.height])
+             .sort((a,b)=>a[0]-b[0])]);
+    } catch {} // The next sample will make a new inventory.
+    if (sample!==undefined && sample===previous) {
+      if (++unchanged>=2) return;
+    } else {previous=sample;unchanged=0;}
+    await wait(120);
+  }
+  throw Error(t('main.hostDisplay.sessionEnded'));
+}
+
+async function selectHostDisplay({screen,primary,settings,alive,authentication=false,mayCreateLoginDisplay=false,loginMode,sleepLease,macRoute}) {
   const check=()=>{if (!alive()) throw Error(t('main.hostDisplay.sessionEnded'));};
   check();
   if (settings.virtual && (authentication || !primary)) throw Error(t('main.hostDisplay.cannotCreateVirtual'));
   if (primary?.restoring) {
     await primary.restoring;
     check();
+  }
+  // A Mac desktop request already classified by the native hardware
+  // probe cannot enter the legacy sleeping-primary promotion path.
+  if (macRoute && settings.virtual) {
+    if (!['extension','headless'].includes(macRoute)) throw Error(t('main.hostDisplay.cannotCreateVirtual'));
+    return primary.acquire(settings,alive,{extension:macRoute==='extension'});
   }
   const display=currentPrimary(screen);
   // Electron can retain a sleeping TV as primary even when there are no
@@ -58,7 +90,7 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
   if (reserved && (authentication!==true || mayCreateLoginDisplay!==true || !expected ||
       primary?.active || primary?.restoring || primary?.ownsSleepLease?.(sleepLease,expected)!==true))
     throw Error(t('main.hostDisplay.sleepingUnverified'));
-  const sleeping=reserved || !!expected && (authentication===true || settings.virtual===true) &&
+  const sleeping=reserved || !macRoute && !!expected && (authentication===true || settings.virtual===true) &&
     !primary?.active && !primary?.restoring && primary?.sleepingPrimary?.(expected)===true;
   if (settings.virtual) {
     // A post-login desktop is a new lease. Never reuse the login ID or
@@ -110,4 +142,4 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
     throw Error(t('main.hostDisplay.loginPrepareFailed'));
   }
 }
-module.exports={selectHostDisplay,currentPrimary,DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE,WIN_DISPLAY_FAILURE,displayFailure};
+module.exports={selectHostDisplay,settleHostDisplays,currentPrimary,DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE,WIN_DISPLAY_FAILURE,displayFailure};

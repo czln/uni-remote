@@ -246,7 +246,7 @@ test('Windows keeps viewer errors visible and clickable through the toolbar hole
   assert.equal(get('notice').textContent,'服务切换失败');
 });
 
-test('outbound-only records retain a revoke button, and Windows connection hints do not suggest lock-screen login',async t=>{
+test('outbound-only records retain a revoke button and connection hints reflect the Windows login capability',async t=>{
   const {get,render,calls,manual}=await fixture(t);
   const trusted=[{...mac,viewerOnly:true},pc];
   render({trusted});
@@ -261,6 +261,11 @@ test('outbound-only records retain a revoke button, and Windows connection hints
   render({error:'无法连接或安全连接已中断',errorCode:'CONNECT_INTERRUPTED'});
   assert.match(get('connect-error').textContent,/Mac.*登录并解锁/);
   assert.doesNotMatch(get('connect-error').textContent,/锁屏登录需/);
+  render({trusted,canViewLogin:true});
+  manual(mac.host);
+  render({trusted,canViewLogin:true,error:'无法连接或安全连接已中断',errorCode:'CONNECT_INTERRUPTED'});
+  assert.match(get('connect-error').textContent,/锁屏登录需/);
+  assert.doesNotMatch(get('connect-error').textContent,/Mac.*登录并解锁/);
 });
 
 test('Ctrl and Win swap is local, opt-in, persistent and applied only on connections to Mac desktops',async t=>{
@@ -378,7 +383,7 @@ test('Windows uses local D3D11 submission statistics for a Mac stream and refuse
   assert.match(get('age-stat').textContent,/17 ms/);
   const login={...session,id:'auth',phase:'login',authentication:true,loginDeadlineMs:Date.now()+60000};
   render({session:login});
-  assert.match(get('phase').textContent,/Windows.*不支持 macOS 锁屏登录/);
+  assert.match(get('phase').textContent,/Windows.*不支持锁屏登录/);
   assert.deepEqual(calls('stop').at(-1),['stop',null,login.id]);
   assert.equal(get('open-login').hidden,true);
   get('open-login').onclick();
@@ -391,6 +396,272 @@ test('Windows uses local D3D11 submission statistics for a Mac stream and refuse
   assert.equal(calls('layout').some(([,value,target])=>target===login.id),false);
   fire(video,'keydown',{code:'KeyX'});
   assert.equal(calls('input').some(([,value,target])=>target===login.id),false);
+});
+
+async function loginFixture(t) {
+  const fx=await fixture(t);
+  const {render,get,listener}=fx;
+  const original=Object.getOwnPropertyDescriptor(global,'navigator');
+  const activation={isActive:true};
+  Object.defineProperty(global,'navigator',{configurable:true,value:{userActivation:activation}});
+  t.after(()=>{
+    if (original) Object.defineProperty(global,'navigator',original);
+    else delete global.navigator;
+  });
+  const id='locked-mac';
+  const login={id,role:'viewer',phase:'login',host:mac.host,peer:mac,authentication:true,
+    loginControl:false,loginDeadlineMs:Date.now()+60000};
+  const settings={width:1920,height:1080,fps:30};
+  const update=(fields={},options={})=>render({canViewLogin:true,trusted:[{...mac,viewerOnly:true}],
+    fullscreen:true,session:{...login,...fields},...options});
+  const click=(name,trusted=true)=>get(name).onclick({currentTarget:get(name),isTrusted:trusted});
+  const start=()=>{
+    click('open-login');
+    update({phase:'negotiating'});
+    listener('begin',{id,role:'viewer',authentication:true,native:true,settings});
+  };
+  const stream=(fields={},options)=>update({phase:'streaming',video:settings,...fields},options);
+  return {...fx,id,activation,update,click,start,stream};
+}
+
+for (const opts of [{platform:'win32'},{platform:'darwin'},{platform:'darwin',viewerProfile:true}]) {
+  test('a live wake challenge requires a real click in '+JSON.stringify(opts),async t=>{
+    const {update,click,calls,activation,get,id,start}=await loginFixture(t);
+    update({},opts);
+    start();
+    update({phase:'wake'},opts);
+    assert.equal(get('open-login').disabled,false);
+    assert.equal(get('open-login').hidden,false);
+    click('open-login',false);
+    activation.isActive=false;
+    click('open-login');
+    assert.deepEqual(calls('wakeDisplay'),[]);
+    activation.isActive=true;
+    click('open-login');
+    assert.deepEqual(calls('wakeDisplay'),[['wakeDisplay',null,id]]);
+    assert.equal(calls('confirmLoginSurface').length,0);
+    assert.equal(calls('input').length,0);
+    update({phase:'negotiating'},opts);
+    click('open-login');
+    assert.equal(calls('wakeDisplay').length,1);
+  });
+}
+
+test('Windows previews a remembered Mac, explicitly enables input and clears authentication on handoff',async t=>{
+  const {id,activation,update,get,click,start,stream,calls,layout,video,hud,resize,listener,canvasAttempts,render,begin}=await loginFixture(t);
+  update();
+  assert.equal(get('phase').textContent,'Mac 已锁定');
+  assert.equal(get('open-login').hidden,false);
+  assert.equal(get('approve').hidden,true);
+  assert.equal(get('verify').hidden,true);
+  assert.equal(get('stage').hidden,true);
+  click('open-login',false);
+  document.hasFocus=()=>false;
+  click('open-login');
+  document.hasFocus=()=>true;
+  activation.isActive=false;
+  click('open-login');
+  assert.equal(calls('openLogin').length,0);
+  activation.isActive=true;
+  start();
+  assert.deepEqual(calls('openLogin'),[['openLogin',null,id]]);
+  assert.equal(get('stage').hidden,true);
+  assert.equal(calls('layout').length,0);
+  stream();
+  assert.equal(calls('stop').length,0);
+  assert.equal(get('stage').hidden,false);
+  assert.equal(get('stage').classList.contains('fullscreen-immersive'),false);
+  assert.deepEqual(layout(),[0,51,1280,749,0,0,0,0]);
+  assert.equal(get('confirm-login-surface').hidden,false);
+  assert.equal(get('session-metrics').hidden,true);
+  assert.equal(get('audio-toggle').hidden,true);
+  assert.equal(get('perf-toggle').hidden,true);
+  assert.equal(hud.inert,true);
+  assert.equal(video.inert,true);
+  fire(video,'keydown',{code:'KeyZ'});
+  fire(video,'pointermove',{buttons:0,clientX:640,clientY:430});
+  fire(window,'blur');
+  assert.equal(calls('input').length,0);
+  listener('nativeStats',{id,sample:{transport:'d3d11',presentFps:59}});
+  listener('exportPull',{id,token:'ignored'});
+  fire(window,'keydown',{code:'KeyS',ctrlKey:true,shiftKey:true});
+  assert.equal(hud.hidden,true);
+  assert.equal(get('fps-stat').textContent,'— FPS');
+  assert.equal(canvasAttempts(),0);
+  assert.equal(calls('hudFrame').length,0);
+  assert.equal(calls('exportChunk').length,0);
+  click('confirm-login-surface',false);
+  document.hidden=true;
+  click('confirm-login-surface');
+  document.hidden=false;
+  document.hasFocus=()=>false;
+  click('confirm-login-surface');
+  document.hasFocus=()=>true;
+  assert.equal(calls('confirmLoginSurface').length,0);
+  click('confirm-login-surface');
+  assert.deepEqual(calls('confirmLoginSurface'),[['confirmLoginSurface',null,id]]);
+  assert.equal(video.inert,true);
+  fire(video,'keydown',{code:'KeyZ'});
+  assert.equal(calls('input').length,0);
+  stream({loginControl:true});
+  assert.equal(video.inert,false);
+  assert.equal(get('login-control-on').hidden,false);
+  assert.equal(get('confirm-login-surface').hidden,true);
+  fire(video,'keydown',{code:'ControlLeft',ctrlKey:true});
+  fire(video,'keydown',{code:'KeyZ',ctrlKey:true});
+  fire(video,'wheel',{deltaY:1,clientX:320,clientY:440});
+  assert.equal(calls('input').length,0);
+  fire(video,'keydown',{code:'KeyZ'});
+  fire(window,'blur');
+  assert.deepEqual(calls('input').map(([,v])=>v),[{type:'key',code:'KeyZ',down:true},{type:'reset'}]);
+  update({phase:'handoff',loginDeadlineMs:undefined});
+  assert.equal(get('stage').hidden,true);
+  assert.equal(get('phase').textContent,'正在确认系统状态');
+  assert.equal(video.dataset.nativeWidth,undefined);
+  const n=calls('layout').length;
+  resize();
+  assert.equal(calls('layout').length,n);
+  fire(video,'keydown',{code:'KeyX'});
+  assert.equal(calls('input').length,2);
+  update({id:'restored',phase:'handoff',loginDeadlineMs:undefined});
+  const session={...desktop(mac),id:'restored'};
+  render({session,canViewLogin:true});
+  begin(session);
+  assert.equal(get('stage').hidden,false);
+  assert.equal(get('perf-toggle').disabled,false);
+  assert.equal(get('viewer-login').hidden,true);
+  assert.equal(calls('stop').length,0);
+});
+
+test('A Windows preview rejected during focus loss needs a fresh click on the same login',async t=>{
+  const {id,update,get,click,calls,listener,start,stream}=await loginFixture(t);
+  update();
+  click('open-login');
+  listener('loginOpenDeclined',{id:'stale'});
+  assert.equal(get('open-login').disabled,true);
+  listener('loginOpenDeclined',{id});
+  assert.equal(get('open-login').disabled,false);
+  assert.equal(calls('openLogin').length,1);
+  start();
+  listener('loginOpenDeclined',{id});
+  stream();
+  assert.equal(calls('openLogin').length,2);
+  assert.equal(calls('stop').length,0);
+  assert.equal(get('confirm-login-surface').hidden,false);
+});
+
+test('Windows sends the selected virtual mode once and does not carry it into a new session',async t=>{
+  const {id,update,get,click,calls}=await loginFixture(t);
+  const displayOptions={requested:{width:3840,height:2160,fps:120},
+    alternatives:[{code:4,width:2560,height:1600,fps:120}]};
+  update({displayOptions});
+  const choice=get('login-display-choice');
+  assert.equal(choice.disabled,false);
+  choice.value='4';
+  click('open-login');
+  click('open-login');
+  assert.equal(choice.disabled,true);
+  assert.deepEqual(calls('openLogin'),[['openLogin',4,id]]);
+  update({id:'another-mac-session'});
+  assert.equal(get('login-display-options').hidden,true);
+  click('open-login');
+  assert.deepEqual(calls('openLogin').at(-1),['openLogin',null,'another-mac-session']);
+});
+
+test('Windows does not expose input after a trusted login is revoked midstream',async t=>{
+  const {update,start,stream,click,calls,get,video}=await loginFixture(t);
+  update();
+  start();
+  stream();
+  click('confirm-login-surface');
+  stream({loginControl:true});
+  fire(video,'keydown',{code:'ShiftLeft',shiftKey:true});
+  const sent=calls('input').length;
+  assert.equal(sent,1);
+  stream({loginControl:true},{trusted:[]});
+  assert.equal(get('stage').hidden,true);
+  assert.equal(calls('stop').length,1);
+  assert.equal(video.dataset.nativeWidth,undefined);
+  fire(video,'keyup',{code:'ShiftLeft'});
+  fire(video,'keydown',{code:'KeyZ'});
+  assert.equal(calls('input').length,sent);
+});
+
+test('Windows never accepts untrusted peers, mismatched hosts, or a Windows first sign-in claim',async t=>{
+  const {update,get,click,calls}=await loginFixture(t);
+  for (const [fields,state] of [
+    [{},{trusted:[]}], [{},{trusted:[{...mac,platform:'win32'}]}],
+    [{peer:pc},{trusted:[pc]}], [{peer:{...mac,id:'short'}},{trusted:[{...mac,id:'short'}]}],
+    [{},{nativeViewer:false}], [{},{nativeVideo:false}], [{},{canViewLogin:false}],
+    [{firstLogin:true,peer:pc,windowsLock:true},{trusted:[pc]}]
+  ]) {
+    const n=calls('stop').length;
+    update(fields,state);
+    assert.equal(calls('stop').length,n+1);
+    assert.equal(get('open-login').hidden,true);
+    assert.equal(get('stage').hidden,true);
+    click('open-login');
+    assert.equal(calls('openLogin').length,0);
+  }
+  assert.match(get('phase').textContent,/设备信任未确认/);
+});
+
+test('Windows offers first sign-in to a remembered Mac and supports a Windows service lock',async t=>{
+  const {update,get,click,calls}=await loginFixture(t);
+  update({firstLogin:true,loginDeadlineMs:undefined,loginStartedMs:Date.now()-360000});
+  assert.match(get('phase').textContent,/首次登录/);
+  assert.equal(get('open-login').hidden,false);
+  assert.equal(get('open-login').disabled,false);
+  click('open-login');
+  assert.equal(calls('openLogin').length,1);
+  update({id:'pc-locked',peer:pc,windowsLock:true},{trusted:[pc]});
+  assert.match(get('phase').textContent,/Windows/);
+  assert.equal(get('open-login').hidden,false);
+});
+
+test('Windows stops stale login control, revocation, peer replacement and changed preview deadline',async t=>{
+  const {update,start,get,video,click,calls,stream,render}=await loginFixture(t);
+  for (const [fields,state] of [
+    [{loginControl:true},{}], [{},{trusted:[]}], [{},{canViewLogin:false}],
+    [{peer:{...mac,id:pc.id}},{trusted:[{...mac,id:pc.id}]}],
+    [{loginDeadlineMs:Date.now()+10000},{}]
+  ]) {
+    update();
+    start();
+    stream();
+    const n=calls('stop').length;
+    stream(fields,state);
+    assert.equal(calls('stop').length,n+1);
+    assert.equal(get('stage').hidden,true);
+    assert.equal(video.inert,true);
+    click('confirm-login-surface');
+    fire(video,'keydown',{code:'KeyZ'});
+    assert.equal(calls('confirmLoginSurface').length,0);
+    assert.equal(calls('input').length,0);
+    render();
+  }
+});
+
+test('Windows keeps the login preview and confirmation unavailable at invalid or elapsed deadlines',async t=>{
+  const {update,start,stream,click,get,calls,video}=await loginFixture(t);
+  for (const deadline of [null,Date.now()-1000, Date.now()+190000]) {
+    update({loginDeadlineMs:deadline});
+    assert.equal(get('open-login').disabled,true);
+    click('open-login');
+    assert.equal(calls('openLogin').length,0);
+  }
+  update({id:'another',phase:'connecting',authentication:false});
+  update();
+  start();
+  stream();
+  assert.equal(get('confirm-login-surface').disabled,false);
+  const original=Date.now();
+  t.mock.method(Date,'now',()=>original+61000);
+  t.mock.timers.tick(1100);
+  assert.equal(get('confirm-login-surface').disabled,true);
+  assert.equal(video.inert,true);
+  click('confirm-login-surface');
+  assert.equal(calls('confirmLoginSurface').length,0);
 });
 
 test('UAC releases held keys locally and keeps paused input out of the next desktop',async t=>{

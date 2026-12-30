@@ -65,13 +65,23 @@ async function run() {
     if (action==='connect') quality=payload.quality;
     if (action==='exportStats') exported=payload;
     if (action==='exportChunk') pages.push({id,...payload});
-    if (['firstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
+    if (['firstLogin','revokeFirstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
     calls.push({action,id,...(action==='openLogin'?{choice:payload}:{})});
   }
   ipcMain.on('uni:cmd',sink);
   const count=(action,id)=>calls.filter(c=>c.action===action && (!id || c.id===id)).length;
   const emit=(type,payload)=>wc.send('uni:event',type,payload);
   const js=body=>wc.executeJavaScript('(()=>{const $=id=>document.getElementById(id);'+body+'})()');
+  // The fixture is hidden and has a mock IPC sink. Supply only the DOM
+  // focus and gesture state needed for a deliberate preview request. This
+  // does not focus an OS window, create a session or enable remote input.
+  const requestPreview=()=>wc.executeJavaScript(`(()=>{
+    Object.defineProperties(document,{hasFocus:{value:()=>true,configurable:true},hidden:{value:false,configurable:true}});
+    try {
+      const request=document.getElementById('open-login');
+      request.click();request.click();
+    } finally {delete document.hasFocus;delete document.hidden;}
+  })()`,true);
   const verify=async(expression,label)=>assert.equal(await js('return !!('+expression+');'),true,label);
   // The no-op initial command is an IPC barrier on the same channel as
   // button commands. In particular, don't race negative assertions.
@@ -137,13 +147,20 @@ async function run() {
     await js('$("resolution").value="3840x2160";$("resolution").dispatchEvent(new Event("change"));'+
       '$("fps").value="120";$("display-virtual").click();$("devices").querySelector("button").click();');
     await flush();
-    assert.deepEqual(quality,{...settings,cursorMode:'local'});
+    assert.deepEqual(quality,{...settings,virtualExclusive:true,cursorMode:'local'});
     await js('$("local-cursor").click();$("devices").querySelector("button").click();');
     await flush();
-    assert.deepEqual(quality,{...settings,cursorMode:'remote'});
-    await js('$("local-cursor").click();');
+    assert.deepEqual(quality,{...settings,virtualExclusive:true,cursorMode:'remote'});
+    await js('$("local-cursor").click();$("advanced-trigger").click();');
+    await wait(200);
     await fits(['local-cursor']);
-    await fits(['allow','permit-input','manage','host','connect','devices','resolution','fps','display-mode-row','display-mode-hint']);
+    await js('$("display-mode-hint").scrollIntoView({block:"nearest"});');
+    await fits(['display-mode-hint']);
+    await js('$("advanced-close").click();$("permissions-trigger").click();');
+    await wait(200);
+    await fits(['permit-input','permit-screen']);
+    await js('$("permissions-close").click();');
+    await fits(['allow','permissions-trigger','manage','host','connect','devices','resolution','fps','display-mode-row','advanced-trigger']);
     await snapshot('ui-main');
     await state(null,{viewerProfile:true});
     await verify('!$("viewer-profile").hidden && $("access").hidden && $("permissions").hidden && '+
@@ -202,11 +219,11 @@ async function run() {
     await state(null,{loginItem,firstLogin,platform:'win32'});
     await verify('$("first-login-row").hidden','Mac-only setting');
     await state(null,{loginItem,firstLogin,trusted:[badPeer,winPeer]});
-    await verify('$("first-login-peer").disabled && $("first-login-grant").disabled','No eligible trusted Mac');
+    await verify('!$("first-login-peer").disabled && $("first-login-peer").options.length===2 && $("first-login-grant").disabled','Only the trusted Windows controller can be selected');
     const trusted=[winPeer,peer,badPeer];
     await state(null,{loginItem,firstLogin,trusted});
     await verify('!$("first-login-row").hidden && !$("first-permissions").disabled && !$("first-login-peer").disabled'+
-      ' && $("first-login-peer").options.length===2 && !$("first-login-peer").value && $("first-login-grant").disabled'+
+      ' && $("first-login-peer").options.length===3 && !$("first-login-peer").value && $("first-login-grant").disabled'+
       ' && !$("first-login-row").querySelector("input,textarea")','No preselection or local credentials');
     await js('$("first-login-peer").value="a".repeat(64);$("first-login-peer").dispatchEvent(new Event("change"));');
     await state(null,{loginItem,firstLogin,trusted});
@@ -223,6 +240,16 @@ async function run() {
     await state(null,{loginItem:{...loginItem,enabled:true},firstLogin});
     await fits(['trust-close','login-item','first-login-row','first-login-peer','first-login-grant','first-permissions']);
     await snapshot('ui-first-startup');
+    await state(null,{loginItem,firstLogin:{...firstLogin,enabledPeer:peer.id,enabledPeers:[peer.id]},trusted});
+    await verify('!$("first-login-choice").hidden && $("first-login-peer").options.length===2 && !$("first-login-revoke").disabled','Keep the first grant when adding a second');
+    await fits(['first-login-peer','first-login-grant','first-login-name','first-login-revoke']);
+    const multi={...firstLogin,enabledPeer:peer.id,enabledPeers:[peer.id,winPeer.id]};
+    await state(null,{loginItem,firstLogin:multi,trusted});
+    await verify('!$("first-login-authorized-choice").hidden && $("first-login-authorized").options.length===2 && $("first-login-choice").hidden','Revoke one of two grants');
+    await js('$("first-login-authorized").value="b".repeat(64);');
+    await state(null,{loginItem,firstLogin:multi,trusted});
+    await verify('$("first-login-authorized").value==="b".repeat(64)','Revoke selection survives refresh');
+    await fits(['first-login-authorized','first-login-revoke']);
     const prior={...restricted,enabledPeer:peer.id,installed:false};
     await state(null,{firstLogin:prior});
     await verify('!$("first-login-row").hidden && $("first-login-choice").hidden && $("first-login-grant").hidden'+
@@ -230,7 +257,7 @@ async function run() {
       ' && $("first-login-name").textContent.includes("测试 Mac mini")','Prior authorization can still be revoked');
     await js('$("first-login-revoke").click();');
     await flush();
-    assert.equal(count('firstLogin'),0,'No scripted revoke');
+    assert.equal(count('firstLogin')+count('revokeFirstLogin'),0,'No scripted revoke');
     await state(null,{firstLogin:prior,trusted:[]});
     await verify('!$("first-login-revoke").disabled && $("first-login-name").textContent.includes("不在信任列表")',
       'Unknown former device can still be removed');
@@ -285,7 +312,7 @@ async function run() {
     await js('window.dispatchEvent(new Event("blur"));');
     await flush();
     assert.equal(count('openLogin',choice.id),0,'Selection and blur must not confirm');
-    await js('$("open-login").click();$("open-login").click();');
+    await requestPreview();
     await flush();
     assert.deepEqual(calls.filter(c=>c.action==='openLogin' && c.id===choice.id).map(c=>c.choice),[4]);
     await verify('$("login-display-choice").disabled && $("open-login").disabled','Only one action may be sent');
@@ -293,7 +320,7 @@ async function run() {
     await verify('$("login-display-options").hidden && !$("login-display-choice").options.length','Choice cleared after login');
     await state({...choice,id:'lock-unchanged',displayOptions});
     await verify('!$("login-display-choice").value','Unrelated session starts with the requested mode');
-    await js('$("open-login").click();');
+    await requestPreview();
     await flush();
     assert.deepEqual(calls.filter(c=>c.action==='openLogin' && c.id==='lock-unchanged').map(c=>c.choice),[null]);
 
@@ -306,7 +333,7 @@ async function run() {
     const startTime=await remaining('login-timer',login.loginDeadlineMs);
     await snapshot('ui-login');
     await until(()=>js('return $("login-timer").textContent!=='+JSON.stringify(startTime)+';'),'countdown refresh');
-    await js('$("open-login").click();$("open-login").click();');
+    await requestPreview();
     await flush();
     assert.equal(count('openLogin',login.id),1);
     assert.equal(calls.find(c=>c.action==='openLogin' && c.id===login.id).choice,null);
@@ -319,8 +346,10 @@ async function run() {
       ' && $("perf-toggle").disabled && $("perf-toggle").hidden && $("remote-video").dataset.nativeWidth==="1920"','Login surface only');
     await fits(['viewer-login','stream-timer','fullscreen','end','remote-video']);
     await remaining('stream-timer',login.loginDeadlineMs);
-    await verify('$("login-timer").hidden && document.activeElement===$("remote-video")'+
-      ' && getComputedStyle($("remote-video")).cursor!=="none"','Login uses local cursor and video focus');
+    await verify('$("login-timer").hidden && $("remote-video").inert && !$("confirm-login-surface").hidden'+
+      ' && getComputedStyle($("remote-video")).cursor!=="none"','Login preview waits for separate input confirmation');
+    await state({...login,phase:'streaming',video:signIn,loginControl:true});
+    await verify('!$("remote-video").inert && $("confirm-login-surface").hidden','Input enabled only after host confirmation');
     await heldKeys(login.id);
     await state({...login,phase:'streaming',video:signIn,loginDeadlineMs:null});
     await verify('$("stream-timer").textContent.includes("暂不可用")','Missing time clears old value');

@@ -81,6 +81,80 @@ bool isConsoleSessionUnlocked() noexcept {
     return unlocked;
 }
 
+static bool loginDesktop(HDESK desktop) noexcept {
+    wchar_t name[32]{};
+    DWORD size = 0;
+    return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &size) &&
+           size <= sizeof(name) && _wcsicmp(name, L"Winlogon") == 0;
+}
+
+namespace {
+struct LockedConsole {
+    DWORD session;
+    LONGLONG logon;
+};
+
+LockedConsole lockedConsole() noexcept {
+    DWORD session = 0;
+    if (!isRunningAsSystem() || !ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+        !session || session == 0xffffffffu || session != WTSGetActiveConsoleSessionId()) return {};
+    LPWSTR data = nullptr;
+    DWORD size = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, WTSSessionInfoEx, &data, &size) ||
+        !data) return {};
+    LONGLONG logon = 0;
+    if (size >= sizeof(WTSINFOEXW)) {
+        const auto &info = *reinterpret_cast<const WTSINFOEXW *>(data);
+        const auto &s = info.Data.WTSInfoExLevel1;
+        if (info.Level == 1u && s.SessionId == session && s.SessionState == WTSActive &&
+            s.SessionFlags == static_cast<LONG>(WTS_SESSIONSTATE_LOCK) && s.UserName[0])
+            logon = s.LogonTime.QuadPart;
+    }
+    WTSFreeMemory(data);
+    if (!logon || session != WTSGetActiveConsoleSessionId()) return {};
+    return {session, logon};
+}
+} // namespace
+
+bool hasLockedConsole() noexcept {
+    return lockedConsole().session != 0;
+}
+
+LockTarget lockedTarget(bool requireCurrentThread) noexcept {
+    const auto [session, logon] = lockedConsole();
+    if (!session || (requireCurrentThread && !loginDesktop(GetThreadDesktop(GetCurrentThreadId())))) return {};
+    HDESK active = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!active) return {};
+    const bool match = loginDesktop(active);
+    CloseDesktop(active);
+    if (!match || session != WTSGetActiveConsoleSessionId()) return {};
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmPelsWidth && mode.dmPelsHeight)
+        return {session, logon, static_cast<int>(mode.dmPelsWidth), static_cast<int>(mode.dmPelsHeight)};
+    // Some drivers temporarily lose ENUM_CURRENT_SETTINGS on Winlogon.
+    // Use physical primary geometry only, never coordinates from a viewer.
+    const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!previous) return {};
+    const int width = GetSystemMetrics(SM_CXSCREEN), height = GetSystemMetrics(SM_CYSCREEN);
+    SetThreadDpiAwarenessContext(previous);
+    if (width <= 0 || height <= 0) return {};
+    return {session, logon, width, height};
+}
+
+bool attachLockedTarget(HDESK &attached, const LockTarget &target) noexcept {
+    if (!target || lockedTarget() != target) return false;
+    if (!loginDesktop(GetThreadDesktop(GetCurrentThreadId()))) {
+        HDESK next = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP);
+        if (!next) return false;
+        if (!loginDesktop(next) || !SetThreadDesktop(next)) { CloseDesktop(next); return false; }
+        if (attached && attached != next) CloseDesktop(attached);
+        attached = next;
+    }
+    return lockedTarget(true) == target;
+}
+
 bool queryDesktopName(HDESK desktop, std::wstring &outName) noexcept {
     outName.clear();
     if (!desktop) return false;

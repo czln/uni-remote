@@ -1,5 +1,5 @@
 // This process never runs with GUI or administrative privileges. It only
-// accepts the one pre-enrolled certificate and has no ability to pair.
+// accepts explicitly enrolled certificates and has no ability to pair.
 #import "Server.h"
 #import "Enrollment.h"
 #import "TLS.h"
@@ -60,6 +60,9 @@ bool permitted(LAN local,uint32_t peer) {
 
 @implementation URFirstServer {
     UREnrollment *_grant;
+    NSString *_controller;
+    NSUUID *_wakeChallenge;
+    uint32_t _requestedMode;
     id<URFirstSurface> _surface;
     dispatch_block_t _ended;
     dispatch_source_t _timer;
@@ -110,6 +113,9 @@ bool permitted(LAN local,uint32_t peer) {
     if (ticket) [_surface close:ticket];
     if (_control) nw_connection_cancel(_control);
     _control=nil;
+    _controller=nil;
+    _wakeChallenge=nil;
+    _requestedMode=0;
     _sends=0;
     _line.length=0;
     if (_leaving && !_closed) [self shutdown];
@@ -180,12 +186,27 @@ bool permitted(LAN local,uint32_t peer) {
 }
 
 - (void)prepare:(uint32_t)displayMode {
+    const bool retry=(displayMode&URConfirmedWake)!=0;
+    const auto now=monotonicMS();
     if (![_grant stillAuthorized] || !_surface ||
-        !_session.advance(Phase::preparing,monotonicMS())) { [self drop];return; }
+        !(retry ? _session.resumePreparation(++_epoch,now) : _session.advance(Phase::preparing,now))) {
+        [self drop];return;
+    }
+    if (!retry) _requestedMode=displayMode;
     const auto ticket=_session.token;
     [_surface prepare:ticket displayMode:displayMode reply:^(NSFileHandle *pipe,uint32_t width,uint32_t height) {
         dispatch_async(dispatch_get_main_queue(),^{
             if (ticket!=self->_session.token) { [pipe closeAndReturnError:nil];return; }
+            if (!pipe && !width && !retry && self->_surface && [self->_grant stillAuthorized] &&
+                height==URNeedsWake && self->_session.waitForWake(monotonicMS())) {
+                self->_wakeChallenge=[NSUUID UUID];
+                [self sendPayload:@{@"type":@"wakeRequired",@"token":self->_wakeChallenge.UUIDString.lowercaseString}];
+                return;
+            }
+            if (!pipe && !width && height==URMissingPhysical) {
+                [self sendPayload:@{@"type":@"failure",@"message":@"No physical display detected. Select Virtual Primary and reconnect."}];
+                return;
+            }
             if (!pipe || !self->_surface || width<16 || height<16 || width>1920 || height>1080 ||
                 (width|height)%2 || ![self->_grant stillAuthorized] ||
                 !self->_session.advance(Phase::proof,monotonicMS())) {
@@ -204,7 +225,9 @@ bool permitted(LAN local,uint32_t peer) {
     if (!_session.heard(now)) { [self drop];return; }
     if (event.kind==URWireKind::bye) { [self drop];return; }
     if (_session.phase==Phase::hello) {
-        if (event.kind!=URWireKind::hello || ![_grant stillAuthorized] ||
+        if (event.kind!=URWireKind::hello ||
+            ![_grant.controllers[_controller] isEqual:(event.windowsController ? @"win32" : @"darwin")] ||
+            ![_grant stillAuthorized] ||
             !_session.advance(Phase::consent,now)) { [self drop];return; }
         _session.display=event.independentDisplay;
         _lastPing=now;
@@ -215,6 +238,13 @@ bool permitted(LAN local,uint32_t peer) {
     }
     if (event.kind==URWireKind::ping) { [self send:@{@"type":@"pong"}];return; }
     if (event.kind==URWireKind::pong) return;
+    if (_wakeChallenge && _session.phase==Phase::preparing && event.kind==URWireKind::wake) {
+        NSUUID *provided=[[NSUUID alloc] initWithUUIDBytes:event.wakeToken.data()];
+        if (![_wakeChallenge isEqual:provided]) { [self drop];return; }
+        _wakeChallenge=nil;
+        [self prepare:_requestedMode|URConfirmedWake];
+        return;
+    }
     if (_session.phase==Phase::consent && event.kind==URWireKind::start &&
         (!event.loginDisplay || _session.display)) {
         [self prepare:event.loginMode];
@@ -341,6 +371,8 @@ bool permitted(LAN local,uint32_t peer) {
         if (![live->_pending containsObject:socket] || live->_leaving || live->_closed ||
             !liveNetwork(network) || ![live->_grant stillAuthorized]) { nw_connection_cancel(socket);return; }
         [live->_pending removeObject:socket];
+        NSString *pin=URAuthenticatedPeer(socket,live->_grant.controllers.allKeys);
+        if (!pin) { nw_connection_cancel(socket);return; }
         NSString *protocol=URApplicationProtocol(socket);
         if ([protocol isEqual:@"uni-remote/1"] && !live->_control) {
             NSData *proof=URVideoProof(socket);
@@ -351,9 +383,11 @@ bool permitted(LAN local,uint32_t peer) {
             live->_nextRecheck=0;
             live->_proof=proof;
             live->_local=network;
+            live->_controller=pin;
             live->_control=socket;
             [live receiveControl];
-        } else if ([protocol isEqual:@"uni-remote/video-2"] && live->_local==network && ip==live->_session.peer) {
+        } else if ([protocol isEqual:@"uni-remote/video-2"] && [pin isEqual:live->_controller] &&
+                   live->_local==network && ip==live->_session.peer) {
             [live authorizeVideo:socket];
         } else nw_connection_cancel(socket);
     });
@@ -370,7 +404,7 @@ bool permitted(LAN local,uint32_t peer) {
 - (void)listen:(LAN)local {
     SecIdentityRef identity=URIdentityFromJSON(_grant.localIdentity,_grant.owner);
     if (!identity) { [self shutdown];return; }
-    auto options=URServerParameters(identity,_grant.peer,dispatch_get_main_queue());
+    auto options=URServerParametersForPeers(identity,_grant.controllers.allKeys,dispatch_get_main_queue());
     CFRelease(identity);
     if (!options) { [self shutdown];return; }
     sockaddr_in addr{};

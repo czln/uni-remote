@@ -81,7 +81,7 @@ int openProfile() {
 
 enum File { grant, sharing, trust, identity, count };
 constexpr const char *names[]={"first-login.json","sharing.json","trusted.json","identity.json"};
-constexpr off_t limits[]={256,128,1024*1024,64*1024};
+constexpr off_t limits[]={1024*1024,128,1024*1024,64*1024};
 struct Snapshot { struct stat files[count]{}; };
 
 bool validFile(const struct stat &info,File file) {
@@ -132,7 +132,7 @@ NSDictionary *dictionary(NSData *json) {
     return [value isKindOfClass:NSDictionary.class]?value:nil;
 }
 
-bool trusted(NSData *json,NSString *owner,NSString *peer) {
+bool trusted(NSData *json,NSString *owner,NSDictionary<NSString *,NSString *> *controllers) {
     NSDictionary *saved=dictionary(json);
     NSArray *peers=saved[@"peers"];
     if (saved.count!=2 || ![owner isEqual:saved[@"owner"]] || ![peers isKindOfClass:NSArray.class] ||
@@ -143,7 +143,7 @@ bool trusted(NSData *json,NSString *owner,NSString *peer) {
         options:NSJSONWritingSortedKeys|NSJSONWritingWithoutEscapingSlashes error:nil];
     if (![json isEqualToData:canonical]) return false;
     NSMutableSet<NSString*> *seen=[NSMutableSet set];
-    BOOL match=NO;
+    NSUInteger count=0;
     for (NSDictionary *row in peers) {
         if (![row isKindOfClass:NSDictionary.class] || row.count!=3) return false;
         NSString *pin=row[@"id"], *name=row[@"name"], *platform=row[@"platform"];
@@ -154,29 +154,51 @@ bool trusted(NSData *json,NSString *owner,NSString *peer) {
             [name rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location!=NSNotFound ||
             (![@"darwin" isEqual:platform] && ![@"win32" isEqual:platform])) return false;
         [seen addObject:pin];
-        if ([pin isEqual:peer]) match=[platform isEqual:@"darwin"];
+        if ([controllers[pin] isEqual:platform]) ++count;
     }
-    return match;
+    return count && count==controllers.count;
 }
 
 NSDictionary *verify(int dir,Snapshot &result) {
     if (dir<0) return nil;
     NSData *bytes=contents(dir,grant,result.files[grant]);
     NSDictionary *binding=dictionary(bytes);
-    NSString *owner=binding[@"owner"], *peer=binding[@"peer"];
-    if (!validPin(owner) || !validPin(peer) || [owner isEqual:peer]) return nil;
-    NSString *expected=[NSString stringWithFormat:@"{\"version\":1,\"owner\":\"%@\",\"peer\":\"%@\"}",owner,peer];
+    NSString *owner=binding[@"owner"];
+    if (!validPin(owner)) return nil;
+    NSMutableDictionary<NSString *,NSString *> *controllers=[NSMutableDictionary dictionary];
+    NSString *peer=binding[@"peer"];
+    NSMutableString *expected=[NSMutableString string];
+    if (validPin(peer) && ![owner isEqual:peer]) {
+        // Legacy records only granted access to a Mac.
+        controllers[peer]=@"darwin";
+        [expected appendFormat:@"{\"version\":1,\"owner\":\"%@\",\"peer\":\"%@\"}",owner,peer];
+    } else {
+        NSArray *peers=binding[@"peers"];
+        if (![peers isKindOfClass:NSArray.class] || !peers.count || peers.count>1024) return nil;
+        [expected appendFormat:@"{\"version\":2,\"owner\":\"%@\",\"peers\":[",owner];
+        for (NSDictionary *row in peers) {
+            if (![row isKindOfClass:NSDictionary.class]) return nil;
+            NSString *pin=row[@"id"], *platform=row[@"platform"];
+            if (!validPin(pin) || [owner isEqual:pin] || controllers[pin] ||
+                (![@"darwin" isEqual:platform] && ![@"win32" isEqual:platform])) return nil;
+            if (controllers.count) [expected appendString:@","];
+            else peer=pin;
+            [expected appendFormat:@"{\"id\":\"%@\",\"platform\":\"%@\"}",pin,platform];
+            controllers[pin]=platform;
+        }
+        [expected appendString:@"]}"];
+    }
     if (![bytes isEqualToData:[expected dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     NSData *enabled=contents(dir,sharing,result.files[sharing]);
     if (![enabled isEqualToData:[@"{\"enabled\":true,\"firstLogin\":true}" dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
-    if (!trusted(contents(dir,trust,result.files[trust]),owner,peer)) return nil;
+    if (!trusted(contents(dir,trust,result.files[trust]),owner,controllers)) return nil;
     Descriptor local(openFile(dir,identity,result.files[identity]));
     if (local.fd<0) return nil;
     for (int i=0;i<count;i++) {
         struct stat last{};
         if (fstatat(dir,names[i],&last,AT_SYMLINK_NOFOLLOW) || !same(last,result.files[i])) return nil;
     }
-    return binding;
+    return @{@"owner":owner,@"peer":peer,@"controllers":[controllers copy]};
 }
 }
 
@@ -188,6 +210,7 @@ NSDictionary *verify(int dir,Snapshot &result) {
     if ((self=[super init])) {
         _owner=[binding[@"owner"] copy];
         _peer=[binding[@"peer"] copy];
+        _controllers=[binding[@"controllers"] copy];
         _initial=original;
     }
     return self;
@@ -209,7 +232,7 @@ NSDictionary *verify(int dir,Snapshot &result) {
             Descriptor dir(openProfile());
             Snapshot current;
             NSDictionary *value=verify(dir.fd,current);
-            BOOL ok=value && [_owner isEqual:value[@"owner"]] && [_peer isEqual:value[@"peer"]];
+            BOOL ok=value && [_owner isEqual:value[@"owner"]] && [_peer isEqual:value[@"peer"]] && [_controllers isEqual:value[@"controllers"]];
             for (int i=0;i<count && ok;i++) ok=same(_initial.files[i],current.files[i]);
             if (!ok) _revoked=YES;
             return ok;

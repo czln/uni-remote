@@ -295,9 +295,40 @@ async function makePairing(config) {
 
   const offersAudio = platformSupported(platform) && !!media && nativeAudio === true;
   const offersHdr = platformSupported(platform) && !!media && nativeHdr === true;
-  const offersLogin = platform === 'darwin' && !!media && lockScreen === true;
-  // A Mac can view a login screen even if its own OS cannot capture one.
-  const hostsLogin = offersLogin && config.hostLockScreen !== false;
+  // Only the installed SYSTEM service has a Windows login source.
+  // A viewer-only grant must never become authorization for incoming control.
+  const offersLogin = !!media && lockScreen === true &&
+    (platform === 'darwin' || (!viewer && config.winLoginViewer === true));
+  const windowsHost = !!media && !viewer && platform==='win32' && lockScreen===true &&
+    config.hostLockScreen===true && config.winLoginHost===true;
+  const hostsLogin = windowsHost || (platform === 'darwin' && offersLogin && config.hostLockScreen !== false);
+
+  function pinFor(peerId, incoming, service) {
+    if (incoming || !serviceTrust) return localPins().get(peerId);
+    const standard = service
+      ? service.id === id && !revoked.has(peerId) && service.trusted.get(peerId)
+      : localPins().get(peerId);
+    const outbound = viewerPins.get(peerId);
+    if (standard && outbound && standard.platform !== outbound.platform) return undefined;
+    return standard || outbound;
+  }
+
+  // Re-evaluate the same directional approval used for TLS. The combined
+  // list shown by the GUI can also contain service-only or stale approvals.
+  function trustedLoginPeer(peerId, role, expectedPlatform) {
+    if (typeof peerId !== 'string' || !ID.test(peerId) || peerId === id) return false;
+    try {
+      if (role === 'host') {
+        const pin=localPins().get(peerId);
+        return !viewer && hostsLogin && !!pin && (!expectedPlatform || pin.platform===expectedPlatform);
+      }
+      if (role !== 'viewer' || !offersLogin || (viewer && !viewer.valid())) return false;
+      const service = serviceSnapshot();
+      if (service && (!service.usable || service.id === peerId)) return false;
+      const platform=pinFor(peerId,false,service)?.platform;
+      return platformSupported(platform) && platform===(expectedPlatform??'darwin');
+    } catch { return false; }
+  }
 
   function makeSession(socket,{incoming,expectedId,onSession,isLocked,lockedAtStart=false,host,port,serviceId}) {
     // The host creates the virtual display. A viewer can request one even
@@ -309,7 +340,8 @@ async function makePairing(config) {
     let service = null;
     let peer = null, peerId, negotiated=false, pinnedAtStart=false;
     let display=false, audio=false, hdr=false, desktopState=false, near4k=false, canSuggest=false, login=false, trustedReconnect=false, loginRequired=false, firstLogin=false;
-    let connected=incoming, connectionRefused=false, qosChecked=false;
+    let displayRecovery=false, mediaEpoch=Buffer.alloc(0);
+    let connected=incoming, connectionRefused=false, connectUnavailable=false, qosChecked=false;
     let localConsent, remoteConsent, timer, heartbeat, pendingPing;
     let frame = [], frameSize = 0;
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -351,13 +383,7 @@ async function makePairing(config) {
     }
 
     function activePin() {
-      if (incoming || !serviceTrust) return localPins().get(peerId);
-      const standard = service
-        ? service.id === id && !revoked.has(peerId) && service.trusted.get(peerId)
-        : localPins().get(peerId);
-      const outbound = viewerPins.get(peerId);
-      if (standard && outbound && standard.platform !== outbound.platform) return undefined;
-      return standard || outbound;
+      return pinFor(peerId, incoming, service);
     }
 
     // A console, service identity or lease change invalidates the handshake.
@@ -367,7 +393,7 @@ async function makePairing(config) {
       if (serviceTrust) {
         service = serviceSnapshot();
         if (service?.id !== serviceId || (service && !service.usable)) return false;
-        if (trustedReconnect && !activePin()) return false;
+        if (trustedReconnect && activePin()?.platform !== peer?.platform) return false;
       }
       if (!incoming) return true;
       try { return isLocked() === lockedAtStart; } catch { return false; }
@@ -381,6 +407,7 @@ async function makePairing(config) {
         // Older first-login services require the viewer hello's exact fields.
         // The new resolution is a host capability, independent of virtual mode.
         ...(incoming && media && {near4k:true}),
+        ...(incoming && !lockedAtStart && media && config.displayRecovery===true && {displayRecovery:true}),
         ...(incoming && !lockedAtStart && offersAudio && {audio:true}),
         ...(incoming && !lockedAtStart && offersHdr && {hdr:true}),
         ...(incoming && !lockedAtStart && media && platform==='win32' && {desktopState:true}),
@@ -388,7 +415,11 @@ async function makePairing(config) {
         // The hello itself never reports a display, resolution or refresh rate.
         ...(incoming && canSuggest && {displayHints:true}),
         ...(offersDisplay && {independentDisplay:true}),
-        ...(loginCapable && {lockScreen:true}),
+        ...(loginCapable && (platform==='darwin' || (pinnedAtStart && (incoming || activePin()?.platform==='darwin'))) &&
+          {lockScreen:true}),
+        ...(!incoming && loginCapable && platform==='win32' && pinnedAtStart &&
+          activePin()?.platform==='win32' && {windowsLoginViewer:true}),
+        ...(incoming && lockedAtStart && windowsHost && {windowsLock:true}),
         ...(incoming && lockedAtStart && {loginRequired:true}) });
     }
 
@@ -423,11 +454,12 @@ async function makePairing(config) {
 
     function receive(msg) {
       if (!object(msg)) return stop(t('main.pairing.invalidData'), false);
-      if (state !== 'ready' && !sameConsole()) return stop(t('main.pairing.systemStateChanged'),false);
+      if ((state !== 'ready' || (serviceTrust && loginRequired)) && !sameConsole())
+        return stop(t('main.pairing.systemStateChanged'),false);
       // The pre-login service can describe itself only in its first host
       // hello. Lock support, both existing pins and native mode are checked
       // below before the flag becomes visible to any consumer.
-      if (Object.hasOwn(msg,'firstLogin') && (incoming || state!=='hello' || msg.type!=='hello' ||
+      if (Object.hasOwn(msg,'firstLogin') && (!offersLogin || msg.platform!=='darwin' || incoming || state!=='hello' || msg.type!=='hello' ||
           msg.firstLogin!==true || msg.loginRequired!==true)) return stop(t('main.pairing.invalidFirstLoginFlag'),false);
       if (msg.type==='message' && object(msg.payload) && Object.hasOwn(msg.payload,'firstLogin'))
         return stop(t('main.pairing.invalidFirstLoginFlag'),false);
@@ -442,16 +474,24 @@ async function makePairing(config) {
         negotiated=!!media && platformSupported(msg.platform) && msg.video===VIDEO_ALPN;
         near4k=!incoming && negotiated && msg.near4k===true;
         display=negotiated && offersDisplay && platformSupported(msg.platform) && msg.independentDisplay===true;
-        login=negotiated && loginCapable && msg.platform==='darwin' && msg.lockScreen===true;
+        if (Object.hasOwn(msg,'windowsLock') && (incoming || msg.windowsLock!==true ||
+            msg.platform!=='win32' || msg.loginRequired!==true || msg.firstLogin!==undefined))
+          return stop(t('main.pairing.invalidSessionMode'),false);
+        const sourceIsSupported=incoming ? hostsLogin : msg.platform==='darwin' || msg.windowsLock===true;
+        const remoteLogin=msg.lockScreen===true || (incoming && windowsHost && msg.platform==='win32' &&
+          msg.windowsLoginViewer===true && remembered && pin.platform==='win32');
+        login=negotiated && loginCapable && remoteLogin && sourceIsSupported &&
+          ((platform==='darwin' && msg.platform==='darwin') || (remembered && pin.platform===msg.platform));
         // Only the host can require login. A locked host waits for a matching
         // pinned hello before publishing its name, state or a session object.
         if (msg.loginRequired!==undefined && (incoming || typeof msg.loginRequired!=='boolean')) {
           return stop(t('main.pairing.invalidSessionMode'),false);
         }
         const requiresLogin=incoming ? lockedAtStart : msg.loginRequired===true;
-        if (requiresLogin && (!login || !remembered)) {
+        if (requiresLogin && (!login || !remembered || pin.platform!==msg.platform)) {
           return stop(t('main.pairing.loginNeedsTrust'),false);
         }
+        displayRecovery=!!(config.displayRecovery===true && negotiated && !requiresLogin && (incoming || msg.displayRecovery===true));
         trustedReconnect=remembered;
         loginRequired=requiresLogin;
         firstLogin=requiresLogin && !incoming && msg.firstLogin===true;
@@ -546,11 +586,14 @@ async function makePairing(config) {
       independentDisplay: { get: () => display },
       near4k: { get: () => near4k },
       displayHints: { get: () => canSuggest },
+      displayRecovery: { get: () => displayRecovery },
       lockScreen: { get: () => login },
       trustedReconnect: { get: () => trustedReconnect },
       loginRequired: { get: () => loginRequired },
       firstLogin: { get: () => firstLogin },
+      windowsLock: { get: () => loginRequired && (incoming ? windowsHost : peer?.platform==='win32') },
       connectionRefused: { get: () => connectionRefused },
+      connectUnavailable: { get: () => connectUnavailable },
       peer: { get: () => peer },
       ready: { get: () => state === 'ready' },
       peerId: { get: () => peerId },
@@ -577,8 +620,24 @@ async function makePairing(config) {
       finishPairing();
       return true;
     };
-    session.send = payload => state === 'ready' && object(payload) && write({ type: 'message', payload });
+    session.send = payload => {
+      if (state !== 'ready' || !object(payload)) return false;
+      // A service snapshot or GUI pipe may change between heartbeats.
+      // Revalidate ownership before sending even the next login event.
+      if (serviceTrust && loginRequired && !sameConsole()) {
+        stop(t('main.pairing.systemStateChanged'),false);
+        return false;
+      }
+      return write({ type: 'message', payload });
+    };
     session.close = reason => stop(typeof reason === 'string' && reason ? reason : t('main.pairing.connectionEnded'));
+    session.beginDisplayEpoch = token => {
+      if (state!=='ready' || !displayRecovery || loginRequired || firstLogin || !sameConsole() ||
+          typeof token!=='string' || !/^[a-f0-9-]{36}$/.test(token) ||
+          (viewer && !viewer.valid()) || !session.resetDesktopMedia?.(token)) return false;
+      mediaEpoch=Buffer.from(token,'ascii');
+      return true;
+    };
     session.directMediaMaterial = () => {
       if (state !== 'ready' || loginRequired || firstLogin || !peerId || !ID.test(peerId) || peerId === id) {
         return null;
@@ -592,7 +651,7 @@ async function makePairing(config) {
       if (!identityMaterial) return null;
       let proof;
       try {
-        proof = socket.exportKeyingMaterial(32, DIRECT_MEDIA_EXPORTER, Buffer.alloc(0));
+        proof = socket.exportKeyingMaterial(32, DIRECT_MEDIA_EXPORTER, mediaEpoch);
       } catch {
         identityMaterial.rawKey.fill(0);
         return null;
@@ -617,7 +676,10 @@ async function makePairing(config) {
       };
     };
     sessions.add(session);
-    timer = setTimeout(() => stop(!incoming && !connected ? dialFailure('ETIMEDOUT',platform) : t('main.pairing.connectOrPairTimeout')), timeoutMs);
+    timer = setTimeout(() => {
+      connectUnavailable=!incoming && !connected && !peerId;
+      stop(connectUnavailable ? dialFailure('ETIMEDOUT',platform) : t('main.pairing.connectOrPairTimeout'));
+    }, timeoutMs);
     socket.setNoDelay(true);
     if (incoming) applyControlQos();
     else socket.once('connect',()=>{connected=true;applyControlQos();});
@@ -631,6 +693,8 @@ async function makePairing(config) {
       if (state==='closed' || state==='checkingPath') return;
       // Only a TCP refusal before even reaching TLS can indicate that the
       // user's desktop agent has not started yet. Never trust a peer string.
+      if (state==='tls' && !incoming && !connected && !peerId && error?.syscall==='connect' &&
+          ['ETIMEDOUT','EHOSTUNREACH','ENETUNREACH'].includes(error.code)) connectUnavailable=true;
       if (state==='tls' && !connected && error?.code==='ECONNREFUSED' && error.syscall==='connect')
         connectionRefused=true;
       if (!incoming && state==='tls') {
@@ -665,6 +729,7 @@ async function makePairing(config) {
   return {
     id,
     trusted: () => viewer && !viewer.valid() ? [] : [...localPins().values()],
+    trustedLoginPeer,
     viewerTrusted,
     forget(peerId) {
       if (viewer) throw Error(profileOnly());

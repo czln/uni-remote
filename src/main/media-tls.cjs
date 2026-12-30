@@ -52,7 +52,19 @@ function mediaTransport(options, fingerprint) {
 
   function attach(session, control, incoming) {
     let active, reservation, requested=false;
-    const proof=()=>control.exportKeyingMaterial(32,'EXPORTER-UniRemote-Media-v1',Buffer.alloc(0));
+    let epoch=Buffer.alloc(0);
+    const proof=()=>control.exportKeyingMaterial(32,'EXPORTER-UniRemote-Media-v1',epoch);
+    // Never reuse a login proof, or let an old socket close the new stream.
+    session.resetDesktopMedia=token=>{
+      if (!session.ready || session.loginRequired || session.firstLogin) return false;
+      if (reservation && waiting.get(session.peerId)===reservation) waiting.delete(session.peerId);
+      const previous=active;
+      active=reservation=undefined;
+      requested=false;
+      epoch=Buffer.from(token,'ascii');
+      previous?.destroy();
+      return true;
+    };
     function track(socket) {
       active=socket;
       socket.on('error',()=>socket.destroy());
@@ -61,6 +73,7 @@ function mediaTransport(options, fingerprint) {
         // An OS login surface can disappear just before the authenticated
         // control peer reports the transition. Hold only the control link.
         if (session.loginRequired && session.emit('loginMediaEnded')) return;
+        if (!session.loginRequired && session.emit('desktopMediaEnded')) return;
         session.close(t('main.mediaTls.interrupted'));
       });
     }
@@ -88,7 +101,7 @@ function mediaTransport(options, fingerprint) {
         socket.once('close',()=>clearTimeout(timer));
         socket.once('secureConnect',()=>{
           try {
-            if (!session.ready || verify(socket)!==id) return socket.destroy();
+            if (!session.ready || socket!==active || verify(socket)!==id) return socket.destroy();
           } catch { return socket.destroy(); }
           socket.setNoDelay(true);
           socket.write(connectionProof);
@@ -97,7 +110,7 @@ function mediaTransport(options, fingerprint) {
             if (!byte) return;
             clearTimeout(timer);
             socket.off('readable',ack);
-            if (!session.ready || byte[0]!==1) return socket.destroy();
+            if (!session.ready || socket!==active || byte[0]!==1) return socket.destroy();
             use(socket);
           }
           socket.on('readable',ack);

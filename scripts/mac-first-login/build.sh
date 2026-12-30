@@ -40,9 +40,14 @@ done
 # Build guards cover the complete, direct imports of each executable.
 nm -uj "$agent" > "$dir/agent-symbols"
 nm -uj "$dir/$broker" > "$dir/broker-symbols"
-if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|IOPM.*|CGEventPost|CGEventTapCreate|CGConfigure.*|CGDisplaySetDisplayMode|exec.*|system|popen)$' "$dir/agent-symbols" ||
+if grep -Eq '^_(connect|listen|accept|bind|socket|nw_.*|CGEventPost|CGEventTapCreate|CGConfigure.*|CGDisplaySetDisplayMode|exec.*|system|popen)$' "$dir/agent-symbols" ||
    grep -Eq '^_(CGEvent.*|CGWindow.*|CGDisplay.*|AX.*|exec.*|system|popen|OBJC_CLASS_\$_(SCStream|NSApplication))$' "$dir/broker-symbols"; then
     echo 'Unexpected cross-process capability' >&2
+    exit 1
+fi
+# The only power APIs are a user-approved wake and release of that assertion.
+if grep -E '^_IOPM' "$dir/agent-symbols" | grep -Ev '^_IOPMAssertion(DeclareUserActivity|Release)$'; then
+    echo 'Unexpected power management import' >&2
     exit 1
 fi
 grep -q '^_CGEventPostToPid$' "$dir/agent-symbols"

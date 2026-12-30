@@ -154,7 +154,23 @@ int main(int argc,const char *argv[]) {
         deny(trust,"{\"owner\":\""+host+"\",\"peers\":[]}");
         std::string win=consent;
         win.replace(win.find("darwin"),6,"win32");
-        deny(trust,win);
+        deny(trust,win); // A version-1 grant must never become a Windows approval.
+        const auto windowsGrant="{\"version\":2,\"owner\":\""+host+"\",\"peers\":[{\"id\":\""+mac+"\",\"platform\":\"win32\"}]}";
+        deny(grant,windowsGrant);
+        replace(grant,windowsGrant);
+        replace(trust,win);
+        UREnrollment *windows=[UREnrollment readCurrent];
+        assert(windows && [windows.controllers[@(mac.c_str())] isEqual:@"win32"]);
+        replace(grant,filesOK[grant]);
+        replace(trust,filesOK[trust]);
+        assert(![windows stillAuthorized]);
+        const auto both="{\"version\":2,\"owner\":\""+host+"\",\"peers\":[{\"id\":\""+mac+
+            "\",\"platform\":\"darwin\"},{\"id\":\""+alt+"\",\"platform\":\"win32\"}]}";
+        replace(grant,both);
+        replace(trust,"{\"owner\":\""+host+"\",\"peers\":["+peer+",{\"id\":\""+alt+"\",\"name\":\"PC\",\"platform\":\"win32\"}]}");
+        assert([UREnrollment readCurrent].controllers.count==2);
+        replace(grant,filesOK[grant]);
+        replace(trust,filesOK[trust]);
         deny(trust,"[]");
         deny(trust,"{\"owner\":\""+host+"\",\"peers\":[null]}");
         UREnrollment *prior=[UREnrollment readCurrent];

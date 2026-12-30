@@ -3,6 +3,7 @@
 #endif
 #include "Lease.h"
 #include "Headless.h"
+#include "../DesktopTarget.hpp"
 
 namespace {
 using namespace preview;
@@ -41,10 +42,10 @@ int failure(Reason reason) {
     }
 }
 
-int begin(Strategy strategy) {
+int begin(Strategy strategy,CGDirectDisplayID target=0) {
     if (slot.status>=0 && now()<slot.deadline) return -17;
     slot.clear(0);
-    const auto check=observe(role,nil,strategy);
+    const auto check=observe(role,nil,strategy,target);
     if (check.reason!=Reason::missingInventory) return slot.clear(failure(check.reason));
     const uint64_t generation=slot.generation;
     slot.deadline=now()+lifetime;
@@ -53,7 +54,7 @@ int begin(Strategy strategy) {
             dispatch_async(dispatch_get_main_queue(),^{
                 if (slot.generation!=generation || slot.status!=0) return;
                 if (now()>=slot.deadline) {slot.clear(-13);return;}
-                const auto choice=observe(role,error ? nil : inventory,strategy);
+                const auto choice=observe(role,error ? nil : inventory,strategy,target);
                 if (!choice.source) {slot.clear(failure(choice.reason));return;}
                 if (headless.live() && (!choice.source->output ||
                     !headless.matches(choice.source->output->id))) {slot.clear(-14);return;}
@@ -102,6 +103,12 @@ extern "C" __attribute__((visibility("default"))) int ur_prepare_window(int acti
             if (action==1 || action==2)
                 return begin(action==1 ? Strategy::singleWindow : Strategy::existingOutput);
             if (action==4) return begin(Strategy::currentMain);
+            if (action==5) {
+                // Only the locally verified holder can name this output.
+                const auto lease=ur::desktop::extension;
+                if (!ur::desktop::valid(lease) || lease.display==lease.main) return -4;
+                return begin(Strategy::existingOutput,lease.display);
+            }
             if (action!=0) return -17;
             if (slot.status<0) return slot.status;
             if (now()>=slot.deadline) return slot.clear(-13);

@@ -180,8 +180,7 @@ test('native-video binds optional ur_enable_audio / ur_viewer_set_audio, arms be
   assert.equal(full.calls.filter(([n]) => n === 'ur_viewer_set_audio').length, 5);
 
   // Never calls ur_enable_audio on login or trial even if audio: true is passed.
-  // Login and flash-lab trial use the POSIX socket path, which native-video.cjs
-  // intentionally restricts to darwin (win32 rejects non-directTls sessions).
+  // The Mac login and flash-lab paths use a local POSIX socket pair.
   const darwin = loadNativeVideoFixture({
     hasEnableAudio: true, hasViewerSetAudio: true, platform: 'darwin',
   });
@@ -204,7 +203,7 @@ test('native-video binds optional ur_enable_audio / ur_viewer_set_audio, arms be
   assert.equal(trialViewer.setAudio(false), false);
   trialViewer.stop();
 
-  // On win32, directTls host arms ur_enable_audio while non-directTls socket paths are rejected.
+  // Windows desktop audio uses Direct TLS. Login streams always reject audio.
   const win32Host = loadNativeVideoFixture({
     hasEnableAudio: true, hasViewerSetAudio: false, platform: 'win32',
   });
@@ -224,7 +223,7 @@ test('native-video binds optional ur_enable_audio / ur_viewer_set_audio, arms be
     role: 'viewer', format: { width: 1920, height: 1080, fps: 30, kbps: 40000, codec: 'H265' },
     socket, authentication: true, audio: true,
     onReady() {}, onSample() {}, onError() {},
-  }), /directTls/);
+  }), /系统登录视频参数无效/);
 
   // Host-only / legacy handles return false from setAudio safely and fail non-fatally if ur_enable_audio throws.
   const throwing = loadNativeVideoFixture({

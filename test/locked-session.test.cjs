@@ -172,6 +172,8 @@ test('a blank login disables all input, resets first, and does not authorize a d
     assert.equal(f.stops,1);
     assert.equal(f.marks,0);
     t.mock.timers.tick(8000);
+    assert.equal(f.phase,'handoff');
+    f.link.close('lost preview');
     assert.equal(f.phase,undefined);
     assert.equal(f.state.error,LOGIN_FRAME_UNAVAILABLE);
     assert.equal(f.dials.length,1);
@@ -433,15 +435,17 @@ test('automatic reconnect refuses new pairing, different peer, lost trust, re-lo
   }
 });
 
-test('login inactivity releases the session even before the first explicit user action',t=>{
+test('operator time alone never grants input or expires a healthy login',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
-  const now=Date.now();
   const f=fixture(t);
-  assert.ok(f.state.session.loginDeadlineMs>=now+120000 && f.state.session.loginDeadlineMs<=Date.now()+120000);
-  t.mock.timers.tick(120001);
-  assert.equal(f.state.session,null);
+  assert.ok(Number.isSafeInteger(f.state.session.loginStartedMs));
+  assert.equal(f.state.session.loginDeadlineMs,undefined);
+  t.mock.timers.tick(600001);
+  assert.equal(f.phase,'login');
   assert.deepEqual(f.link.sent,[]);
   assert.equal(f.link.opens,0);
+  f.c.cancel(f.state.session.id);
+  assert.equal(f.state.session,null);
 });
 
 test('independent primary must be negotiated and verified with exact dimensions and rate',async t=>{
@@ -477,7 +481,12 @@ test('independent primary must be negotiated and verified with exact dimensions 
 // Real loopback TLS, temporary identities and mock endpoints at both media
 // boundaries. In particular, the login socket must close before a new one
 // is authorized, even when the old media and control sockets close together.
-test('a paired application re-establishes a fresh desktop over TLS after a console transition', {timeout:7000}, async t=>{
+for (const manualLoginConfirmation of [false,true]) test(
+  'a paired Mac re-establishes a fresh TLS desktop after unlock, manual confirmation='+manualLoginConfirmation,
+  {timeout:9000}, async t=>{
+  const {macDisplayRoute}=require('../src/main/mac-display-route.cjs');
+  let physical=2,confirmed=0;
+  const selected=[];
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'uni-locked-'));
   const sides=[];
   let server,locked=false;
@@ -489,20 +498,23 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   async function endpoint(name) {
     const pairing=await makePairing({dir:path.join(dir,name),name,platform:'darwin',
       timeoutMs:3000,nativeVideo:true,lockScreen:true,independentDisplay:true,displayHints:true});
-    const side={state:{devices:[],enabled:true},modes:[],opens:0,stops:0,pairing};
+    const side={state:{platform:'darwin',devices:[],enabled:true},modes:[],opens:0,stops:0,pairing};
     side.controller=new Controller({
-      state:side.state,pairing,update(){},emit(){},onEnd(){},onPair(){},isLocal:ip=>ip===host,
+      state:side.state,pairing,manualLoginConfirmation,update(){},emit(){},onEnd(){},onPair(){},isLocal:ip=>ip===host,
       inspectDisplays:async()=>[{width:3840,height:2160,hz:60},{width:2560,height:1600,hz:120}],
-      prepare(native,settings,authentication,mayCreateLoginDisplay,loginMode) {
+      async prepare(native,settings,authentication,mayCreateLoginDisplay,loginMode) {
+        const route=await macDisplayRoute({machine:{physicalState:()=>physical},alive:()=>locked===authentication,
+          independent:authentication ? mayCreateLoginDisplay : !!settings.virtual});
+        selected.push(authentication?'login':route);
         side.modes.push({native,settings,authentication,mayCreateLoginDisplay,loginMode});
         return {virtual:!!settings.virtual,
-          display:{id:42,bounds:{width:1920,height:1080},scaleFactor:2,displayFrequency:120},
+          display:{id:authentication?0:42,bounds:{width:1920,height:1080},scaleFactor:2,displayFrequency:120},
           input:{handle(){assert.fail('no input requested');},releaseAll(){return true;}}};
       },
       native(opts) {
         side.opens++;
         queueMicrotask(opts.onReady);
-        return {loginVisible:()=>true,stop(){side.stops++;}};
+        return {loginVisible:()=>true,confirmLoginSurface(){confirmed++;return true;},stop(){side.stops++;}};
       },
     });
     sides.push(side);
@@ -529,9 +541,22 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   connect();
   await both('login');
   assert.equal(b.modes.length,1);
+  async function confirmVisible() {
+    if (!manualLoginConfirmation) return both('streaming');
+    for (let i=0;i<300 && a.state.session?.phase!=='streaming';i++) await wait(5);
+    assert.equal(a.state.session.phase,'streaming');
+    assert.equal(a.state.session.loginControl,false);
+    assert.equal(b.state.session.phase,'negotiating');
+    a.controller.command(a.state.session.id,'input',event);
+    const count=confirmed;
+    a.controller.command(a.state.session.id,'confirmLoginSurface',null);
+    await both('streaming');
+    assert.equal(confirmed,count+1);
+    assert.ok(sides.every(s=>s.state.session.loginControl===true));
+  }
   const loginId=a.state.session.id;
   a.controller.command(loginId,'openLogin');
-  await both('streaming');
+  await confirmVisible();
   assert.equal(b.state.session.authentication,true);
   locked=false;
   b.controller.consoleReady();
@@ -550,6 +575,7 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   a.controller.stop();
   await both(undefined);
   locked=true;
+  physical=1; // The next connection must re-evaluate attachment after unplug.
   a.controller.connect(host,server.address().port,{width:3520,height:1980,fps:120,virtual:true});
   await both('login');
   for (let i=0;i<100 && !a.state.session?.displayOptions;i++) await wait(5);
@@ -557,7 +583,7 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   assert.equal(b.modes.length,3);
   assert.equal(b.state.session.displayOptions,undefined);
   a.controller.command(a.state.session.id,'openLogin',7);
-  await both('streaming');
+  await confirmVisible();
   assert.equal(b.state.session.authentication,true);
   assert.deepEqual(b.modes.at(-1).loginMode,{width:3840,height:2160,fps:60});
   assert.deepEqual(b.modes.at(-1).settings,login);
@@ -569,6 +595,16 @@ test('a paired application re-establishes a fresh desktop over TLS after a conso
   assert.equal(b.state.session.displayOptions,undefined);
   assert.equal(a.state.session.displayOptions,undefined);
   assert.equal(a.controller.active.link.displayHints,false);
+  assert.deepEqual(selected,['extension','login','extension','login','headless']);
+  a.controller.stop();
+  await both(undefined);
+  locked=true;
+  a.controller.connect(host,server.address().port,desktopMode);
+  await both('login');
+  a.controller.command(a.state.session.id,'openLogin');
+  await both(undefined);
+  assert.match(a.state.error,/未检测到物理显示器.*独立主屏/);
+  assert.equal(b.opens,5); // No stream or input surface was opened on rejection.
 });
 
 test('loss of authentication media cannot create a desktop without confirmation',t=>{
@@ -579,9 +615,9 @@ test('loss of authentication media cannot create a desktop without confirmation'
   assert.equal(f.stops,1);
   f.command('input',event);
   assert.equal(f.link.sent.at(-1).type,'watching');
-  t.mock.timers.tick(7999);
+  t.mock.timers.tick(80001);
   assert.equal(f.phase,'handoff');
-  t.mock.timers.tick(1);
+  f.c.cancel(f.state.session.id);
   assert.equal(f.state.session,null);
   assert.equal(f.dials.length,1);
   assert.equal(f.stops,1);
@@ -854,24 +890,21 @@ test('both sides of pending handoff remain single-session and cancellable withou
   }
 });
 
-test('one handoff timer covers confirmation, quiet period and incomplete TLS handshake',t=>{
+test('a slow transition waits for a positive console signal and can be cancelled',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
-  for (const delay of [6500,7800]) {
+  for (const delay of [6500,7800,91000]) {
     const f=viewingLogin(t);
     f.link.emit('loginMediaEnded');
     t.mock.timers.tick(delay);
+    assert.equal(f.dials.length,1);
     f.link.receive({type:'consoleReady'});
-    t.mock.timers.tick(7999-delay);
+    t.mock.timers.tick(450);
+    assert.equal(f.dials.length,2);
     assert.equal(f.phase,'handoff');
-    t.mock.timers.tick(1);
-    assert.equal(f.state.session,null);
+    f.c.stop();
     assert.equal(f.c.active,null);
     assert.equal(f.c.pendingResume,null);
-    assert.match(f.state.error,/未确认/);
-    assert.equal(f.dials.length,delay===6500?2:1);
     assert.equal(f.dials.at(-1).link.closed,true);
-    t.mock.timers.tick(1000);
-    assert.equal(f.state.session,null);
   }
 });
 
@@ -902,7 +935,7 @@ test('network change, trust revocation, sleep and dial failures leave no pending
   assert.deepEqual(failed.ends,[['viewer',{resuming:true}],['viewer']]);
 });
 
-test('even a delayed timer cannot allow a TLS callback past the monotonic handoff deadline',t=>{
+test('late redial and TLS callbacks recheck the current grant',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   for (const delayed of ['redial','ready']) {
     const f=viewingLogin(t);
@@ -911,6 +944,7 @@ test('even a delayed timer cannot allow a TLS callback past the monotonic handof
     f.link.receive({type:'consoleReady'});
     if (delayed==='ready') t.mock.timers.tick(500);
     time+=8001;
+    f.pins=[];
     if (delayed==='redial') t.mock.timers.tick(500);
     else f.dials[1].link.authorize();
     assert.equal(f.state.session,null);
@@ -986,6 +1020,8 @@ test('media loss, old login, cancelled sign-in and failed confirmation never sta
   const lost=viewingLogin(t,{firstLogin:true});
   lost.link.emit('loginMediaEnded');
   t.mock.timers.tick(8000);
+  assert.equal(lost.phase,'handoff');
+  lost.c.stop();
   assert.equal(lost.state.session,null);
   assert.equal(lost.dials.length,1);
   for (const finish of [
@@ -1003,9 +1039,11 @@ test('media loss, old login, cancelled sign-in and failed confirmation never sta
   ordinary.link.receive({type:'consoleReady'});
   t.mock.timers.tick(450);
   refuse(ordinary.dials.at(-1).link);
-  t.mock.timers.tick(30001);
-  assert.equal(ordinary.state.session,null);
-  assert.equal(ordinary.dials.length,2);
+  t.mock.timers.tick(900);
+  assert.equal(ordinary.dials.length,3);
+  ordinary.dials.at(-1).link.authorize();
+  assert.equal(ordinary.phase,'negotiating');
+  assert.equal(ordinary.state.session.authentication,undefined);
 });
 
 test('boot retries fail closed on unknown failure, policy refusal, certificate change or re-lock',t=>{
@@ -1056,31 +1094,25 @@ test('boot retry quiet periods recheck network, pin, viewer availability and can
   }
 });
 
-test('first login deadline covers TCP backoff and stalled TLS, with an independent attempt ceiling',t=>{
+test('desktop startup retries past 30 seconds, keeps the pin and obeys cancellation',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
-  const f=viewingLogin(t,{firstLogin:true});
-  f.link.receive({type:'consoleReady'});
-  t.mock.timers.tick(450);
-  refuse(f.dials[1].link);
-  t.mock.timers.tick(900);
-  const stalled=f.dials[2].link;
-  t.mock.timers.tick(30000-1350-1);
-  assert.equal(f.phase,'handoff');
-  t.mock.timers.tick(1);
-  assert.equal(f.state.session,null);
-  assert.equal(stalled.closed,true);
-  assert.match(f.state.error,/超时/);
-  const g=viewingLogin(t,{firstLogin:true});
-  g.link.receive({type:'consoleReady'});
-  for (let i=0;i<16;i++) {
-    t.mock.timers.tick(Math.min(450*2**i,2000));
-    assert.equal(g.dials.length,i+2);
-    refuse(g.dials.at(-1).link);
+  for (const firstLogin of [false,true]) {
+    const f=viewingLogin(t,{firstLogin});
+    const original=f.state.session.id;
+    f.link.receive({type:'consoleReady'});
+    for (let i=0;i<24;i++) {
+      t.mock.timers.tick(Math.min(450*2**i,2000));
+      assert.equal(f.dials.length,i+2);
+      assert.equal(f.dials.at(-1).args.expectedId,peerId);
+      refuse(f.dials.at(-1).link);
+    }
+    assert.equal(f.phase,'handoff');
+    f.c.cancel(original);
+    t.mock.timers.tick(10000);
+    assert.equal(f.state.session,null);
+    assert.equal(f.c.pendingResume,null);
+    assert.equal(f.dials.length,25);
   }
-  assert.equal(g.state.session,null);
-  assert.equal(g.c.pendingResume,null);
-  t.mock.timers.tick(5000);
-  assert.equal(g.dials.length,17);
 });
 
 test('a local pointer only changes a negotiated native desktop capture, never the system login surface',async t=>{

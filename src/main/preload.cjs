@@ -9,13 +9,16 @@ contextBridge.exposeInMainWorld('uni',{
   command(action,payload,id) {
     if (action==='flash' && (id!==undefined || !document.hasFocus() || document.hidden ||
         !navigator.userActivation?.isActive || !['pilot','full','codec','network'].includes(payload))) return;
-    if (action==='confirmLoginSurface' && (payload!==null || typeof id!=='string' ||
+    if ((action==='confirmLoginSurface' || action==='wakeDisplay') && (payload!==null || typeof id!=='string' ||
         !document.hasFocus() || document.hidden || !navigator.userActivation?.isActive)) return;
-    if (action==='loginItem' || action==='firstLogin' || action==='firstPermissions') {
+    if (action==='openLogin' && typeof process!=='undefined' && process.platform==='win32' &&
+        ((payload!==null && !Number.isSafeInteger(payload)) || typeof id!=='string' || !id ||
+         !document.hasFocus() || document.hidden || !navigator.userActivation?.isActive)) return false;
+    if (action==='loginItem' || action==='firstLogin' || action==='revokeFirstLogin' || action==='firstPermissions') {
       if (id!==undefined || !document.hasFocus() || !navigator.userActivation?.isActive) return;
       if (action==='loginItem' && typeof payload!=='boolean') return;
       if (action==='firstPermissions' && payload!==undefined) return;
-      if (action==='firstLogin' && payload!==null &&
+      if ((action==='revokeFirstLogin' || (action==='firstLogin' && payload!==null)) &&
           (typeof payload!=='string' || !/^[0-9a-f]{64}$/.test(payload))) return;
     }
     if (action==='theme') {

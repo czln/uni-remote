@@ -59,6 +59,8 @@ bool ur_console_matches(bool authentication) {
 }
 
 UR_CONSOLE int ur_output_state() { return int(URReadOutputState()); }
+UR_CONSOLE bool ur_primary_drawable() { return URDrawableTarget(CGMainDisplayID()); }
+UR_CONSOLE int ur_physical_state() { return int(URReadPhysicalState()); }
 UR_CONSOLE bool ur_layout_permitted() { return URCanChangeLayout(); }
 UR_CONSOLE bool ur_bare_console() { return URBareConsole(); }
 UR_CONSOLE bool ur_physically_detached() { return URReadPorts(true)==URExternalClear; }

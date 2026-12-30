@@ -15,6 +15,7 @@ const {nativeVideo}=require('./native-video.cjs');
 const {macConsole}=require('./mac-console.cjs');
 const {createWindowLease}=require('./login-window-source.cjs');
 const {prepareDetachedLogin}=require('./detached-login.cjs');
+const {macDisplayRoute,routeMatches,sleeping,wakeAfterConsent,tryExtension}=require('./mac-display-route.cjs');
 const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
 const {stopIncoming,mergeServiceState,stopServiceSession}=require('./host-lifecycle.cjs');
@@ -29,7 +30,7 @@ const {consoleMode,sameScreen}=require('./console-state.cjs');
 const {createVirtualDisplay}=require('./virtual-display.cjs');
 const {createWinDisplay}=require('./win-display.cjs');
 const {Controller}=require('./session.cjs');
-const {selectHostDisplay,currentPrimary}=require('./host-display.cjs');
+const {selectHostDisplay,settleHostDisplays,currentPrimary}=require('./host-display.cjs');
 const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
 const {createHudOverlayController}=require('./hud-overlay.cjs');
@@ -45,7 +46,6 @@ const review=isMac && app.isPackaged && app.commandLine.hasSwitch('review-login'
 const macBackgroundHost=isMac && app.isPackaged && app.commandLine.hasSwitch('background-host');
 const winServiceHost=isWin && (app.commandLine?.hasSwitch?.('service-host') || process.argv.includes('--service-host'));
 const backgroundHost=macBackgroundHost || winServiceHost;
-const detachedHost=macBackgroundHost && process.argv.includes('--detached-host');
 const background=review || backgroundHost;
 // Only fixed phases. No content, device identifiers, input or auth metrics.
 function status(phase) {
@@ -163,6 +163,10 @@ async function diagnostic() {
     info.session=current.session();
     info.canPost=access.canPost();
     info.primarySupport=!!current.display;
+    info.physicalState=current.physicalState?.();
+    info.extensionSupport=typeof current.display?.openExtension==='function';
+    info.headlessRecovery=typeof current.refreshDetached==='function' &&
+      typeof current.refreshDetachedDesktop==='function' && !!current.loginOutput;
     if (primary && current.display?.sleepingPrimary) {
       info.sleepingPrimary=current.display.sleepingPrimary(primary.id>>>0)===true;
     }
@@ -206,8 +210,9 @@ async function boot() {
   const displayApi=isMac ? machine?.display : winDisplay;
   const primary=native && displayApi ? createVirtualDisplay({api:displayApi,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}):null;
-  const canViewLogin=!!(native && machine?.inventory);
-  const canAuthenticate=canViewLogin && machine.canHostLogin===true;
+  const winLoginViewer=isWin && native?.directTlsViewer===true && native.loginViewer===true;
+  const canViewLogin=winLoginViewer || !!(isMac && native && machine?.inventory);
+  const canAuthenticate=isMac && canViewLogin && machine?.canHostLogin===true;
   let serviceHostState=null,winService=null,viewerLease=null;
   let serviceChecking=isWin,serviceConfirmed=false,serviceQueryFailed=false,needsLocalReload=false;
   const serviceActive=()=>state.winService?.mode==='service';
@@ -217,12 +222,13 @@ async function boot() {
     // service status and, after a handoff, the local identity are known.
     return serviceConfirmed && !serviceQueryFailed && !needsLocalReload ? null : {};
   }
-  const options={dir,name,platform,nativeVideo:!!native,nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
+  const options={dir,name,platform,displayRecovery:true,nativeVideo:!!native,nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,independentDisplay:!!primary,localPath:machine?.localPath,
     serviceTrust:isWin ? serviceTrust : undefined,
     viewerIndependentDisplay:isWin ? native?.directTlsViewer===true : undefined,
     onLocalNetworkDenied:()=>{state.localNetworkDenied=true;},
     classifyControl:native?.classifyControl,
-    lockScreen:canViewLogin,hostLockScreen:canAuthenticate,displayHints:typeof machine?.display?.reusable==='function'};
+    lockScreen:canViewLogin,winLoginViewer,hostLockScreen:canAuthenticate,
+    displayHints:typeof machine?.display?.reusable==='function'};
   const defaultDir=path.join(app.getPath('appData'),'Uni Remote');
   let canChoose=()=>false;
   let local=()=>consoleMode({session:machine?.session(),requiresSession:true,
@@ -237,7 +243,7 @@ async function boot() {
   const wifiProbe=createWifiProbe({platform});
   const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,nativeVideo:!!native,
     nativeViewer:!!native && (!isWin || native.directTlsViewer===true),
-    canHostLogin:canAuthenticate,
+    canViewLogin,canHostLogin:canAuthenticate,
     nativeAudio:native?.audioViewer===true,
     nativeHdr:native?.hdrViewer===true,
     hudOverlay:native?.hudOverlay===true,exportChunks:true,addresses:[],port:PORT,enabled:false,devices:[],trusted:[],
@@ -259,11 +265,14 @@ async function boot() {
   }
   const trialRole=native?.trialLib && isMac && app.isPackaged &&
     process.argv.includes('--flash-lab') && pairing.trusted().length===1
-      ? (review && !backgroundHost && state.reviewTarget?'viewer':detachedHost && !review && !viewerProfile?'host':null)
+      ? (review && !backgroundHost && state.reviewTarget?'viewer':
+        macBackgroundHost && !review && !viewerProfile && machine?.physicallyDetached?.()===true?'host':null)
       : null;
   const trialPeer=trialRole?pairing.trusted()[0].id:null;
   state.flashAvailable=trialRole==='viewer';
-  let controller,server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,hostingChanges=0,preVirtualBounds=null;
+  let controller,server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,activeRoute,hostingChanges=0,preVirtualBounds=null;
+  const selectedDisplay=route=>route==='extension' ? primary?.currentExtension() : currentPrimary(screen);
+  const sourceReady=()=>primary?.extended ? !!primary.currentExtension() : output.ready();
   let permissionsPending=false,permissionEpoch=0;
   // User login items run after a graphical login. They cannot establish
   // pre-login access and must never be enabled as a side effect of hosting.
@@ -303,7 +312,7 @@ async function boot() {
   local=()=>available() && mode()==='desktop' && !state.session && !firstLogin?.busy;
   canChoose=()=>!hostingChanges && !server && !state.enabled;
   readStartup();
-  const canHost=()=>!viewerProfile && !serviceActive() && !serviceQueryFailed && !viewerLease?.busy() &&
+  const canHost=()=>!viewerProfile && !state.listenerPending && !serviceActive() && !serviceQueryFailed && !viewerLease?.busy() &&
     state.enabled && !firstLogin?.busy && mode()!=='blocked';
   wc.on('before-input-event',(_event,key)=>{
     const watching=state.session?.role==='viewer' && state.session.phase==='streaming';
@@ -348,7 +357,7 @@ async function boot() {
   function update(){
     if (disposed) return;
     if (state.session?.phase==='handoff') {
-      activeDisplay=undefined;
+      activeDisplay=activeRoute=undefined;
       endActivity();
     }
     if (serviceActive() && serviceHostState) {
@@ -436,13 +445,14 @@ async function boot() {
   });
   const onEnd=(role,{resuming=false}={})=>{
     if (role==='viewer' && !resuming) viewerLease?.end();
+    // A topology reset retires only this stream. Keep the original window position.
     hudOverlay?.clear();
     fullscreenTopMonitor?.stop();
     endActivity();
     exportStats.cancel();
-    activeDisplay=undefined;
+    activeDisplay=activeRoute=undefined;
     const savedBounds=preVirtualBounds;
-    preVirtualBounds=null;
+    if (!resuming) preVirtualBounds=null;
     if (isWin && role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
     const released=primary?.release();
     stopBlocker();
@@ -475,18 +485,19 @@ async function boot() {
     // A just-created screen may be online before it becomes drawable.
     // Native code checks ownership and every mutation while registering it.
     // No capture or input is granted until an independent final read below.
-    const alive=()=>inSession() && (needsLayout || output.ready());
+    const alive=()=>inSession() && (needsLayout || sourceReady());
     if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     if (authentication && (!saved.link.loginRequired || !saved.link.trustedReconnect))
       throw Error(t('core.app.loginTrustedOnly'));
+    if (saved.reconfigured) await settleHostDisplays({screen,primary,machine,alive:inSession});
     const independentLogin=authentication && mayCreateLoginDisplay===true && !!loginMode && !!primary;
-    // A missing output is distinct from a sleeping physical display. The
-    // privileged and Aqua agents both revalidate the hardware before creation.
-    if (detachedHost && machine?.physicallyDetached?.()!==true)
-      throw Error(t('core.app.detachedDisplayConnected'));
-    const detachedLogin=detachedHost && independentLogin;
-    let provision=independentLogin && !output.ready() && machine?.loginOutput?.eligible()===true;
-    if (!provision && !detachedLogin) output.requireReady(needsLayout || independentLogin);
+    const route=isMac ? await macDisplayRoute({machine,independent:needsLayout || independentLogin,alive:inSession}) : null;
+    if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
+    const detachedLogin=authentication && route==='headless';
+    const extension=!authentication && route==='extension';
+    // A login always starts with a verified loginwindow, never a full
+    // desktop. The fresh desktop connection chooses its own display again.
+    let provision=false;
     permissionEpoch++;
     state.permissions=permissions();
     if (!state.permissions.screen) throw Error(t('core.app.needScreenPermission'));
@@ -495,11 +506,19 @@ async function boot() {
     if (state.canPost===false) throw Error(t('core.app.cannotPostInput'));
     if (settings.virtual && (authentication || !primary))
       throw Error(t('core.app.noVirtualPrimary'));
+    const stillAuthorized=()=>inSession() && saved.link.ready && saved.view.role==='host' &&
+      (!authentication || (saved.link.loginRequired && saved.link.trustedReconnect &&
+        pairing.trustedLoginPeer(saved.link.peerId,'host',saved.link.peer?.platform))) &&
+      permissions().screen && permissions().input && access.canPost()===true;
+    const wake=()=>wakeAfterConsent({machine,authorized:stillAuthorized,ask:saved.askWake,locked:authentication});
+    if (route==='physical' && sleeping(machine)) await wake();
+    if (!route || route==='physical') output.requireReady();
+    if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     let display;
     if (authentication) {
       if (loginWindow) throw Error(t('core.app.loginAlreadyPreparing'));
       const authorized=()=>{
-        if (!inSession() || (detachedLogin && machine.physicallyDetached()!==true) ||
+        if (!inSession() || !routeMatches(machine,route) ||
             !saved.link.ready || !saved.link.trustedReconnect || !saved.link.loginRequired ||
             saved.view.role!=='host' || saved.view.phase!=='negotiating' || !saved.view.authentication) return false;
         const p=permissions();
@@ -513,15 +532,27 @@ async function boot() {
         if (!authorized() || loginWindow) throw Error(t('core.app.detachedSessionExpired'));
       }
       // Desktop quality is negotiated on the new TLS connection after login.
-      loginWindow=createWindowLease({authorized,loginOutput:machine?.loginOutput,prepareLoginWindow:machine?.prepareLoginWindow,
-        outputBound:detachedLogin?()=>machine.detachedDrawable():undefined,
-        mode:provision?loginMode:null,trace});
-      display=await loginWindow.prepare();
-      if (!authorized() || display.id!==0 || !loginWindow?.bound() || !output.ready())
+      const loginOutput=detachedLogin ? {...machine.loginOutput,detached:true} : machine?.loginOutput;
+      const prepareLogin=async()=>{
+        const extensionLogin=route==='extension' && sleeping(machine);
+        if (extensionLogin) {
+          await primary.acquire(loginMode,authorized,{extension:true});
+          if (!authorized() || !primary.currentExtension()) throw Error(t('main.outputPolicy.changed'));
+        }
+        if (!authorized() || loginWindow) throw Error(t('core.app.loginAlreadyPreparing'));
+        loginWindow=createWindowLease({authorized,loginOutput,prepareLoginWindow:machine?.prepareLoginWindow,
+          outputBound:detachedLogin ? ()=>machine.detachedDrawable() :
+            extensionLogin ? ()=>!!primary.currentExtension() : ()=>routeMatches(machine,route) && output.ready(),
+          mode:provision?loginMode:null,extension:extensionLogin,trace});
+        return loginWindow.prepare();
+      };
+      display=await tryExtension({machine,authorized:stillAuthorized,acquire:prepareLogin,
+        cleanup:()=>{endActivity();return primary?.release();},wake});
+      if (!authorized() || display.id!==0 || !loginWindow?.bound() || !sourceReady())
         throw Error(t('core.app.loginWindowExpired'));
       const bound=loginWindow;
       const input=createInput(screen,{displayId:0,loginSurface:display,
-        outputReady:turn=>loginWindow===bound && (turn?.consoleLogin===true || mode()==='login') && bound.bound() && output.ready(),
+        outputReady:turn=>loginWindow===bound && (turn?.consoleLogin===true || mode()==='login') && bound.bound() && sourceReady(),
         authorize:turn=>{
           const ok=alive() && saved.link.ready && saved.link.trustedReconnect &&
             saved.view.loginControl===true && saved.view.phase==='streaming' &&
@@ -534,10 +565,22 @@ async function boot() {
       win.setTitle(t('core.app.titleSystemLogin'));
       return {input,display,virtual:false};
     }
-    if (settings.virtual && !win.isDestroyed() && !win.isMinimized()) {
+    if (route==='headless') {
+      if (!output.ready() && machine.bareConsole?.()!==true) {
+        const authorized=()=>inSession() && saved.link.ready && saved.view.role==='host' &&
+          routeMatches(machine,route) && permissions().screen && permissions().input && access.canPost()===true;
+        await prepareDetachedLogin({machine,authorized,desktop:true,
+          mode:{width:settings.width,height:settings.height,fps:Math.max(60,settings.fps)}});
+        if (!authorized()) throw Error(t('core.app.detachedSessionExpired'));
+      }
+      output.requireReady(true);
+    }
+    if (settings.virtual && !extension && !preVirtualBounds && !win.isDestroyed() && !win.isMinimized()) {
       preVirtualBounds=win.getBounds();
     }
-    display=await selectHostDisplay({screen,primary,settings,alive});
+    const acquire=()=>selectHostDisplay({screen,primary,settings,alive,macRoute:route});
+    display=extension ? await tryExtension({machine,authorized:stillAuthorized,acquire,
+      cleanup:()=>primary.release(),wake}) : await acquire();
     const hz=primary?.verifiedHz;
     if (saved.trial && (!needsLayout || !Number.isFinite(hz) || Math.abs(hz-120)>=1 || !primary.valid())) {
       throw Error(t('core.app.trial4k120Failed'));
@@ -547,13 +590,13 @@ async function boot() {
       // mode refresh rate to desktop capture pacing, not only lab trials.
       display={...display,displayFrequency:hz};
     }
-    output.requireReady();
-    if (needsLayout) output.requireReady(true);
+    if (!extension) output.requireReady(needsLayout);
     if (!alive()) throw Error(t('core.app.sessionEnded'));
-    if (currentPrimary(screen)?.id!==display.id) {
-      throw Error(t('core.app.noShareablePrimaryMac'));
-    }
-    if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,currentPrimary(screen)))
+    if (isMac && (!routeMatches(machine,route) || (needsLayout && !primary.valid())))
+      throw Error(t('main.outputPolicy.changed'));
+    const liveDisplay=()=>selectedDisplay(route);
+    if (liveDisplay()?.id!==display.id) throw Error(t('core.app.noShareablePrimaryMac'));
+    if (!permissions().screen || !permissions().input || access.canPost()===false || !sameScreen(display,liveDisplay()))
       throw Error(t('core.app.permOrDisplayChanged'));
     const ownWindow=!isMac && !win.isDestroyed() ? {
       hwnd:win.getNativeWindowHandle(),
@@ -569,27 +612,30 @@ async function boot() {
       unmaximize:()=>{if(!win.isDestroyed()) win.unmaximize();},
       focus:()=>{if(!win.isDestroyed()) win.focus();}
     } : undefined;
-    const input=createInput(screen,{displayId:display.id,ownWindow,
+    const input=createInput(screen,{displayId:display.id,ownWindow,getDisplay:extension?liveDisplay:undefined,
       authorize:turn=>{
         const ok=inSession();
         if (turn && ok) turn.consoleDesktop=true;
         return ok;
       },
       outputReady:turn=>(turn?.consoleDesktop===true || mode()==='desktop') &&
-        sameScreen(display,turn?.display ?? currentPrimary(screen)) && output.ready()});
+        sameScreen(display,extension ? liveDisplay() : turn?.display ?? liveDisplay()) && sourceReady()});
     activeDisplay=display;
-    if (!authentication) startBlocker('prevent-display-sleep');
-    win.setTitle(authentication?t('core.app.titleSystemLogin'):t('core.app.titleSharingPrimary'));
+    activeRoute=route;
+    startBlocker(extension?'prevent-app-suspension':'prevent-display-sleep');
+    win.setTitle(t(extension?'core.app.titleSharingExtension':'core.app.titleSharingPrimary'));
     if (!authentication) {
-      if (!backgroundHost && !win.isVisible() && output.ready()) win.showInactive();
-      if (settings.virtual && output.ready() && !win.isDestroyed() && !win.isMinimized()) {
+      if (!extension && !backgroundHost && !win.isVisible() && output.ready()) win.showInactive();
+      if (settings.virtual && !extension && output.ready() && !win.isDestroyed() && !win.isMinimized()) {
         const bounds=win.getBounds();
         win.setPosition(Math.round(display.bounds.x+Math.max(0,display.bounds.width-bounds.width)/2),
           Math.round(display.bounds.y+Math.max(0,display.bounds.height-bounds.height)/2));
       }
       saved.view.shortcut=globalShortcut.register('CommandOrControl+Alt+Shift+Escape',()=>controller.stop());
     }
-    return {input,display,virtual:settings.virtual===true};
+    return {input,display,virtual:settings.virtual===true,
+      displayChanged:()=>inSession() && (!sameScreen(display,liveDisplay()) || !sourceReady() ||
+        (needsLayout && !primary.valid()) || (isMac && !routeMatches(machine,route)))};
   }
   async function inspectDisplays() {
     // Read only active Uni Remote mode codes. This helper cannot change
@@ -606,7 +652,7 @@ async function boot() {
       :!state.enabled && available() && !win.isDestroyed() && (!viewerProfile || valid());
   }:undefined;
   controller=new Controller({pairing,native,state,emit,update,prepare,onEnd,inspectDisplays,trialAllowed,
-    manualLoginConfirmation:isMac,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
+    manualLoginConfirmation:isMac || winLoginViewer,canResume:()=>available() && (!viewerProfile || valid()),onPair:role=>{
     if(role==='host' && available() && !backgroundHost && !win.isVisible() && output.ready()) {
       win.showInactive();
     }
@@ -630,6 +676,11 @@ async function boot() {
   async function setHosting(value,restore) {
     if (value && state.enabled && server) return;
     const epoch=++listenEpoch;
+    const waiting=t('core.app.listenerHandoff');
+    if (state.listenerPending) {
+      delete state.listenerPending;
+      if (state.error===waiting) state.error='';
+    }
     if(!value) {
       const oldServer=server; server=undefined;
       stopIncoming(state,oldServer,controller);
@@ -643,8 +694,8 @@ async function boot() {
         // The pre-login listener (macOS) or stopping SYSTEM service (Windows)
         // may briefly hold port 49762 during handoff. Retry only on restore.
         let listener;
-        const retries=restore && (firstLogin?.active() || isWin) ? 16 : 0;
-        const retryDelayMs=isWin ? 250 : 300;
+        const handoff=restore && isMac && firstLogin?.active();
+        const retries=restore && isWin ? 16 : 0;
         for (let attempt=0;;attempt++) {
           if (disposed || epoch!==listenEpoch) return;
           try {
@@ -653,8 +704,25 @@ async function boot() {
               onSession:(link,ip)=>epoch===listenEpoch && canHost()?controller.incoming(link,ip):link.close()});
             break;
           } catch (error) {
-            if (error?.code!=='EADDRINUSE' || attempt>=retries) throw error;
-            await wait(retryDelayMs);
+            if (error?.code!=='EADDRINUSE') throw error;
+            if (disposed || epoch!==listenEpoch) return;
+            if (handoff) {
+              if (!pref.read() || !firstLogin.active()) throw error;
+              // The login broker can hold the listener until the viewer
+              // acknowledges the console transition. Keep the existing
+              // sharing choice cancellable without advertising an open port.
+              if (!state.listenerPending) {
+                state.listenerPending=true;
+                state.enabled=true;
+                warn(waiting);
+              }
+              await wait(Math.min(2000,250*2**Math.min(3,attempt)));
+              if (disposed || epoch!==listenEpoch) return;
+              if (!pref.read() || !firstLogin.active()) throw error;
+            } else {
+              if (attempt>=retries) throw error;
+              await wait(250);
+            }
           }
         }
         if (disposed || epoch!==listenEpoch) return listener.close();
@@ -665,8 +733,15 @@ async function boot() {
           warn(t('core.app.listenerInterrupted'));
         });
         state.enabled=true;
+        if (state.listenerPending) {
+          delete state.listenerPending;
+          if (state.error===waiting) state.error='';
+        }
       } catch {
-        if (epoch===listenEpoch) warn(t('core.app.listenerStartFailed',{port:PORT}));
+        if (epoch===listenEpoch) {
+          if (state.listenerPending) {delete state.listenerPending;state.enabled=false;}
+          warn(t('core.app.listenerStartFailed',{port:PORT}));
+        }
         return;
       }
     }
@@ -690,9 +765,10 @@ async function boot() {
   }
   function checkDisplayAndNetwork() {
     if (state.session?.role==='host' && activeDisplay && !state.session.authentication &&
-        (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
+        (!sameScreen(activeDisplay,selectedDisplay(activeRoute)) || (primary?.active && !primary.valid()) ||
+          (isMac && !routeMatches(machine,activeRoute)))) {
       if (isMac) controller.active?.input?.freeze?.();
-      controller.stop(t('core.app.primaryDisplayChanged'));
+      if (!controller.recoverDisplay()) controller.stop(t('core.app.primaryDisplayChanged'));
     }
     if (state.session?.host && !allowed(state.session.host)) controller.stop(t('core.app.networkChanged'));
   }
@@ -754,9 +830,13 @@ async function boot() {
       return;
     }
     if (state.session.role==='host' && activeDisplay &&
-        (!output.ready() || (state.session.authentication && actual==='login' && !loginWindow?.bound()))) {
+        (!sourceReady() || (state.session.authentication && actual==='login' && !loginWindow?.bound()))) {
       controller.active?.input?.freeze?.();
-      controller.stop(translateKnownMessage(SLEEP_MESSAGE));
+      if (state.session.authentication && ['streaming','handoff'].includes(state.session.phase)) {
+        // WindowServer may retire loginwindow before reporting the unlock.
+        // Revoke input immediately, but keep the control link for that signal.
+        controller.endLoginMedia();
+      } else if (actual!=='desktop' || !controller.recoverDisplay()) controller.stop(translateKnownMessage(SLEEP_MESSAGE));
       return;
     }
     if (state.session.role==='host' && state.session.authentication) {
@@ -784,12 +864,19 @@ async function boot() {
   async function configureFirstLogin(action,payload) {
     if (!firstLogin || firstLogin.busy || state.session || !available() || !win.isFocused()) return;
     try {
+      if (action==='revokeFirstLogin') {
+        if (typeof payload!=='string' || !/^[a-f0-9]{64}$/.test(payload) ||
+            !firstLogin.read()?.enabledPeers.includes(payload)) return;
+        firstLogin.revoke(payload);
+        if (!disposed) {readStartup();update();}
+        return;
+      }
       if (action!=='firstLogin' && payload!==undefined) return;
       const operation=action==='firstLogin'?firstLogin.change(payload):firstLogin.permissions();
       if (firstLogin.busy && !disposed) {state.firstLogin=firstLogin.read();update();}
       await operation;
     } catch {
-      if (action==='firstLogin' && payload===null) failedRevocation();
+      if (action==='revokeFirstLogin' || (action==='firstLogin' && payload===null)) failedRevocation();
       else warn(t('core.app.firstLoginUpdateFailed'));
     }
     if (!disposed) {readStartup();update();}
@@ -1031,7 +1118,7 @@ async function boot() {
     if (recovery && !recovery.ready() && action!=='stop') return;
     if ((state.winService?.busy || serviceChecking || viewerLease?.pending) &&
         ['allow','connect','forget'].includes(action)) return;
-    if (viewerProfile && ['loginItem','firstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
+    if (viewerProfile && ['loginItem','firstLogin','revokeFirstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
     try {
       switch(action) {
         case 'initial': return update();
@@ -1050,6 +1137,7 @@ async function boot() {
           }
           return update();
         case 'firstLogin':
+        case 'revokeFirstLogin':
         case 'firstPermissions':
           if (id===undefined) void configureFirstLogin(action,payload);
           return;
@@ -1072,6 +1160,22 @@ async function boot() {
             return;
           }
           controller.command(id,action,payload); return;
+        case 'openLogin':
+          if (isWin && (!winLoginViewer || state.session?.id!==id || state.session?.role!=='viewer' ||
+              state.session.phase!=='login' || !state.session.authentication ||
+              (state.session.peer?.platform!=='darwin' && !(state.session.windowsLock===true &&
+                state.session.peer?.platform==='win32' && !state.session.firstLogin)) ||
+              (payload!==null && !Number.isSafeInteger(payload)))) return;
+          // Focus can change after a genuine click but before IPC delivery.
+          // A retry requires another click, never a deferred approval.
+          if (isWin && (!available() || !win.isFocused() || !win.isVisible() || win.isMinimized()))
+            return emit('loginOpenDeclined',{id});
+          controller.command(id,action,payload); return;
+        case 'wakeDisplay':
+          if (payload===null && state.session?.id===id && state.session?.role==='viewer' &&
+              state.session.phase==='wake' && available() && win.isFocused() && win.isVisible() && !win.isMinimized())
+            controller.command(id,action,null);
+          return;
         case 'confirmLoginSurface':
           if (payload===null && available() && win.isFocused() && win.isVisible() && !win.isMinimized() &&
               state.session?.id===id && state.session?.role==='viewer' && state.session.authentication &&
@@ -1344,10 +1448,11 @@ async function bootWinServiceHost() {
   const winDisplay=native ? createWinDisplay(app.isPackaged) : null;
   const primary=native && winDisplay ? createVirtualDisplay({api:winDisplay,screen,
     onRestoreError:message=>{if(!disposed) warn(message);}}) : null;
-  const options={dir,name,platform:'win32',nativeVideo:!!native,
+  const winLoginHost=native?.loginHost===true;
+  const options={dir,name,platform:'win32',displayRecovery:true,nativeVideo:!!native,
     nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,
     independentDisplay:!!primary,classifyControl:native?.classifyControl,
-    lockScreen:false,displayHints:false};
+    lockScreen:winLoginHost,hostLockScreen:winLoginHost,winLoginHost,displayHints:false};
   const pairing=await makePairing(options);
   const state={name,platform:'win32',version:app.getVersion(),nativeVideo:!!native,
     nativeAudio:native?.audioHost===true,nativeHdr:native?.hdrHost===true,
@@ -1363,11 +1468,12 @@ async function bootWinServiceHost() {
 
   function mode() {
     try {
-      const lockState=isWinSessionLocked(native,locked,controller?.active?.video ?? null);
-      return consoleMode({lockEvent:lockState,asleep:suspended,disposed,canAuthenticate:false,requiresSession:false});
+      if (disposed || suspended) return 'blocked';
+      if (winLoginHost && native.winLoginAvailable()===true) return 'login';
+      return isWinSessionLocked(native,locked,null) ? 'blocked' : 'desktop';
     } catch {return 'blocked';}
   }
-  const canHost=()=>!disposed && state.enabled && !ipcServer?.viewerReserved && mode()==='desktop';
+  const canHost=()=>!disposed && state.enabled && !ipcServer?.viewerReserved && mode()!=='blocked';
 
   function stopBlocker() {
     if (blocker===undefined) return;
@@ -1439,12 +1545,36 @@ async function bootWinServiceHost() {
 
   async function prepare(useNative,settings,authentication=false) {
     if (useNative!==true) throw Error(t('core.app.nativeVideoOnly'));
-    if (authentication===true) throw Error(t('core.app.winServiceNoLockLogin'));
     const saved=controller.active;
+    if (authentication===true) {
+      const display=currentPrimary(screen);
+      const authorized=()=>winLoginHost && saved && controller.active===saved && !ipcServer?.viewerReserved &&
+        state.enabled && saved.link.ready && saved.link.windowsLock===true && saved.link.trustedReconnect &&
+        saved.link.loginRequired && !saved.link.firstLogin && saved.view.role==='host' &&
+        saved.view.authentication && pairing.trustedLoginPeer(saved.link.peerId,'host') &&
+        mode()==='login' && sameScreen(display,currentPrimary(screen));
+      if (!display || settings.virtual || !authorized()) throw Error(t('core.app.systemSessionChanged'));
+      shutdownActiveInput();
+      const canInput=()=>authorized() && saved.view.loginControl===true && saved.view.phase==='streaming' &&
+        saved.video?.loginVisible?.()===true;
+      // A separate login worker binding prevents a reset, failure or stale
+      // endpoint from falling back to ordinary input on the next desktop.
+      const bridge={
+        loginInputOnly:true, winInputInit:native.winInputInit, winInputShutdown:native.winInputShutdown,
+        winLoginAvailable:canInput,
+        winInputSend:(...args)=>canInput() ? saved.video.loginInput(...args) : -1
+      };
+      const input=createInput(screen,{displayId:display.id,platform:'win32',serviceHost:true,nativeVideo:bridge,
+        authorize:canInput,outputReady:canInput});
+      activeInput=input;
+      activeDisplay=display;
+      return {input,display,virtual:false};
+    }
     const inSession=()=>saved===controller.active && state.enabled && mode()==='desktop';
     const alive=()=>inSession();
     if (!inSession()) throw Error(t('core.app.systemSessionChanged'));
     if (settings.virtual && !primary) throw Error(t('core.app.noVirtualPrimary'));
+    if (saved.reconfigured) await settleHostDisplays({screen,primary,alive});
     let display=await selectHostDisplay({screen,primary,settings,alive});
     const hz=primary?.verifiedHz;
     if (primary?.valid() && Number.isFinite(hz)) {
@@ -1474,14 +1604,16 @@ async function bootWinServiceHost() {
     activeInput=input;
     activeDisplay=display;
     startBlocker('prevent-display-sleep');
-    return {input,display,virtual:settings.virtual===true};
+    return {input,display,virtual:settings.virtual===true,
+      displayChanged:()=>inSession() && (!sameScreen(display,currentPrimary(screen)) ||
+        (settings.virtual && !primary.valid()))};
   }
 
   controller=new Controller({
     pairing,native,state,
     emit:()=>{},
     update,prepare,onEnd,
-    manualLoginConfirmation:false,
+    manualLoginConfirmation:winLoginHost,
     canResume:()=>false,
     onPair:()=>update()
   });
@@ -1540,7 +1672,7 @@ async function bootWinServiceHost() {
     if (state.session?.role==='host' && activeDisplay &&
         (!sameScreen(activeDisplay,currentPrimary(screen)) || (primary?.active && !primary.valid()))) {
       controller.active?.input?.freeze?.();
-      controller.stop(t('core.app.primaryDisplayChanged'));
+      if (!controller.recoverDisplay()) controller.stop(t('core.app.primaryDisplayChanged'));
     }
     if (state.session?.host && !allowed(state.session.host)) {
       controller.stop(t('core.app.networkChanged'));
@@ -1548,7 +1680,16 @@ async function bootWinServiceHost() {
   }
   function reconcileConsole() {
     if (disposed || !state.session) return;
-    if (mode()!=='desktop') {
+    const actual=mode();
+    if (state.session.authentication) {
+      if (actual==='login') return;
+      controller.active?.input?.freeze?.();
+      if (actual==='desktop' && native.winDesktopState(null)===0) controller.consoleReady();
+      else if (suspended) controller.stop(t('core.app.lockedOrSleepDesktop'));
+      else controller.endLoginMedia();
+      return;
+    }
+    if (actual!=='desktop') {
       controller.active?.input?.freeze?.();
       controller.stop(t('core.app.lockedOrSleepDesktop'));
     }

@@ -46,20 +46,20 @@ static void transitions() {
     assert(state.advance(Phase::starting,10));
     assert(state.advance(Phase::offered,11));
     // Visual confirmation may take longer than a negotiation step. It
-    // still requires heartbeats and shares the original session deadline.
+    // still requires heartbeats while the user is reading the prompt.
     auto waiting=state;
     assert(waiting.alive(11999) && !waiting.alive(12000));
     assert(!waiting.advance(Phase::leaving,12));
     for (unsigned i=10000;i<=110000;i+=10000) assert(waiting.heard(i));
     auto timedOut=waiting;
-    assert(waiting.advance(Phase::viewing,119999) && !waiting.alive(120000));
-    assert(!timedOut.advance(Phase::viewing,120000));
+    assert(waiting.advance(Phase::viewing,119999) && waiting.alive(120000));
+    assert(!timedOut.advance(Phase::viewing,122000));
     assert(state.advance(Phase::viewing,12));
     assert(!state.advance(Phase::confirmed,13));
     for (unsigned i=10000;i<=110000;i+=10000) assert(state.heard(i));
-    assert(!state.alive(120000));
+    assert(state.alive(120000));
     assert(state.advance(Phase::leaving,119500));
-    assert(!state.advance(Phase::confirmed,120000));
+    assert(state.advance(Phase::confirmed,120000));
     state.reset();
     assert(state.begin(3,1234,0));
     for (int i=0;i<400;i++) assert(state.heard(1));
@@ -109,9 +109,9 @@ static void confirmations() {
     clock.remember(3,9001,16);
     assert(!clock.take(3,8009002));
     clock.remember(4,9002,5);
-    clock.remember(20,9003,6);
+    clock.remember(68,9003,6); // Wrap the shared 64-slot ACK window.
     assert(!clock.take(4,10000));
-    assert(clock.take(20,10001)->bytes==6);
+    assert(clock.take(68,10001)->bytes==6);
 }
 
 int main() {

@@ -31,7 +31,20 @@ function viewerIssue(s) {
   return '';
 }
 const canStartViewer = s => s?.viewerPending !== true && !viewerIssue(s);
-const trustedMac = peer => peer?.platform==='darwin' && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
+const trustedController = peer => ['darwin','win32'].includes(peer?.platform) && typeof peer.id==='string' && /^[0-9a-f]{64}$/.test(peer.id);
+// A Windows desktop decoder alone does not provide the isolated login
+// stream. Recheck the current peer and its trust on every state update.
+const windowsLoginAvailable = state => state?.canViewLogin===true &&
+  state.nativeVideo===true && state.nativeViewer===true;
+export function canViewLogin(state) {
+  const s=state?.session;
+  if (s?.role!=='viewer' || s.authentication!==true || !s.peer?.id) return false;
+  const known=state.trusted?.find(device=>device.id===s.peer.id);
+  if (state.platform==='darwin') return !!known;
+  return state.platform==='win32' && windowsLoginAvailable(state) && !s.trial &&
+    trustedController(s.peer) && trustedController(known) && known.platform===s.peer.platform &&
+    (s.peer.platform==='darwin' || (s.windowsLock===true && !s.firstLogin));
+}
 const validTheme = value => value === 'system' || value === 'dark' || value === 'light';
 const normalizeTheme = value => validTheme(value) ? value : 'system';
 const validLocale = value => value === 'system' || value === 'zh-CN' || value === 'en';
@@ -206,7 +219,7 @@ export function createUI(actions) {
   let toastInViewer = false, addressToast = false;
   let hdrNoticeKey = '', hdrNoticeDismissedKey = '', uacNoticeOpen = false;
   let addressesKey, devicesKey, trustKey, sessionKey;
-  let firstOptionsKey, permissionsOpened=false;
+  let firstOptionsKey, authorizedOptionsKey, permissionsOpened=false;
   let pointerImage;
   let displayOwner, displayKey, displayChoices=[];
   const viewerOnly=()=>state?.viewerProfile===true;
@@ -306,8 +319,8 @@ export function createUI(actions) {
     select.disabled=$('open-login').disabled;
   }
 
-  // The main process owns the timeout. Keep its original deadline across
-  // confirmation, negotiation and playback, even after a delayed UI tick.
+  // The current host shows elapsed time. Continue honoring an explicit
+  // deadline from a legacy session snapshot, but never generate one here.
   function loginCountdown(session, enabled) {
     clearTimeout(loginTimer);
     const target = !enabled ? null : session.phase==='streaming' ? $('stream-timer') : $('login-timer');
@@ -319,19 +332,26 @@ export function createUI(actions) {
     const deadline = session.loginDeadlineMs;
     function tick() {
       if (session!==state.session) return;
+      if (deadline===undefined && Number.isSafeInteger(session.loginStartedMs)) {
+        const seconds=Math.max(0,Math.floor((Date.now()-session.loginStartedMs)/1000));
+        target.classList.remove('urgent');
+        target.textContent=t('ui.loginTimer.elapsed',{mm:String(Math.floor(seconds/60)).padStart(2,'0'),
+          ss:String(seconds%60).padStart(2,'0')});
+        loginTimer=setTimeout(tick,1000);
+        return;
+      }
       const remaining = Number.isSafeInteger(deadline) ? deadline - Date.now() : NaN;
       if (!Number.isFinite(remaining) || deadline<=0 || remaining>120000) {
         target.classList.remove('urgent');
         target.textContent = t('ui.loginTimer.unavailable');
+        if (state.platform==='win32') disableLogin();
         return;
       }
       const seconds = Math.max(0, Math.ceil(remaining/1000));
       target.classList.toggle('urgent', seconds<=15);
       if (!seconds) {
         target.textContent = t('ui.loginTimer.expired');
-        $('open-login').disabled = true;
-        $('confirm-login-surface').disabled = true;
-        $('login-display-choice').disabled = true;
+        disableLogin();
         return;
       }
       const pad = value => String(value).padStart(2,'0');
@@ -340,6 +360,15 @@ export function createUI(actions) {
         ss: pad(seconds%60)
       });
       loginTimer = setTimeout(tick, remaining - (seconds-1)*1000 + 5);
+    }
+    function disableLogin() {
+      $('open-login').disabled = true;
+      $('confirm-login-surface').disabled = true;
+      $('login-display-choice').disabled = true;
+      if (state.platform==='win32') {
+        video.inert=true;
+        $('login-control-on').hidden=true;
+      }
     }
     tick();
   }
@@ -532,7 +561,9 @@ export function createUI(actions) {
     const text = translateKnownMessage(issue.raw);
     if (!issue.awakeHint) return text;
     const sep = getLocale() === 'zh-CN' ? '' : /[.!?]$/.test(text) ? ' ' : '. ';
-    return text + sep + t(state?.platform === 'win32' ? 'ui.error.connectAwakeWinHint' : 'ui.error.connectAwakeHint');
+    const key = state?.platform!=='win32' ? 'ui.error.connectAwakeHint'
+      : windowsLoginAvailable(state) ? 'ui.error.connectAwakeWinLoginHint' : 'ui.error.connectAwakeWinHint';
+    return text + sep + t(key);
   }
 
   // Refresh the message alone on a locale change. Repeating validation here
@@ -553,9 +584,9 @@ export function createUI(actions) {
   }
 
   async function call(action, ...args) {
-    if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','confirmLoginSurface','setAudio'].includes(action)) return;
+    if (viewerOnly() && !['connect','flash','refresh','stop','fullscreen','openLogin','wakeDisplay','confirmLoginSurface','setAudio'].includes(action)) return;
     // While a peer controls this machine, keep account, trust and access controls inert.
-    if (state?.session && !['stop','approve','openLogin','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
+    if (state?.session && !['stop','approve','openLogin','wakeDisplay','confirmLoginSurface','fullscreen','setAudio'].includes(action)) return;
     if ((action==='connect' || action==='flash') && !canStartViewer(state)) return connectionError();
     let attempt;
     if (action==='connect') {
@@ -705,11 +736,12 @@ export function createUI(actions) {
       : t('ui.preLogin.passed');
   }
 
-  function selectedMac() {
+  function selectedController() {
     const entry=state?.firstLogin;
     if (viewerOnly() || state?.platform!=='darwin' || state.session || entry?.installed!==true ||
-        entry.eligible!==true || entry.enabledPeer!==null) return;
-    return state.trusted?.find(peer=>trustedMac(peer) && peer.id===$('first-login-peer').value);
+        entry.eligible!==true) return;
+    const granted=entry.enabledPeers??[entry.enabledPeer];
+    return state.trusted?.find(peer=>trustedController(peer) && !granted.includes(peer.id) && peer.id===$('first-login-peer').value);
   }
 
   function renderFirstLogin(s) {
@@ -721,16 +753,31 @@ export function createUI(actions) {
     $('first-permissions').hidden=!installed;
     $('first-permissions').disabled=!installed || !!s.session || permissionsOpened;
     $('first-permissions').textContent=permissionsOpened ? t('ui.trust.firstPermissionsOpened') : t('ui.trust.firstPermissionsBtn');
-    const peers=visible ? (s.trusted || []).filter(trustedMac) : [];
-    const owner=assigned && peers.find(peer=>peer.id===entry.enabledPeer);
-    const name=owner ? owner.name+' · '+owner.id.slice(0,12) : t('ui.trust.firstLoginOwnerMissing');
-    $('first-login-name').hidden=!assigned;
-    $('first-login-name').textContent=$('first-login-name').title=assigned ? name : '';
+    const peers=visible ? (s.trusted || []).filter(trustedController) : [];
+    const granted=assigned ? (entry.enabledPeers??[entry.enabledPeer]) : [];
+    const labels=granted.map(id=>{
+      const owner=peers.find(peer=>peer.id===id);
+      return (owner?.name || t('ui.trust.firstLoginOwnerMissing'))+' · '+id.slice(0,12);
+    });
+    const multiple=granted.length>1;
+    $('first-login-assigned').hidden=!assigned;
+    $('first-login-name').hidden=!assigned || multiple;
+    $('first-login-name').textContent=$('first-login-name').title=assigned ? labels[0] : '';
+    $('first-login-authorized-choice').hidden=!multiple;
+    const authorized=$('first-login-authorized');
+    const authorizedKey=JSON.stringify([getLocale(),granted,labels]);
+    if (authorizedKey!==authorizedOptionsKey) {
+      authorizedOptionsKey=authorizedKey;
+      const prior=authorized.value;
+      authorized.replaceChildren(...(multiple?granted.map((id,i)=>new Option(labels[i],id)):[]));
+      if (multiple) authorized.value=granted.includes(prior) ? prior : granted[0];
+    }
+    authorized.disabled=!multiple || !!s.session;
     $('first-login-revoke').hidden=!assigned;
     $('first-login-revoke').disabled=!assigned || !!s.session;
-    $('first-login-choice').hidden=$('first-login-grant').hidden=assigned;
+    const choices=peers.filter(peer=>!granted.includes(peer.id));
+    $('first-login-choice').hidden=$('first-login-grant').hidden=assigned && !choices.length;
     const select=$('first-login-peer');
-    const choices=assigned ? [] : peers;
     const key=JSON.stringify([getLocale(),choices.map(peer=>[peer.id,peer.name])]);
     if (key!==firstOptionsKey) {
       firstOptionsKey=key;
@@ -739,7 +786,7 @@ export function createUI(actions) {
     }
     select.disabled=!choices.length || entry?.eligible!==true || !!s.session;
     if (select.disabled) select.value='';
-    $('first-login-grant').disabled=!selectedMac();
+    $('first-login-grant').disabled=!selectedController();
     const message=visible ? translateKnownMessage(entry.message || '') : '';
     if ($('first-login-state').textContent!==message) $('first-login-state').textContent=message;
     return visible;
@@ -990,7 +1037,7 @@ export function createUI(actions) {
   function renderSession(s) {
     const viewer = s?.role === 'viewer';
     const authentication = s?.authentication === true;
-    const unsupportedLogin = viewer && authentication && state.platform === 'win32';
+    const unsupportedLogin = viewer && authentication && state.platform === 'win32' && !canViewLogin(state);
     const streaming = s?.phase === 'streaming' && !unsupportedLogin;
     const watching = viewer && streaming;
     const first = authentication && s.firstLogin===true;
@@ -1017,7 +1064,8 @@ export function createUI(actions) {
     $('overlay').hidden = !s || watching || (authentication && !viewer);
     $('stage').hidden = !watching;
     $('stage').classList.toggle('authentication', authentication);
-    const loginKind = first ? t('ui.stage.loginKindFirst') : t('ui.stage.loginKindSystem');
+    const windowsSource=authentication && s.peer?.platform==='win32' && s.windowsLock===true;
+    const loginKind = first ? t('ui.stage.loginKindFirst') : t(windowsSource?'ui.stage.loginKindWindows':'ui.stage.loginKindSystem');
     $('login-kind').textContent = loginKind;
     $('stage').setAttribute('aria-label', authentication ? loginKind : t('ui.stage.remoteDesktop'));
     video.setAttribute('aria-label', authentication ? t('ui.stage.videoLoginAria') : t('ui.stage.videoAria'));
@@ -1085,10 +1133,12 @@ export function createUI(actions) {
     }
     setUacNotice(uacBlocked);
     $('host-virtual').hidden = !(!viewer && streaming && virtual);
-    $('open-login').hidden = !login;
+    const waking=viewer && s.phase==='wake' && s.peer?.platform==='darwin';
+    $('open-login').hidden = !login && !waking;
+    $('open-login').textContent=t(waking?'ui.session.wakeButton':'ui.session.openLogin');
     $('remember').disabled=viewerOnly();
     if (changed) {
-      $('open-login').disabled = !login;
+      $('open-login').disabled = !login && !waking;
       $('code').textContent = '';
       $('remember').checked = false;
       if (!s || authentication) stats();
@@ -1113,7 +1163,8 @@ export function createUI(actions) {
       handoff: [t('ui.session.authHandoffTitle'), t('ui.session.authHandoffHint')],
       login: !known ? [t('ui.session.authUntrustedTitle'), t('ui.session.authUntrustedHint')]
         : first ? [t('ui.session.authFirstTitle'), t('ui.session.authFirstHint')]
-        : [t('ui.session.authLockedTitle'), t('ui.session.authLockedHint')],
+        : windowsSource ? [t('ui.session.winLockedTitle'),t('ui.session.winLockedHint')]
+        : [t('ui.session.authLockedTitle'), t(state.platform==='win32' ? 'ui.session.authLockedWinHint' : 'ui.session.authLockedHint')],
       negotiating: [t('ui.session.authNegotiatingTitle'), t('ui.session.authNegotiatingHint')],
       connecting: [t('ui.session.authConnectingTitle'), t('ui.session.connectingHint')]
     } : {
@@ -1128,7 +1179,11 @@ export function createUI(actions) {
         (state.platform==='win32' && state.winService?.mode!=='service') ? t('ui.session.winUacHint') : ''
       ])]
     };
-    const [title, hint] = unsupportedLogin ? [t('ui.session.winLoginTitle'), t('ui.session.winLoginHint')]
+    const [title, hint] = waking ? [t('ui.session.wakeTitle'),t('ui.session.wakeHint')]
+      : s.phase==='reconfiguring' ? [t('ui.session.reconfiguring'),t('ui.session.reconfiguringHint')]
+      : unsupportedLogin
+      ? !windowsLoginAvailable(state) ? [t('ui.session.winLoginTitle'), t('ui.session.winLoginHint')]
+        : [t('ui.session.authUntrustedTitle'), t('ui.session.authUntrustedHint')]
       : blocked ? [t('ui.session.blockedTitle'), t('ui.session.blockedHint')]
       : labels[s.phase] || labels.connecting;
     $('session').classList.toggle('sharing', streaming);
@@ -1349,14 +1404,17 @@ export function createUI(actions) {
     if (!localSetting(event) || !state.loginItem?.available) return;
     call('setLoginItem', !state.loginItem.enabled);
   };
-  $('first-login-peer').onchange = () => {$('first-login-grant').disabled=!selectedMac();};
+  $('first-login-peer').onchange = () => {$('first-login-grant').disabled=!selectedController();};
   $('first-login-grant').onclick = event => {
     if (!localSetting(event)) return;
-    const peer=selectedMac();
+    const peer=selectedController();
     if (peer) call('firstLogin',peer.id);
   };
   $('first-login-revoke').onclick = event => {
-    if (localSetting(event) && state.firstLogin?.enabledPeer) call('firstLogin',null);
+    if (!localSetting(event) || !state.firstLogin?.enabledPeer) return;
+    const granted=state.firstLogin.enabledPeers??[state.firstLogin.enabledPeer];
+    const id=granted.length>1 ? $('first-login-authorized').value : granted[0];
+    if (granted.includes(id)) call('revokeFirstLogin',id);
   };
   $('first-permissions').onclick = event => {
     if (!localSetting(event) || state.firstLogin?.installed!==true || permissionsOpened) return;
@@ -1427,10 +1485,25 @@ export function createUI(actions) {
   $('approve').onclick = () => {
     if (state.session?.phase === 'pairing' && !state.session.authentication) call('approve', $('remember').checked);
   };
-  $('open-login').onclick = () => {
+  function retryLogin(id) {
+    const s=state.session;
+    if (s?.id!==id || s.phase!=='login' || !canViewLogin(state)) return;
+    $('open-login').disabled=false;
+    renderDisplayOptions(s,true);
+    loginCountdown(s,true);
+  }
+  $('open-login').onclick = event => {
     const s = state.session;
-    if (state.platform === 'win32' || s?.role !== 'viewer' || s.phase !== 'login' || s.authentication !== true || $('open-login').disabled) return;
-    if (!s.peer?.id || !state.trusted?.some(device=>device.id===s.peer.id)) return;
+    if (s?.phase==='wake' && s.role==='viewer' && s.peer?.platform==='darwin') {
+      if (event?.isTrusted && event.currentTarget===$('open-login') && !event.currentTarget.hidden &&
+          !event.currentTarget.disabled && !document.hidden && document.hasFocus() && navigator.userActivation?.isActive)
+        call('wakeDisplay',s.id);
+      return;
+    }
+    if (!canViewLogin(state) || s.phase !== 'login' || $('open-login').disabled) return;
+    if (state.platform === 'win32' && (!event?.isTrusted || event.currentTarget!==$('open-login') ||
+        event.currentTarget.hidden || document.hidden || !document.hasFocus() || !navigator.userActivation?.isActive ||
+        !(Number.isSafeInteger(s.loginStartedMs) && s.loginDeadlineMs===undefined || Number.isSafeInteger(s.loginDeadlineMs)))) return;
     if (Number.isSafeInteger(s.loginDeadlineMs) && Date.now()>=s.loginDeadlineMs) {
       loginCountdown(s,true);
       return;
@@ -1442,12 +1515,12 @@ export function createUI(actions) {
   };
   $('confirm-login-surface').onclick = event => {
     const s = state.session;
-    if (state.platform === 'win32' || !event?.isTrusted || event.currentTarget!==$('confirm-login-surface') ||
+    if (!canViewLogin(state) || !event?.isTrusted || event.currentTarget!==$('confirm-login-surface') ||
         event.currentTarget.hidden || event.currentTarget.disabled || document.hidden ||
         !document.hasFocus() || !navigator.userActivation?.isActive) return;
-    if (s?.role!=='viewer' || s.phase!=='streaming' || s.authentication!==true ||
-        s.loginControl===true || !s.peer?.id || !state.trusted?.some(peer=>peer.id===s.peer.id) ||
-        !Number.isSafeInteger(s.loginDeadlineMs) || Date.now()>=s.loginDeadlineMs) return;
+    if (s.phase!=='streaming' || s.loginControl===true ||
+        !(Number.isSafeInteger(s.loginStartedMs) && s.loginDeadlineMs===undefined ||
+          Number.isSafeInteger(s.loginDeadlineMs) && Date.now()<s.loginDeadlineMs)) return;
     call('confirmLoginSurface',s.id);
   };
   const homeActive=()=>!!state && !state.session && !$('trust').open;
@@ -1516,6 +1589,6 @@ export function createUI(actions) {
   $('dismiss').onclick = () => notify('');
   stats();
   uiReady = true;
-  return {render, stats, video, notify, swapCtrlMeta: () => state?.platform === 'win32' && preferSwapCtrlMeta,
+  return {render, stats, video, notify, retryLogin, swapCtrlMeta: () => state?.platform === 'win32' && preferSwapCtrlMeta,
     applyTranslations: (root) => applyTranslations(root)};
 }

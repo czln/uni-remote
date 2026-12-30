@@ -1,9 +1,29 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {selectHostDisplay,currentPrimary,DISPLAY_FAILURE}=require('../src/main/host-display.cjs');
+const {selectHostDisplay,settleHostDisplays,currentPrimary,DISPLAY_FAILURE}=require('../src/main/host-display.cjs');
 
 const display={id:8,bounds:{width:1920,height:1080},scaleFactor:2};
+test('display recovery waits for retirement and stable geometry, including late DPI notifications',async()=>{
+  let retired=false,polls=0;
+  const primary={restoring:Promise.resolve().then(()=>{retired=true;})};
+  const screen={getPrimaryDisplay:()=>{
+    assert.equal(retired,true);
+    if (!polls) return null;
+    return {...display,id:polls===1?4:9,scaleFactor:polls<4?1:2};
+  }};
+  await settleHostDisplays({screen,machine:{physicalState:()=>2},primary,alive:()=>polls<12,
+    wait:async()=>{polls++;}});
+  assert.equal(polls,6);
+  const none={getPrimaryDisplay:()=>null,getAllDisplays:()=>[]};
+  polls=0;
+  await settleHostDisplays({screen:none,machine:{physicalState:()=>1},alive:()=>polls<5,wait:async()=>{polls++;}});
+  assert.equal(polls,2,'a real headless configuration can settle');
+  polls=0;
+  await assert.rejects(settleHostDisplays({screen:none,machine:{physicalState:()=>2},alive:()=>polls<3,wait:async()=>{polls++;}}));
+  assert.equal(polls,3,'cancellation interrupts an incomplete inventory');
+});
+
 function fixture() {
   const requests=[];
   let alive=true;

@@ -86,7 +86,7 @@ bool InputWin::init() noexcept {
     return true;
 }
 
-int32_t InputWin::send(int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags) noexcept {
+int32_t InputWin::send(int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags, const LoginApproval *login) noexcept {
     ScopedSrwExclusive guard(callLock_);
     if (!running_ || !thread_) {
         return -1;
@@ -96,6 +96,7 @@ int32_t InputWin::send(int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_
     }
 
     Request req{};
+    req.login = login;
     req.kind = kind;
     req.p1 = p1;
     req.p2 = p2;
@@ -210,15 +211,19 @@ int32_t InputWin::executeOnWorker(const Request &req,
                                   HDESK &attachedDesktop,
                                   bool asSystem,
                                   PressedControls &pressed) noexcept {
-    // Security boundary: never inject input or remain attached to Winlogon when session is locked.
-    if (!isConsoleSessionUnlocked()) {
+    // A normal host (including UAC mode) still cannot submit locked input.
+    // A login endpoint carries its own confirmation and WTS logon identity.
+    if (req.login) {
+        if (!asSystem || !req.login->permitted(false) ||
+            !attachLockedTarget(attachedDesktop, req.login->target)) return -1;
+    } else if (!isConsoleSessionUnlocked()) {
         if (attachedDesktop != nullptr) {
             restoreInitialDesktop(initialDesktop, attachedDesktop);
         }
         return -1;
     }
 
-    if (asSystem) {
+    if (asSystem && !req.login) {
         if (!switchThreadToActiveInputDesktop(attachedDesktop, /*requireUnlocked=*/true)) {
             return isConsoleSessionUnlocked() ? 0 : -1;
         }
@@ -264,6 +269,7 @@ int32_t InputWin::executeOnWorker(const Request &req,
             owner = pressed.byDesktop.try_emplace(name).first;
         }
     }
+    if (req.login && !req.login->permitted(true)) return -1;
     SetLastError(0);
     const UINT sent = SendInput(1u, &input, static_cast<int>(sizeof(input)));
     if (owner != pressed.byDesktop.end()) {

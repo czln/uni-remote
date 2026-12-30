@@ -298,7 +298,7 @@ relaunch_remote() {
   [ "$(/usr/bin/stat -f '%u' "$remote_status_dir")" = "$uid" ] || return 1
   [ ! -L "$remote_status_file" ] || return 1
   (umask 077 && : > "$remote_status_file") || return 1
-  /usr/bin/open -g -n --stdin /dev/null --stdout "$remote_status_file" --stderr /dev/null -a "$target" --args --background-host --detached-host
+  /usr/bin/open -g -n --stdin /dev/null --stdout "$remote_status_file" --stderr /dev/null -a "$target" --args --background-host
 }
 
 if [ -e "$target" ]; then
@@ -803,7 +803,7 @@ function buildPlan(config, context = {}) {
       target: `~/Applications/${productName}.app`,
       backup: remoteBackupAppPath,
       statusFile: remoteStatusFile,
-      launchArgs: ['--background-host', '--detached-host'],
+      launchArgs: ['--background-host'],
     },
     {
       id: 'stop-relaunch-local',
@@ -856,7 +856,7 @@ function buildPlan(config, context = {}) {
       backupAppPath: remoteBackupAppPath,
       statusFile: remoteStatusFile,
       sshOptions: [...sshOptions],
-      launchArgs: ['--background-host', '--detached-host'],
+      launchArgs: ['--background-host'],
     },
     invariants: {
       verifyRemoteBeforeStop: true,

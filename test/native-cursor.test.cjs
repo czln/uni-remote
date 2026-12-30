@@ -148,7 +148,7 @@ test('only an isolated, visibly presented login surface allows viewer input',()=
     running=-9;
     assert.equal(session.loginBlank(),true);
     poll();poll();
-    assert.deepEqual(failures,['未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。']);
+    assert.deepEqual(failures,['未收到清晰的系统登录画面，已停止输入。请勿盲输密码。']);
     assert.equal(session.loginVisible(),false);
     assert.equal(session.loginBlank(),false);
     session.stop();
@@ -164,7 +164,7 @@ test('host login requires a guarded capture source and checks it between status 
   let allowed=false,ready=0,status=1;
   const {events,open,poll}=fixture({visibility:()=>allowed,status:()=>status});
   const media=open({role:'host',authentication:true,onReady(){++ready;},
-    onError(error){assert.match(error.message,/未收到可见的/);}});
+    onError(error){assert.match(error.message,/未收到清晰的系统登录画面/);}});
   poll();
   assert.equal(ready,0);
   allowed=true;
@@ -186,7 +186,7 @@ test('initial native blank and status errors cannot trigger ready or leak error 
     const session=open({role:'viewer',authentication:true,
       onReady(){assert.fail('blank cannot be ready');},onError(error){failure=error.message;}});
     poll();
-    assert.match(failure,/未收到可见的.*请勿盲输密码/);
+    assert.match(failure,/未收到清晰的系统登录画面.*请勿盲输密码/);
     assert.doesNotMatch(failure,/internal/);
     assert.equal(session.loginVisible(),false);
     assert.equal(events.at(-1),'ur_close');

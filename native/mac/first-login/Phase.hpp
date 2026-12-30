@@ -3,10 +3,10 @@
 
 namespace ur::login {
 // State transitions may only be made on the broker's serial queue. The
-// authorization deadline never extends when messages keep arriving.
+// transport watchdog runs even while the user is reading the login screen.
 enum class Phase { idle, hello, consent, preparing, proof, starting, offered, viewing, leaving, confirmed };
 class Session {
-    uint64_t limit=0,idle=0,step=0,rateWindow=0;
+    uint64_t idle=0,step=0,rateWindow=0;
     unsigned messages=0;
 public:
     Phase phase=Phase::idle;
@@ -15,13 +15,13 @@ public:
     bool display=false;
 
     bool alive(uint64_t now) const {
-        return phase!=Phase::idle && now<limit && now<idle && now<step;
+        return phase!=Phase::idle && now<idle && (!step || now<step);
     }
     bool begin(uint64_t session,uint32_t address,uint64_t now) {
         if (!session || !address || phase!=Phase::idle) return false;
         token=session;peer=address;
         rateWindow=now;messages=0;display=false;
-        limit=now+120000;idle=now+12000;step=now+6000;
+        idle=now+12000;step=now+6000;
         phase=Phase::hello;
         return true;
     }
@@ -35,12 +35,23 @@ public:
     bool advance(Phase next,uint64_t now) {
         if (!alive(now) || unsigned(next)!=unsigned(phase)+1) return false;
         phase=next;
-        // Consent and visual confirmation are human steps. Both share the
-        // original limit and idle watchdog, without extending either.
-        if (phase==Phase::consent || phase==Phase::offered || phase==Phase::viewing) step=limit;
-        else if (phase==Phase::leaving) step=now+6500;
+        // A responsive, pinned connection may wait for the operator. No
+        // automatic approval or lifetime extension of a disconnected link.
+        if (phase==Phase::consent || phase==Phase::offered || phase==Phase::viewing ||
+            phase==Phase::leaving) step=0;
         else if (phase==Phase::confirmed) step=now+1000;
         else step=now+7500;
+        return true;
+    }
+    bool waitForWake(uint64_t now) {
+        if (!alive(now) || phase!=Phase::preparing || !step) return false;
+        step=0;
+        return true;
+    }
+    bool resumePreparation(uint64_t next,uint64_t now) {
+        if (!alive(now) || phase!=Phase::preparing || step || next<=token) return false;
+        token=next;
+        step=now+7500;
         return true;
     }
     void reset() { *this=Session{}; }

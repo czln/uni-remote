@@ -5,6 +5,7 @@
 #endif
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #include "Console.h"
 #include "OutputPower.h"
 #include "preview/MacWindow.h"
@@ -46,7 +47,7 @@ int showPermissions(bool preflightOnly) {
     const bool screen=CGPreflightScreenCaptureAccess();
     const bool input=AXIsProcessTrusted() && CGPreflightPostEventAccess();
     alert.informativeText=[NSString stringWithFormat:
-        @"屏幕录制%@，辅助功能%@。这些权限只供受信任并获单独授权的 Mac 在首次登录时访问系统登录窗口。是否允许由你和 macOS 决定。此处的状态不能证明重启后系统会接收输入。",
+        @"屏幕录制%@，辅助功能%@。这些权限只供受信任并获单独授权的主控设备在首次登录时访问系统登录窗口。是否允许由你和 macOS 决定。此处的状态不能证明重启后系统会接收输入。",
         screen?@"已授权":@"未确认",input?@"已授权":@"未确认"];
     [alert addButtonWithTitle:@"关闭"];
     if (!screen) [alert addButtonWithTitle:@"请求屏幕录制"];
@@ -66,17 +67,11 @@ bool screenReady(CGDirectDisplayID display) {
         !CGDisplayIsInMirrorSet(display) && !CGRectIsEmpty(CGDisplayBounds(display));
 }
 
-// Never change the display layout while the system owns authentication.
-// If the current main output cannot be used, require one active output,
-// independently of which displays ScreenCaptureKit chooses to enumerate.
+// Never substitute a different active panel for the selected main screen.
+// If we own an extension, select it separately by its exact ID and serial.
 CGDirectDisplayID loginOutput() {
     const auto main=CGMainDisplayID();
-    if (screenReady(main)) return main;
-    CGDirectDisplayID active[2]{};
-    uint32_t count=0;
-    if (CGGetActiveDisplayList(2,active,&count)!=kCGErrorSuccess || count!=1 ||
-        !screenReady(active[0])) return 0;
-    return active[0];
+    return screenReady(main) ? main : 0;
 }
 }
 
@@ -87,7 +82,11 @@ CGDirectDisplayID loginOutput() {
 @implementation URLoginAgent {
     NSXPCConnection *_connection;
     uint64_t _ticket,_lastTicket,_deadline;
-    bool _registered,_playing,_ending,_confirmed;
+    bool _registered,_playing,_ending,_confirmed,_canOfferWake,_refreshing;
+    CGDirectDisplayID _sleepingMain;
+    uint64_t _wakeTicket;
+    bool _detached;
+    IOPMAssertionID _activity;
     void (^_pending)(NSFileHandle *,uint32_t,uint32_t);
     preview::LoginOutput _headless;
     unsigned _windowRetries;
@@ -99,18 +98,30 @@ CGDirectDisplayID loginOutput() {
     dispatch_source_t _timer;
 }
 
+- (CGDirectDisplayID)selectedOutput {
+    if (_headless.live()) return _headless.idForCapture();
+    if (_detached && !URDetachedFallback()) return 0;
+    return loginOutput();
+}
+
+- (void)releaseActivity {
+    if (_activity!=kIOPMNullAssertionID) IOPMAssertionRelease(_activity);
+    _activity=kIOPMNullAssertionID;
+    _refreshing=false;
+}
+
 - (BOOL)valid:(uint64_t)ticket {
     return !_ending && _registered && ticket && ticket==_ticket &&
-        ur::nowUS()<_deadline && permitted() &&
-        ((_pending && _headless.live() && !_display) ||
-         ((!_headless.live() || _headless.matches(_display)) && URCanUseExistingOutput()));
+        permitted() &&
+        ((_pending && (_refreshing || _headless.live()) && !_display) ||
+         (URDrawableTarget([self selectedOutput]) && (!_display || [self selectedOutput]==_display)));
 }
 
 - (BOOL)send:(URAction)action key:(uint32_t)key x:(double)x y:(double)y
     shift:(bool)shift drag:(bool)drag {
     // Revalidate the specific signed system target immediately before delivery.
     // A disappearing surface cannot redirect an event to the user desktop.
-    if (!_host || !_confirmed || !permitted() || !URCanUseExistingOutput() || !_display || _display!=loginOutput() ||
+    if (!_host || !_confirmed || !permitted() || !URDrawableTarget(_display) || _display!=[self selectedOutput] ||
         !CGRectEqualToRect(_bounds,CGDisplayBounds(_display))) return NO;
     CGEventRef event=nullptr;
     if (action==URAction::keyDown || action==URAction::keyUp) {
@@ -127,7 +138,7 @@ CGDirectDisplayID loginOutput() {
     if (!event) return NO;
     CGEventSetFlags(event,shift?kCGEventFlagMaskShift:0);
     const pid_t target=[_host loginOwnerPID];
-    const bool deliver=target>1 && (!_headless.live() || _headless.matches(_display)) && URCanUseExistingOutput();
+    const bool deliver=target>1 && (!_headless.live() || _headless.matches(_display)) && URDrawableTarget(_display);
     if (deliver) CGEventPostToPid(target,event);
     CFRelease(event);
     return deliver;
@@ -138,7 +149,7 @@ CGDirectDisplayID loginOutput() {
     _ticket=0;_playing=false;
     auto pending=_pending;
     _pending=nil;
-    if (!permitted() || !URCanUseExistingOutput() || (_headless.live() && !_headless.matches(_display)))
+    if (!permitted() || !URDrawableTarget(_display) || (_headless.live() && !_headless.matches(_display)))
         _input.clear();
     else _input.reset([self](URAction type,uint32_t key,double x,double y,bool shift,bool drag) {
         return [self send:type key:key x:x y:y shift:shift drag:drag];
@@ -150,7 +161,13 @@ CGDirectDisplayID loginOutput() {
     _link.reset();
     _display=0;_bounds=CGRectZero;
     _headless.stop();
-    if (pending) pending(nil,0,0);
+    [self releaseActivity];
+    if (pending && _canOfferWake && permitted() && URReadPhysicalState()==URPhysicalSleeping &&
+        CGMainDisplayID()==_sleepingMain) {
+        _wakeTicket=ticket;
+        pending(nil,0,URNeedsWake);
+    } else if (pending) pending(nil,0,0);
+    _canOfferWake=false;
 }
 
 - (void)end {
@@ -165,13 +182,13 @@ CGDirectDisplayID loginOutput() {
 - (void)bindWindow:(uint64_t)ticket inventory:(SCShareableContent *)inventory {
     if (ticket!=_ticket || !_pending) return;
     if (!inventory || ![self valid:ticket]) return [self finish:ticket];
-    const auto display=loginOutput();
+    const auto display=[self selectedOutput];
     if (!display || (_headless.live() && !_headless.matches(display))) return [self finish:ticket];
     const auto strategy=display==CGMainDisplayID() ? preview::Strategy::currentMain :
                                                    preview::Strategy::existingOutput;
-    const auto choice=preview::observe(preview::Role::loginWindow,inventory,strategy);
+    const auto choice=preview::observe(preview::Role::loginWindow,inventory,strategy,display);
     if (!choice.source && choice.reason==preview::Reason::noWindow &&
-        _headless.live() && _windowRetries<10) {
+        (_headless.live() || _detached) && _windowRetries<10) {
         ++_windowRetries;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             if (self->_ticket==ticket && self->_pending) [self selectOutput:ticket attempts:0];
@@ -187,7 +204,7 @@ CGDirectDisplayID loginOutput() {
         return [self finish:ticket];
     _display=display;
     _bounds=CGRectMake(bounds.x,bounds.y,bounds.w,bounds.h);
-    if (loginOutput()!=display || !CGRectEqualToRect(_bounds,CGDisplayBounds(display)))
+    if ([self selectedOutput]!=display || !CGRectEqualToRect(_bounds,CGDisplayBounds(display)))
         return [self finish:ticket];
     _link=std::make_shared<ur::Channel>(
         ur::StreamFormat{size->width,size->height,30,40000,true},ur::Diagnostics::disabled);
@@ -214,7 +231,7 @@ CGDirectDisplayID loginOutput() {
             return;
         }
     }
-    if (!URCanUseExistingOutput()) return [self finish:ticket];
+    if (!URDrawableTarget([self selectedOutput])) return [self finish:ticket];
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *inventory,NSError *error) {
             dispatch_async(dispatch_get_main_queue(),^{
@@ -223,27 +240,89 @@ CGDirectDisplayID loginOutput() {
         }];
 }
 
+// An unplugged Mac can retain its old sleeping HDMI record or show a
+// drawable but blank system placeholder. No controller can request this
+// path for an attached sink. Re-read the hardware before and after activity.
+- (void)awaitDetached:(uint64_t)ticket mode:(uint32_t)mode stable:(unsigned)stable {
+    if (!_pending || _ticket!=ticket) return;
+    if (!permitted() || URReadPhysicalState()!=URPhysicalDetached) return [self finish:ticket];
+    const bool fallback=URDetachedFallback();
+    const unsigned kind=fallback ? 1 : URBareConsole() ? 2 : 0;
+    if (kind && stable==kind) {
+        [self releaseActivity];
+        const auto size=URLoginDisplayForMode(mode);
+        if (!fallback && !_headless.start(size.width,size.height,size.hz)) return [self finish:ticket];
+        [self selectOutput:ticket attempts:40];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        [self awaitDetached:ticket mode:mode stable:kind];
+    });
+}
+
+- (void)awaitWake:(uint64_t)ticket {
+    if (!_pending || _ticket!=ticket) return;
+    if (!permitted() || CGMainDisplayID()!=_sleepingMain) return [self finish:ticket];
+    if (URReadPhysicalState()==URPhysicalReady && URDrawableTarget(_sleepingMain)) {
+        [self releaseActivity];
+        [self selectOutput:ticket attempts:40];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        [self awaitWake:ticket];
+    });
+}
+
 - (void)prepare:(uint64_t)ticket displayMode:(uint32_t)mode
     reply:(void (^)(NSFileHandle *,uint32_t,uint32_t))reply {
     dispatch_async(dispatch_get_main_queue(),^{
-        // A mode never authorizes changes to an existing display. A fresh
-        // output requires an explicit request AND a positively bare console.
+        const bool wake=(mode&URConfirmedWake)!=0;
+        const auto selected=mode&~URConfirmedWake;
         if (!self->_registered || self->_ending || self->_ticket || !ticket ||
-            ticket<=self->_lastTicket || mode>URLoginModeCount || !permitted()) {reply(nil,0,0);return;}
+            ticket<=self->_lastTicket || selected>URLoginModeCount || !permitted() ||
+            (wake && (!self->_wakeTicket || self->_wakeTicket!=self->_lastTicket ||
+                      self->_sleepingMain!=CGMainDisplayID()))) {reply(nil,0,0);return;}
+        self->_wakeTicket=0;
+        const auto state=URReadPhysicalState();
+        if (!selected && state==URPhysicalDetached) {reply(nil,0,URMissingPhysical);return;}
+        if (state==URPhysicalUnknown || state==URPhysicalNoMain) {reply(nil,0,0);return;}
+        self->_detached=state==URPhysicalDetached;
+        self->_canOfferWake=!wake && state==URPhysicalSleeping;
+        self->_sleepingMain=CGMainDisplayID();
         self->_ticket=self->_lastTicket=ticket;
         self->_windowRetries=0;
-        self->_deadline=ur::nowUS()+120000000ULL;
         self->_pending=[reply copy];
         // Finish below the broker's 7.5 s preparation timeout, even if the
         // OS never returns an inventory. A late callback cannot bind a new ticket.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),^{
             if (self->_ticket==ticket && self->_pending) [self finish:ticket];
         });
-        if (!URCanUseExistingOutput()) {
-            const auto requested=URLoginDisplayForMode(mode);
-            if (!mode || !self->_headless.start(requested.width,requested.height,requested.hz))
+        if (self->_detached && !URBareConsole()) {
+            if (!selected || !permitted() || (!URDetachedFallback() && !URDormantDetachedOutput()) ||
+                URReadPhysicalState()!=URPhysicalDetached ||
+                IOPMAssertionDeclareUserActivity(CFSTR("Uni Remote detached system login"),
+                  kIOPMUserActiveRemote,&self->_activity)!=kIOReturnSuccess) return [self finish:ticket];
+            self->_refreshing=true;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self awaitDetached:ticket mode:selected stable:0];
+            });
+            return;
+        }
+        if (wake && state==URPhysicalSleeping) {
+            if (!permitted() || self->_sleepingMain!=CGMainDisplayID() ||
+                URReadPhysicalState()!=URPhysicalSleeping ||
+                IOPMAssertionDeclareUserActivity(CFSTR("Uni Remote approved login wake"),
+                  kIOPMUserActiveRemote,&self->_activity)!=kIOReturnSuccess) return [self finish:ticket];
+            self->_refreshing=true;
+            [self awaitWake:ticket];
+            return;
+        }
+        if (state==URPhysicalSleeping || ![self selectedOutput]) {
+            const auto requested=URLoginDisplayForMode(selected);
+            if (!selected || !self->_headless.start(requested.width,requested.height,requested.hz,
+                                                   state==URPhysicalSleeping))
                 return [self finish:ticket];
-        } else if (mode && !URCanChangeLayout()) return [self finish:ticket];
+        }
         [self selectOutput:ticket attempts:40];
     });
 }
@@ -251,7 +330,7 @@ CGDirectDisplayID loginOutput() {
 - (void)start:(uint64_t)ticket reply:(void (^)(BOOL))reply {
     dispatch_async(dispatch_get_main_queue(),^{
         if (![self valid:ticket] || self->_playing || !self->_host || !self->_link ||
-            !self->_display || self->_display!=loginOutput() ||
+            !self->_display || self->_display!=[self selectedOutput] ||
             !CGRectEqualToRect(self->_bounds,CGDisplayBounds(self->_display))) {
             [self finish:ticket];reply(NO);return;
         }
@@ -281,7 +360,11 @@ CGDirectDisplayID loginOutput() {
     });
 }
 - (void)close:(uint64_t)ticket {
-    dispatch_async(dispatch_get_main_queue(),^{ [self finish:ticket]; });
+    dispatch_async(dispatch_get_main_queue(),^{
+        if (self->_wakeTicket==ticket) self->_wakeTicket=0;
+        if (self->_ticket==ticket) self->_canOfferWake=false;
+        [self finish:ticket];
+    });
 }
 
 - (void)run {

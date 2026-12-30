@@ -22,6 +22,7 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installed,foregr
   function read() {
     const active=verified();
     const peer=grants.recordedPeer();
+    const peers=grants.recordedPeers?.()??(peer?[peer]:[]);
     if (!active && !peer) return null;
     let message=reason(active);
     const eligible=!busy && !message;
@@ -31,21 +32,21 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installed,foregr
     else if (!message) message=busy?t('main.firstLogin.checking'):peer
       ?t('main.firstLogin.savedPendingReboot')
       :accessNotice || t('main.firstLogin.checkBeforeGrant');
-    return {installed:active,enabledPeer:peer,eligible,message};
+    return {installed:active,enabledPeer:peer,enabledPeers:peers,eligible,message};
   }
   function revoke(peer) {
     revision++;
     accessNotice='';
-    const previous=grants.recordedPeer();
-    if (!peer || !previous || previous===peer) grants.disable();
+    if (!peer || !grants.recordedPeer()) grants.disable();
+    else if (grants.recordedPeers?.().includes(peer) || grants.recordedPeer()===peer) grants.disable(peer);
   }
   async function change(peer) {
     if (busy || !foreground()) return;
     if (peer===null) return revoke();
     if (typeof peer!=='string' || !/^[a-f0-9]{64}$/.test(peer)) return;
     const status=read();
-    if (!status?.eligible || status.enabledPeer) return;
-    const selected=pairing.trusted().filter(d=>d.id===peer && d.platform==='darwin');
+    if (!status?.eligible || status.enabledPeers.includes(peer)) return;
+    const selected=pairing.trusted().filter(d=>d.id===peer && ['darwin','win32'].includes(d.platform));
     if (selected.length!==1) return;
     const request=++revision;
     busy=true;
@@ -68,7 +69,7 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installed,foregr
         return;
       }
       accessNotice='';
-      grants.enable(peer);
+      grants.enable(peer,selected[0].platform);
     } finally {busy=false;}
   }
   async function permissions() {

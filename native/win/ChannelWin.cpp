@@ -22,23 +22,57 @@ bool ChannelWin::openDirectViewer(const DirectTlsConfig &cfg) {
     return true;
 }
 
+bool ChannelWin::openLoginViewer() {
+    if (direct_ || login_ || status() != waiting || stats.enabled() ||
+        !format.hevc || format.hdr || format.fps != 30 || format.kbps != 40000 ||
+        format.width < 16 || format.height < 16 || format.width > 1920 ||
+        format.height > 1080 || ((format.width | format.height) & 1)) return false;
+    login_ = std::make_unique<LoginRelayWin>();
+    return true;
+}
+
+int ChannelWin::loginReceive(const uint8_t *bytes, int length) {
+    return login_ && alive() ? login_->receive(bytes, length) : -1;
+}
+
+int ChannelWin::loginFeedback(uint8_t *out, int capacity) {
+    return login_ && alive() ? login_->feedback(out, capacity) : -1;
+}
+
 void ChannelWin::stop(int reason) {
     if (state_.transitionStop(reason)) {
+        if (login_) login_->stop();
         if (direct_) direct_->stop(reason);
     }
 }
 
 bool ChannelWin::read(void *data, size_t length) {
+    if (login_) {
+        if (!login_->read(data, length)) stop(ioError);
+        return alive();
+    }
     if (!direct_) return false;
     return readDirectExact(*direct_, state_, data, length);
 }
 
 bool ChannelWin::header(Packet &p) {
+    if (login_) {
+        if (!read(&p, sizeof(p))) return false;
+        if (!validPacketHeader(p) || p.input || (p.kind != video && p.kind != pong) ||
+            (p.kind == pong && (!p.seq || p.submit || p.encoded))) stop(badMessage);
+        return alive();
+    }
     if (!direct_) return false;
     return readDirectHeader(*direct_, state_, p);
 }
 
 bool ChannelWin::send(Packet p, const uint8_t *bytes) {
+    if (login_) {
+        if (!alive()) return false;
+        stampControlPacket(p, nowUS());
+        if (bytes || !login_->send(p)) stop(ioError);
+        return alive();
+    }
     if (!direct_) return false;
     // A still-image heartbeat refers to the most recent ACK. Both must
     // use one FIFO so a priority ping cannot overtake that ACK.
@@ -90,6 +124,9 @@ AudioSendResult ChannelWin::sendAudioOwned(std::vector<uint8_t> &&framed) {
 }
 
 bool ChannelWin::waitHandshake(uint32_t timeoutMs) const {
+    // The login stream is attached only after the control connection has
+    // verified the peer and its bound, mutually authenticated media socket.
+    if (login_) return alive();
     if (!direct_ || !alive()) return false;
     return waitDirectTlsHandshake(direct_, timeoutMs);
 }

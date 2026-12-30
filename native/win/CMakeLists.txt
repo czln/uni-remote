@@ -73,6 +73,7 @@ set(UR_MEDIA_SOURCES
 )
 
 set(UR_VIEWER_SOURCES
+    LoginDetailWin.cpp
     DecoderMfWin.cpp
     DecoderNvWin.cpp
     ViewerMetricsWin.cpp
@@ -89,6 +90,7 @@ set(UR_HOST_SOURCES
     InputWin.cpp
     UniVddBackend.cpp
     HostWin.cpp
+    LoginHostWin.cpp
 )
 
 function(ur_configure_msvc_target target_name)

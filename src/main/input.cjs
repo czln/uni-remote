@@ -57,7 +57,7 @@ function valid(event) {
   return event.type !== 'wheel' || (delta(event.dx) && delta(event.dy));
 }
 
-function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, outputReady, ownWindow, serviceHost = false, nativeVideo, now = () => performance.now() } = {}) {
+function createInput(screen, { displayId, platform = process.platform, ffi, loginOwner, authorize, loginSurface, getDisplay, outputReady, ownWindow, serviceHost = false, nativeVideo, now = () => performance.now() } = {}) {
   if (platform==='darwin' && typeof outputReady!=='function') throw Error(t('main.input.cannotVerifyDisplay'));
   if (loginSurface && (platform!=='darwin' || typeof loginOwner!=='function' ||
       displayId!==0 || loginSurface.id!==0 || typeof authorize!=='function')) throw Error(t('main.input.loginWindowUnavailable'));
@@ -206,17 +206,18 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
     turn = currentTurn;
     try {
       if (authorize && !authorize(currentTurn)) throw Error(t('main.input.systemStateChanged'));
-      if (loginOwner) {
+      if (loginOwner || nativeVideo?.loginInputOnly===true) {
         if (event.type==='wheel' || (event.type==='button' && event.button!==0)) return false;
         if (event.type==='key' && /^(Control|Alt|Meta|F\d|Page|Home|End|Insert|CapsLock|PrintScreen|Pause|ContextMenu)/.test(event.code)) return false;
         if (event.type==='key' && event.down && held.has(keys.get(event.code))) return false;
-        if (!(loginOwner()>1)) throw Error(t('main.input.loginUiExpired'));
+        if (loginOwner && !(loginOwner()>1)) throw Error(t('main.input.loginUiExpired'));
       }
       // A hot-plug may change the primary monitor between environment checks.
       // Only reset/release is still safe before a new capture is negotiated.
-      // Only a native-verified login window can supply non-primary coordinates.
-      // The owner is checked again at the point of event delivery.
-      const display = loginSurface || screen.getPrimaryDisplay();
+      // Only a locally bound display lease or a verified login window
+      // can supply non-primary coordinates. Never substitute a primary
+      // when the lease has disappeared or changed.
+      const display = loginSurface || (getDisplay ? getDisplay() : screen.getPrimaryDisplay());
       if (!display || display.id === -1 || !(display.bounds?.width > 0 && display.bounds.height > 0)) {
         throw new Error(t('main.input.primaryUnavailable'));
       }
@@ -224,8 +225,10 @@ function createInput(screen, { displayId, platform = process.platform, ffi, logi
         throw new Error(t('main.input.primaryChanged'));
       }
       currentTurn.display = display;
+      // The Windows worker checks its OS desktop, while this layer knows
+      // which display bounds the viewer is actually seeing.
+      if ((platform==='win32' || pending.size) && !canPost()) throw Error(t('main.inputNative.outputPaused'));
       if (pending.size) {
-        if (!canPost()) throw Error(t('main.inputNative.outputPaused'));
         if (!retryUps() && event.down !== false) return false;
       }
       if (event.type === 'key') {

@@ -8,9 +8,13 @@
 #include <string.h>
 #include "../OutputPower.h"
 
-static bool isPrimary(CGDirectDisplayID display) {
-    return display == CGMainDisplayID() && CGDisplayIsOnline(display)
-        && CGDisplayIsActive(display) && !CGDisplayIsInMirrorSet(display);
+static bool usable(CGDirectDisplayID display,CGDirectDisplayID primary,bool extended) {
+    if (!primary || primary!=CGMainDisplayID() || !CGDisplayIsOnline(display) ||
+        !CGDisplayIsActive(display) || CGDisplayIsAsleep(display) || CGDisplayIsInMirrorSet(display)) return false;
+    if (!extended) return display==primary;
+    return display!=primary && URCanExtendDesktop() && !CGDisplayIsBuiltin(display) &&
+        CGDisplayVendorNumber(display)==0x5552 && CGDisplayModelNumber(display)==0x1001 &&
+        !CGRectIntersectsRect(CGDisplayBounds(primary),CGDisplayBounds(display));
 }
 
 // A bit per supported width/height and refresh rate. Do not print screen
@@ -41,6 +45,8 @@ static int reusableModes(void) {
 }
 
 int main(int argc, const char *argv[]) {
+    if (argc==2 && !strcmp(argv[1],"--physical-state"))
+        return printf("%d\n",(int)URReadPhysicalState())<0 || fflush(stdout)!=0 ? 3 : 0;
     if (argc==2 && !strcmp(argv[1],"--output-policy")) {
         const enum UROutputState state=URReadOutputState();
         const enum URExternalState sink=URReadExternalState();
@@ -52,16 +58,21 @@ int main(int argc, const char *argv[]) {
                fflush(stdout)!=0 ? 3 : 0;
     }
     if (argc==2 && !strcmp(argv[1],"--reusable")) return reusableModes();
-    if (argc != 2 || argv[1][0] < '1' || argv[1][0] > '9') return 64;
+    const bool extended=argc==3 && !strcmp(argv[1],"--extension");
+    if (!extended && argc!=2) return 64;
+    const char *arg=argv[extended?2:1];
+    if (*arg<'1' || *arg>'9') return 64;
     uint32_t display = 0;
-    for (const char *p = argv[1]; *p; p++) {
+    for (const char *p = arg; *p; p++) {
         if (*p < '0' || *p > '9') return 64;
         uint32_t digit = (uint32_t)(*p - '0');
         if (display > (UINT32_MAX - digit) / 10) return 64;
         display = display * 10 + digit;
     }
 
-    if (!isPrimary(display)) return 1;
+    const CGDirectDisplayID mainDisplay=CGMainDisplayID();
+    if (!usable(display,mainDisplay,extended)) return 1;
+    const CGRect frame=CGDisplayBounds(display);
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
     if (!mode) return 2;
     size_t width = CGDisplayModeGetPixelWidth(mode);
@@ -73,9 +84,12 @@ int main(int argc, const char *argv[]) {
 
     // A changing or unknown mode must never be mistaken for the request.
     if (!width || !height || !pointWidth || !pointHeight || !isfinite(hz) || hz <= 0) return 2;
-    if (!isPrimary(display)) return 1;
+    if (!usable(display,mainDisplay,extended) || !CGRectEqualToRect(frame,CGDisplayBounds(display))) return 1;
+    if (extended && (!isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+        frame.size.width!=pointWidth || frame.size.height!=pointHeight)) return 1;
     if (printf("{\"id\":%" PRIu32 ",\"width\":%zu,\"height\":%zu,"
+               "\"main\":%" PRIu32 ",\"x\":%.17g,\"y\":%.17g,"
                "\"pointWidth\":%zu,\"pointHeight\":%zu,\"hz\":%.17g}\n",
-               display, width, height, pointWidth, pointHeight, hz) < 0) return 3;
+               display, width, height,mainDisplay,frame.origin.x,frame.origin.y,pointWidth,pointHeight,hz) < 0) return 3;
     return fflush(stdout) == 0 ? 0 : 3;
 }

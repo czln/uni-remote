@@ -163,6 +163,10 @@ function createWindowsService(nativeVideo) {
   return {
     serviceInput: true,
     desktop() {
+      if (nativeVideo.loginInputOnly===true) {
+        if (nativeVideo.winLoginAvailable()!==true) throw new Error(t('main.inputNative.winRejected'));
+        return 2;
+      }
       const state = nativeVideo.winDesktopState?.(null) ?? 0;
       if (state === 1) return null; // Transient denial during a UAC transition.
       if (state !== 0 && state !== 3) throw new Error(t('main.inputNative.winRejected'));
@@ -218,6 +222,7 @@ function createWindows(ffi, {
       nativeVideo.winInputInit() === true) {
     return createWindowsService(nativeVideo);
   }
+  if (nativeVideo?.loginInputOnly===true) throw Error(t('main.inputNative.winRejected'));
   const loader = ffi || require('koffi');
   const user = loader.load('user32.dll');
   const send = user.func('SendInput', 'uint32_t', ['uint32_t', 'void *', 'int32_t']);

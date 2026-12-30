@@ -568,9 +568,13 @@ test('session.cjs buffers pre-streaming host UAC state until streaming, omits on
     { type: 'start', video: 'metal', authentication: true, desktopState: true, settings: { width: 1920, height: 1080, fps: 30 } },
     { type: 'start', video: 'metal', trial: 'pilot', desktopState: true, settings: { width: 3840, height: 2160, fps: 120, virtual: true, cursorMode: 'local' } },
   ]) {
-    const fx = makeControllerPair({ hostPlatform: 'win32', loginRequired: badStart.authentication === true });
+    // Only a Mac host negotiates lock-screen login. Use a real host/role
+    // combination here so the malformed UAC field reaches the wire guard.
+    const loginRequired = badStart.authentication === true;
+    const fx = makeControllerPair({ hostPlatform: loginRequired ? 'darwin' : 'win32', loginRequired });
     fx.hostCtrl.incoming(fx.hostLink, '192.168.0.110');
     fx.hostLink.emit('ready');
+    assert.equal(fx.hostLink.ready, true);
     fx.hostLink.emit('message', badStart);
     assert.match(fx.hostLink.closed || '', /桌面状态/);
   }

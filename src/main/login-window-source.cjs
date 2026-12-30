@@ -7,7 +7,7 @@ const {t}=require('../shared/i18n-main.mjs');
 // cleanup finishes, including when a synchronous native call re-enters JS.
 let owner;
 
-function createWindowLease({authorized,prepareLoginWindow:windowSource,loginOutput,mode,outputBound,trace=()=>{}}) {
+function createWindowLease({authorized,prepareLoginWindow:windowSource,loginOutput,mode,extension=false,outputBound,trace=()=>{}}) {
   const token=Symbol();
   const rect=Buffer.alloc(16);
   const abort=new AbortController();
@@ -89,18 +89,21 @@ function createWindowLease({authorized,prepareLoginWindow:windowSource,loginOutp
         }
       }
       failure=t('main.loginWindowSource.unverified');
-      let status=await select(mode ? 2 : 4);
+      if (extension && (mode || !outputBound || outputBound()!==true)) throw Error(failure);
+      const strategy=extension ? 5 : mode ? 2 : 4;
+      let status=await select(strategy);
       // Only "no usable main output" permits a second selection. Strategy
       // 2 still requires exactly one verified, unobscured loginwindow match.
-      if (status===-4 && !mode) status=await select(2);
+      if (status===-4 && !mode && !extension) status=await select(2);
       // On a newly published output loginwindow can appear a little later.
       // Only retry a missing window on that same verified output. Ambiguous
       // surfaces, changed displays and lost permissions always end the lease.
-      for (let i=0;(mode || loginOutput?.detached===true) && status===-5 && i<10;i++) {
+      for (let i=0;(extension || mode || loginOutput?.detached===true) && status===-5 && i<10;i++) {
         await pause(100);
         if (mode && call(()=>loginOutput.state(displayToken))!==1) throw Error(failure);
-        status=await select(mode?2:4);
-        if (!mode && status===-4) status=await select(2);
+        if (extension && outputBound()!==true) throw Error(failure);
+        status=await select(strategy);
+        if (!mode && !extension && status===-4) status=await select(2);
       }
       check();
       if (status!==1) throw Error(failure);

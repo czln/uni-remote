@@ -3,11 +3,13 @@ const {setTimeout:wait}=require('node:timers/promises');
 const {supportedSize}=require('./host-display.cjs');
 const {t}=require('../shared/i18n-main.mjs');
 
-// Only a mutually trusted, explicit independent login on a detached Aqua
-// host can request a refresh. Never use a stale physical identifier.
-async function prepareDetachedLogin({machine,authorized,mode,trace=()=>{}}) {
+// The login and desktop phases have different native session guards.
+// A clear hardware inventory alone cannot authorize either refresh.
+async function prepareDetachedLogin({machine,authorized,mode,desktop=false,trace=()=>{}}) {
+  const refresh=desktop ? machine?.refreshDetachedDesktop : machine?.refreshDetached;
+  const eligible=()=>desktop ? machine.bareConsole?.()===true : machine.loginOutput.eligible()===true;
   if (!mode || !supportedSize(mode.width,mode.height) || ![60,120].includes(mode.fps) ||
-      !machine?.loginOutput || typeof machine.refreshDetached!=='function' ||
+      (!desktop && !machine?.loginOutput) || typeof refresh!=='function' ||
       typeof machine.finishDetached!=='function' || typeof machine.detachedDrawable!=='function')
     throw Error(t('main.detachedLogin.notEnabled'));
   function check() {
@@ -21,17 +23,17 @@ async function prepareDetachedLogin({machine,authorized,mode,trace=()=>{}}) {
   // A detached Mac can report a drawable fallback long after the lock
   // window has gone blank. Never request activity on an arbitrary display.
   const drawable=initial===1 && machine.detachedDrawable()===true;
-  const fallback=drawable && machine.detachedFallback?.()===true;
+  const fallback=!desktop && drawable && machine.detachedFallback?.()===true;
   if (drawable && !fallback) return null;
-  if (initial===3 && machine.loginOutput.eligible()===true) return mode;
+  if ([2,3,4].includes(initial) && eligible()) return mode;
   if (!fallback && ![2,4].includes(initial)) throw Error(t('main.detachedLogin.outputUnverified'));
   let token=0;
   try {
     check();
     if (fallback && machine.detachedFallback()!==true) throw Error(t('main.detachedLogin.fallbackChanged'));
-    token=machine.refreshDetached();
+    token=refresh.call(machine);
     trace('refresh',token?1:0);
-    if (!token && machine.loginOutput.eligible()!==true)
+    if (!token && !eligible())
       throw Error(t('main.detachedLogin.refreshFailed'));
     let stable=0,previous=-1;
     for (let i=0;i<44;i++) {
@@ -45,12 +47,12 @@ async function prepareDetachedLogin({machine,authorized,mode,trace=()=>{}}) {
         throw Error(t('main.detachedLogin.fallbackChanged'));
       if (state===1 && machine.detachedDrawable()===true) {
         if (++stable>=3) return null;
-      } else if (state===3 && machine.loginOutput.eligible()===true) {
+      } else if ([2,3,4].includes(state) && eligible()) {
         if (++stable>=3) return mode;
       } else stable=0;
     }
     check();
-    if (machine.loginOutput.eligible()===true) return mode;
+    if (eligible()) return mode;
     trace('output',-1);
     throw Error(t('main.detachedLogin.staleDisplayRecord'));
   } finally {

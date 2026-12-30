@@ -129,15 +129,26 @@ URDecoded URDecodeLine(NSData *line) {
         if ([@"hello" isEqual:type]) {
             const bool display=flag(root[@"independentDisplay"],true);
             if (root.count!=(display?7:6) || !label(root[@"name"]) ||
-                ![@"darwin" isEqual:root[@"platform"]] || !flag(root[@"known"],true) ||
+                (![@"darwin" isEqual:root[@"platform"]] && ![@"win32" isEqual:root[@"platform"]]) ||
+                !flag(root[@"known"],true) ||
                 ![@"uni-remote/video-2" isEqual:root[@"video"]] || !flag(root[@"lockScreen"],true))
                 return {};
-            return {.kind=URWireKind::hello,.independentDisplay=display};
+            return {.kind=URWireKind::hello,.windowsController=[@"win32" isEqual:root[@"platform"]]==YES,
+                    .independentDisplay=display};
         }
         NSDictionary *payload=root[@"payload"];
         if (root.count!=2 || ![@"message" isEqual:type] || ![payload isKindOfClass:NSDictionary.class])
             return {};
         type=payload[@"type"];
+        if (payload.count==2 && [@"wakeConfirmed" isEqual:type]) {
+            NSString *token=payload[@"token"];
+            if (![token isKindOfClass:NSString.class] || token.length!=36) return {};
+            NSUUID *value=[[NSUUID alloc] initWithUUIDString:token];
+            if (!value || ![value.UUIDString.lowercaseString isEqual:token]) return {};
+            URDecoded result{URWireKind::wake};
+            [value getUUIDBytes:result.wakeToken.data()];
+            return result;
+        }
         if ([@"start" isEqual:type]) {
             const bool create=flag(payload[@"loginDisplay"],true);
             id mode=payload[@"loginMode"];

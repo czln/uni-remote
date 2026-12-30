@@ -10,6 +10,7 @@
 #include <cstdint>
 
 namespace ur::win {
+struct LoginApproval;
 
 // Dedicated windowless pure-Win32 input injection thread (zero HWND / hooks / COM)
 // so SetThreadDesktop() never fails with ERROR_BUSY (170) when following WinSta0\Winlogon
@@ -29,13 +30,14 @@ public:
     //    1 = sent
     //    0 = dropped / blocked (e.g. UIPI, invalid kind, non-system UAC)
     //   -1 = locked or not initialized
-    int32_t send(int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags) noexcept;
+    int32_t send(int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags, const LoginApproval *login = nullptr) noexcept;
     void shutdown() noexcept;
     bool initialized() const noexcept;
 
 private:
     struct PressedControls;
     struct Request {
+        const LoginApproval *login = nullptr; // synchronous, never retained by the worker
         int32_t kind = 0;
         int32_t p1 = 0;
         int32_t p2 = 0;

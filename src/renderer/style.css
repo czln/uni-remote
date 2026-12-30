@@ -468,24 +468,63 @@ button[role=switch]:disabled { opacity: 0.45; }
 }
 .theme-picker .chevron, .lang-picker .chevron {
   position: absolute;
-  right: 6px;
+  right: 8px;
   width: 12px;
   height: 12px;
   color: var(--muted);
   pointer-events: none;
 }
 #theme-mode, #lang-mode {
-  appearance: none;
-  -webkit-appearance: none;
   height: 100%;
   min-height: 0;
   border: 0;
-  background: transparent;
-  padding: 0 20px 0 25px;
+  /* The Windows popup also uses the select's own background. */
+  background-color: inherit;
+  padding: 0 24px;
+  text-align: center;
   font-size: 12px;
   font-weight: 500;
   color: inherit;
   border-radius: 7px;
+}
+
+/* Keep the Windows toolbar popups in the same color scheme as the page. */
+@supports (appearance: base-select) {
+  .platform-win32 .topbar select,
+  .platform-win32 .topbar select::picker(select) { appearance: base-select; }
+  /* Keep the toolbar stable when the selected language or theme changes. */
+  .platform-win32 .topbar select {
+    box-sizing: content-box;
+    min-inline-size: max(7ch, 4em);
+    align-items: center;
+    justify-content: center;
+  }
+  .platform-win32 .topbar select::picker-icon { display: none; }
+  .platform-win32 .topbar select::picker(select) {
+    min-width: max(116px, anchor-size(width));
+    margin-block: 4px;
+    padding: 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    background: var(--elevated);
+    color: var(--ink);
+    box-shadow: var(--shadow-popover);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .platform-win32 .topbar option {
+    padding: 5px 10px;
+    gap: 6px;
+    border-radius: 5px;
+  }
+  .platform-win32 .topbar option:checked {
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+  .platform-win32 .topbar option:is(:hover, :focus-visible) {
+    background: var(--accent);
+    color: var(--bg);
+    outline-offset: -2px;
+  }
 }
 
 /* Viewer-Only Notice Strip */
@@ -975,6 +1014,11 @@ select {
   font-weight: 500;
 }
 select:hover { border-color: var(--border-strong); background: var(--btn-hover); }
+select option, select optgroup {
+  background-color: var(--elevated);
+  color: var(--ink);
+}
+select option:disabled { color: var(--soft); }
 .select .icon {
   position: absolute;
   right: 7px;
@@ -1053,7 +1097,10 @@ select:hover { border-color: var(--border-strong); background: var(--btn-hover);
   right: 0;
   bottom: calc(100% + 9px);
   z-index: 30;
-  width: 308px;
+  width: 320px;
+  max-height: calc(100dvh - 65px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 13px 14px;
   border-radius: 12px;
   background: var(--elevated);
@@ -1063,11 +1110,6 @@ select:hover { border-color: var(--border-strong); background: var(--btn-hover);
   gap: 11px;
 }
 .popover-panel[data-open="false"] { display: none; }
-body.platform-win32 #advanced-panel {
-  max-height: calc(100dvh - 65px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
 .popover-head {
   display: flex;
   align-items: center;
@@ -1087,7 +1129,14 @@ body.platform-win32 #advanced-panel {
   color: var(--ink);
   cursor: pointer;
 }
-.video-choice.slot-choice { align-items: center; }
+.video-choice.slot-choice {
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 5px;
+}
+/* Wrap the whole selector when the translated label and longest option cannot share a line. */
+.slot-choice .select { flex: 1 1 max-content; min-width: 0; }
+.slot-choice select { width: 100%; min-width: 0; }
 .choice-copy { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .choice-copy strong { font-weight: 500; font-size: 12.5px; color: var(--ink); }
 .choice-copy small { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
@@ -1213,6 +1262,7 @@ dialog p { margin-top: 7px; }
 #first-permissions:enabled:hover { text-decoration: underline; }
 #first-permissions:disabled { color: var(--muted); }
 .first-login-controls { margin-top: 10px; font-size: 12.5px; }
+.first-login-controls:has(#first-login-choice[hidden]) { display: none; }
 .first-login-controls button {
   padding: 0 12px;
   min-height: 30px;
@@ -1223,7 +1273,7 @@ dialog p { margin-top: 7px; }
 }
 .first-login-controls button:enabled:hover { background: var(--btn-hover); }
 .first-login-controls button:disabled, .first-login-controls select:disabled { opacity: 0.5; cursor: default; }
-#first-login-peer { width: 100%; text-overflow: ellipsis; }
+#first-login-peer, #first-login-authorized { width: 100%; text-overflow: ellipsis; }
 #first-login-revoke { color: var(--danger-ink); background: var(--danger-soft); border-color: transparent; }
 #first-login-revoke:enabled:hover { filter: brightness(1.06); }
 
@@ -1525,6 +1575,19 @@ body.platform-win32 .stage-top #toast {
 }
 @media (max-width: 1040px) {
   #stage.authentication .login-input-hint { display: none; }
+  /* Keep the warning above the native video at the default Windows size. */
+  body.platform-win32 #stage.authentication .bar:has(.login-input-hint:not([hidden])) {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding-block: 8px;
+  }
+  body.platform-win32 #stage.authentication .login-input-hint:not([hidden]) {
+    display: block;
+    order: 1;
+    flex-basis: 100%;
+    text-align: center;
+    white-space: normal;
+  }
 }
 @media (max-width: 940px) {
   .version-tag { display: none; }
@@ -1538,8 +1601,8 @@ body.platform-win32 .stage-top #toast {
   .topbar-btn, .address { padding: 0 7px; }
   .access-pill { padding: 0 6px 0 7px; gap: 5px; }
   .theme-picker .icon:first-child, .lang-picker .icon:first-child { left: 7px; }
-  .theme-picker .chevron, .lang-picker .chevron { right: 5px; }
-  #theme-mode, #lang-mode { padding: 0 18px 0 23px; }
+  .theme-picker .chevron, .lang-picker .chevron { right: 7px; }
+  #theme-mode, #lang-mode { padding: 0 22px; }
 }
 @media (max-width: 760px) {
   #stage.authentication .bar { padding: 0 9px; gap: 7px; }

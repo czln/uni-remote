@@ -206,7 +206,7 @@ async function run({app,mode,peer,report}) {
         }
         report({phase:'provision',status:preparedMode?1:0});
         lease=createWindowLease({authorized,prepareLoginWindow:machine.prepareLoginWindow,
-          loginOutput:machine.loginOutput,mode:preparedMode,
+          loginOutput:{...machine.loginOutput,detached:true},mode:preparedMode,
           outputBound:()=>machine.detachedDrawable(),trace});
         try {
           const display=await lease.prepare();

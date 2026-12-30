@@ -91,14 +91,39 @@ SecIdentityRef URIdentityFromJSON(NSData *json, NSString *expectedHostHex) {
 }
 
 nw_parameters_t URServerParameters(SecIdentityRef identity, NSString *peerHex, dispatch_queue_t queue) {
-    if (!identity || !queue || !validPin(peerHex)) return nil;
+    return peerHex ? URServerParametersForPeers(identity,@[peerHex],queue) : nil;
+}
+
+static NSString *verifiedPeer(sec_protocol_metadata_t meta,NSArray<NSString *> *peers) {
+    if (!meta) return nil;
+    __block unsigned count=0;
+    __block NSString *match=nil;
+    const bool present=sec_protocol_metadata_access_peer_certificate_chain(meta,^(sec_certificate_t item) {
+        if (++count!=1) return;
+        auto cert=sec_certificate_copy_ref(item);
+        if (!cert) return;
+        if (current(cert)) {
+            for (NSString *pin in peers) if (validPin(pin) && hasPin(cert,pin)) { match=pin;break; }
+        }
+        CFRelease(cert);
+    });
+    return present && count==1 ? match : nil;
+}
+
+NSString *URAuthenticatedPeer(nw_connection_t connection,NSArray<NSString *> *peers) {
+    return verifiedPeer(metadata(connection),peers);
+}
+
+nw_parameters_t URServerParametersForPeers(SecIdentityRef identity, NSArray<NSString *> *peers, dispatch_queue_t queue) {
+    if (!identity || !queue || !peers.count) return nil;
     SecCertificateRef leaf=nullptr;
     if (SecIdentityCopyCertificate(identity,&leaf)!=errSecSuccess || !leaf) return nil;
     id certificate=CFBridgingRelease(leaf);
-    if (!current(leaf) || hasPin(leaf,peerHex)) return nil;
+    if (!current(leaf)) return nil;
+    for (NSString *peer in peers) if (!validPin(peer) || hasPin(leaf,peer)) return nil;
     auto local=sec_identity_create(identity);
     if (!local) return nil;
-    NSString *pin=[peerHex copy];
+    NSArray<NSString *> *pins=[peers copy];
     auto parameters=nw_parameters_create_secure_tcp(^(nw_protocol_options_t options) {
         auto tls=nw_tls_copy_sec_protocol_options(options);
         sec_protocol_options_set_min_tls_protocol_version(tls,tls_protocol_version_TLSv13);
@@ -113,16 +138,7 @@ nw_parameters_t URServerParameters(SecIdentityRef identity, NSString *peerHex, d
         sec_protocol_options_set_verify_block(tls,^(sec_protocol_metadata_t meta,sec_trust_t,
                                                      sec_protocol_verify_complete_t complete) {
             @autoreleasepool {
-                __block unsigned count=0;
-                __block bool valid=false;
-                const bool present=sec_protocol_metadata_access_peer_certificate_chain(meta,^(sec_certificate_t item) {
-                    if (++count!=1) return;
-                    auto cert=sec_certificate_copy_ref(item);
-                    valid=hasPin(cert,pin) && current(cert);
-                    if (cert) CFRelease(cert);
-                });
-                // A service may outlive its own certificate.
-                complete(present && count==1 && valid && current((__bridge SecCertificateRef)certificate));
+                complete(verifiedPeer(meta,pins)!=nil && current((__bridge SecCertificateRef)certificate));
             }
         },queue);
     },^(nw_protocol_options_t tcp) {

@@ -291,7 +291,7 @@
                   </span>
                   <input type="checkbox" id="hdr-stream" aria-description="默认 SDR；支持 Win 物理/独立屏与 Mac 物理 HDR 屏，Mac 独立主屏不支持 HDR" data-i18n-aria-desc="ui.advanced.hdrDesc">
                 </label>
-                <p id="display-mode-hint" class="display-mode-hint" data-i18n="ui.advanced.displayModeHint">支持独立主屏的 Mac 与 Windows 可选「独立主屏」。原主屏模式不切换布局，主屏休眠时会停止连接。</p>
+                <p id="display-mode-hint" class="display-mode-hint" data-i18n="ui.advanced.displayModeHint">Mac 有实体屏时，「独立主屏」会添加扩展屏，保留原主屏。无屏时会创建虚拟主屏。Windows 可在上方设置是否关闭实体屏。</p>
               </div>
             </div>
           </div>
@@ -323,11 +323,17 @@
       <p id="first-login-hint" data-i18n="ui.trust.firstLoginHint">重启后仍需在 Uni Remote 内向 macOS 认证。系统可能拒绝远程输入，无法保证登录成功。</p>
       <div class="row first-login-controls">
         <span class="select flexible" id="first-login-choice">
-          <select id="first-login-peer" aria-label="允许发起首次登录的 Mac" data-i18n-aria="ui.trust.firstLoginPeerAria" disabled></select>
+          <select id="first-login-peer" aria-label="允许发起首次登录的设备" data-i18n-aria="ui.trust.firstLoginPeerAria" disabled></select>
           <svg class="icon"><use href="#i-down"/></svg>
         </span>
-        <span class="flexible truncate" id="first-login-name" hidden></span>
         <button type="button" id="first-login-grant" aria-describedby="first-login-hint first-login-state" data-i18n="ui.trust.firstLoginGrant" disabled>授权设备</button>
+      </div>
+      <div class="row first-login-controls" id="first-login-assigned" hidden>
+        <span class="flexible truncate" id="first-login-name" hidden></span>
+        <span class="select flexible" id="first-login-authorized-choice" hidden>
+          <select id="first-login-authorized" aria-label="已授权首次登录的设备" data-i18n-aria="ui.trust.firstLoginAuthorizedAria" disabled></select>
+          <svg class="icon"><use href="#i-down"/></svg>
+        </span>
         <button type="button" id="first-login-revoke" aria-describedby="first-login-name first-login-state" data-i18n="ui.trust.firstLoginRevoke" hidden disabled>撤销授权</button>
       </div>
       <p id="first-login-state" role="status"></p>
@@ -357,7 +363,7 @@
           <span id="flash-progress" class="mode-badge" role="status" hidden></span>
           <span id="viewer-login" class="login-badge" title="登录时仅显示本机鼠标指针" data-i18n-title="ui.stage.loginBadgeTitle" hidden><svg class="icon"><use href="#i-shield"/></svg><span id="login-kind" data-i18n="ui.stage.loginKindSystem">macOS 系统登录</span></span>
           <span class="dot"></span><strong class="truncate" id="viewer-name"></strong>
-          <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控端的独立虚拟主屏" data-i18n="ui.display.virtual" data-i18n-title="ui.stage.viewerVirtualTitle" hidden>独立主屏</span>
+          <span id="viewer-virtual" class="mode-badge" title="当前连接使用被控端的虚拟显示器" data-i18n="ui.display.virtual" data-i18n-title="ui.stage.viewerVirtualTitle" hidden>独立主屏</span>
           <span id="viewer-hdr" class="mode-badge hdr-badge" title="当前连接使用 HDR10 高动态范围输出" data-i18n-title="ui.stage.viewerHdrTitle" hidden>HDR10</span>
         </div>
         <span id="login-input-hint" class="login-input-hint" data-i18n="ui.stage.loginInputHint" hidden>黑屏或仅有壁纸时，请勿输入密码</span>

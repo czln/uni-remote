@@ -5,7 +5,7 @@ const path=require('node:path');
 let translate;
 try { ({t:translate}=require('../shared/i18n-main.mjs')); } catch {}
 const FALLBACK_ZH={
-  'main.nativeVideo.loginFrameUnavailable':'未收到可见的 macOS 登录画面，已停止输入。请勿盲输密码。',
+  'main.nativeVideo.loginFrameUnavailable':'未收到清晰的系统登录画面，已停止输入。请勿盲输密码。',
   'main.nativeVideo.err.connectionLost':'视频连接中断，请检查网络后重新连接。',
   'main.nativeVideo.err.captureFailed':'无法持续采集主屏，请检查录屏权限和当前显示器。',
   'main.nativeVideo.err.encodeFailed':'硬件编码失败，请降低分辨率或帧率。',
@@ -117,7 +117,7 @@ function toU64(value) {
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error(t('main.nativeVideo.versionMismatch'));
-  let open,tcp;
+  let open,tcp,winLogin,winHost;
   try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
   const status=lib.func('int ur_status(void *)');
@@ -143,6 +143,23 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {winHdrSupported=lib.func('bool ur_win_hdr_supported(bool, uint32_t)');} catch {}
     try {winVddSetHdr=lib.func('bool ur_win_vdd_set_hdr(bool)');} catch {}
     if (platform==='win32') {
+      try {
+        winLogin={
+          open:lib.func('void *ur_win_open_login_viewer(uint64_t, int, int)'),
+          receive:lib.func('int ur_win_login_receive(void *, const uint8_t *, int)'),
+          feedback:lib.func('int ur_win_login_feedback(void *, uint8_t *, int)'),
+          canControl:lib.func('bool ur_win_login_can_control(void *)'),
+          layoutPending:lib.func('bool ur_win_login_layout_pending(void *)')
+        };
+      } catch { /* A desktop-only DLL cannot negotiate login. */ }
+      if (!win) try {
+        winHost={
+          open:lib.func('void *ur_win_open_login_host(int, int)'),
+          available:lib.func('bool ur_win_login_available()'),
+          confirm:lib.func('bool ur_confirm_login_window(void *)'),
+          input:lib.func('int32_t ur_win_login_input(void *, int32_t, int32_t, int32_t, int32_t, uint32_t)')
+        };
+      } catch { /* Older or non-service hosts retain normal desktop support. */ }
       try {winDesktopState=lib.func('int32_t ur_win_desktop_state(void *)');} catch {}
       try {winIsServiceHost=lib.func('bool ur_win_is_service_host()');} catch {}
       try {winInputInit=lib.func('bool ur_win_input_init()');} catch {}
@@ -155,6 +172,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   // A headless Windows service can load the same DLL but cannot own a viewer.
   const hasDirectViewer=typeof openDirectViewer==='function' &&
     (platform!=='win32' || typeof win?.getNativeWindowHandle==='function');
+  const hasWinLogin=hasDirectViewer && !!winLogin && typeof loginVisible==='function' &&
+    Object.values(winLogin).every(fn=>typeof fn==='function');
+  const hasWinHost=!!winHost && hasDirectHost && typeof loginSourceReady==='function' &&
+    [winLogin?.receive,winLogin?.feedback,winIsServiceHost,winInputInit,winInputShutdown,
+      ...Object.values(winHost)].every(fn=>typeof fn==='function') && winIsServiceHost()===true;
   function viewerHandle() {
     try {
       if (!win || win.isDestroyed?.()) return 0n;
@@ -189,6 +211,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   const launch=({role,format,displayId,sourceHz,socket,directTls,directPort,onReady,onSample,onError,onDesktopState,authentication,localCursor,latestFrame,encoderSlots,trialMode,audio,hdr})=>{
     const viewer=role==='viewer';
     const directMode=directTls!==undefined;
+    const windowsLogin=platform==='win32' && authentication===true;
+    const windowsHost=windowsLogin && role==='host';
     const wipeDirect=()=>{
       if (!directMode || !directTls) return;
       if (Buffer.isBuffer(directTls.rawKey)) directTls.rawKey.fill(0);
@@ -208,6 +232,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         wipeDirect();
         throw Error(t('main.nativeVideo.noDirectTls'));
       }
+    } else if (windowsLogin) {
+      if (windowsHost ? !hasWinHost || winHost.available()!==true : !viewer || !hasWinLogin)
+        throw Error(t('main.nativeVideo.noIsolatedLogin'));
+      if (directPort!==undefined || audio===true || hdr===true || localCursor===true ||
+          encoderSlots!==undefined || latestFrame===true || trialMode!==undefined ||
+          !require('./win-login-media.cjs').isLoginSocket(socket))
+        throw Error(t('main.nativeVideo.invalidLoginParams'));
     } else if (platform==='win32') {
       throw Error(t('main.nativeVideo.winDirectTlsOnly'));
     } else if (!authentication && !open) {
@@ -243,11 +274,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       throw Error(t('main.nativeVideo.startFailed'));
     }
     const {width,height,kbps,fps,codec}=format;
-    const fd=directMode ? null : Buffer.alloc(4,0xff);
+    const fd=directMode || windowsLogin ? null : Buffer.alloc(4,0xff);
     const login=authentication && !viewer;
     // An old library opens the viewer as an ordinary desktop. Do not
     // permit a login session on either end without native isolation.
-    if (authentication && (version!==1 || !openLoginViewer))
+    if (authentication && (version!==1 || (!windowsLogin && !openLoginViewer)))
       throw Error(t('main.nativeVideo.noIsolatedLogin'));
     if (authentication && !(viewer ? loginVisible : loginSourceReady))
       throw Error(t('main.nativeVideo.cannotVerifyLogin'));
@@ -255,8 +286,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         fps!==30 || kbps!==40000 || codec!=='H265' || !Number.isInteger(width) ||
         !Number.isInteger(height) || width<16 || height<16 || width%2 || height%2 ||
         width>1920 || height>1080)) throw Error(t('main.nativeVideo.invalidLoginParams'));
-    const owner=login && lib.func('int ur_login_owner(void *)');
-    const confirm=login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
+    const owner=login && !windowsHost && lib.func('int ur_login_owner(void *)');
+    const confirm=windowsHost ? winHost.confirm : login && displayId===0 && lib.func('bool ur_confirm_login_window(void *)');
     let pointer, boundPort=0;
     if (directMode) {
       try {
@@ -280,6 +311,8 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         close(pointer);
         pointer=null;
       }
+    } else if (windowsLogin) {
+      pointer=windowsHost ? winHost.open(width,height) : winLogin.open(view,width,height);
     } else {
       pointer=login
         ? lib.func('void *ur_open_login(uint32_t,int,int,void *)')(displayId>>>0,width,height,fd)
@@ -287,7 +320,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         : open(view,viewer ? 0 : displayId>>>0,width,height,fps,kbps,codec==='H265',fd);
     }
     if (!pointer) throw Error(t('main.nativeVideo.startFailed'));
-    let pipe,poll,timer,pendingReport,relay,ready=false,lastDesktopState=0;
+    let pipe,poll,timer,pendingReport,relay,loginMedia,ready=false,lastDesktopState=0;
     const loginViewer=viewer && authentication===true;
     function visible() {
       if (!pointer || !authentication) return false;
@@ -316,7 +349,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       const old=pointer;
       pointer=null;
       try {
-        if (pipe) {
+        if (windowsLogin) {
+          loginMedia?.stop();
+          if (!socket.destroyed) socket.destroy();
+        } else if (pipe) {
           try {
             socket.unpipe(pipe);
             pipe.unpipe(socket);
@@ -334,7 +370,10 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (result<0 || result===2 || ended) {
         // The session must release held input while it still owns the
         // verified login target. close() remains idempotent on re-entry.
-        const statusCode=loginViewer && !ready && (ended || result===-1 || result===2)
+        // The Windows feedback pump can observe a closed queue before the
+        // status timer. Preserve the actual decoder or renderer error then.
+        const earlyEof=ended && !(windowsLogin && NATIVE_STATUS_CODES.has(result));
+        const statusCode=loginViewer && !ready && (earlyEof || result===-1 || result===2)
           ? -9 : (NATIVE_STATUS_CODES.has(result) ? result : -1);
         const err=Error(nativeError(statusCode,platform));
         err.nativeStatus=statusCode;
@@ -353,7 +392,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       if (pointer && ready) checkDesktopState();
     }
     try {
-      if (!directMode) {
+      if (!directMode && !windowsLogin) {
         pipe=new net.Socket({fd:fd.readInt32LE(),readable:true,writable:true,allowHalfOpen:false,
           highWaterMark:MEDIA_HIGH_WATER_MARK});
         pipe.on('error',()=>check(true));
@@ -390,7 +429,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
             (viewer || role==='host')) {
           relay=require('./relay-pressure.cjs').observeRelay({viewer,pipe:null,socket:{}});
         }
-      } else {
+      } else if (!windowsLogin) {
         const raw=socket._handle?.fd;
         const applied=!!(classify && Number.isInteger(raw) && raw>=0 && classify(raw));
         onServiceClass?.(applied);
@@ -418,6 +457,11 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       }
       start(pointer);
       poll=setInterval(()=>check(),20);
+      if (windowsLogin) {
+        loginMedia=require('./win-login-media.cjs').attachLoginMedia(socket,
+          bytes=>winLogin.receive(pointer,bytes,bytes.length),
+          out=>winLogin.feedback(pointer,out,out.length),()=>check(true),windowsHost);
+      }
       const buffer=authentication?null:Buffer.alloc(4096);
       if (!authentication) timer=setInterval(()=>{
         check();
@@ -469,9 +513,27 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         }
       }),
       loginVisible() {return ready && visible();},
+      ...(windowsHost ? {
+        loginInput(kind,p1,p2,p3,flags) {
+          if (!ready || !visible()) return -1;
+          return winHost.input(pointer,kind,p1,p2,p3,flags);
+        }
+      } : {}),
+      ...(windowsLogin && viewer ? {
+        // Preview readiness precedes the renderer's first unobscured layout.
+        // Recheck both the frame and the current drawable on every use.
+        loginCanControl() {
+          if (!ready || !visible()) return false;
+          try {return winLogin.canControl(pointer)===true;} catch {return false;}
+        },
+        loginLayoutPending() {
+          if (!ready || !pointer) return false;
+          try {return winLogin.layoutPending(pointer)===true;} catch {return false;}
+        }
+      } : {}),
       // A socket EOF can race the status poll after native rejection.
       loginBlank() {return !!pointer && loginViewer && currentStatus()===-9;},
-      loginOwner() {return pointer && login && ready ? owner(pointer) : 0;},
+      loginOwner() {return pointer && owner && ready ? owner(pointer) : 0;},
       confirmLoginSurface() {
         return !!(login && confirm && pointer && ready && visible() && confirm(pointer)===true);
       },
@@ -495,6 +557,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       },
       layout(rect,allowFullscreen=false) {
         if (!pointer || !viewer || !validLayout(rect,allowFullscreen===true && !authentication)) return;
+        if (windowsLogin && rect.slice(4).some(n=>n!==0)) return;
         if (layoutOverlays) {
           if (rect.length===12) layoutOverlays(pointer,...rect);
           else layoutOverlays(pointer,...rect,0,0,0,0);
@@ -531,6 +594,13 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   Object.defineProperty(launch,'singleSlotEncoder',{value:typeof useSingleSlotEncoder==='function'});
   Object.defineProperty(launch,'directTlsHost',{value:hasDirectHost});
   Object.defineProperty(launch,'directTlsViewer',{value:hasDirectViewer});
+  Object.defineProperty(launch,'loginHost',{value:hasWinHost});
+  Object.defineProperty(launch,'winLoginAvailable',{value:()=>hasWinHost && winHost.available()===true});
+  Object.defineProperty(launch,'loginViewer',{get(){
+    const capable=platform==='win32' ? hasWinLogin :
+      platform==='darwin' && typeof openLoginViewer==='function' && typeof loginVisible==='function';
+    return capable && viewerHandle()!==0n;
+  }});
   Object.defineProperty(launch,'directTls',{value:hasDirectHost || hasDirectViewer});
   Object.defineProperty(launch,'hudOverlay',{value:typeof hudOverlay==='function'});
   Object.defineProperty(launch,'audioHost',{value:typeof enableAudio==='function'});

@@ -31,6 +31,7 @@
 #endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
 #define UR_DESKTOP_ALLOWED_CACHE
+#include "DesktopTarget.hpp"
 #endif
 #if (!defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_POOL_BENCH) && \
      !defined(UR_SUNSHINE_WINDOW) && !defined(UR_STILL_CPU)) || \
@@ -127,6 +128,9 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     ur::Link _link;
     CGDirectDisplayID _display;
     bool _authentication;
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    ur::desktop::Target _desktopTarget;
+#endif
 #ifdef UR_WINDOW_PREVIEW
     // Immutable once init returns. The capture queue and writer independently
     // revalidate this exact binding, including the current console and TCC.
@@ -219,6 +223,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     _link=link;
     _display=display;
     _authentication=authentication;
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+    if (!authentication) {
+        if (!NSThread.isMainThread) return nil;
+        _desktopTarget=ur::desktop::bind(display);
+        if (!ur::desktop::valid(_desktopTarget)) return nil;
+    }
+#endif
     _adaptive=!authentication;
 #if defined(UR_WINDOW_FIXTURE) || defined(UR_FIXTURE)
     if (getenv("UR_CONSTANT_TARGET")) _adaptive=false;
@@ -306,7 +317,13 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     const uint64_t epoch=!_authentication ? gDesktopAllowedEpoch.load(std::memory_order_acquire) : 0;
     const uint64_t checkedAt=epoch ? ur::nowUS() : 0;
 #endif
-    if (!URCanUseExistingOutput()) {
+    // The selected output can be active beside an asleep physical screen.
+    // A window-only preview has its own content/ownership checks below.
+    if (!URDrawableTarget(_display)
+#ifdef UR_WINDOW_PREVIEW
+        && !_windowSource
+#endif
+    ) {
         _modeEnded.store(true,std::memory_order_release);
 #ifdef UR_DESKTOP_ALLOWED_CACHE
         _allowedEpoch.store(0,std::memory_order_release);
@@ -323,7 +340,12 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
         return NO;
     }
 #endif
-    if (!ur_console_matches(_authentication) || CGMainDisplayID()!=_display) {
+    const bool displayMatches=
+#ifdef UR_DESKTOP_ALLOWED_CACHE
+        !_authentication ? ur::desktop::valid(_desktopTarget) :
+#endif
+        CGMainDisplayID()==_display;
+    if (!ur_console_matches(_authentication) || !displayMatches) {
         _modeEnded.store(true,std::memory_order_release);
 #ifdef UR_DESKTOP_ALLOWED_CACHE
         _allowedEpoch.store(0,std::memory_order_release);
@@ -348,7 +370,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     if (!_authentication && !refresh) {
         if (_modeEnded.load(std::memory_order_acquire) || !_link->alive()) return NO;
         const uint64_t epoch=gDesktopAllowedEpoch.load(std::memory_order_acquire);
-        if (epoch && gDesktopGuardReady.load(std::memory_order_acquire) &&
+        if (epoch && ur::desktop::current(_desktopTarget) && gDesktopGuardReady.load(std::memory_order_acquire) &&
             _allowedEpoch.load(std::memory_order_acquire)==epoch) {
             const uint64_t verified=_allowedAt.load(std::memory_order_acquire);
             const uint64_t now=ur::nowUS();
@@ -591,7 +613,7 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
     for (SCDisplay *display in content.displays) {
         if (display.displayID==_display) { source=display; break; }
     }
-    if (!content || CGMainDisplayID()!=_display) { _link->stop(ur::noCapture); return; }
+    if (!content || (_authentication && CGMainDisplayID()!=_display)) { _link->stop(ur::noCapture); return; }
     if (!source) { [self awaitLoginWindow];return; }
     if (![self allowed]) { _link->stop(ur::noCapture); return; }
     SCContentFilter *filter=nil;
@@ -610,7 +632,14 @@ bool ur_test_window_sample(ur::window_test::Snapshot *out,uint32_t capacity) {
 #ifdef UR_SYSTEM_LOGIN_ONLY
         _link->stop(ur::noCapture);return;
 #else
+        if (!CGRectEqualToRect(source.frame,_desktopTarget.frame)) { _link->stop(ur::noCapture); return; }
         filter=[[SCContentFilter alloc] initWithDisplay:source excludingWindows:@[]];
+        if (@available(macOS 15.2,*)) {
+            if (filter.includedDisplays.count!=1 || filter.includedDisplays.firstObject.displayID!=_display) {
+                _link->stop(ur::noCapture);
+                return;
+            }
+        }
 #endif
     }
 #endif

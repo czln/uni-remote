@@ -34,6 +34,9 @@ public:
     void close() noexcept;
     HWND handle() const noexcept;
     SurfaceSize size() const noexcept;
+    // UI thread only. The initial waiting mask permits a preview transition,
+    // but must never qualify the child for a user's input confirmation.
+    bool loginSurfaceReady(bool forControl) const noexcept;
 
     void layout(double x, double y, double w, double h,
                 double hx, double hy, double hw, double hh,

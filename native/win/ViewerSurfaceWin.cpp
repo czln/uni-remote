@@ -238,6 +238,29 @@ SurfaceSize ViewerSurfaceWin::size() const noexcept {
     return state_->snapshot;
 }
 
+bool ViewerSurfaceWin::loginSurfaceReady(bool forControl) const noexcept {
+    const auto state = state_;
+    if (!state || state->threadId != GetCurrentThreadId()) return false;
+    const auto window = state->child.load();
+    const auto parent = state->parent;
+    if (!window || !IsWindowVisible(window) || GetAncestor(window, GA_ROOT) != parent ||
+        IsIconic(parent) || state->minimized || !state->placement) return false;
+    const auto &image = state->placement->image;
+    if (image.width() < 16 || image.height() < 16) return false;
+    if (!forControl) return true;
+    // Cover the gap between the first successful Present and the renderer
+    // making room for the preview. Never allow input through a masked frame.
+    if (GetForegroundWindow() != parent || state->viewport.y < 40 ||
+        !state->placement->hud.empty() || !state->placement->chrome.empty()) return false;
+    RECT actual{}, client{};
+    if (!GetClientRect(parent, &client) || !GetWindowRect(window, &actual) ||
+        !MonitorFromRect(&actual, MONITOR_DEFAULTTONULL)) return false;
+    POINT origin{actual.left, actual.top};
+    return ScreenToClient(parent, &origin) && origin.x == image.left && origin.y == image.top &&
+        image.right <= client.right && image.bottom <= client.bottom &&
+        actual.right - actual.left == image.width() && actual.bottom - actual.top == image.height();
+}
+
 void ViewerSurfaceWin::layout(double x, double y, double w, double h,
                               double hx, double hy, double hw, double hh,
                               double cx, double cy, double cw, double ch) noexcept {

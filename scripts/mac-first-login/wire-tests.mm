@@ -84,7 +84,9 @@ void checkHello() {
                         "\"known\":true,\"video\":\"uni-remote/video-2\",\"lockScreen\":true}",s];
         assert(decode(json).kind==Kind::invalid);
     }
-    assert(packet(edit(hello,@"platform",@"win32")).kind==Kind::invalid);
+    auto windows=packet(edit(hello,@"platform",@"win32"));
+    assert(windows.kind==Kind::hello && windows.windowsController && !packet(hello).windowsController);
+    assert(packet(edit(hello,@"platform",@"unknown")).kind==Kind::invalid);
     assert(packet(edit(hello,@"video",@"uni-remote/video-3")).kind==Kind::invalid);
 }
 

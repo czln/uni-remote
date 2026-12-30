@@ -136,7 +136,7 @@ extern "C" __attribute__((visibility("default"))) int ur_preview_topology() {
 }
 
 int checkBoundWindow(const Source& expected) {
-    if (!URCanUseExistingOutput()) return -25;
+    if (expected.output ? !URDrawableTarget(expected.output->id) : !URCanUseExistingOutput()) return -25;
     const auto console=consoleState();
     if (!console.matches(expected.role) || console.uid!=expected.uid) return -1;
     if (!CGPreflightScreenCaptureAccess()) return -2;
@@ -173,17 +173,19 @@ int checkBoundWindow(const Source& expected) {
     return 1;
 }
 
-Result observe(Role role,SCShareableContent *inventory,Strategy strategy) {
+Result observe(Role role,SCShareableContent *inventory,Strategy strategy,CGDirectDisplayID target) {
     const auto console=consoleState();
     if (!console.matches(role)) return {Reason::wrongSession,{}};
-    if (!URCanUseExistingOutput()) return {Reason::noOutput,{}};
+    if ((target && !URDrawableTarget(target)) ||
+        (strategy==Strategy::currentMain && !URDrawableTarget(CGMainDisplayID())) ||
+        (strategy==Strategy::singleWindow && !URCanUseExistingOutput())) return {Reason::noOutput,{}};
     if (!CGPreflightScreenCaptureAccess()) return {Reason::noPermission,{}};
     if (!inventory) return {Reason::missingInventory,{}};
     std::vector<Output> outputs;
     if (strategy==Strategy::existingOutput || strategy==Strategy::currentMain) {
         for (SCDisplay *display in inventory.displays) {
             const auto id=display.displayID;
-            if (strategy==Strategy::currentMain && id!=CGMainDisplayID()) continue;
+            if ((target && id!=target) || (strategy==Strategy::currentMain && id!=CGMainDisplayID())) continue;
             if (!id || !CGRectEqualToRect(display.frame,CGDisplayBounds(id))) continue;
             outputs.push_back({id,rect(display.frame),bool(CGDisplayIsOnline(id)),bool(CGDisplayIsActive(id)),
                                bool(CGDisplayIsAsleep(id)),bool(CGDisplayIsInMirrorSet(id))});
@@ -214,7 +216,7 @@ SCContentFilter *restrictedFilter(SCShareableContent *inventory,const Source& ex
     *settings=nil;
     if (@available(macOS 15.2,*)) {
         const auto strategy=expected.strategy;
-        if (!inventory || observe(expected.role,inventory,strategy).source!=expected) return nil;
+        if (!inventory || observe(expected.role,inventory,strategy,expected.output ? expected.output->id : 0).source!=expected) return nil;
         steps|=32;
         for (SCWindow *window in inventory.windows) {
             if (window.windowID!=expected.window.id) continue;
@@ -237,7 +239,7 @@ SCContentFilter *restrictedFilter(SCShareableContent *inventory,const Source& ex
             if (filter.includedWindows.count!=1 ||
                 only.windowID!=expected.window.id || only.owningApplication.processID!=expected.window.pid ||
                 rect(only.frame)!=expected.window.bounds ||
-                observe(expected.role,inventory,strategy).source!=expected) return nil;
+                observe(expected.role,inventory,strategy,expected.output ? expected.output->id : 0).source!=expected) return nil;
             steps|=128;
             *settings=configuration(expected.window.bounds);
             return *settings ? filter : nil;

@@ -2,6 +2,8 @@
 #include "AudioOutWin.hpp"
 #include "DecoderMfWin.hpp"
 #include "DecoderNvWin.hpp"
+#include "LoginDetailWin.hpp"
+#include "LoginVisibility.hpp"
 #include "PresenterWin.hpp"
 #include "StillFrame.hpp"
 #include "TimeWin.hpp"
@@ -96,7 +98,9 @@ struct Image {
 } // namespace
 
 struct ViewerWin::State {
-    explicit State(LinkWin channel) : link(std::move(channel)), metrics(link->format) {
+    explicit State(LinkWin channel) : link(std::move(channel)),
+        metrics(link->format, link->stats.enabled() ? Diagnostics::desktop : Diagnostics::disabled) {
+        if (link->loginViewer()) login.emplace();
         metrics.setDisplaySync(displaySync.load());
     }
 
@@ -113,6 +117,8 @@ struct ViewerWin::State {
     std::condition_variable readable, writable, drawable;
     std::deque<AccessUnit> units;
     std::optional<Image> latest;
+    std::optional<LoginVisibility> login;
+    uint64_t visibleRevision = 0;
     bool handshake = false;
     bool allowMf = true, allowNv = true;
 #ifdef UR_VIEWER_PRESENT_TEST
@@ -130,6 +136,22 @@ struct ViewerWin::State {
 
     bool heartbeat() {
         return link->send(recovery ? still.heartbeat(nowUS()) : Packet{.kind = ping});
+    }
+
+    bool visible(bool forControl, bool pending = false) {
+        if (!login || link->status() != running) return false;
+#ifdef UR_VIEWER_PRESENT_TEST
+        if (verify) {
+            if (forControl) return false;
+        } else
+#endif
+        if (!surface.loginSurfaceReady(forControl)) return false;
+        std::lock_guard lock(mutex);
+        if (!login->visible() || !link->alive() || !visibleRevision) return false;
+        if (!forControl) return true;
+        // Distinguish an unmasked viewport awaiting its first redraw from
+        // loss of a foreground, visible, authenticated window.
+        return (visibleRevision != size().revision) == pending;
     }
 
     int receive() {
@@ -204,6 +226,7 @@ struct ViewerWin::State {
         if (!presenter.open(surface.handle(), device, link->format)) return noRenderer;
         SurfaceSize last{};
         bool cached = false, retry = false;
+        uint64_t cachedSeq = 0;
         std::optional<Stamp> pending;
         while (link->alive()) {
             std::optional<Image> image;
@@ -222,6 +245,7 @@ struct ViewerWin::State {
                 if (pending) metrics.skip();
                 auto &f = image->frame;
                 pending = Stamp{f.seq, 0, image->timing};
+                cachedSeq = f.seq;
                 pending->timing.submitted = nowUS();
                 const bool ok = f.chroma ?
                     presenter.presentPlanes(f.texture.Get(), f.chroma.Get(), current.width, current.height, sync) :
@@ -234,11 +258,25 @@ struct ViewerWin::State {
                 if (!presenter.redraw(current.width, current.height, sync)) return noRenderer;
             }
             retry = !presenter.lastPresented();
-            if (retry || !pending) continue;
+            if (retry) continue;
+            if (login && !pending) {
+                std::lock_guard lock(mutex);
+                if (login->presented(cachedSeq)) visibleRevision = current.revision;
+            }
+            if (!pending) continue;
             const uint64_t presented = nowUS();
 #ifdef UR_VIEWER_PRESENT_TEST
             if (verify && !verify(presenter.offscreenTarget(), pending->seq)) return noRenderer;
 #endif
+            if (login) {
+                std::lock_guard lock(mutex);
+                if (login->presented(pending->seq)) {
+                    visibleRevision = current.revision;
+                    link->ready();
+                }
+                pending.reset();
+                continue;
+            }
             pending->timing.drawableWidth = current.width;
             pending->timing.drawableHeight = current.height;
             metrics.present(pending->timing, presented);
@@ -251,6 +289,8 @@ struct ViewerWin::State {
     template<class Decoder>
     int pump(Decoder &backend) {
         std::deque<Stamp> inflight;
+        LoginDetailWin detail;
+        uint64_t blankToken = 0, blankDeadline = 0;
         bool valid = true;
         const DecodeSink decoded = [&](DecodedFrame frame) {
             const auto it = std::find_if(inflight.begin(), inflight.end(),
@@ -265,10 +305,24 @@ struct ViewerWin::State {
             metrics.setHardwareDecoder(backend.hardware());
             metrics.decode(stamp.timing, stamp.first);
             if (recovery) still.finished(frame.seq, true, stamp.timing.decoded);
+            const bool usable = !login || detail.hasDetail(frame, link->format.width, link->format.height);
             std::optional<Image> replaced;
             {
                 std::lock_guard lock(mutex);
                 replaced.swap(latest);
+                if (login) {
+                    using Action = LoginVisibility::Action;
+                    const auto action = login->decoded(frame.seq, usable);
+                    if (action != Action::draw) {
+                        if (action == Action::stop) link->stop(blankLogin);
+                        if (action == Action::startDeadline) {
+                            blankToken = frame.seq;
+                            blankDeadline = nowUS() + 3'000'000;
+                        }
+                        return;
+                    }
+                    blankToken = 0;
+                }
                 latest.emplace(Image{stamp.timing, std::move(frame)});
                 drawable.notify_one();
             }
@@ -281,6 +335,11 @@ struct ViewerWin::State {
         uint64_t pulse = nowUS() + 200'000;
         while (link->alive()) {
             const uint64_t now = nowUS();
+            if (blankToken && now >= blankDeadline) {
+                std::lock_guard lock(mutex);
+                if (login->expire(blankToken)) return blankLogin;
+                blankToken = 0;
+            }
             if (now >= pulse) {
                 if (!heartbeat()) return ioError;
                 pulse = now + metrics.heartbeatMs() * 1000ULL;
@@ -288,8 +347,9 @@ struct ViewerWin::State {
             AccessUnit unit;
             {
                 std::unique_lock lock(mutex);
-                const auto wait = std::chrono::microseconds(inflight.empty() ? pulse - now :
-                                                          (std::min)(pulse - now, uint64_t{5000}));
+                const auto wake = blankToken ? (std::min)(pulse, blankDeadline) : pulse;
+                const auto wait = std::chrono::microseconds(inflight.empty() ? wake - now :
+                                                          (std::min)(wake - now, uint64_t{5000}));
                 readable.wait_for(lock, wait, [&] { return !units.empty() || !link->alive(); });
                 if (!link->alive()) break;
                 if (!units.empty()) {
@@ -372,6 +432,10 @@ bool ViewerWin::open(uint64_t parent) {
     return !state_->started && state_->surface.open(parent, fmt.width, fmt.height);
 }
 
+bool ViewerWin::loginVisible() const { return state_->visible(false); }
+bool ViewerWin::loginCanControl() const { return state_->visible(true); }
+bool ViewerWin::loginLayoutPending() const { return state_->visible(true, true); }
+
 #ifdef UR_VIEWER_PRESENT_TEST
 bool ViewerWin::openOffscreen(const std::string &backend, Verify verify) {
     if (!verify || state_->started || state_->surface.handle() ||
@@ -384,17 +448,17 @@ bool ViewerWin::openOffscreen(const std::string &backend, Verify verify) {
 #endif
 
 void ViewerWin::enableStillRecovery() {
-    if (!state_->started) state_->recovery = true;
+    if (!state_->started && !state_->login) state_->recovery = true;
 }
 
 bool ViewerWin::enableAudio() {
-    if (state_->started) return false;
+    if (state_->started || state_->login) return false;
     state_->withAudio = true;
     return true;
 }
 
 bool ViewerWin::enableHdr() {
-    if (state_->started || !state_->link->format.hevc) return false;
+    if (state_->started || state_->login || !state_->link->format.hevc) return false;
     state_->link->format.hdr = true;
     return true;
 }
@@ -437,20 +501,23 @@ void ViewerWin::stop() {
 
 void ViewerWin::layout(double x, double y, double w, double h, double hx, double hy,
                        double hw, double hh, double cx, double cy, double cw, double ch) {
+    if (state_->login && (y < 40 || hx || hy || hw || hh || cx || cy || cw || ch)) return;
     state_->surface.layout(x, y, w, h, hx, hy, hw, hh, cx, cy, cw, ch);
     state_->drawable.notify_one();
 }
 
 void ViewerWin::sync(bool enabled) {
+    if (state_->login) return;
     state_->displaySync.store(enabled, std::memory_order_relaxed);
     state_->metrics.setDisplaySync(enabled);
 }
 
 uint32_t ViewerWin::input() {
-    return state_->link->status() == running ? state_->metrics.input() : 0;
+    return !state_->login && state_->link->status() == running ? state_->metrics.input() : 0;
 }
 
 std::string ViewerWin::report() {
+    if (state_->login) return {};
     if (!state_->withAudio) return state_->metrics.report();
     const auto now = nowUS();
     const auto audio = state_->sound.sampleMetrics(double(now - state_->lastReport) / 1e6);

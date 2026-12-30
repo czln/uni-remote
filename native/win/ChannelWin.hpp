@@ -3,6 +3,7 @@
 #include "DirectTls.hpp"
 #include "DirectTlsWin.hpp"
 #include "Freshness.hpp"
+#include "LoginRelayWin.hpp"
 #include "MetricsWin.hpp"
 #include "Packet.hpp"
 
@@ -32,6 +33,10 @@ public:
 
     bool openDirectHost(const DirectTlsConfig &cfg, uint16_t *boundPort);
     bool openDirectViewer(const DirectTlsConfig &cfg);
+    bool openLoginViewer();
+    bool loginViewer() const noexcept { return login_ != nullptr; }
+    int loginReceive(const uint8_t *bytes, int length);
+    int loginFeedback(uint8_t *out, int capacity);
 
     bool alive() const noexcept {
         return state_.alive();
@@ -57,6 +62,7 @@ public:
 
 private:
     std::shared_ptr<DirectTls> direct_;
+    std::unique_ptr<LoginRelayWin> login_;
     std::mutex writeLock_;
     std::mutex controlWriteLock_;
     std::mutex audioWriteLock_;

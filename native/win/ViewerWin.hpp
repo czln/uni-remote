@@ -20,6 +20,9 @@ public:
     ViewerWin &operator=(const ViewerWin &) = delete;
 
     bool open(uint64_t parent);
+    bool loginVisible() const;
+    bool loginCanControl() const;
+    bool loginLayoutPending() const;
     void enableStillRecovery();
     bool enableAudio();
     bool enableHdr();

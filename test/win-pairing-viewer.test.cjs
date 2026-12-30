@@ -6,6 +6,7 @@ const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const tls = require('node:tls');
 const { makePairing } = require('../src/main/pairing.cjs');
 const { t: translate } = require('../src/shared/i18n-main.mjs');
 
@@ -30,7 +31,8 @@ async function fixture(t) {
   const node = (folder, platform = 'darwin', options = {}) => makePairing({
     dir: path.join(root, folder), name: 'Studio', platform, timeoutMs: 3000, ...options,
   });
-  const windows = () => node('gui', 'win32', {
+  const windows = (options = {}) => node('gui', 'win32', {
+    ...options,
     heartbeatMs: 50,
     serviceTrust: () => {
       if (state.snapshot instanceof Error) throw state.snapshot;
@@ -51,7 +53,7 @@ async function fixture(t) {
     servers.push(listener);
     return listener.address().port;
   }
-  async function connect(from, to, event = 'pair') {
+  async function connect(from, to, event = 'pair', isLocked) {
     function started(session) {
       return new Promise(resolve => {
         for (const name of ['pair', 'ready', 'close']) {
@@ -61,7 +63,7 @@ async function fixture(t) {
     }
     let resolve;
     const accepted = new Promise(done => { resolve = done; });
-    const port = await listen(to, session => resolve(started(session)));
+    const port = await listen(to, session => resolve(started(session)), isLocked);
     const client = from.dial({ host, port, expectedId: to.id });
     sessions.push(client);
     const [outbound, inbound] = await Promise.all([started(client), accepted]);
@@ -76,7 +78,7 @@ async function fixture(t) {
     }
     return { client, server: inbound.session };
   }
-  return { dir, regular, file, gui, windows, node, state, activate, listen, connect };
+  return { root, dir, regular, file, gui, windows, node, state, activate, listen, connect };
 }
 
 async function approve({ client, server }, remember = true) {
@@ -119,8 +121,8 @@ for (const platform of ['darwin', 'win32']) {
     checkWindowsDisplay(reverse, false);
     reverse.client.close();
 
-    // Even a mutually remembered Windows viewer cannot enter Mac login mode
-    // or obtain a locked host's display hints through the new capability.
+    // The display capability alone cannot authorize a Windows lock-screen
+    // viewer. This also covers older clients without the login receiver.
     const port = await listen(remote, () => assert.fail('locked host admitted viewer'), () => true);
     const locked = windows.dial({ host, port, expectedId: remote.id });
     await once(locked, 'close');
@@ -129,6 +131,224 @@ for (const platform of ['darwin', 'win32']) {
     assert.equal(locked.loginRequired, false);
   });
 }
+
+const loginFeatures = { ...displayFeatures, winLoginViewer: true, nativeAudio: true, nativeHdr: true };
+const locked = () => true;
+
+async function denied(from, to, listen) {
+  const port = await listen(to, () => assert.fail('incompatible locked client admitted'), locked);
+  const link = from.dial({ host, port, expectedId: to.id });
+  link.on('pair', () => assert.fail('a locked host must never allow pairing'));
+  link.on('ready', () => assert.fail('incompatible locked connection ready'));
+  await once(link, 'close');
+  assert.equal(link.loginRequired, false);
+  assert.equal(link.displayHints, false);
+  assert.equal(link.directMediaMaterial(), null);
+}
+
+test('a mutually trusted Windows viewer can use the isolated Mac lock-screen video channel', limits, async t => {
+  const { node, listen, connect } = await fixture(t);
+  const win = await node('win', 'win32', { ...loginFeatures, independentDisplay: false, viewerIndependentDisplay: true });
+  const mac = await node('mac', 'darwin', { ...displayFeatures, nativeAudio: true, nativeHdr: true });
+  assert.equal(mac.trustedLoginPeer(win.id, 'host'), false);
+  assert.equal(win.trustedLoginPeer(mac.id, 'viewer'), false);
+  await denied(win, mac, listen);
+  const first = await connect(win, mac);
+  assert.equal(first.client.lockScreen, false);
+  assert.equal(first.server.lockScreen, false);
+  await approve(first);
+  first.client.close();
+  assert.equal(mac.trustedLoginPeer(win.id, 'host'), true);
+  assert.equal(win.trustedLoginPeer(mac.id, 'viewer'), true);
+  assert.equal(win.trustedLoginPeer(mac.id, 'host'), false);
+  assert.equal(mac.trustedLoginPeer(win.id, 'viewer'), false);
+  assert.equal(win.trustedLoginPeer(mac.id, 'anything'), false);
+  assert.equal(win.trustedLoginPeer([mac.id], 'viewer'), false);
+  await denied(mac, win, listen);
+
+  const active = await connect(win, mac, 'ready', locked);
+  for (const link of [active.client, active.server]) {
+    assert.equal(link.nativeVideo, true);
+    assert.equal(link.lockScreen, true);
+    assert.equal(link.loginRequired, true);
+    assert.equal(link.firstLogin, false);
+    assert.equal(link.nativeAudio, false);
+    assert.equal(link.nativeHdr, false);
+    assert.equal(link.desktopState, false);
+    assert.equal(link.displayHints, true);
+    assert.equal(link.directMediaMaterial(), null);
+    assert.equal(link.approve(true), false);
+  }
+  const [upload, download] = await Promise.all([active.server, active.client].map(link =>
+    new Promise(resolve => assert.equal(link.openVideo(resolve), true))));
+  assert.ok(upload.encrypted && download.encrypted);
+  const data = once(download, 'data');
+  upload.write('synthetic');
+  assert.equal((await data)[0].toString(), 'synthetic');
+  const closed = Promise.all([once(download, 'close'), once(upload, 'close'), once(active.client, 'close')]);
+  mac.forget(win.id);
+  await closed;
+  assert.equal(mac.trustedLoginPeer(win.id, 'host'), false);
+  await denied(win, mac, listen);
+});
+
+test('Windows lock-screen viewing requires explicit native support, matching platforms and both pins', limits, async t => {
+  const { node, connect, listen } = await fixture(t);
+  const win = await node('win', 'win32', loginFeatures);
+  const mac = await node('mac', 'darwin', displayFeatures);
+  const first = await connect(win, mac);
+  await approve(first);
+  first.client.close();
+  for (const override of [{ winLoginViewer: undefined }, { winLoginViewer: 'true' },
+    { nativeVideo: false }, { lockScreen: false }, { lockScreen: 1 }]) {
+    const old = await node('win', 'win32', { ...loginFeatures, ...override });
+    assert.equal(old.trustedLoginPeer(mac.id, 'viewer'), false);
+    await denied(old, mac, listen);
+  }
+  const incompatible = await node('mac', 'darwin', { ...displayFeatures, hostLockScreen: false });
+  assert.equal(incompatible.trustedLoginPeer(win.id, 'host'), false);
+  await denied(win, incompatible, listen);
+  // Same certificate, but the reported controller platform changed.
+  const disguised = await node('win', 'darwin', displayFeatures);
+  await denied(disguised, mac, listen);
+  win.forget(mac.id);
+  assert.equal(win.trustedLoginPeer(mac.id, 'viewer'), false);
+  await denied(win, mac, listen);
+});
+
+test('a remembered Mac can offer first login to Windows and platform changes are rejected', limits, async t => {
+  const { root, node, connect } = await fixture(t);
+  const win = await node('win', 'win32', loginFeatures);
+  const mac = await node('mac', 'darwin', displayFeatures);
+  const first = await connect(win, mac);
+  await approve(first);
+  first.client.close();
+  let response;
+  const server = tls.createServer({
+    ...read(path.join(root, 'mac', 'identity.json')), ALPNProtocols: ['uni-remote/1'],
+    minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', requestCert: true, rejectUnauthorized: false,
+  }, socket => {
+    socket.on('error', () => socket.destroy());
+    socket.once('data', () => socket.write(JSON.stringify(response) + '\n'));
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  server.listen({ host, port: 0 });
+  await once(server, 'listening');
+  response = { type:'hello', name:'Studio', platform:'darwin', known:true, lockScreen:true,
+    loginRequired:true, firstLogin:true, video:'uni-remote/video-2' };
+  const boot = win.dial({host,port:server.address().port,expectedId:mac.id});
+  await once(boot,'ready');
+  assert.equal(boot.firstLogin,true);
+  assert.equal(boot.trustedReconnect,true);
+  boot.close();
+  for (const fields of [{ firstLogin: true, platform:'win32' }, { platform: 'win32' }, { known: false }, { lockScreen: false }]) {
+    response = { type: 'hello', name: 'Studio', platform: 'darwin', known: true,
+      lockScreen: true, loginRequired: true, video: 'uni-remote/video-2', ...fields };
+    const link = win.dial({ host, port: server.address().port, expectedId: mac.id });
+    link.on('ready', () => assert.fail('invalid login mode accepted'));
+    link.on('pair', () => assert.fail('login attempted fresh pairing'));
+    await once(link, 'close');
+    assert.equal(link.firstLogin, false);
+    assert.equal(link.loginRequired, false);
+  }
+});
+
+for (const platform of ['darwin','win32']) test(platform+' can reconnect to a Windows SYSTEM lock only after mutual pairing',limits,async t=>{
+  const {node,connect,listen}=await fixture(t);
+  const viewer=await node('viewer',platform,platform==='win32'?loginFeatures:displayFeatures);
+  const win=await node('service','win32',{...displayFeatures,winLoginHost:true,hostLockScreen:true});
+  await denied(viewer,win,listen);
+  const pair=await connect(viewer,win);
+  await approve(pair);
+  pair.client.close();
+  const login=await connect(viewer,win,'ready',locked);
+  for (const side of [login.client,login.server]) {
+    assert.ok(side.windowsLock && side.trustedReconnect && side.loginRequired && side.lockScreen);
+    assert.equal(side.firstLogin,false);
+    assert.equal(side.nativeAudio,false);
+    assert.equal(side.nativeHdr,false);
+    assert.equal(side.directMediaMaterial(),null);
+  }
+  login.client.close();
+  const ordinary=await node('service','win32',{...displayFeatures,winLoginHost:false,hostLockScreen:true});
+  await denied(viewer,ordinary,listen);
+  win.forget(viewer.id);
+  await denied(viewer,win,listen);
+});
+
+test('Windows service-mode login requires a live lease and a same-identity service pin, with no stale local fallback', limits, async t => {
+  const { windows, node, connect, listen, state, activate } = await fixture(t);
+  const mac = await node('mac', 'darwin', displayFeatures);
+  const gui = await windows(loginFeatures);
+  const first = await connect(gui, mac);
+  await approve(first);
+  first.client.close();
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), true);
+  for (const [trusted, fields] of [
+    [[], {}], [[peer(mac)], { id: 'b'.repeat(64) }], [[peer(mac, 'win32')], {}],
+  ]) {
+    activate(trusted, fields);
+    assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), false);
+    await denied(gui, mac, listen);
+  }
+  for (const changes of [{ viewerOwner: false }, { viewerReserved: false }, { viewerLeaseSupported: false },
+    { session: { role: 'host' } }, { pairing: { id: 'pending' } }]) {
+    activate([peer(mac)], changes);
+    assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), false);
+  }
+  activate([peer(mac)]);
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), true);
+  const active = await connect(gui, mac, 'ready', locked);
+  state.snapshot.trusted = [peer(mac, 'win32')];
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), false);
+  assert.equal(active.client.send({ type: 'queryDisplays' }), false);
+  assert.equal(active.client.ready, false);
+
+  activate([peer(mac)]);
+  const restored = await connect(gui, mac, 'ready', locked);
+  gui.forget(mac.id);
+  assert.equal(restored.client.ready, false);
+  // A pending 'forget' RPC can leave a stale entry visible to the UI.
+  assert.equal(gui.viewerTrusted()[0].id, mac.id);
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), false);
+  await denied(gui, mac, listen);
+});
+
+test('a GUI-only approval survives desktop handoff and stays bound to the same service lease during login', limits, async t => {
+  const { node, windows, connect, activate, state } = await fixture(t);
+  const mac = await node('mac', 'darwin', displayFeatures);
+  activate([], { id: 'b'.repeat(64) });
+  const gui = await windows(loginFeatures);
+  const first = await connect(gui, mac);
+  await approve(first);
+  first.client.close();
+  assert.deepEqual(gui.trusted(), []);
+  assert.equal(gui.viewerTrusted()[0].viewerOnly, true);
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), true);
+
+  const login = await connect(gui, mac, 'ready', locked);
+  assert.equal(login.client.loginRequired, true);
+  login.client.close();
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), true);
+  const desktop = await connect(gui, mac, 'ready');
+  assert.equal(desktop.client.loginRequired, false);
+  desktop.client.close();
+
+  const next = await connect(gui, mac, 'ready', locked);
+  state.snapshot.id = 'c'.repeat(64);
+  assert.equal(next.client.send({ type: 'queryDisplays' }), false);
+  assert.equal(next.client.ready, false);
+  state.snapshot.id = 'b'.repeat(64);
+
+  const inflight = await connect(gui, mac, 'ready', locked);
+  const closed = once(inflight.client, 'close');
+  assert.equal(inflight.server.openVideo(() => {}), true);
+  assert.equal(inflight.client.openVideo(() => assert.fail('lost lease admitted login video')), true);
+  state.snapshot.viewerOwner = false;
+  assert.equal(gui.trustedLoginPeer(mac.id, 'viewer'), false);
+  await closed;
+  assert.equal(inflight.client.ready, false);
+});
 
 test('viewer display opt-in defaults to the host setting and still requires native video on both sides', limits, async t => {
   const { node, connect } = await fixture(t);

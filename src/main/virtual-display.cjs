@@ -135,10 +135,36 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
     if (!Number.isFinite(ms) || ms<=0) throw makeTimeoutError(slot);
     return ms;
   }
+  function extensionMain() {
+    return api.extensionMain ? unsignedId(api.extensionMain()) : safePrimaryId(screen);
+  }
+  function extensionDisplay(slot) {
+    if (extensionMain()!==slot.main) return null;
+    const all=safeAllDisplays(screen);
+    const found=all.filter(d=>unsignedId(d?.id)===slot.id);
+    // A sleeping main can be absent from Chromium's active list. The
+    // native inventory must still confirm its identity and original bounds.
+    if (found.length!==1 || (!api.extensionMain && all.filter(d=>unsignedId(d?.id)===slot.main).length!==1)) return null;
+    const d=found[0];
+    const {x,y}=d.bounds??{};
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !matches(d,slot) ||
+        (slot.origin && (slot.origin.x!==x || slot.origin.y!==y || slot.scale!==d.scaleFactor))) return null;
+    return slot===current ? {...d,bounds:{...d.bounds}} : null;
+  }
+  // Resolve by the locally owned display on every input turn. An expired
+  // extension never falls back to the host's physical primary.
+  function currentExtension() {
+    const slot=current;
+    try {
+      if (!slot?.ready || !slot.extension || api.extensionBound(slot.pointer)!==true || slot!==current) return null;
+      return extensionDisplay(slot);
+    } catch {return null;}
+  }
   function read(slot) {
     const invalid=t('main.virtualDisplay.expired');
     if (!call(invalid,()=>api.valid(slot.pointer))) throw new DisplayError(invalid);
     if (slot!==current) throw new DisplayError(CANCEL());
+    if (slot.extension) return extensionDisplay(slot);
     const display=call(t('main.virtualDisplay.readPrimaryFailed'),()=>screen.getPrimaryDisplay());
     return slot===current && matches(display,slot,isWin) ? display : null;
   }
@@ -231,7 +257,11 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       ? options.exclusive===true
       : settings?.virtualExclusive===true;
     const exclusive=isWin && wantExclusive;
-    const slot={width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,reservation:grant,
+    const extension=options?.extension===true;
+    if (extension && (isWin || expected || grant ||
+        !['openExtension','extensionState','extensionBound','verify'].every(key=>typeof api[key]==='function')))
+      throw new DisplayError(t('main.virtualDisplay.extensionFailed'));
+    const slot={extension,width,height,hz:Math.max(fps,60),settings:{width,height,fps},alive,ready:false,reservation:grant,
       deadline:call(INIT(),now)+timeoutMs};
     // Only a regular desktop request may retire a previous lease. An
     // independent login must leave new or still-retiring owners untouched.
@@ -250,8 +280,13 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
       }
       remaining(slot);
       const beforeId=isWin ? safePrimaryId(screen) : 0;
-      const create=t('main.virtualDisplay.createFailed');
-      if (grant) {
+      const create=t(extension?'main.virtualDisplay.extensionFailed':'main.virtualDisplay.createFailed');
+      if (extension) {
+        slot.main=extensionMain();
+        if (!slot.main) throw new DisplayError(create);
+        remaining(slot);
+        slot.pointer=call(create,()=>api.openExtension(slot.main,width,height,slot.hz),'VDD_CREATE_FAILED');
+      } else if (grant) {
         if (now()>=grant.deadline || grant.released || grant!==reservation) throw new DisplayError(CANCEL());
         // A re-entrant cancellation must not free an in-use snapshot.
         grant.busy=true;
@@ -295,7 +330,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
         slot.id=0;
       } else {
         slot.id=rawId;
-        if (!slot.id || slot.id===expected) throw new DisplayError(identity);
+        if (!slot.id || slot.id===0xffffffff || slot.id===expected || slot.id===slot.main) throw new DisplayError(identity);
       }
       // The host may borrow an existing 120 Hz monitor for a 30/60 FPS
       // stream. Never accept a peer-provided refresh override or downgrade.
@@ -307,14 +342,14 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
             (selected!==slot.hz && typeof api.verify!=='function')) throw new DisplayError(error);
         slot.hz=selected;
       }
-      let promoted=false,lastScale=0,lastId=0,promotedAt=0;
-      slot.timeoutReason=failure.promote;
+      let promoted=false,lastScale=0,lastId=0,promotedAt=0,lastOrigin=null;
+      slot.timeoutReason=extension ? create : failure.promote;
       slot.timeoutCode='DISPLAY_FAILURE_promote';
       while (true) {
         remaining(slot);
         if (!promoted) {
-          const reason=t('main.virtualDisplay.promoteFailed');
-          const result=call(reason,()=>api.promote(slot.pointer),'VDD_PRIMARY_FAILED');
+          const reason=extension ? create : t('main.virtualDisplay.promoteFailed');
+          const result=call(reason,()=>extension ? api.extensionState(slot.pointer) : api.promote(slot.pointer),'VDD_PRIMARY_FAILED');
           remaining(slot);
           if (result===-2) throw new DisplayError(failure.unchanged,{code:'DISPLAY_FAILURE_unchanged'});
           if (result!==0 && result!==1) throw new DisplayError(reason,{code:'VDD_PRIMARY_FAILED'});
@@ -346,14 +381,17 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
           remaining(slot);
           const scale=primary?.scaleFactor??0;
           const readId=primary ? unsignedId(primary.id) : 0;
-          if (primary && scale===lastScale && (!isWin || readId===lastId)) {
+          const stableOrigin=!extension || (primary && lastOrigin &&
+            primary.bounds.x===lastOrigin.x && primary.bounds.y===lastOrigin.y);
+          lastOrigin=primary?.bounds;
+          if (primary && stableOrigin && scale===lastScale && (!isWin || readId===lastId)) {
             // Verify the pixel and point geometry in a fresh process. The
             // primary can change during that await, even if the ID is reused.
             if (api.verify!==undefined) {
               slot.timeoutReason=failure.verify;
               slot.timeoutCode='DISPLAY_FAILURE_verify';
               const verifyId=slot.id || readId;
-              const result=await withinDeadline(slot,()=>api.verify(verifyId,primary,slot.settings,slot.hz,slot.pointer));
+              const result=await withinDeadline(slot,()=>api.verify(verifyId,primary,slot.settings,slot.hz,slot.pointer,slot.main));
               remaining(slot);
               // Older adapters return a boolean after checking the mode.
               // Newer ones also return its measured (possibly fractional) Hz.
@@ -363,6 +401,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
                 slot.timeoutCode='DISPLAY_FAILURE_readback';
                 primary=read(slot);
                 if (isWin && primary && unsignedId(primary.id)!==readId) primary=null;
+                if (extension && primary && (primary.bounds.x!==lastOrigin.x || primary.bounds.y!==lastOrigin.y)) primary=null;
               } else primary=null;
               remaining(slot);
               if (primary) {
@@ -372,6 +411,7 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
             }
             if (primary?.scaleFactor===scale && (!isWin || unsignedId(primary.id)===readId)) {
               if (isWin && !slot.id) slot.id=readId;
+              if (extension) slot.origin={x:primary.bounds.x,y:primary.bounds.y};
               slot.scale=scale;
               slot.ready=true;
               return primary;
@@ -407,7 +447,8 @@ function createVirtualDisplay({api,screen,now=()=>performance.now(),wait=delay,t
         else reservation.released=true;
       }
       return close(current)??Promise.resolve(true);
-    },valid,
+    },valid,currentExtension,
+    get extended(){return !!current?.ready && current.extension;},
     get verifiedHz(){return current?.ready ? current.verifiedHz : undefined;},
     get active(){return !!current?.ready;},get restoring(){return restoring;}};
 }

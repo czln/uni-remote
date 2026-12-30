@@ -4,6 +4,7 @@
 #include "DirectTlsWin.hpp"
 #include "DisplayWin.hpp"
 #include "HostWin.hpp"
+#include "LoginHostWin.hpp"
 #include "InputWin.hpp"
 #include "PresenterWin.hpp"
 #include "ViewerWin.hpp"
@@ -18,6 +19,7 @@
 struct UrEndpoint {
     ur::win::LinkWin link;
     std::unique_ptr<ur::win::HostWin> host;
+    std::unique_ptr<ur::win::LoginHostWin> loginHost;
     std::unique_ptr<ur::win::ViewerWin> viewer;
     bool started = false;
     bool singleSlot = false;
@@ -99,11 +101,69 @@ UR_BRIDGE_API UrEndpoint *ur_open_direct_viewer(
     return ep.release();
 } catch (...) { return nullptr; }
 
+UR_BRIDGE_API bool ur_win_login_available() {
+    return ur::win::hasLockedConsole();
+}
+UR_BRIDGE_API UrEndpoint *ur_win_open_login_host(int w,int h) try {
+    const auto target=ur::win::lockedTarget();
+    if (!target || w<16 || h<16 || w>1920 || h>1080 || ((w|h)&1)) return nullptr;
+    auto ep=std::make_unique<UrEndpoint>();
+    ep->link=std::make_shared<ur::win::ChannelWin>(
+        ur::StreamFormat{w,h,30,40000,true,false},ur::Diagnostics::disabled);
+    ep->loginHost=std::make_unique<ur::win::LoginHostWin>(ep->link,target);
+    return ep.release();
+} catch (...) {return nullptr;}
+
+UR_BRIDGE_API bool ur_login_source_ready(UrEndpoint *ep) try {
+    return ep && ep->started && ep->loginHost && ep->loginHost->ready();
+} catch (...) {return false;}
+UR_BRIDGE_API bool ur_confirm_login_window(UrEndpoint *ep) try {
+    return ep && ep->started && ep->loginHost && ep->loginHost->confirm();
+} catch (...) {return false;}
+UR_BRIDGE_API int32_t ur_win_login_input(UrEndpoint *ep,int32_t kind,int32_t p1,int32_t p2,
+                                         int32_t p3,uint32_t flags) try {
+    return ep && ep->started && ep->loginHost ? ep->loginHost->input(kind,p1,p2,p3,flags) : -1;
+} catch (...) {return -1;}
+
+UR_BRIDGE_API UrEndpoint *ur_win_open_login_viewer(uint64_t view, int w, int h) try {
+    if (!view || ur::win::isRunningAsSystem()) return nullptr;
+    auto ep = std::make_unique<UrEndpoint>();
+    ep->link = std::make_shared<ur::win::ChannelWin>(
+        ur::StreamFormat{w, h, 30, 40000, true, false}, ur::Diagnostics::disabled);
+    if (!ep->link->openLoginViewer()) return nullptr;
+    ep->viewer = std::make_unique<ur::win::ViewerWin>(ep->link);
+    if (!ep->viewer->open(view)) return nullptr;
+    return ep.release();
+} catch (...) { return nullptr; }
+
+UR_BRIDGE_API int ur_win_login_receive(UrEndpoint *ep, const uint8_t *bytes, int length) try {
+    if (ep && ep->started && ep->loginHost) return ep->loginHost->receive(bytes,length);
+    return ep && ep->viewer ? ep->link->loginReceive(bytes, length) : -1;
+} catch (...) { return -1; }
+
+UR_BRIDGE_API int ur_win_login_feedback(UrEndpoint *ep, uint8_t *out, int capacity) try {
+    if (ep && ep->started && ep->loginHost) return ep->loginHost->output(out,capacity);
+    return ep && ep->viewer ? ep->link->loginFeedback(out, capacity) : -1;
+} catch (...) { return -1; }
+
+UR_BRIDGE_API bool ur_login_visible(UrEndpoint *ep) try {
+    return ep && ep->started && ep->viewer && ep->viewer->loginVisible();
+} catch (...) { return false; }
+
+UR_BRIDGE_API bool ur_win_login_can_control(UrEndpoint *ep) try {
+    return ep && ep->started && ep->viewer && ep->viewer->loginCanControl();
+} catch (...) { return false; }
+
+UR_BRIDGE_API bool ur_win_login_layout_pending(UrEndpoint *ep) try {
+    return ep && ep->started && ep->viewer && ep->viewer->loginLayoutPending();
+} catch (...) { return false; }
+
 UR_BRIDGE_API void ur_start(UrEndpoint *ep) {
     if (!ep || ep->started) return;
     ep->started = true;
     try {
         if (ep->viewer) ep->viewer->start();
+        else if (ep->loginHost) ep->loginHost->start();
         else if (ep->host) ep->host->start();
     } catch (...) { ep->link->stop(ur::ioError); }
 }
@@ -121,7 +181,7 @@ UR_BRIDGE_API void ur_close(UrEndpoint *ep) {
 }
 
 UR_BRIDGE_API int ur_metrics(UrEndpoint *ep, void *out, int capacity) try {
-    if (!ep || !ep->link || !out || capacity <= 0) return 0;
+    if (!ep || !ep->link || !ep->link->stats.enabled() || !out || capacity <= 0) return 0;
     ur::win::TcpTelemetry tcp{};
     const bool hasTcp = ep->host && ep->link->queryTcpTelemetry(tcp);
     const std::string json = ep->viewer ? ep->viewer->report() : ep->link->stats.reportHostJson(hasTcp ? &tcp : nullptr);
@@ -194,7 +254,7 @@ UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view) {
     return view && !ur::win::isRunningAsSystem() && ur::win::PresenterWin::supportsHdr(view);
 }
 
-// Windows media sessions always use the authenticated native transport.
+// The generic legacy descriptor transport is unavailable on Windows.
 UR_BRIDGE_API UrEndpoint *ur_open(uint64_t, uint32_t, int, int, int, int, bool, int *) {
     return nullptr;
 }

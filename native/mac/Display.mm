@@ -9,6 +9,7 @@
 
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 #include "VirtualScreen.h"
+#include "DesktopTarget.hpp"
 
 namespace {
 struct Placement {
@@ -56,12 +57,16 @@ struct Owner {
     CGPoint shift=CGPointZero;
     CGDirectDisplayID target=0;
     int width=0,height=0,hz=0;
+    bool headlessOnly=false,extended=false;
+    ur::desktop::Target binding{};
+    std::vector<CompanionMode> originalModes{};
 };
 struct Retirement {
     uint32_t token=0;
     Snapshot before;
     CGDirectDisplayID temporary=0;
     int error=0;
+    std::vector<CompanionMode> originalModes{};
 };
 Retirement last;
 bool occupied=false;
@@ -211,8 +216,11 @@ bool includeSourcePlacement(const Snapshot& before,Snapshot &layout) {
     }
     return true;
 }
-bool position(const Layout& layout,CGPoint origin) {
-    if (!URCanChangeLayout()) return false;
+bool position(const Layout& layout,CGPoint origin,bool headlessOnly) {
+    const auto permitted=[=] {
+        return URCanChangeLayout() && (!headlessOnly || URReadPhysicalState()==URPhysicalDetached);
+    };
+    if (!permitted()) return false;
     // ConfigureDisplayOrigin takes signed integer points. Never truncate a
     // fractional/overflowing translation that cannot be reversed exactly.
     const auto representable=[](double value) {
@@ -232,7 +240,7 @@ bool position(const Layout& layout,CGPoint origin) {
             return false;
         }
     }
-    if (!URCanChangeLayout()) {
+    if (!permitted()) {
         CGCancelDisplayConfiguration(transaction);
         return false;
     }
@@ -277,6 +285,88 @@ int existingHz(CGDirectDisplayID id,int width,int height) {
     }
     CGDisplayModeRelease(mode);
     return result;
+}
+
+// WindowServer omits sleeping panels (and mirrored sinks) from the active
+// list. Keep a read-only snapshot of all online displays, without translating
+// their origins. A power transition alone does not change the layout.
+bool extensionSnapshot(Snapshot& out) {
+    CGDirectDisplayID ids[64]{};
+    uint32_t count=0;
+    Snapshot result;
+    result.main=CGMainDisplayID();
+    if (!result.main || CGGetOnlineDisplayList(64,ids,&count)!=kCGErrorSuccess || count>=64) return false;
+    for (uint32_t i=0;i<count;i++) {
+        const auto d=ids[i];
+        if (!d || !CGDisplayIsOnline(d)) return false;
+        result.online.push_back(d);
+        const auto v=CGDisplayVendorNumber(d),m=CGDisplayModelNumber(d);
+        result.active.push_back({d,CGDisplayBounds(d),CGDisplayRotation(d),v==vendor && m==product,
+                                 v,m,CGDisplaySerialNumber(d)});
+    }
+    std::sort(result.online.begin(),result.online.end());
+    if (!std::binary_search(result.online.begin(),result.online.end(),result.main) ||
+        std::adjacent_find(result.online.begin(),result.online.end())!=result.online.end() ||
+        result.main!=CGMainDisplayID()) return false;
+    out=std::move(result);
+    return true;
+}
+
+// An extension leaves every existing display in its original coordinate
+// space. A logical CGRect alone cannot detect a change of Retina mode.
+bool originalModes(const Snapshot &layout,std::vector<CompanionMode>& modes) {
+    for (const auto& p:layout.active) {
+        if (!sameDevice(p) || !CGRectEqualToRect(CGDisplayBounds(p.id),p.frame)) return false;
+        // No active mode is required for a sleeping output. Only compare
+        // modes when known on both reads, and always compare its geometry.
+        CGDisplayModeRef m=CGDisplayCopyDisplayMode(p.id);
+        if (!m) {
+            if (URDrawableTarget(p.id) && !CGDisplayIsInMirrorSet(p.id)) return false;
+            modes.emplace_back();
+            continue;
+        }
+        const CompanionMode mode{CGDisplayModeGetPixelWidth(m),CGDisplayModeGetPixelHeight(m),
+                                 CGDisplayModeGetRefreshRate(m)};
+        CGDisplayModeRelease(m);
+        if (!mode.width || !mode.height || !std::isfinite(mode.hz) || mode.hz<0) return false;
+        modes.push_back(mode);
+    }
+    return !modes.empty();
+}
+bool unchangedModes(const Snapshot& layout,const std::vector<CompanionMode>& before) {
+    std::vector<CompanionMode> current;
+    if (!originalModes(layout,current) || current.size()!=before.size()) return false;
+    for (size_t i=0;i<current.size();i++)
+        if (before[i].width && current[i].width && current[i]!=before[i]) return false;
+    return true;
+}
+int extensionState(Owner& owner) {
+    if (!owner.extended || !owner.screen || owner.target!=owner.screen.displayID) return -1;
+    const auto target=owner.target;
+    Snapshot now;
+    if (!extensionSnapshot(now) || now.main!=owner.before.main || !URCanExtendDesktop()) return -1;
+    const auto online=std::erase(now.online,target);
+    const auto active=std::erase_if(now.active,[&](const auto& p){return p.id==target;});
+    if (!sameLayout(owner.before,now) || !unchangedModes(owner.before,owner.originalModes)) return -1;
+    if (online!=1 || active!=1 || !CGDisplayIsOnline(target) || !CGDisplayIsActive(target) || CGDisplayIsAsleep(target))
+        return owner.binding.epoch ? -1 : 0;
+    const auto serial=modelSerial(owner.width,owner.height,owner.hz);
+    if (!ours(target) || CGDisplaySerialNumber(target)!=serial || CGDisplayIsInMirrorSet(target) ||
+        CGDisplayIsBuiltin(target)) return -1;
+    const CGRect rect=CGDisplayBounds(target);
+    if (!std::isfinite(rect.origin.x) || !std::isfinite(rect.origin.y) ||
+        !std::isfinite(rect.size.width) || !std::isfinite(rect.size.height) ||
+        CGRectIsEmpty(rect) || !dimensions(owner) ||
+        std::any_of(now.active.begin(),now.active.end(),[&](auto p){return CGRectIntersectsRect(rect,p.frame);}))
+        return owner.binding.epoch ? -1 : 0;
+    if (!owner.binding.epoch) {
+        owner.binding={0,target,now.main,serial,rect};
+        ur::desktop::publish(owner.binding);
+    }
+    return ur::desktop::valid(owner.binding) ? 1 : -1;
+}
+bool headlessAllowed() {
+    return URReadPhysicalState()==URPhysicalDetached && URCanStartVirtual();
 }
 enum class Readback { pending,original,confirmed,changed };
 Readback readPromotion(Owner& owner,Snapshot& current) {
@@ -345,7 +435,7 @@ int observePromotion(Owner& owner,bool poll) {
     if (lastCheck==Readback::confirmed) return 1;
     if (lastCheck==Readback::changed) return -1;
     if (lastCheck!=Readback::original || verified.sleeping.id!=id || CGMainDisplayID()!=id) return 0;
-    if (!position(verified.active,owner.shift)) return -1;
+    if (!position(verified.active,owner.shift,owner.headlessOnly)) return -1;
     return observePromotion(owner,false);
 }
 }
@@ -375,9 +465,11 @@ UR_SCREEN void ur_display_sleep_snapshot_close(void *token) {
 UR_SCREEN bool ur_display_supported() {
     @autoreleasepool { return ur::virtualScreen::supported(); }
 }
-static void *openDisplay(uint32_t expected,int width,int height,int hz,const SleepSnapshot *saved=nullptr) {
-    if (!ur_display_supported() || !URCanStartVirtual()) return nullptr;
+static void *openDisplay(uint32_t expected,int width,int height,int hz,const SleepSnapshot *saved=nullptr,
+                         bool headlessOnly=false,uint32_t extendMain=0) {
+    const auto allowed=extendMain ? URCanExtendDesktop : headlessOnly ? headlessAllowed : URCanStartVirtual;
     waiting=false;
+    if (!ur_display_supported() || !allowed()) return nullptr;
     if (occupied || (!saved && preparing) || (hz!=60 && hz!=120)) return nullptr;
     if (!((width==1920 && height==1080) || (width==2560 && height==1600) ||
           (width==3024 && height==1964) || (width==3840 && height==2160) ||
@@ -388,14 +480,19 @@ static void *openDisplay(uint32_t expected,int width,int height,int hz,const Sle
             if (saved->layout.sleeping.id!=expected || !checkSource(saved->layout,saved)) return nullptr;
             // The holder owns its own snapshot, independent of token lifetime.
             before=saved->layout;
+        } else if (extendMain) {
+            if (!extensionSnapshot(before)) return nullptr;
         } else if (!snapshot(before) || before.sleeping.id!=expected) return nullptr;
+        std::vector<CompanionMode> modes;
+        if (extendMain && (before.main!=extendMain || before.fallback ||
+            before.active.size()!=before.online.size() || !originalModes(before,modes))) return nullptr;
         // Some headless configurations keep the last display online after
         // the owner exits. Reuse a matching online mode. Never allocate a
         // succession of duplicate monitor IDs during reconnect storms.
         CGDirectDisplayID match=0;
         int sourceHz=0;
         for (auto p:before.active) {
-            if (!p.remote) continue;
+            if (!p.remote || extendMain) continue;
             const int existing=existingHz(p.id,width,height);
             if (existing<hz || ((expected || match) && existing!=hz)) continue;
             match=p.id;
@@ -408,7 +505,7 @@ static void *openDisplay(uint32_t expected,int width,int height,int hz,const Sle
                     existingHz(match,width,height)!=hz || CGMainDisplayID()!=expected) return nullptr;
             }
             occupied=true;
-            return new Owner{nil,std::move(before),{},CGPointZero,match,width,height,sourceHz};
+            return new Owner{nil,std::move(before),{},CGPointZero,match,width,height,sourceHz,headlessOnly};
         }
         // Online includes inactive, sleeping and retiring displays. A
         // reconnect must not pile up one new monitor per requested mode.
@@ -422,10 +519,13 @@ static void *openDisplay(uint32_t expected,int width,int height,int hz,const Sle
 #else
         @try {
             if (expected && !checkSource(before,saved)) return nullptr;
-            if (!URCanStartVirtual()) return nullptr;
-            id<URCreatedDisplay> screen=ur::virtualScreen::create(width,height,hz,URCanStartVirtual);
+            if (!allowed() || (extendMain && CGMainDisplayID()!=extendMain)) return nullptr;
+            id<URCreatedDisplay> screen=ur::virtualScreen::create(width,height,hz,allowed);
             if (!screen || std::binary_search(before.online.begin(),before.online.end(),screen.displayID)) return nullptr;
             auto owner=new Owner{screen,std::move(before),{},CGPointZero,screen.displayID,width,height,hz};
+            owner->headlessOnly=headlessOnly;
+            owner->extended=extendMain!=0;
+            owner->originalModes=std::move(modes);
             occupied=true;
             return owner;
         } @catch(NSException *exception) { return nullptr; }
@@ -434,6 +534,26 @@ static void *openDisplay(uint32_t expected,int width,int height,int hz,const Sle
 }
 UR_SCREEN void *ur_display_open(int width,int height,int hz) {
     return openDisplay(0,width,height,hz);
+}
+UR_SCREEN void *ur_display_open_headless(int width,int height,int hz) {
+    return openDisplay(0,width,height,hz,nullptr,true);
+}
+UR_SCREEN uint32_t ur_display_main() {
+    return NSThread.isMainThread ? CGMainDisplayID() : 0;
+}
+UR_SCREEN void *ur_display_open_extension(uint32_t main,int width,int height,int hz) {
+    return main ? openDisplay(0,width,height,hz,nullptr,false,main) : nullptr;
+}
+UR_SCREEN int ur_display_extension_state(void *holder) {
+    if (!holder || !NSThread.isMainThread) return -1;
+    return extensionState(*static_cast<Owner*>(holder));
+}
+// The input path rechecks the bound identity and frame for every event.
+// Full topology and display mode enumeration runs on display changes and polls.
+UR_SCREEN bool ur_display_extension_bound(void *holder) {
+    if (!holder || !NSThread.isMainThread) return false;
+    const auto& owner=*static_cast<Owner*>(holder);
+    return owner.extended && ur::desktop::valid(owner.binding);
 }
 UR_SCREEN void *ur_display_open_sleeping(uint32_t expected,int width,int height,int hz) {
     return expected ? openDisplay(expected,width,height,hz) : nullptr;
@@ -452,6 +572,8 @@ UR_SCREEN int ur_display_hz(void *holder) {
 UR_SCREEN bool ur_display_valid(void *holder) {
     if (!holder || !NSThread.isMainThread) return false;
     auto &owner=*static_cast<Owner*>(holder);
+    if (owner.extended) return owner.binding.epoch && extensionState(owner)==1;
+    if (owner.headlessOnly && URReadPhysicalState()!=URPhysicalDetached) return false;
     if (!owner.promotion.expected.active.empty()) {
         Snapshot current;
         return readPromotion(owner,current)==Readback::confirmed && dimensions(owner);
@@ -467,6 +589,7 @@ UR_SCREEN bool ur_display_valid(void *holder) {
 UR_SCREEN int ur_display_promote(void *holder) {
     if (!holder || !NSThread.isMainThread) return -1;
     auto &owner=*static_cast<Owner*>(holder);
+    if (owner.extended || (owner.headlessOnly && URReadPhysicalState()!=URPhysicalDetached)) return -1;
     if (!URCanChangeLayout()) {
         if (!owner.screen || !owner.promotion.expected.active.empty()) return -1;
         if (owner.before.fallback && owner.before.active.empty() && URBareConsole()) return 0;
@@ -495,7 +618,7 @@ UR_SCREEN int ur_display_promote(void *holder) {
         std::none_of(current.active.begin(),current.active.end(),[&](auto p){
             return p.id==owner.target && CGPointEqualToPoint(p.frame.origin,targetOrigin);
         })) return -1;
-    if (!position(current.active,targetOrigin)) return -1;
+    if (!position(current.active,targetOrigin,owner.headlessOnly)) return -1;
     owner.shift=targetOrigin;
     auto &p=owner.promotion;
     p.submitted=std::move(current);
@@ -510,6 +633,7 @@ UR_SCREEN int ur_display_promote(void *holder) {
 UR_SCREEN uint32_t ur_display_retire(void *holder) {
     if (!holder || !NSThread.isMainThread) return 0;
     auto owner=static_cast<Owner*>(holder);
+    ur::desktop::revoke(owner->binding);
     if (++last.token==0) ++last.token;
     last.temporary=owner->screen ? owner->target : 0;
     last.error=0;
@@ -522,11 +646,13 @@ UR_SCREEN uint32_t ur_display_retire(void *holder) {
         const auto result=readPromotion(*owner,current);
         if (result==Readback::changed || result==Readback::pending) last.error=-1;
         else if (result==Readback::confirmed) {
-            if (CGMainDisplayID()!=owner->target) last.error=-1;
-            else if (!position(current.active,CGPointMake(-owner->shift.x,-owner->shift.y))) last.error=-2;
+            if (owner->headlessOnly && URReadPhysicalState()!=URPhysicalDetached) last.error=-1;
+            else if (CGMainDisplayID()!=owner->target) last.error=-1;
+            else if (!position(current.active,CGPointMake(-owner->shift.x,-owner->shift.y),owner->headlessOnly)) last.error=-2;
         }
     }
     last.before=std::move(owner->before);
+    last.originalModes=std::move(owner->originalModes);
     delete owner;
     occupied=false;
     return last.token;
@@ -534,7 +660,7 @@ UR_SCREEN uint32_t ur_display_retire(void *holder) {
 UR_SCREEN int ur_display_restore_state(uint32_t token) {
     if (!NSThread.isMainThread || occupied || !token || token!=last.token) return -3;
     Snapshot current;
-    const bool coherent=snapshot(current);
+    const bool coherent=last.originalModes.empty() ? snapshot(current) : extensionSnapshot(current);
     // When both the old TV and a retiring display are inactive the layout
     // may be indeterminate. A still-registered temporary is never restored.
     if (last.temporary && (coherent ? std::binary_search(current.online.begin(),current.online.end(),last.temporary)
@@ -545,7 +671,8 @@ UR_SCREEN int ur_display_restore_state(uint32_t token) {
         if (last.error==-2) return 4;
         return 2;
     }
-    return coherent && restored(last.before,current) ? 1 : last.error;
+    if (!coherent || !restored(last.before,current)) return last.error;
+    return last.originalModes.empty() || unchangedModes(last.before,last.originalModes) ? 1 : -1;
 }
 UR_SCREEN void ur_display_close(void *holder) { (void)ur_display_retire(holder); }
 #endif

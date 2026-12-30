@@ -71,7 +71,93 @@ async function node(name,peerIP=address) {
   await until(()=>js('document.querySelector("#allow").disabled===false'),'页面');
   return {pairing,state,js,controller,snap,win,exports};
 }
+// Runs inside the isolated renderer. Account for translucent selected rows
+// over the popup surface, but never assume a native popup is transparent.
+function unreadableMenus() {
+  const rgb=value=>value.match(/[\d.]+/g).map(Number);
+  const luminance=values=>values.slice(0,3).reduce((sum,byte,i)=>{
+    const v=byte/255;
+    return sum+[0.2126,0.7152,0.0722][i]*(v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4);
+  },0);
+  const readable=(style,base)=>{
+    const bg=rgb(style.backgroundColor), alpha=bg[3]??1;
+    if (alpha<1 && !base) return false;
+    const a=luminance(rgb(style.color));
+    const b=luminance(alpha===1?bg:bg.slice(0,3).map((v,i)=>v*alpha+base[i]*(1-alpha)));
+    return (Math.max(a,b)+0.05)/(Math.min(a,b)+0.05)>=4.5;
+  };
+  return [...document.querySelectorAll('select')].filter(select=>{
+    const control=getComputedStyle(select);
+    if (!readable(control)) return true;
+    const picker=control.appearance==='base-select' ? getComputedStyle(select,'::picker(select)') : control;
+    if (!readable(picker)) return true;
+    return [...select.options].some(o=>!o.disabled && !readable(getComputedStyle(o),rgb(picker.backgroundColor)));
+  }).map(select=>select.id);
+}
+
+// Use Chromium's actual font and select sizing. The fake DOM used by the
+// preference tests cannot detect text painting outside a shrunken flex item.
+async function checkAdvancedLayout() {
+  const win=buildWindow({show:false,partition:'advanced-layout'});
+  const wc=win.webContents;
+  let ready=false;
+  const initial=(event,action)=>{if (event.sender===wc && action==='initial') ready=true;};
+  ipcMain.on('uni:cmd',initial);
+  async function render(platform,locale,theme='system') {
+    wc.send('uni:event','state',{platform,locale,theme,name:'Layout',nativeVideo:true,nativeViewer:true,
+      nativeAudio:true,nativeHdr:true,addresses:[],devices:[],trusted:[],permissions:{},session:null});
+    await until(()=>wc.executeJavaScript(`
+      document.body.classList.contains('platform-${platform}') &&
+      document.documentElement.lang==='${locale}' &&
+      (document.documentElement.dataset.theme||'system')==='${theme}'`),'render settings');
+  }
+  try {
+    win.setContentSize(840,520);
+    await win.loadFile(page);
+    await until(()=>ready,'settings IPC');
+    for (const platform of ['win32','darwin']) for (const locale of ['en','zh-CN']) {
+      await render(platform,locale);
+      // The closed value is anonymous content in Chromium's base-select.
+      // Center its flex box as well as its text, with equal space for both icons.
+      const misaligned=await wc.executeJavaScript(`['lang-mode','theme-mode'].filter(id=>{
+        const s=getComputedStyle(document.getElementById(id));
+        return s.paddingInlineStart!==s.paddingInlineEnd || s.textAlign!=='center' ||
+          (s.appearance==='base-select' && (s.alignItems!=='center' || s.justifyContent!=='center'));
+      })`);
+      assert.deepEqual(misaligned,[],`Toolbar alignment failed on ${platform} in ${locale}`);
+      const result=await wc.executeJavaScript(`(async()=>{
+        const panel=document.getElementById('advanced-panel');
+        if (panel.dataset.open!=='true') document.getElementById('advanced-trigger').click();
+        await document.fonts.ready;
+        const row=document.getElementById('encoder-slots-choice');
+        const range=document.createRange();
+        range.selectNodeContents(row.querySelector('strong'));
+        const box=row.getBoundingClientRect(), menu=row.querySelector('select').getBoundingClientRect();
+        const lines=[...range.getClientRects()];
+        const bounds=panel.getBoundingClientRect();
+        const valid=lines.length>0 &&
+          menu.width>0 && menu.left>=box.left && menu.right<=box.right &&
+          lines.every(r=>r.right<=menu.left || r.bottom<=menu.top) &&
+          panel.scrollWidth<=panel.clientWidth && bounds.top>=0 && bounds.bottom<=innerHeight;
+        return valid ? null : JSON.stringify({lang:document.documentElement.lang,box,menu,lines,bounds,
+          viewport:[innerWidth,innerHeight],widths:[panel.scrollWidth,panel.clientWidth]});
+      })()`);
+      assert.equal(result,null,`Advanced Settings layout failed on ${platform} in ${locale} ${result}`);
+    }
+    for (const theme of ['dark','light','system']) {
+      await render('win32','en',theme);
+      await wc.executeJavaScript(`Promise.all(document.getAnimations()
+        .filter(a=>a instanceof CSSTransition).map(a=>a.finished)).then(()=>true)`);
+      assert.deepEqual(await wc.executeJavaScript(`(${unreadableMenus})()`),[],`Low menu contrast in ${theme}`);
+    }
+    console.log('PASS Advanced Settings layout in English and Chinese, menu contrast in all themes');
+  } finally {
+    ipcMain.off('uni:cmd',initial);
+    win.destroy();
+  }
+}
 async function run(){
+  if (process.argv.includes('--advanced-layout')) return checkAdvancedLayout();
   const viewer=await node('笔记本');
   const host=await node('桌面电脑');
   const tabId=()=>host.win.webContents.getMediaSourceId(host.win.webContents);

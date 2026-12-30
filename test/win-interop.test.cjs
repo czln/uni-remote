@@ -1125,9 +1125,11 @@ test('native-video detects post-ready native error within <500ms without leaking
   assert.equal(timers.size, 0, 'stopping inside onReady must leave zero active timers');
 });
 
-test('app.cjs uses prevent-display-sleep on desktop host and prevent-app-suspension on desktop viewer', () => {
+test('app.cjs keeps primary hosts awake but only prevents app suspension for Mac extensions and viewers', () => {
   const appSource = fs.readFileSync(path.resolve(__dirname, '../src/main/app.cjs'), 'utf8');
-  assert.match(appSource, /if\s*\(\s*!authentication\s*\)\s*startBlocker\(\s*'prevent-display-sleep'\s*\)/);
+  assert.match(appSource, /startBlocker\(extension\?'prevent-app-suspension':'prevent-display-sleep'\)/);
+  assert.match(appSource, /const extension=!authentication && route==='extension'/);
+  assert.match(appSource, /activeDisplay=display;\s*startBlocker\('prevent-display-sleep'\)/);
   assert.match(appSource, /type\s*===\s*'begin'\s*&&\s*body\?\.role\s*===\s*'viewer'\s*&&\s*!body\.authentication[\s\S]*?startBlocker\(\s*'prevent-app-suspension'\s*\)/);
   assert.match(appSource, /app\.once\(\s*'before-quit'\s*,\s*onBeforeQuit\s*\)/);
   // Windows buildWindow strips the native menu bar and wires ownWindow into desktop createInput.
@@ -2093,13 +2095,13 @@ test('app.cjs wires Windows virtual display lifecycle and index.html uses platfo
   assert.match(appSource, /require\(\s*'\.\/win-display\.cjs'\s*\)/);
   assert.match(appSource, /platform\s*===\s*'win32'[\s\S]*?createWinDisplay\(\s*app\.isPackaged\s*\)/);
   assert.match(appSource, /process\.platform\s*===\s*'win32'[\s\S]*?info\.primarySupport\s*=/);
-  assert.match(appSource, /settings\.virtual\s*&&\s*output\.ready\(\)\s*&&\s*!win\.isDestroyed\(\)\s*&&\s*!win\.isMinimized\(\)/);
+  assert.match(appSource, /settings\.virtual\s*&&\s*!extension\s*&&\s*output\.ready\(\)\s*&&\s*!win\.isDestroyed\(\)\s*&&\s*!win\.isMinimized\(\)/);
   assert.match(appSource, /preVirtualBounds\s*=\s*win\.getBounds\(\)/);
   assert.match(appSource, /const\s+onBeforeQuit\s*=\s*\(\)\s*=>\s*\{[\s\S]*?primary\?\.\s*release\(\)/);
 
   const html = fs.readFileSync(path.resolve(__dirname, '../src/renderer/index.html'), 'utf8');
   assert.match(html, /id="display-mode-hint"[^>]*>[^<]*Mac[^<]*Windows/);
-  assert.match(html, /id="viewer-virtual"[^>]*title="当前连接使用被控端的独立虚拟主屏"/);
+  assert.match(html, /id="viewer-virtual"[^>]*title="当前连接使用被控端的虚拟显示器"/);
 });
 
 test('win-display.cjs binds optional ur_display_open_ex(int, int, int, bool) and falls back cleanly to ur_display_open', () => {

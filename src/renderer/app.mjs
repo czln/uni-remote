@@ -1,4 +1,4 @@
-import {createUI} from './ui.mjs';
+import {canViewLogin,createUI} from './ui.mjs';
 import {attachInput} from './pointer.mjs';
 import {createPerformancePanel} from './performance.mjs';
 import {createHudCanvasRenderer} from './hud-canvas.mjs';
@@ -333,6 +333,15 @@ export function createFullscreenBar({
 export function bootApp() {
   const {command,listen,winServiceAction}=window.uni;
   let session,media,history,loginRequest,exportChunks,platform,hudOverlaySupported,panel;
+  let loginAllowed=false;
+  // A preview approval belongs to one authenticated link. The desktop
+  // handoff creates a new link, even when the peer is the same Mac.
+  const loginMatches=()=>loginAllowed && !!loginRequest && loginRequest.id===session?.id &&
+    loginRequest.peer===session.peer?.id &&
+    (platform!=='win32' || (loginRequest.started===session.loginStartedMs &&
+      loginRequest.deadline===session.loginDeadlineMs &&
+      (Number.isSafeInteger(loginRequest.started) && loginRequest.deadline===undefined ||
+       Number.isSafeInteger(loginRequest.deadline) && Date.now()<loginRequest.deadline)));
   let latestStatsRow,statsDirty=false;
   const ui=createUI({
     connect:(host,port,quality)=>command('connect',{host,port,quality}),
@@ -341,18 +350,24 @@ export function bootApp() {
     setEnabled:enabled=>command('allow',enabled),
     setLoginItem:enabled=>command('loginItem',enabled),
     firstLogin:id=>{if (!session) command('firstLogin',id);},
+    revokeFirstLogin:id=>{if (!session) command('revokeFirstLogin',id);},
     firstPermissions:()=>{if (!session) command('firstPermissions');},
     approve:remember=>command('approve',remember,session?.id),
+    wakeDisplay:id=>{if (session?.id===id && session.phase==='wake') command('wakeDisplay',null,id);},
     openLogin:(id,code=null)=>{
-      if (platform==='win32' || session?.id!==id || !session.authentication || session.role!=='viewer' || session.phase!=='login') return;
-      if (document.hidden || !document.hasFocus() || !navigator.userActivation?.isActive) return;
-      loginRequest=id;
-      command('openLogin',code,id);
+      if (!loginAllowed || session?.id!==id || session.phase!=='login' || loginRequest) return;
+      if (document.hidden || !document.hasFocus() || !navigator.userActivation?.isActive) return ui.retryLogin(id);
+      loginRequest={id, peer:session.peer.id, started:session.loginStartedMs, deadline:session.loginDeadlineMs, confirming:false};
+      if (command('openLogin',code,id)===false) {
+        loginRequest=undefined;
+        ui.retryLogin(id);
+      }
     },
     confirmLoginSurface:id=>{
       if (!watching() || session.authentication!==true || session.loginControl===true ||
-          !media || !id || loginRequest!==id || session.id!==id || document.hidden ||
+          !media || !id || session.id!==id || document.hidden ||
           !document.hasFocus() || !navigator.userActivation?.isActive) return;
+      loginRequest.confirming=true;
       command('confirmLoginSurface',null,session.id);
     },
     stop:()=>command('stop',null,session?.id),
@@ -371,7 +386,7 @@ export function bootApp() {
     onNoticeToggle:()=>media?.layout?.()
   });
   const watching=()=>session?.role==='viewer' && session.phase==='streaming' &&
-    !(platform==='win32' && session.authentication);
+    (!session.authentication || loginMatches());
   const diagnostics=()=>watching() && !session.authentication;
   // Windows draws the DOM controls through cutouts in the child HWND.
   // Only Metal accepts a composited HUD bitmap.
@@ -493,10 +508,12 @@ export function bootApp() {
   });
   const inputPaused=()=>session?.hostDesktopState==='uacBlocked';
   const reset=attachInput(ui.video,data=>{
-    if (watching() && !inputPaused() && !session.trial && (!session.authentication || (loginRequest===session.id && media &&
-        (data.type==='reset' || session.loginControl===true)))) {
-      command('input',data,session.id);
+    if (!watching() || inputPaused() || session.trial) return;
+    if (session.authentication) {
+      if (!media || (platform==='win32' && !loginRequest.confirming)) return;
+      if (data.type!=='reset' && session.loginControl!==true) return;
     }
+    command('input',data,session.id);
   },{
     isLogin:()=>session?.authentication===true,
     isPaused:inputPaused,
@@ -568,6 +585,12 @@ export function bootApp() {
       video.dataset.nativeWidth=String(width);
       video.dataset.nativeHeight=String(height);
       const r=video.getBoundingClientRect();
+      if (platform==='win32' && session.authentication) {
+        // The login toolbar stays in the normal flow, even in fullscreen.
+        // Never give a sign-in surface a HUD or floating-chrome exclusion.
+        if (r.y>=40 && r.width>=1 && r.height>=1) command('layout',[r.x,r.y,r.width,r.height,0,0,0,0],id);
+        return;
+      }
       if (platform==='win32' && !hud.hidden && stageTop) {
         // Desktop notices can wrap. Measure them before carving the HUD
         // hole so neither panel obscures the other, even in immersive mode.
@@ -640,6 +663,7 @@ export function bootApp() {
     panel.reset();
     reset();
     loginRequest=undefined;
+    loginAllowed=false;
     ui.stats();
   }
   listen((type,payload)=>{
@@ -669,11 +693,14 @@ export function bootApp() {
       if (typeof payload.platform==='string' && payload.platform) platform=payload.platform;
       if ('hudOverlay' in payload) hudOverlaySupported=payload.hudOverlay===true;
       exportChunks=payload.exportChunks===true;
+      loginAllowed=canViewLogin(payload);
       if (!diagnostics()) exporter.cancel();
-      if (session?.role==='viewer' && session.authentication &&
-          (platform==='win32' || !session.peer?.id || !payload.trusted?.some(peer=>peer.id===session.peer.id))) {
-        loginRequest=undefined;
+      const stalePreview=platform==='win32' && session?.authentication===true && session.phase==='streaming' &&
+        (!media || !loginMatches() || (session.loginControl===true && !loginRequest.confirming));
+      if (session?.role==='viewer' && session.authentication && (!loginAllowed || stalePreview)) {
+        clearSession();
         command('stop',null,session.id);
+        if (stalePreview) payload={...payload,canViewLogin:false};
       }
       ui.render(payload);
       panel.setPlatform?.(payload.platform);
@@ -691,12 +718,19 @@ export function bootApp() {
       return;
     }
     if(!session || session.id!==payload.id) return;
+    if (type==='loginOpenDeclined' && platform==='win32' && session.phase==='login' && loginMatches()) {
+      loginRequest=undefined;
+      ui.retryLogin(session.id);
+      return;
+    }
     // Login has a separate native-only stream. No session metrics,
     // history, export callbacks or diagnostics are active on it.
     if(session.authentication || (type==='begin' && payload.authentication)) {
       if (type!=='begin') return;
-      if (platform==='win32' || session.authentication!==true || payload.authentication!==true || payload.native!==true ||
-          session.role!=='viewer' || payload.role!=='viewer' || loginRequest!==session.id || media) {
+      if (session.authentication!==true || payload.authentication!==true || payload.native!==true ||
+          (platform==='win32' && session.phase!=='negotiating') ||
+          session.role!=='viewer' || payload.role!=='viewer' || !loginMatches() || media) {
+        if (platform==='win32') clearSession();
         command('stop',null,session.id);
         return;
       }

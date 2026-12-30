@@ -47,6 +47,21 @@ function host(platform, displayId, options={}) {
   return Object.assign(state, createInput(screen, { displayId, platform, ffi,outputReady:()=>true,...options }));
 }
 
+test('macOS extension input uses its signed logical origin and never reverts to physical coordinates',()=>{
+  let target={id:8,bounds:{x:-1920,y:120,width:1920,height:1080},scaleFactor:2};
+  const h=host('darwin',8,{getDisplay:()=>target});
+  assert.ok(h.handle(move(0,0)));
+  assert.ok(h.handle(move(0.5,0.5)));
+  assert.ok(h.handle(move(1,1)));
+  assert.deepEqual(h.events.map(e=>e.point),[{x:-1920,y:120},{x:-960,y:660},{x:-1,y:1199}]);
+  target=null;
+  assert.throws(()=>h.handle(move()));
+  assert.throws(()=>h.handle(key('KeyA')));
+  target=h.display;
+  assert.throws(()=>h.handle(button(0,true)));
+  assert.equal(h.events.length,3);
+});
+
 test('a sleeping display blocks cleanup, including retried releases after a wake',()=>{
   for (const loginOwner of [undefined,()=>321]) {
     let ready=true;
@@ -295,6 +310,15 @@ test('Windows denied desktop checks postpone releases and preserve the live sess
   io.desktop = 0;
   assert.equal(input.releaseAll(), true);
   assert.deepEqual(io.calls.slice(1), [[0, 2, 0, 30, 10]]);
+});
+
+test('Windows validates current display bounds before the very first input, even without pending releases',()=>{
+  for (const event of [move(),key('KeyA'),button(0,true)]) {
+    const io=serviceInput();
+    io.ready=false;
+    assert.throws(()=>io.input.handle(event),/显示输出/);
+    assert.deepEqual(io.calls,[]);
+  }
 });
 
 test('Windows freeze and failed output checks permanently discard pending releases', () => {

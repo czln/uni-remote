@@ -4,10 +4,13 @@ const path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {t}=require('../shared/i18n-main.mjs');
 
-// This is a second, explicit opt-in for one previously paired Mac. A saved
+// A separate explicit opt-in is required per trusted controller. A saved
 // enrollment is not by itself permission to serve a screen or accept input.
 const fingerprint=id=>typeof id==='string' && /^[a-f0-9]{64}$/.test(id);
-const encode=(owner,peer)=>Buffer.from(JSON.stringify({version:1,owner,peer}));
+const supported=p=>p==='darwin' || p==='win32';
+// Version 1 only ever granted a Mac. Never reinterpret it as Windows access.
+const encode=(owner,peers)=>Buffer.from(JSON.stringify(peers.length===1 && peers[0].platform==='darwin'
+  ? {version:1,owner,peer:peers[0].id} : {version:2,owner,peers:peers.map(({id,platform})=>({id,platform}))}));
 const shared=Buffer.from('{"enabled":true}');
 const closed=Buffer.from('{"enabled":false}');
 const authorized=Buffer.from('{"enabled":true,"firstLogin":true}');
@@ -30,7 +33,7 @@ function createEnrollment({dir,pairing,eligible}) {
   }
   function validate(f) {
     if (!f.isFile() || f.uid!==BigInt(uid) || f.nlink!==1n ||
-        (f.mode&0o7777n)!==0o600n || f.size<1n || f.size>256n) throw error();
+        (f.mode&0o7777n)!==0o600n || f.size<1n || f.size>1048576n) throw error();
   }
   function unchanged(target,original) {
     const now=fs.lstatSync(target,{bigint:true});
@@ -47,7 +50,7 @@ function createEnrollment({dir,pairing,eligible}) {
       const before=fs.fstatSync(fd,{bigint:true});
       validate(before);
       if (!sameFile(original,before)) throw error();
-      const bytes=Buffer.alloc(257);
+      const bytes=Buffer.alloc(Number(before.size)+1);
       const n=fs.readSync(fd,bytes,0,bytes.length,0);
       if (BigInt(n)!==before.size || !sameFile(before,fs.fstatSync(fd,{bigint:true}))) throw error();
       unchanged(target,before);
@@ -58,9 +61,13 @@ function createEnrollment({dir,pairing,eligible}) {
     const record=readChecked(file);
     if (!record) return null;
     const {data,original}=record;
-    const {owner,peer}=JSON.parse(data.toString('utf8'));
-    if (!fingerprint(owner) || !fingerprint(peer) || owner===peer || !data.equals(encode(owner,peer))) throw error();
-    return {owner,peer,original};
+    const entry=JSON.parse(data.toString('utf8'));
+    const {owner}=entry;
+    const peers=entry.version===1 ? [{id:entry.peer,platform:'darwin'}] : entry.peers;
+    if (!fingerprint(owner) || !Array.isArray(peers) || !peers.length ||
+        peers.some(p=>!fingerprint(p?.id) || p.id===owner || !supported(p.platform)) ||
+        new Set(peers.map(p=>p.id)).size!==peers.length || !data.equals(encode(owner,peers))) throw error();
+    return {owner,peers,original};
   }
   function sharing() {
     const record=readChecked(preference);
@@ -101,24 +108,30 @@ function createEnrollment({dir,pairing,eligible}) {
     publish(preference,shared,()=>unchanged(preference,snapshot.original),true);
     return true;
   }
-  function matches(owner,peer) {
-    if (!fingerprint(owner) || !fingerprint(peer) || owner!==pairing.id || owner===peer) return false;
+  function trustedPlatform(owner,peer) {
+    if (!fingerprint(owner) || !fingerprint(peer) || owner!==pairing.id || owner===peer) return;
     const trusted=pairing.trusted().filter(p=>p.id===peer);
-    return trusted.length===1 && trusted[0].platform==='darwin';
+    if (trusted.length===1 && supported(trusted[0].platform)) return trusted[0].platform;
   }
-  function read() {
+  function readAll() {
     try {
       const stored=load();
-      if (!stored || !matches(stored.owner,stored.peer) || !sharing()?.active) return null;
+      if (!stored || stored.peers.some(p=>trustedPlatform(stored.owner,p.id)!==p.platform) || !sharing()?.active) return [];
       unchanged(file,stored.original);
-      return stored.peer;
-    } catch {return null;}
+      return stored.peers.map(p=>p.id);
+    } catch {return [];}
   }
-  function enable(peer) {
+  function read() {return readAll()[0]??null;}
+  function enable(peer,expectedPlatform) {
     const owner=pairing.id;
+    let platform=expectedPlatform;
     function requireConsent() {
       try {
-        if (eligible()===true && matches(owner,peer)) return;
+        const actual=trustedPlatform(owner,peer);
+        if (eligible()===true && actual && (!platform || platform===actual)) {
+          platform=actual;
+          return;
+        }
       } catch {}
       throw denied();
     }
@@ -126,8 +139,28 @@ function createEnrollment({dir,pairing,eligible}) {
     let stored,gate;
     try { stored=load();gate=sharing(); } catch {throw error();}
     if (!gate) throw denied();
-    if (stored && (stored.owner!==owner || stored.peer!==peer)) throw Error(t('main.loginEnrollment.revokeExistingFirst'));
-    if (stored && gate.active) return peer;
+    const present=stored?.peers.find(p=>p.id===peer);
+    if (stored && (stored.owner!==owner || (present && present.platform!==platform) ||
+        (!gate.active && (stored.peers.length!==1 || !present)))) throw Error(t('main.loginEnrollment.revokeExistingFirst'));
+    if (stored && gate.active) {
+      if (readAll().length!==stored.peers.length) throw error();
+      if (present) return peer;
+      const peers=[...stored.peers,{id:peer,platform}];
+      const changed=publish(file,encode(owner,peers),()=>{
+        requireConsent();
+        unchanged(preference,gate.original);
+        unchanged(file,stored.original);
+      },true);
+      if (!readAll().includes(peer)) {
+        try {
+          const current=load();
+          if (current && current.original.dev===changed.dev && current.original.ino===changed.ino)
+            publish(file,encode(owner,stored.peers),()=>unchanged(file,current.original),true);
+        } catch {}
+        throw error();
+      }
+      return peer;
+    }
     let created,committed;
     try {
       // If an earlier attempt to remove the marker failed, disarm that
@@ -135,12 +168,12 @@ function createEnrollment({dir,pairing,eligible}) {
       if (!stored && clearMarker(gate)) gate=sharing();
       if (!gate || gate.active) throw error();
       if (!stored) {
-        publish(file,encode(owner,peer),()=>{
+        publish(file,encode(owner,[{id:peer,platform}]),()=>{
           requireConsent();
           unchanged(preference,gate.original);
         });
         stored=load();
-        if (stored?.owner!==owner || stored.peer!==peer) throw error();
+        if (stored?.owner!==owner || stored.peers.length!==1 || stored.peers[0].id!==peer || stored.peers[0].platform!==platform) throw error();
         created=stored.original;
       }
       committed=publish(preference,authorized,()=>{
@@ -168,7 +201,16 @@ function createEnrollment({dir,pairing,eligible}) {
       throw error();
     }
   }
-  function disable() {
+  function disable(peer) {
+    if (peer) {
+      const stored=load();
+      if (!stored || !stored.peers.some(p=>p.id===peer)) return false;
+      const remaining=stored.peers.filter(p=>p.id!==peer);
+      if (remaining.length) {
+        publish(file,encode(stored.owner,remaining),()=>unchanged(file,stored.original),true);
+        return true;
+      }
+    }
     // Both actions must be attempted. Either success by itself denies access
     // even after ordinary sharing is turned on or the same Mac is re-paired.
     let changed=false,failed=false;
@@ -185,7 +227,8 @@ function createEnrollment({dir,pairing,eligible}) {
     return changed;
   }
   // For removing a stale opt-in only. An orphaned record is never a grant.
-  function recordedPeer() { try {return load()?.peer??null;} catch {return null;} }
-  return Object.freeze({read,recordedPeer,enable,disable});
+  function recordedPeers() {try {return load()?.peers.map(p=>p.id)??[];} catch {return [];}}
+  function recordedPeer() {return recordedPeers()[0]??null;}
+  return Object.freeze({read,readAll,recordedPeer,recordedPeers,enable,disable});
 }
 module.exports={createEnrollment};

@@ -35,6 +35,66 @@ static inline bool URCanUseExistingOutput(void) {
     return URReadOutputState()==UROutputReady;
 }
 
+// Existing streams depend on their exact source. An unrelated panel in
+// standby is never a reason to stop a drawable, independently bound source.
+static inline bool URDrawableTarget(CGDirectDisplayID d) {
+    return d && CGDisplayIsOnline(d) && CGDisplayIsActive(d) &&
+           !CGDisplayIsAsleep(d) && !CGRectIsEmpty(CGDisplayBounds(d));
+}
+
+// CGMainDisplayID can name an active 'virt' placeholder, or even the
+// sleeping TV left behind after unplugging its cable. Check the transport
+// separately. An internal panel is positive evidence even with no HDMI.
+enum URPhysicalState {
+    URPhysicalUnknown=0, URPhysicalDetached=1, URPhysicalReady=2,
+    URPhysicalSleeping=3, URPhysicalNoMain=4
+};
+static inline bool URVirtualIdentity(CGDirectDisplayID d) {
+    return CGDisplayModelNumber(d)==0x76697274 ||
+        (CGDisplayVendorNumber(d)==0x5552 && CGDisplayModelNumber(d)==0x1001);
+}
+static inline enum URPhysicalState URReadPhysicalState(void) {
+    CGDirectDisplayID ids[64];
+    uint32_t n=0;
+    if (CGGetOnlineDisplayList(64,ids,&n)!=kCGErrorSuccess || n>=64) return URPhysicalUnknown;
+    const CGDirectDisplayID main=CGMainDisplayID();
+    bool builtin=false,physicalMain=false,externalActive=false,sleeping=false;
+    for (uint32_t i=0;i<n;i++) {
+        const CGDirectDisplayID d=ids[i];
+        if (!d || !CGDisplayIsOnline(d)) return URPhysicalUnknown;
+        const bool panel=CGDisplayIsBuiltin(d);
+        builtin|=panel;
+        if (!panel && URVirtualIdentity(d)) continue;
+        if (d==main) physicalMain=true;
+        if (CGDisplayIsAsleep(d) || !CGDisplayIsActive(d)) sleeping=true;
+        else if (!panel) externalActive=true;
+    }
+    if (main!=CGMainDisplayID()) return URPhysicalUnknown;
+    const enum URExternalState ports=URReadPorts(!builtin);
+    if (main!=CGMainDisplayID()) return URPhysicalUnknown;
+    // Positive hardware evidence wins over a missing external transport
+    // read on a laptop. Detached recovery still requires a clear inventory.
+    if (builtin && physicalMain) return URDrawableTarget(main) ? URPhysicalReady : URPhysicalSleeping;
+    if (ports==URExternalUnknown) return URPhysicalUnknown;
+    if (ports==URExternalClear) {
+        if (externalActive || (!n && main)) return URPhysicalUnknown;
+        if (!builtin) return URPhysicalDetached;
+    } else if (!externalActive) {
+        // A laptop's active panel must not hide a standby HDMI sink that
+        // the transport still sees but Quartz omits from its online list.
+        return URPhysicalSleeping;
+    }
+    if (physicalMain && URDrawableTarget(main)) return URPhysicalReady;
+    return sleeping ? URPhysicalSleeping : URPhysicalNoMain;
+}
+
+static inline bool URCanExtendDesktop(void) {
+    const enum URPhysicalState state=URReadPhysicalState();
+    const CGDirectDisplayID main=CGMainDisplayID();
+    return (state==URPhysicalReady || state==URPhysicalSleeping) &&
+        main && CGDisplayIsOnline(main) && !URVirtualIdentity(main);
+}
+
 // No usable desktop at all, no built-in panel and no driver evidence of
 // an attached sink. Only the exact macOS 'virt' placeholder may remain.
 // This is a prerequisite for a *new* temporary screen, never permission
@@ -52,9 +112,38 @@ static inline bool URBareConsole(void) {
     return URReadPorts(true)==URExternalClear;
 }
 
-// Registering, moving or retiring a display can renegotiate an external
-// HDMI link. Do not do it on behalf of a remote user while one is attached,
-// including when macOS treats a TV in standby as a usable video sink.
+// After locking, macOS can keep its no-monitor 'unkn'/'virt' placeholder
+// active while supplying only blank loginwindow frames. Never extend this
+// exception to another virtual screen, a built-in panel or a real sink.
+static inline bool URDetachedFallback(void) {
+    CGDirectDisplayID ids[2]={0};
+    uint32_t n=0;
+    if (CGGetOnlineDisplayList(2,ids,&n)!=kCGErrorSuccess ||
+        n!=1 || !ids[0] || ids[0]!=CGMainDisplayID()) return false;
+    const CGDirectDisplayID d=ids[0];
+    if (!CGDisplayIsOnline(d) || !CGDisplayIsActive(d) || CGDisplayIsAsleep(d) ||
+        CGDisplayIsBuiltin(d) || CGDisplayIsInMirrorSet(d) ||
+        CGDisplayVendorNumber(d)!=0x756e6b6e || CGDisplayModelNumber(d)!=0x76697274) return false;
+    return CGGetActiveDisplayList(2,ids,&n)==kCGErrorSuccess && n==1 && ids[0]==d &&
+        CGMainDisplayID()==d && URReadPorts(true)==URExternalClear;
+}
+
+static inline bool URDormantDetachedOutput(void) {
+    // Otherwise require no drawable screen and at most one stale ID.
+    CGDirectDisplayID ids[2]={0};
+    uint32_t count=0;
+    if (CGGetActiveDisplayList(2,ids,&count)!=kCGErrorSuccess || count ||
+        CGGetOnlineDisplayList(2,ids,&count)!=kCGErrorSuccess || count>1) return false;
+    if (count && (!ids[0] || CGMainDisplayID()!=ids[0] || !CGDisplayIsOnline(ids[0]) ||
+                  CGDisplayIsBuiltin(ids[0]) || CGDisplayIsInMirrorSet(ids[0]) ||
+                  CGDisplayIsActive(ids[0]) || !CGDisplayIsAsleep(ids[0]))) return false;
+    if (!count && CGMainDisplayID()) return false;
+    return URReadPorts(true)==URExternalClear;
+}
+
+// Origin changes and promotion are prohibited with an attached external
+// sink, even when macOS calls it usable. An extension uses a separate
+// read-only layout check and never invokes a configuration transaction.
 static inline bool URCanChangeLayout(void) {
     const enum UROutputState state=URReadOutputState();
     if (state!=UROutputReady && state!=UROutputEmpty) return false;

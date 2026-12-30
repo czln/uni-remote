@@ -18,10 +18,14 @@ function decodeFlags(bits) {
   return {known:!!(bits&1),console:!!(bits&2),loginDone:!!(bits&4),locked:!!(bits&8)};
 }
 
-function modeMatches(data,id,display,settings,sourceHz) {
+function modeMatches(data,id,display,settings,sourceHz,extensionMain) {
   if (typeof data!=='object' || !data || !display?.bounds || !Number.isInteger(id) || id<=0 || id>0xffffffff) return false;
   if (![30,60,120].includes(settings?.fps) || !supportedSize(settings.width,settings.height)) return false;
   if (settings.width===3520 && (display.scaleFactor!==2 || data.pointWidth!==1760 || data.pointHeight!==990)) return false;
+  if (extensionMain!==undefined && (!Number.isInteger(extensionMain) || extensionMain<=0 ||
+      extensionMain>=0xffffffff || extensionMain===id || data.main!==extensionMain ||
+      !Number.isInteger(data.x) || !Number.isInteger(data.y) ||
+      data.x!==display.bounds.x || data.y!==display.bounds.y)) return false;
   const preferred=Math.max(60,settings.fps);
   const expected=sourceHz===undefined ? preferred : sourceHz;
   if (![60,120].includes(expected) || expected<preferred) return false;
@@ -84,23 +88,28 @@ function macConsole(packaged) {
         route.async(host,port,(error,value)=>resolve(error?0:value));
       });
     } catch { /* Older libraries have no path diagnostics. */ }
-    if (packaged) {
-      if (process.argv.includes('--detached-host')) {
-        base.refreshDetached=lib.func('uint32_t ur_detached_refresh()');
-        base.finishDetached=lib.func('void ur_detached_finish(uint32_t)');
-        base.detachedDrawable=lib.func('bool ur_detached_drawable()');
-        base.detachedFallback=lib.func('bool ur_detached_fallback()');
-      }
-      try {
-        base.loginOutput={
-          detached:typeof base.refreshDetached==='function',
-          eligible:lib.func('bool ur_login_output_eligible()'),
-          open:lib.func('uint32_t ur_login_output_open(int,int,int)'),
-          state:lib.func('int ur_login_output_state(uint32_t)'),
-          close:lib.func('void ur_login_output_close(uint32_t)')
-        };
-      } catch { /* Existing outputs can still be checked. */ }
-    }
+    // Capabilities are bound independently. The live display inventory,
+    // authenticated request and current console authorize each operation.
+    try {base.physicalState=lib.func('int ur_physical_state()');} catch {}
+    try {base.primaryDrawable=lib.func('bool ur_primary_drawable()');} catch {}
+    try {base.wakePhysical=lib.func('uint32_t ur_wake_physical(uint32_t,bool)');} catch {}
+    try {
+      Object.assign(base,{
+        refreshDetached:lib.func('uint32_t ur_detached_refresh()'),
+        refreshDetachedDesktop:lib.func('uint32_t ur_detached_desktop_refresh()'),
+        finishDetached:lib.func('void ur_detached_finish(uint32_t)'),
+        detachedDrawable:lib.func('bool ur_detached_drawable()'),
+        detachedFallback:lib.func('bool ur_detached_fallback()')
+      });
+    } catch { /* No refresh without the complete checked interface. */ }
+    try {
+      base.loginOutput={
+        eligible:lib.func('bool ur_login_output_eligible()'),
+        open:lib.func('uint32_t ur_login_output_open(int,int,int)'),
+        state:lib.func('int ur_login_output_state(uint32_t)'),
+        close:lib.func('void ur_login_output_close(uint32_t)')
+      };
+    } catch { /* Existing outputs can still be checked. */ }
     if (packaged) {
       try { base.firstLoginInstalled=lib.func('bool URInstalledPair()'); } catch {}
     }
@@ -109,7 +118,11 @@ function macConsole(packaged) {
       const supported=lib.func('bool ur_display_supported()');
       if (!supported()) return base;
       base.display={
-        open:lib.func('void *ur_display_open(int,int,int)'),
+        open:lib.func('void *ur_display_open_headless(int,int,int)'),
+        extensionMain:lib.func('uint32_t ur_display_main()'),
+        openExtension:lib.func('void *ur_display_open_extension(uint32_t,int,int,int)'),
+        extensionState:lib.func('int ur_display_extension_state(void *)'),
+        extensionBound:lib.func('bool ur_display_extension_bound(void *)'),
         id:lib.func('uint32_t ur_display_id(void *)'),
         promote:lib.func('int ur_display_promote(void *)'),
         valid:lib.func('bool ur_display_valid(void *)'),
@@ -121,13 +134,14 @@ function macConsole(packaged) {
             return decodeReusableModes(stdout);
           } catch {return null;}
         },
-        async verify(id,primary,settings,sourceHz) {
+        async verify(id,display,settings,sourceHz,_pointer,extensionMain) {
           if (!Number.isInteger(id) || id<=0 || id>0xffffffff) return false;
           try {
-            const {stdout}=await run(file.mode,[String(id)],{timeout:1200,maxBuffer:1024,encoding:'utf8',
+            const args=extensionMain===undefined ? [String(id)] : ['--extension',String(id)];
+            const {stdout}=await run(file.mode,args,{timeout:1200,maxBuffer:1024,encoding:'utf8',
               env:{PATH:'/usr/bin:/bin'},windowsHide:true});
             const data=JSON.parse(stdout);
-            return modeMatches(data,id,primary,settings,sourceHz) ? {hz:data.hz} : false;
+            return modeMatches(data,id,display,settings,sourceHz,extensionMain) ? {hz:data.hz} : false;
           } catch {return false;}
         }
       };

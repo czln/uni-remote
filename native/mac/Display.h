@@ -19,6 +19,12 @@ void *ur_display_sleep_snapshot(uint32_t expected);
 void ur_display_sleep_snapshot_close(void *token);
 void *ur_display_open_checked(void *token,int width,int height,int hz);
 void *ur_display_open(int width,int height,int hz);
+// Explicit desktop roles. Only the headless holder may move an origin.
+void *ur_display_open_headless(int width,int height,int hz);
+uint32_t ur_display_main(void);
+void *ur_display_open_extension(uint32_t main,int width,int height,int hz);
+int ur_display_extension_state(void *holder);
+bool ur_display_extension_bound(void *holder);
 uint32_t ur_display_id(void *holder);
 // Nominal source refresh, distinct from the requested transport frame rate.
 int ur_display_hz(void *holder);

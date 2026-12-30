@@ -132,6 +132,20 @@ UR_BRIDGE_API int ur_flash_report(UrEndpoint *endpoint, void *out, int capacity)
 // Windows-only virtual display C ABI exports (native/win/BridgeWin.cpp)
 // ---------------------------------------------------------------------------
 #ifdef _WIN32
+// The ordinary viewer and the SYSTEM-only login host use separate endpoints.
+// Both use the per-session authenticated TLS media stream in the main process.
+UR_BRIDGE_API bool ur_win_login_available(void);
+UR_BRIDGE_API UrEndpoint *ur_win_open_login_host(int w, int h);
+UR_BRIDGE_API bool ur_login_source_ready(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_confirm_login_window(UrEndpoint *endpoint);
+UR_BRIDGE_API int32_t ur_win_login_input(UrEndpoint *endpoint, int32_t kind, int32_t p1, int32_t p2, int32_t p3, uint32_t flags);
+UR_BRIDGE_API UrEndpoint *ur_win_open_login_viewer(uint64_t view, int w, int h);
+UR_BRIDGE_API int ur_win_login_receive(UrEndpoint *endpoint, const uint8_t *bytes, int length);
+UR_BRIDGE_API int ur_win_login_feedback(UrEndpoint *endpoint, uint8_t *out, int capacity);
+UR_BRIDGE_API bool ur_login_visible(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_win_login_can_control(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_win_login_layout_pending(UrEndpoint *endpoint);
+
 
 // macOS declares its own ur_display_* symbols in native/mac/Display.h with
 // platform-native pointer handles; Windows exports uint64_t handle/token APIs

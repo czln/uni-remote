@@ -44,10 +44,10 @@ async function identity() {
 
 // The shipping pairing loader creates its own temporary identity. Only its
 // public fingerprint crosses into the broker mock, never the viewer key.
-async function pairedViewer(hostPin,selected=false) {
+async function pairedViewer(hostPin,selected=false,windows=false) {
   const home=fs.realpathSync.native(fs.mkdtempSync(path.join(path.dirname(executable),'mock-pair-')));
   const dir=selected ? path.join(home,'Fixture · 选择') : home;
-  const opts={dir,name:'Test Mac',platform:'darwin',nativeVideo:true,lockScreen:true,
+  const opts={dir,name:windows?'Test PC':'Test Mac',platform:windows?'win32':'darwin',winLoginViewer:windows,nativeVideo:true,lockScreen:true,
     independentDisplay:true,heartbeatMs:200,timeoutMs:3000};
   const pin=(await makePairing(opts)).id;
   fs.writeFileSync(path.join(dir,'trusted.json'),JSON.stringify({owner:pin,
@@ -73,7 +73,7 @@ async function pairedViewer(hostPin,selected=false) {
 
 async function fixture(test,application=false) {
   const host=await identity();
-  const viewer=application ? await pairedViewer(host.pin,application==='selected') : await identity();
+  const viewer=application ? await pairedViewer(host.pin,application==='selected',application==='windows') : await identity();
   const unknown=application ? null : await identity();
   const child=spawn(executable,[],{stdio:['pipe','pipe','inherit','pipe']});
   const done=once(child,'exit');
@@ -83,7 +83,7 @@ async function fixture(test,application=false) {
   lines.on('line',line=>markers.push(line));
   child.stdin.on('error',()=>{});
   child.stdio[3].on('error',()=>{});
-  child.stdin.end(JSON.stringify({owner:host.pin,peer:viewer.pin,identity:JSON.stringify(host.keys)}));
+  child.stdin.end(JSON.stringify({owner:host.pin,peer:viewer.pin,platform:application==='windows'?'win32':'darwin',identity:JSON.stringify(host.keys)}));
   const ended=()=>child.exitCode!==null || !!child.signalCode;
   async function expect(marker,ms) {
     await until(()=>markers.length || ended(),'fixture '+marker,ms);
@@ -197,7 +197,7 @@ async function fixture(test,application=false) {
         await receiveFrame(socket);
         return socket;
       };
-      return {send,barrier,closed,prepare,connectMedia,open,bye:()=>s.write(encode({type:'bye'}))};
+      return {send,next,barrier,closed,prepare,connectMedia,open,bye:()=>s.write(encode({type:'bye'}))};
     }
     await test({control,unknown,expect,dial,markers,command:c=>child.stdio[3].write(c),
       pairing:viewer.pairing,hostPin:host.pin,port,receiveFrame,valid:viewer.valid,revoke:viewer.revoke,
@@ -225,7 +225,7 @@ function confirmLoginPreview(controller,state,id) {
   assert.equal(state.session.loginControl,true);
 }
 
-async function applicationClient({pairing,hostPin,port,expect,command,receiveFrame,markers}) {
+async function applicationClient({pairing,hostPin,port,expect,command,receiveFrame,markers},windows=false) {
   const host='127.0.0.1';
   const state={enabled:false,addresses:[],devices:[{host,port,id:hostPin}],session:null,error:''};
   const events=[],phases=[];
@@ -239,8 +239,12 @@ async function applicationClient({pairing,hostPin,port,expect,command,receiveFra
     prepare(){throw Error('The observer cannot host');},
     native(options){
       receiver=options;
-      return {loginVisible:()=>true,stop(){stops++;},input(){events.push('unexpected input timing');}};
+      return {loginVisible:()=>true,loginCanControl:()=>true,stop(){stops++;},input(){events.push('unexpected input timing');}};
     }});
+  if (windows) {
+    state.platform='win32';
+    Object.assign(controller.native,{directTlsViewer:true,loginViewer:true});
+  }
   const connect=()=>controller.connect(host,port,{width:3840,height:2160,fps:120,virtual:true});
   async function prompt() {
     connect();
@@ -575,6 +579,7 @@ async function run() {
   }
   await fixture(delayedStartup);
   await fixture(applicationClient,true);
+  await fixture(ctx=>applicationClient(ctx,true),'windows');
   for (const outcome of ['resume','changed','cancel','forget'])
     await fixture(ctx=>handoff(ctx,outcome),true);
   for (const fps of [60,120]) await fixture(ctx=>handoff(ctx,'resume',fps),true);
@@ -611,6 +616,32 @@ async function run() {
       await c.closed();await expect('CANCELLED');
     }
     console.log('PASS reject unapproved, oversized or malformed near-4K login mode');
+    const standby=async()=>{
+      const c=await control();
+      c.send({...start,loginDisplay:true,loginMode:7});
+      await expect('SLEEPING');
+      const reply=await c.next();
+      assert.equal(reply.type,'message');
+      assert.equal(reply.payload.type,'wakeRequired');
+      assert.match(reply.payload.token,/^[a-f0-9-]{36}$/);
+      await c.barrier();
+      assert.deepEqual(markers,[],'must wait for the operator');
+      return [c,reply.payload.token];
+    };
+    const [cancelled,previous]=await standby();
+    cancelled.bye();await cancelled.closed();await expect('CANCELLED');
+    for (const token of [previous,'bad token',previous.toUpperCase(),true]) {
+      const [other]=await standby();
+      other.send({type:'wakeConfirmed',token});
+      await other.closed();await expect('CANCELLED');
+    }
+    const [confirmed,token]=await standby();
+    confirmed.send({type:'wakeConfirmed',token});
+    await expect('WAKE_APPROVED');await expect('PREPARE_DISPLAY');
+    assert.equal((await confirmed.next()).payload.type,'videoReady');
+    confirmed.send({type:'wakeConfirmed',token});
+    await confirmed.closed();await expect('CLOSED');
+    console.log('PASS wake requires a fresh one-shot challenge on the same control link');
     command('D');await expect('DENY_PREPARE');
     const denied=await control();
     denied.send(start);
@@ -716,8 +747,10 @@ async function run() {
     await until(()=>video.closed,'surface teardown');
     // With no independent ownership signal, a disappearing surface cannot
     // yield consoleReady, even while control heartbeats keep arriving.
-    await c.closed(8500);
-    console.log('PASS surface loss cannot authorize a desktop');
+    await c.barrier(); // A stalled desktop cannot infer a successful sign-in.
+    c.bye();
+    await c.closed();
+    console.log('PASS surface loss cannot authorize a desktop, operator can cancel');
   });
 }
 run().catch(e=>{console.error('Broker fixture failed',e.message);process.exitCode=1;});

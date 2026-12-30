@@ -13,8 +13,12 @@ function outputPolicy(machine,platform=process.platform) {
     if (!mac) return READY;
     try {return machine?.outputState?.();} catch {return 0;}
   }
-  function ready() {return read()===READY;}
+  function ready() {
+    if (!mac || !machine?.primaryDrawable) return read()===READY;
+    try {return machine.primaryDrawable()===true;} catch {return false;}
+  }
   function requireReady(changeLayout=false) {
+    if (!changeLayout && ready()) return;
     const state=read();
     if (changeLayout && (state===ASLEEP || state===INACTIVE)) {
       // An inactive macOS fallback is not a physical monitor. The native

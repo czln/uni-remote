@@ -43,6 +43,7 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     if ((self=[super init])) {
         _owner=[input[@"owner"] copy];
         _peer=[input[@"peer"] copy];
+        _controllers=@{_peer:input[@"platform"] ?: @"darwin"};
         _fixture=[input[@"identity"] dataUsingEncoding:NSUTF8StringEncoding];
     }
     return self;
@@ -137,6 +138,17 @@ extern "C" bool URFirstTestConsoleOwner(void) {
         mark("REFUSED");
         reply(nil,0,0);
         return;
+    }
+    // Exercise a standby challenge without registering or waking a display.
+    if (mode==7) {
+        mark("SLEEPING");
+        reply(nil,0,URNeedsWake);
+        return;
+    }
+    if (mode&URConfirmedWake) {
+        assert(mode==(7|URConfirmedWake));
+        mark("WAKE_APPROVED");
+        mode&=~URConfirmedWake;
     }
     _current=session;
     int pair[2];
@@ -263,7 +275,7 @@ int main(int argc,char **) {
     @autoreleasepool {
         auto data=NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
         NSDictionary *input=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        assert([input isKindOfClass:NSDictionary.class] && input.count==3);
+        assert([input isKindOfClass:NSDictionary.class] && input.count==4);
         UREnrollment *grant=[[UREnrollment alloc] initWithFixture:input];
         FixtureSurface *surface=[FixtureSurface new];
 #if UR_TEST_ANONYMOUS_XPC

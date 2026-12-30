@@ -23,7 +23,7 @@ function setup(t) {
   return {opts,root,dir,pref,state:()=>fs.readFileSync(pref,'utf8'),file:path.join(dir,'first-login.json'),create:overrides=>createEnrollment({...opts,...overrides})};
 }
 
-local('enrollment is opt-in, private, singular and idempotent',t=>{
+local('enrollment is opt-in, private and idempotent for each controller',t=>{
   const f=setup(t), grant=f.create();
   assert.equal(grant.read(),null);
   assert.equal(grant.disable(),false);
@@ -40,9 +40,13 @@ local('enrollment is opt-in, private, singular and idempotent',t=>{
   assert.equal(fs.readFileSync(f.file,'utf8'),record);
   assert.equal(f.create().read(),peer);
   assert.equal(grant.enable(peer),peer);
-  assert.throws(()=>f.create().enable(other),/撤销/);
   assert.equal(fs.lstatSync(f.file).ino,st.ino);
   assert.equal(fs.lstatSync(f.pref).ino,gated.ino);
+  assert.equal(f.create().enable(other),other);
+  assert.deepEqual(f.create().readAll(),[peer,other]);
+  assert.equal(grant.disable(other),true);
+  assert.deepEqual(grant.readAll(),[peer]);
+  assert.equal(fs.readFileSync(f.file,'utf8'),record);
   assert.equal(grant.disable(),true);
   assert.equal(f.state(),sharing);
   assert.equal(grant.read(),null);
@@ -50,17 +54,33 @@ local('enrollment is opt-in, private, singular and idempotent',t=>{
   assert.equal(grant.read(),other);
 });
 
-local('enable requires affirmative eligibility and one exact Mac pin',t=>{
+local('enable requires affirmative eligibility and one exact controller pin',t=>{
   const f=setup(t);
   for (const eligible of [()=>false,()=>1,()=>Promise.resolve(true),undefined,()=>{throw Error('private');}])
     assert.throws(()=>f.create({eligible}).enable(peer),/无法启用/);
   for (const value of [undefined,null,owner,'',peer.toUpperCase(),peer+'\n',new String(peer),'0'.repeat(64)])
     assert.throws(()=>f.create().enable(value),/无法启用/);
-  for (const trusted of [null,()=>[],()=>[entry(peer),entry(peer)],()=>[{...entry(peer),platform:'win32'}],
+  for (const trusted of [null,()=>[],()=>[entry(peer),entry(peer)],()=>[{...entry(peer),platform:'unsupported'}],
       ()=>[entry(other)],()=>[entry(peer),{...entry(peer),platform:'win32'}]])
     assert.throws(()=>f.create({pairing:{id:owner,trusted}}).enable(peer),/无法启用/);
   assert.throws(()=>f.create({pairing:{id:owner.toUpperCase(),trusted:f.opts.pairing.trusted}}).enable(peer));
   assert.deepEqual(fs.readdirSync(f.dir),['sharing.json']);
+});
+
+local('Mac and Windows opt-ins are platform-bound and individually revocable',t=>{
+  const f=setup(t);
+  const pins=[entry(peer),{...entry(other),platform:'win32'}];
+  const grant=f.create({pairing:{id:owner,trusted:()=>pins}});
+  grant.enable(peer);
+  assert.throws(()=>grant.enable(other,'darwin'));
+  assert.deepEqual(grant.readAll(),[peer]);
+  grant.enable(other,'win32');
+  assert.deepEqual(grant.readAll(),[peer,other]);
+  assert.deepEqual(f.create().readAll(),[]);
+  grant.disable(peer);
+  assert.equal(grant.read(),other);
+  assert.equal(grant.disable(other),true);
+  assert.equal(f.state(),sharing);
 });
 
 local('revocation still works after losing eligibility, trust or the previous owner identity',t=>{
