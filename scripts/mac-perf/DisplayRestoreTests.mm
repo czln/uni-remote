@@ -493,6 +493,55 @@ static void headlessCreation() {
     screens.clear();
     assert(ur_display_restore_state(token)==1 && transactions==moves);
 }
+static void deferredHeadlessRemoval() {
+    idleMain=primaryOverride=0;
+    external=URExternalClear;
+    const int moves=transactions;
+    screens={{3,physical()}};
+    screens.at(3).fallback=true;
+    allowCreation=true;
+    auto *owner=ur_display_open_headless(3840,2160,120);
+    allowCreation=false;
+    assert(owner && ur_display_id(owner)==8);
+    screens={{8,remote(0)}};
+    screens.at(8).serial=modelSerial(3840,2160,120);
+    modes[8]={3840,2160,120};
+    assert(ur_display_promote(owner)==1 && !ur_display_retiring_headless());
+    const auto token=ur_display_retire(owner);
+    // WindowServer has deferred the unplug. Both mode and output still
+    // look good, even after the caller's restore watchdog has expired.
+    assert(ur_display_restore_state(token)==2 && URDrawableTarget(8));
+    assert(ur_display_retiring_headless());
+    assert(!ur_display_open_headless(3840,2160,120) && ur_display_waiting());
+    assert(!ur_display_open_headless(3840,2160,60) && ur_display_waiting());
+    for (auto port:{URExternalHDMI,URExternalUnknown}) {
+        external=port;
+        assert(!ur_display_retiring_headless());
+    }
+    external=URExternalClear;
+    screens.at(8).serial++;
+    assert(!ur_display_retiring_headless());
+    screens.at(8).serial--;
+    screens.at(8).mirror=true;
+    assert(!ur_display_retiring_headless());
+    screens.at(8).mirror=false;
+    screens[9]=remote(1920);
+    assert(!ur_display_retiring_headless());
+    screens.erase(9);
+    assert(ur_display_retiring_headless());
+    screens={{19,physical()}};
+    screens.at(19).fallback=true;
+    assert(!ur_display_retiring_headless() && ur_display_restore_state(token)==1);
+    // A genuine borrowed output can later use the same ID and mode.
+    screens={{8,remote(0)}};
+    screens.at(8).serial=modelSerial(3840,2160,120);
+    auto *borrowed=ur_display_open_headless(3840,2160,120);
+    assert(borrowed && ur_display_promote(borrowed)==1);
+    ur_display_close(borrowed);
+    assert(!ur_display_retiring_headless() && transactions==moves);
+    screens.clear();
+    modes.clear();
+}
 static void reused() {
     screens={{1,panel()},{8,remote(1920)},{9,remote(3840)}};
     screens.at(8).serial=modelSerial(2560,1600,120);
@@ -784,6 +833,7 @@ int main() {
         retainedAfterError();
         automaticRouting();
         parallelExtension();
+        deferredHeadlessRemoval();
         puts("Display restoration tests passed (simulated topology)");
     }
 }

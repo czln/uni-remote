@@ -15,6 +15,7 @@ const {nativeVideo}=require('./native-video.cjs');
 const {macConsole}=require('./mac-console.cjs');
 const {createWindowLease}=require('./login-window-source.cjs');
 const {prepareDetachedLogin}=require('./detached-login.cjs');
+const {createSessionPower}=require('./session-power.cjs');
 const {macDisplayRoute,routeMatches,sleeping,wakeAfterConsent,tryExtension}=require('./mac-display-route.cjs');
 const {outputPolicy,SLEEP_MESSAGE}=require('./output-policy.cjs');
 const {installHostWindow}=require('./host-window.cjs');
@@ -280,7 +281,7 @@ async function boot() {
       : null;
   const trialPeer=trialRole?pairing.trusted()[0].id:null;
   state.flashAvailable=trialRole==='viewer';
-  let controller,server,lan,blocker,loginWindow,listenEpoch=0,disposed=false,activeDisplay,activeRoute,hostingChanges=0,preVirtualBounds=null;
+  let controller,server,lan,loginWindow,listenEpoch=0,disposed=false,activeDisplay,activeRoute,hostingChanges=0,preVirtualBounds=null;
   const selectedDisplay=route=>route==='extension' ? primary?.currentExtension() : currentPrimary(screen);
   const sourceReady=()=>primary?.extended ? !!primary.currentExtension() : output.ready();
   let permissionsPending=false,permissionEpoch=0;
@@ -334,15 +335,9 @@ async function boot() {
     );
     wc.setIgnoreMenuShortcuts(watching && !localMacShortcut);
   });
-  function stopBlocker() {
-    if (blocker===undefined) return;
-    const id=blocker;
-    blocker=undefined;
-    try {powerSaveBlocker.stop(id);} catch {}
-  }
+  const {start:holdPower,stop:stopBlocker}=createSessionPower(powerSaveBlocker);
   function startBlocker(type) {
-    stopBlocker();
-    if (!disposed) blocker=powerSaveBlocker.start(type);
+    if (!disposed) holdPower(type);
   }
   const emit=(type,body)=>{
     if (type==='begin' && body?.role==='viewer' && !body.authentication) startBlocker('prevent-app-suspension');
@@ -462,12 +457,13 @@ async function boot() {
     fullscreenTopMonitor?.stop();
     endActivity();
     exportStats.cancel();
+    const headlessHost=role==='host' && activeRoute==='headless';
     activeDisplay=activeRoute=undefined;
     const savedBounds=preVirtualBounds;
     if (!resuming) preVirtualBounds=null;
     if (isWin && role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
     const released=keepDisplay ? null : primary?.release();
-    stopBlocker();
+    if (!keepDisplay) stopBlocker(headlessHost ? released : null);
     if(!disposed) {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
       globalShortcut.unregister('CommandOrControl+Alt+Shift+Escape');
@@ -540,7 +536,11 @@ async function boot() {
         if (detachedLogin && Number.isSafeInteger(value)) status('login-'+label+'-'+value);
       };
       if (detachedLogin) {
-        provision=await prepareDetachedLogin({machine,authorized,mode:loginMode,trace})!==null;
+        const keepAwake=saved.lockedCapture?.route==='headless' ? ()=>{
+          activeRoute=route;
+          startBlocker('prevent-display-sleep');
+        } : undefined;
+        provision=await prepareDetachedLogin({machine,authorized,mode:loginMode,trace,keepAwake})!==null;
         if (!authorized() || loginWindow) throw Error(t('core.app.detachedSessionExpired'));
       }
       let lockedDisplay;
@@ -598,10 +598,11 @@ async function boot() {
       return {input,display:lockedDisplay??display,virtual:false};
     }
     if (route==='headless') {
-      if (!output.ready() && machine.bareConsole?.()!==true) {
+      if (machine.detachedRetiring?.()===true || (!output.ready() && machine.bareConsole?.()!==true)) {
         const authorized=()=>inSession() && saved.link.ready && saved.view.role==='host' &&
           routeMatches(machine,route) && permissions().screen && permissions().input && access.canPost()===true;
         await prepareDetachedLogin({machine,authorized,desktop:true,
+          keepAwake:()=>{activeRoute=route;startBlocker('prevent-display-sleep');},
           mode:{width:settings.width,height:settings.height,fps:Math.max(60,settings.fps)}});
         if (!authorized()) throw Error(t('core.app.detachedSessionExpired'));
       }

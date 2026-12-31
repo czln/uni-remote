@@ -141,6 +141,7 @@ async function boot(t, { running = false, query, snapshot = {}, viewer = true, l
     './output-policy.cjs': { outputPolicy: () => ({ ready: () => true }) },
     './host-window.cjs': { installHostWindow: noop },
     './host-lifecycle.cjs': lifecycle,
+    './session-power.cjs': require('../src/main/session-power.cjs'),
     './ui-recovery.cjs': { installUIRecovery: () => ({ ready: () => true }) },
     './window-fullscreen.cjs': { installFullscreen: noop, createMacFullscreenTopMonitor: () => null },
     './login-item.cjs': { createLoginItem: () => ({ read: () => null }) },

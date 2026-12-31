@@ -8,6 +8,9 @@ extern "C" {
 // owner of its transient display. Close it after stopping media and input.
 bool ur_display_supported(void);
 bool ur_display_headless(void);
+// A display that this process already released can remain drawable until
+// WindowServer handles a deferred hotplug. It must not be borrowed again.
+bool ur_display_retiring_headless(void);
 // A sleeping physical primary is not a headless topology. The optional
 // single active Uni Remote companion is reusable only at the requested mode.
 bool ur_display_sleeping_primary(uint32_t expected);
