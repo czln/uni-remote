@@ -5,7 +5,7 @@
 #include "../launcher/Entry.hpp"
 #include <cerrno>
 #include <fcntl.h>
-#include <sys/acl.h>
+#include "FileAccess.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -38,15 +38,6 @@ bool safeMetadata(const struct stat &s,bool dir,bool executable,bool application
            (!executable || (s.st_mode & S_IXUSR));
 }
 
-bool noACL(int fd) {
-    acl_t acl=acl_get_fd_np(fd,ACL_TYPE_EXTENDED);
-    if (!acl) return errno==ENOENT;
-    acl_entry_t entry;
-    bool empty=acl_get_entry(acl,ACL_FIRST_ENTRY,&entry)==-1 && errno==EINVAL;
-    acl_free(acl);
-    return empty;
-}
-
 // O_NOFOLLOW_ANY covers every component of each absolute path. Validate all
 // ancestors as well, so an unprivileged writer cannot replace a checked file.
 bool safePath(NSString *path,bool executable) {
@@ -60,7 +51,7 @@ bool safePath(NSString *path,bool executable) {
             O_RDONLY|O_NONBLOCK|O_NOFOLLOW_ANY|O_CLOEXEC|(dir?O_DIRECTORY:0));
         if (fd<0) return false;
         struct stat s{};
-        const bool ok=fstat(fd,&s)==0 && safeMetadata(s,dir,executable,[current isEqual:@"/Applications"]) && noACL(fd);
+        const bool ok=fstat(fd,&s)==0 && safeMetadata(s,dir,executable,[current isEqual:@"/Applications"]) && ur::login::noAdditionalGrants(fd);
         close(fd);
         if (!ok) return false;
     }

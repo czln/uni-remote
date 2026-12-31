@@ -26,7 +26,7 @@ struct FD {
 bool trustedDirectory(NSString *path) {
     FD fd(open(path.fileSystemRepresentation,readFlags|O_DIRECTORY));
     struct stat s{};
-    return fd.value>=0 && !fstat(fd.value,&s) && safeMetadata(s,true,false,[path isEqual:@"/Applications"]) && noACL(fd.value);
+    return fd.value>=0 && !fstat(fd.value,&s) && safeMetadata(s,true,false,[path isEqual:@"/Applications"]) && ur::login::noAdditionalGrants(fd.value);
 }
 
 bool consoleUser(uid_t &uid,NSString **account) {
@@ -102,17 +102,24 @@ bool matchingBroker(NSData *digest) {
     return strcmp(hex,UR_BROKER_PIN)==0;
 }
 
+bool sealable(const struct stat &st,uid_t owner,bool directory) {
+    // A copy made under umask 0002 may have group write. Only the console
+    // owner's nodes can be normalized. Already-sealed nodes must remain safe.
+    if (st.st_uid!=owner) return safeMetadata(st,directory,false);
+    return !(st.st_mode & 06002) &&
+        (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink==1);
+}
+
 // Seal the existing bundle in place, preserving its executable inode, path,
 // login item and TCC identity. Only the console owner's ordinary single-link
 // files or already-protected root nodes may occur. Never follow framework links.
 bool sealNode(int fd,uid_t owner,dev_t device,bool directory,bool apply,unsigned depth=0) {
     struct stat st{};
     if (fd<0 || depth>48 || fstat(fd,&st) || st.st_dev!=device ||
-        (directory ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode) || st.st_nlink!=1) ||
-        (st.st_mode & 06022) || (st.st_uid!=owner && (st.st_uid!=0 || st.st_gid!=0)) || !noACL(fd)) return false;
+        !sealable(st,owner,directory) || !ur::login::noAdditionalGrants(fd)) return false;
     if (apply && st.st_uid==owner) {
         if (fchown(fd,0,0) || fchmod(fd,directory || (st.st_mode & S_IXUSR)?0755:0644) ||
-            fstat(fd,&st) || !safeMetadata(st,directory,false) || !noACL(fd)) return false;
+            fstat(fd,&st) || !safeMetadata(st,directory,false) || !ur::login::noAdditionalGrants(fd)) return false;
     }
     if (!directory) return true;
     int copy=dup(fd);
@@ -205,7 +212,7 @@ NSDictionary *payload(NSString *account,NSString *team,NSData *appHash,NSData *b
     return @{agentFile:agent,brokerFile:daemon,brokerPath:broker};
 }
 
-// All parents were checked for root ownership, no ACLs, links or writable
+// All parents were checked for root ownership, no ACL grants, links or writable
 // groups. Rename complete files in the same directory, never in-place writes.
 bool publishFile(NSString *path,NSData *data,mode_t mode) {
     if (!data) return absent(path) || unlink(path.fileSystemRepresentation)==0;

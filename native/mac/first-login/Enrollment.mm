@@ -1,7 +1,7 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #include <string.h>
 #import "Enrollment.h"
-#include <sys/acl.h>
+#include "FileAccess.hpp"
 #include <sys/stat.h>
 #include <cerrno>
 #include <cstdlib>
@@ -29,22 +29,6 @@ bool same(const struct stat &a,const struct stat &b) {
         a.st_mtimespec.tv_sec==b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec==b.st_mtimespec.tv_nsec;
 }
 
-// Standard macOS home folders can have a deny-delete ACL. Never accept
-// additional grants of access based solely on the UNIX permission bits.
-bool noAdditionalGrants(int fd) {
-    acl_t acl=acl_get_fd_np(fd,ACL_TYPE_EXTENDED);
-    if (!acl) return errno==ENOENT;
-    bool ok=false;
-    acl_entry_t entry;
-    for (int which=ACL_FIRST_ENTRY;;which=ACL_NEXT_ENTRY) {
-        if (acl_get_entry(acl,which,&entry)<0) { ok=errno==EINVAL;break; }
-        acl_tag_t tag;
-        if (acl_get_tag_type(entry,&tag) || tag!=ACL_EXTENDED_DENY) break;
-    }
-    acl_free(acl);
-    return ok;
-}
-
 bool accountOK(uid_t uid) {
     return uid>=501 && uid<=INT32_MAX && uid==geteuid() && getgid()==getegid() && getegid()!=0;
 }
@@ -70,7 +54,7 @@ int openProfile() {
         struct stat state{};
         const uid_t owner=slash<home.size()?0:uid;
         if (child.fd<0 || fstat(child.fd,&state) || !S_ISDIR(state.st_mode) ||
-            state.st_uid!=owner || (state.st_mode&0022) || !noAdditionalGrants(child.fd)) return -1;
+            state.st_uid!=owner || (state.st_mode&0022) || !ur::login::noAdditionalGrants(child.fd)) return -1;
         close(current.fd);
         current.fd=child.take();
         if (slash==std::string::npos) break;
@@ -93,7 +77,7 @@ int openFile(int dir,File file,struct stat &info) {
     struct stat before{};
     if (fstatat(dir,names[file],&before,AT_SYMLINK_NOFOLLOW) || !validFile(before,file)) return -1;
     Descriptor f(openat(dir,names[file],O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW_ANY));
-    if (f.fd<0 || fstat(f.fd,&info) || !same(info,before) || !noAdditionalGrants(f.fd)) return -1;
+    if (f.fd<0 || fstat(f.fd,&info) || !same(info,before) || !ur::login::noAdditionalGrants(f.fd)) return -1;
     return f.take();
 }
 

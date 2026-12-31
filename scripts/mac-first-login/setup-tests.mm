@@ -4,6 +4,7 @@
 #include "../../native/mac/first-login/Setup.mm"
 #include <cassert>
 #include <cstdio>
+#include <membership.h>
 
 namespace {
 NSDictionary *parse(NSData *data) {
@@ -39,6 +40,27 @@ bool inspect(NSString *path) {
     struct stat root{};
     return file.value>=0 && !fstat(file.value,&root) && sealNode(file.value,getuid(),root.st_dev,true,false);
 }
+
+void checkACL(NSString *path) {
+    FD file(open(path.fileSystemRepresentation,readFlags));
+    assert(file.value>=0);
+    acl_t acl=acl_init(2);
+    uuid_t user{};
+    assert(acl && !mbr_uid_to_uuid(getuid(),user));
+    for (acl_tag_t tag : {ACL_EXTENDED_DENY,ACL_EXTENDED_ALLOW}) {
+        acl_entry_t entry;
+        acl_permset_t permissions;
+        assert(!acl_create_entry(&acl,&entry) && !acl_set_tag_type(entry,tag));
+        assert(!acl_set_qualifier(entry,user) && !acl_get_permset(entry,&permissions));
+        assert(!acl_add_perm(permissions,tag==ACL_EXTENDED_DENY?ACL_DELETE:ACL_WRITE_DATA));
+        assert(!acl_set_permset(entry,permissions) && !acl_set_fd_np(file.value,acl,ACL_TYPE_EXTENDED));
+        assert(inspect(@"fixture")==(tag==ACL_EXTENDED_DENY));
+    }
+    acl_free(acl);
+    acl=acl_init(0);
+    assert(acl && !acl_set_fd_np(file.value,acl,ACL_TYPE_EXTENDED));
+    acl_free(acl);
+}
 void checkFiles() {
     assert(!mkdir("fixture",0700));
     NSString *path=@"fixture/job";
@@ -46,6 +68,18 @@ void checkFiles() {
     assert(publishFile(path,data,0644));
     assert([readSmall(path) isEqual:data]);
     assert(inspect(@"fixture"));
+    checkACL(path);
+    assert(!chmod("fixture",0775));
+    assert(!chmod("fixture/job",0664));
+    assert(inspect(@"fixture"));
+    struct stat entry{};
+    assert(!stat("fixture/job",&entry));
+    entry.st_mode=S_IFREG|02755;
+    assert(!sealable(entry,getuid(),false));
+    entry.st_mode=S_IFREG|0664;
+    entry.st_uid=entry.st_gid=0;
+    assert(!sealable(entry,getuid(),false));
+    assert(!chmod("fixture/job",0644));
     assert(!link("fixture/job","second"));
     assert(!inspect(@"fixture"));
     assert(!unlink("second"));

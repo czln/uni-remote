@@ -141,7 +141,7 @@ void checkRolesAndFiles() {
     s.st_gid=20;
     assert(!safeMetadata(s,false,false));
     int fd=open(".",O_RDONLY|O_CLOEXEC|O_DIRECTORY);
-    assert(fd>=0 && noACL(fd));
+    assert(fd>=0 && ur::login::noAdditionalGrants(fd));
     close(fd);
 }
 
