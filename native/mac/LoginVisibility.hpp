@@ -10,7 +10,9 @@ class LoginViewport {
 public:
     enum class State { unavailable, pending, visible };
     void willChange(uint64_t now) {
-        // A cancelled transition may never deliver its did-change notification.
+        // AppKit reports fullscreen failure to the NSWindow delegate (owned
+        // by Electron), not via a did-fail notification. Keep a bounded pause
+        // if the matching did-change notification never arrives.
         movingUntil=now+3000000;
         settlingUntil=0;
     }
