@@ -337,7 +337,7 @@ async function boot() {
   });
   const {start:holdPower,stop:stopBlocker}=createSessionPower(powerSaveBlocker);
   function startBlocker(type) {
-    if (!disposed) holdPower(type);
+    if (!disposed) holdPower(type,activeRoute);
   }
   const emit=(type,body)=>{
     if (type==='begin' && body?.role==='viewer' && !body.authentication) startBlocker('prevent-app-suspension');
@@ -457,13 +457,12 @@ async function boot() {
     fullscreenTopMonitor?.stop();
     endActivity();
     exportStats.cancel();
-    const headlessHost=role==='host' && activeRoute==='headless';
     activeDisplay=activeRoute=undefined;
     const savedBounds=preVirtualBounds;
     if (!resuming) preVirtualBounds=null;
     if (isWin && role==='host') { try { native?.winVddSetHdr?.(false); } catch {} }
     const released=keepDisplay ? null : primary?.release();
-    if (!keepDisplay) stopBlocker(headlessHost ? released : null);
+    if (!keepDisplay) stopBlocker(released);
     if(!disposed) {
       if (!wc.isDestroyed()) wc.setIgnoreMenuShortcuts(false);
       globalShortcut.unregister('CommandOrControl+Alt+Shift+Escape');
