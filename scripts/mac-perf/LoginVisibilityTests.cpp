@@ -76,10 +76,18 @@ static void fullscreenViewport() {
     assert(viewport.state(1600000,true,false,true)==State::unavailable);
     viewport.willChange(2000000);
     // A missing did-change notification cannot unlock an invisible surface.
+    assert(viewport.state(4999999,true,true,true)==State::pending);
     assert(viewport.state(5000000,true,true,false)==State::pending);
     assert(viewport.state(5000000,true,false,false)==State::unavailable);
     assert(viewport.state(5000000,true,true,true)==State::visible);
     assert(viewport.state(5000000,false,true,true)==State::unavailable);
+    // A subsequent transition supersedes the abandoned one's deadline.
+    viewport.willChange(6000000);
+    viewport.willChange(8800000);
+    assert(viewport.state(9000000,true,true,true)==State::pending);
+    assert(viewport.state(9000000,false,true,true)==State::unavailable);
+    viewport.didChange(9100000);
+    assert(viewport.state(9100000,true,true,true)==State::visible);
 }
 
 int main() {
