@@ -7,6 +7,7 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <unistd.h>
 #include "../Console.h"
+#include "../Display.h"
 #include "../OutputPower.h"
 
 namespace {
@@ -19,7 +20,7 @@ bool permitted(bool locked) {
         URReadPhysicalState()!=URPhysicalDetached ||
         !CGPreflightScreenCaptureAccess() || !CGPreflightPostEventAccess()) return false;
     if (URDetachedFallback()) return locked;
-    return URDormantDetachedOutput();
+    return URDormantDetachedOutput() || ur_display_retiring_headless();
 }
 void closeActivity(uint32_t token) {
     if (!token || token!=generation || held==kIOPMNullAssertionID) return;

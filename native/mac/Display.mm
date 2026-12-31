@@ -65,6 +65,7 @@ struct Retirement {
     uint32_t token=0;
     Snapshot before;
     CGDirectDisplayID temporary=0;
+    uint32_t headlessSerial=0;
     int error=0;
     std::vector<CompanionMode> originalModes{};
 };
@@ -445,6 +446,19 @@ UR_SCREEN bool ur_display_headless() {
     Snapshot screens;
     return NSThread.isMainThread && snapshot(screens) && screens.active.empty() && screens.online.empty();
 }
+UR_SCREEN bool ur_display_retiring_headless() {
+    // An activity request is only appropriate for our own retired, sole
+    // virtual primary. A matching mode on a borrowed display is insufficient.
+    if (!NSThread.isMainThread) return false;
+    const auto target=last.temporary;
+    if (occupied || preparing || !target || !last.headlessSerial ||
+        last.error || URReadPhysicalState()!=URPhysicalDetached) return false;
+    Snapshot now;
+    return snapshot(now) && now.main==target && now.online.size()==1 && now.active.size()==1 &&
+        now.active.front().id==target && now.active.front().remote &&
+        now.active.front().serial==last.headlessSerial && !CGDisplayIsBuiltin(target) &&
+        URDrawableTarget(target) && CGMainDisplayID()==target && URReadPorts(true)==URExternalClear;
+}
 UR_SCREEN bool ur_display_sleeping_primary(uint32_t expected) {
     Snapshot screens;
     return expected && NSThread.isMainThread && !occupied && snapshot(screens) &&
@@ -486,6 +500,13 @@ static void *openDisplay(uint32_t expected,int width,int height,int hz,const Sle
         std::vector<CompanionMode> modes;
         if (extendMain && (before.main!=extendMain || before.fallback ||
             before.active.size()!=before.online.size() || !originalModes(before,modes))) return nullptr;
+        // A timed-out restore is still a retirement. In particular, a fresh
+        // mode readback cannot prove that the display has a live owner.
+        if (headlessOnly && last.headlessSerial && std::any_of(before.active.begin(),before.active.end(),
+            [](const Placement& p){return p.id==last.temporary && p.remote && p.serial==last.headlessSerial;})) {
+            waiting=true;
+            return nullptr;
+        }
         // Some headless configurations keep the last display online after
         // the owner exits. Reuse a matching online mode. Never allocate a
         // succession of duplicate monitor IDs during reconnect storms.
@@ -636,6 +657,9 @@ UR_SCREEN uint32_t ur_display_retire(void *holder) {
     ur::desktop::revoke(owner->binding);
     if (++last.token==0) ++last.token;
     last.temporary=owner->screen ? owner->target : 0;
+    last.headlessSerial=last.temporary && owner->headlessOnly &&
+        (owner->before.fallback || owner->before.online.empty()) ?
+        modelSerial(owner->width,owner->height,owner->hz) : 0;
     last.error=0;
     // Restore only our common-origin translation. No new position is
     // invented for the temporary screen. Leave external edits untouched.
@@ -671,6 +695,7 @@ UR_SCREEN int ur_display_restore_state(uint32_t token) {
         if (last.error==-2) return 4;
         return 2;
     }
+    if (coherent) last.headlessSerial=0; // The old identity has gone away. IDs can be recycled.
     if (!coherent || !restored(last.before,current)) return last.error;
     return last.originalModes.empty() || unchangedModes(last.before,last.originalModes) ? 1 : -1;
 }

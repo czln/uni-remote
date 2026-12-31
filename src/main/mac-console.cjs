@@ -106,6 +106,7 @@ function macConsole(packaged) {
         detachedFallback:lib.func('bool ur_detached_fallback()')
       });
     } catch { /* No refresh without the complete checked interface. */ }
+    try {base.detachedRetiring=lib.func('bool ur_display_retiring_headless()');} catch {}
     try {
       base.loginOutput={
         eligible:lib.func('bool ur_login_output_eligible()'),
