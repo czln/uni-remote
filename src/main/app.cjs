@@ -294,6 +294,7 @@ async function boot() {
   const firstLogin=standardProfile
     ? firstLoginSettings({dir,pairing,enabled:()=>state.enabled,
         installation:()=>machine?.firstLoginInstallation?.(),
+        installationAsync:()=>machine?.firstLoginInstallationAsync?.(),
         installer:require('./mac-login-installer.cjs').macLoginInstaller({machine}),
         approved:()=>loginItem.read()?.enabled===true,
         ready:()=>{
@@ -304,9 +305,21 @@ async function boot() {
         foreground:()=>!state.session && !hostingChanges && !state.listenerPending && available() &&
           !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused(),
         confirm:async options=>(await dialog.showMessageBox(win,options)).response===1}) : null;
+  let startupRead=0;
+  function refreshFirstLogin() {
+    if (!firstLogin) state.firstLogin=null;
+    else {
+      const ticket=++startupRead;
+      void firstLogin.refresh().then(snapshot=>{
+        if (disposed || ticket!==startupRead || !snapshot) return;
+        state.firstLogin=snapshot;
+        if (!state.session) update();
+      });
+    }
+  }
   function readStartup() {
     state.loginItem=viewerProfile?null:loginItem.read();
-    state.firstLogin=firstLogin?.read()??null;
+    refreshFirstLogin();
     if (state.loginItem) state.preLogin=require('./login-readiness.cjs').readLoginReadiness();
   }
   // On win32, do not latch locked=true at boot: cold-boot logon fires
@@ -913,7 +926,12 @@ async function boot() {
         return;
       }
       const operation=action==='firstLoginMode'?firstLogin.configure(payload):firstLogin.change(payload);
-      if (firstLogin.busy && !disposed) {state.firstLogin=firstLogin.read();update();}
+      if (firstLogin.busy && !disposed) {
+        ++startupRead;
+        state.firstLogin={...state.firstLogin,busy:true,canEnable:false,canRemove:false,eligible:false,
+          message:t('main.firstLogin.checking')};
+        update();
+      }
       await operation;
     } catch {
       if (action==='revokeFirstLogin' || (action==='firstLogin' && payload===null) ||
@@ -1175,7 +1193,7 @@ async function boot() {
             if (!payload && !state.loginItem?.enabled) {
               try {firstLogin?.revoke();} catch {failedRevocation();}
             }
-            state.firstLogin=firstLogin?.read()??null;
+            refreshFirstLogin();
           }
           return update();
         case 'firstLogin':

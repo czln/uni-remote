@@ -4,7 +4,7 @@ const {t}=require('../shared/i18n-main.mjs');
 
 // Only created for the packaged, standard host profile. Service installation,
 // local opt-in and each trusted controller's grant are independent decisions.
-function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,installer,foreground,
+function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,installationAsync,installer,foreground,
                              available=foreground,confirm,storage=createEnrollment}) {
   let busy=false,revision=0,notice='';
   function verified() {
@@ -26,9 +26,8 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
   function migrate() {
     try {grants.migrateLegacy();} catch {notice=t('main.firstLogin.cleanupFailed');}
   }
-  function read() {
-    const saved=grants.mode(), present=installer.present();
-    const id=present ? verified() : null;
+  function describe(present,id) {
+    const saved=grants.mode();
     const on=!!saved && saved===id;
     const peers=grants.recordedPeers();
     const problem=installer.problem();
@@ -47,6 +46,30 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
       eligible:on && !busy && !reason,canEnable:!busy && !on && !problem && !reason,
       canRemove:!busy && !on && !problem && present,busy,message};
   }
+  function read() {
+    const present=installer.present();
+    return describe(present,present ? verified() : null);
+  }
+  // A refresh may span a focus change, revocation or Installer run. Share only
+  // a pending UI read. An action always makes its own current authorization check.
+  let probe;
+  function refresh() {
+    const present=installer.present();
+    if (!present || busy) {
+      probe=undefined;
+      return Promise.resolve(describe(present,null));
+    }
+    if (probe?.revision===revision) return probe.result;
+    const request={revision};
+    probe=request;
+    request.result=Promise.resolve().then(()=>installationAsync?.()).catch(()=>null).then(id=>{
+      if (probe!==request || revision!==request.revision || busy) return null;
+      probe=undefined;
+      const installed=installer.present();
+      return describe(installed,installed && validInstallation(id) ? id : null);
+    });
+    return request.result;
+  }
   function revoke(peer) {
     revision++;
     notice='';
@@ -55,11 +78,12 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
   async function configure(action) {
     if (busy || !foreground() || !['enable','disable','remove'].includes(action)) return;
     if (action==='disable') {revoke();return;}
-    const remove=action==='remove',status=read();
+    const remove=action==='remove',present=installer.present();
+    const before=present ? verified() : null;
+    const status=describe(present,before);
     if (remove ? !status.canRemove : !status.canEnable) return;
     const request=++revision;
-    const before=verified();
-    const allowed=()=>request===revision && foreground() && !current() && !installer.problem() &&
+    const allowed=()=>request===revision && available() && !installer.problem() &&
       (remove ? installer.present() : !prerequisite());
     busy=true;
     notice='';
@@ -68,11 +92,11 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
         buttons:[t('main.firstLogin.cancel'),t('main.firstLogin.openInstaller')],
         message:t(remove?'main.firstLogin.removeTitle':'main.firstLogin.enableTitle'),
         detail:t(remove?'main.firstLogin.removeDetail':'main.firstLogin.enableDetail')});
-      if (yes!==true || !allowed()) return;
+      if (yes!==true || !foreground() || !allowed() || current()) return;
       // Clear every prior grant before changing a protected job. Abandoning
       // Installer must never enable an older or partially installed service.
       grants.disable();
-      if (await installer.open(action,allowed)!==true) {
+      if (await installer.open(action,()=>allowed() && !grants.mode())!==true) {
         notice=t(remove?'main.firstLogin.removeIncomplete':'main.firstLogin.notEnabled');return;
       }
       if (revision!==request) return;
@@ -85,7 +109,7 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
         notice=t('main.firstLogin.notEnabled');return;
       }
       grants.activate(fresh);
-      if (!current() || !available() || prerequisite()) {
+      if (request!==revision || grants.mode()!==fresh || !available() || prerequisite()) {
         grants.disable();
         notice=t('main.firstLogin.notEnabled');
       }
@@ -113,6 +137,6 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
       grants.enable(peer,selected[0].platform);
     } finally {busy=false;}
   }
-  return {read,revoke,change,configure,migrate,get busy(){return busy;},active:()=>grants.read()!==null && current()};
+  return {read,refresh,revoke,change,configure,migrate,get busy(){return busy;},active:()=>grants.read()!==null && current()};
 }
 module.exports={firstLoginSettings};

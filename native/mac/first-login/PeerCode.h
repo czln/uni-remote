@@ -12,4 +12,5 @@ bool URRestrictConnection(NSXPCConnection *connection,URComponent peer);
 // For the signed desktop UI. Component presence is not enrollment or consent.
 extern "C" __attribute__((visibility("default"))) bool URInstalledPair(void);
 extern "C" __attribute__((visibility("default"))) const char *URFirstLoginInstallation(void);
+extern "C" __attribute__((visibility("default"))) bool URCopyFirstLoginInstallation(char *out,size_t capacity);
 extern "C" __attribute__((visibility("default"))) bool URCanManageFirstLogin(void);

@@ -8,7 +8,7 @@ const {firstLoginSettings}=require('../src/main/first-login.cjs');
 
 const peer='a'.repeat(64);
 const original='1'.repeat(32),fresh='2'.repeat(32);
-function setup(t,active=true) {
+function setup(t,active=true,options={}) {
   const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ur-first-settings-')));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   fs.writeFileSync(path.join(dir,'sharing.json'),JSON.stringify(active ? {enabled:true,firstLoginSetup:original}:{enabled:true}),{mode:0o600});
@@ -22,13 +22,13 @@ function setup(t,active=true) {
       open:async (action,allowed)=>{
         assert(allowed());
         state.action=action;
-        if (state.open) return state.open();
+        if (state.open) return state.open(allowed);
         state.installed=action==='enable';
         state.token=fresh;
         return true;
       }
     },
-    confirm:async options=>{state.dialogs.push(options);return state.yes;}});
+    confirm:async options=>{state.dialogs.push(options);return state.yes;},...options});
   return {settings,state,dir};
 }
 
@@ -255,6 +255,68 @@ test('installer requests are serialized and never survive lost local focus befor
     assert(!settings.busy && !settings.read().enabled);
     assert.equal(state.action,undefined);
   }
+});
+
+test('after confirmation a focus change is harmless but locking or a new session still cancels setup',async t=>{
+  for (const blocked of [false,true]) {
+    let available=true,checks=0;
+    const {settings,state}=setup(t,false,{available:()=>available,installation:()=>++checks===1?original:fresh});
+    state.open=async allowed=>{
+      state.foreground=false;
+      available=!blocked;
+      assert.equal(allowed(),!blocked);
+      return !blocked;
+    };
+    await settings.configure('enable');
+    assert.equal(state.action,'enable');
+    assert.equal(checks,blocked?1:2);
+    assert.equal(settings.read().enabled,!blocked);
+  }
+});
+
+test('corrupt private enrollment can be cleaned by enabling or removing the service',async t=>{
+  for (const action of ['enable','remove']) {
+    const {settings,state,dir}=setup(t,false);
+    const file=path.join(dir,'first-login.json');
+    fs.writeFileSync(file,'{',{mode:0o600});
+    await settings.configure(action);
+    assert.equal(state.action,action);
+    assert.equal(settings.read().enabled,action==='enable');
+    assert(!settings.active() && !fs.existsSync(file));
+  }
+});
+
+test('focus refreshes share only an in-flight background probe, never a grant or authorization',async t=>{
+  let sync=0,asyncChecks=0;
+  let result=Promise.withResolvers();
+  const {settings,state}=setup(t,true,{
+    installation:()=>{sync++;return fresh;},
+    installationAsync:()=>{asyncChecks++;return result.promise;}
+  });
+  const first=settings.refresh();
+  assert.equal(first,settings.refresh());
+  result.resolve(original);
+  assert((await first).eligible);
+  assert.equal(sync,0);
+  assert.equal(asyncChecks,1);
+  await settings.change(peer);
+  assert.equal(state.dialogs.length,0);
+  assert.equal(sync,1);
+  result=Promise.withResolvers();
+  const stale=settings.refresh();
+  settings.revoke();
+  result.resolve(original);
+  assert.equal(await stale,null);
+  assert.equal(asyncChecks,2);
+  result=Promise.withResolvers();
+  const failed=settings.refresh();
+  result.reject(Error('failed verification'));
+  assert(!(await failed).installed);
+  assert.equal(asyncChecks,3);
+  state.installed=false;
+  assert(!(await settings.refresh()).installed);
+  assert.equal(asyncChecks,3);
+  assert.equal(sync,1);
 });
 
 test('upgrade retires the boolean pre-login authorization while retaining ordinary access and pairing',async t=>{

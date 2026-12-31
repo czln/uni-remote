@@ -60,13 +60,19 @@ bool URInstalledPair() {
     @autoreleasepool { return verifiedPeerRule(URComponent::agent,true)!=nil; }
 }
 
-const char *URFirstLoginInstallation() {
+bool URCopyFirstLoginInstallation(char *out,size_t capacity) {
+    if (!out || capacity<33) return false;
+    out[0]=0;
     @autoreleasepool {
-        static thread_local char value[33];
         NSString *installation=nil;
-        if (!verifiedPeerRule(URComponent::agent,true,&installation) || !validInstallation(installation)) return nullptr;
-        return [installation getCString:value maxLength:sizeof(value) encoding:NSASCIIStringEncoding]?value:nullptr;
+        return verifiedPeerRule(URComponent::agent,true,&installation) && validInstallation(installation) &&
+            [installation getCString:out maxLength:capacity encoding:NSASCIIStringEncoding];
     }
+}
+
+const char *URFirstLoginInstallation() {
+    static thread_local char value[33];
+    return URCopyFirstLoginInstallation(value,sizeof(value))?value:nullptr;
 }
 
 // Only called on an explicit local request, outside capture and settings refresh.

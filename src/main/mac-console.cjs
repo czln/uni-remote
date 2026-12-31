@@ -121,6 +121,14 @@ function macConsole(packaged) {
         base.firstLoginInstallation=lib.func('const char *URFirstLoginInstallation()');
         const verify=lib.func('bool URCanManageFirstLogin()');
         base.verifyLoginInstaller=()=>new Promise(resolve=>verify.async((error,result)=>resolve(!error && result===true)));
+        // A Koffi worker may be reused before its completion callback runs.
+        // Give each refresh its own result buffer instead of a thread-local pointer.
+        const copy=lib.func('bool URCopyFirstLoginInstallation(void *, size_t)');
+        base.firstLoginInstallationAsync=()=>new Promise(resolve=>{
+          const out=Buffer.alloc(33);
+          copy.async(out,out.length,(error,ok)=>resolve(!error && ok===true && !out[32] ?
+            out.toString('utf8',0,32) : null));
+        });
       } catch { /* Standard hosting needs no installer. */ }
     }
     // Optional display symbols must never affect the lock check.

@@ -200,6 +200,11 @@ void checkLocalAdHoc() {
     assert(!URVerifySelf(URComponent::agent));
     assert(!URVerifySelf(URComponent::broker));
     assert(!URInstalledPair());
+    char installation[33]="stale";
+    assert(!URCopyFirstLoginInstallation(nullptr,33));
+    assert(!URCopyFirstLoginInstallation(installation,32) && installation[0]=='s');
+    assert(!URCopyFirstLoginInstallation(installation,sizeof(installation)) && !installation[0]);
+    assert(!URFirstLoginInstallation());
     assert(!URRestrictConnection(nil,URComponent::broker));
     assert(!URRestrictConnection(nil,URComponent::agent));
 }
