@@ -13,7 +13,10 @@ const encode=(owner,peers)=>Buffer.from(JSON.stringify(peers.length===1 && peers
   ? {version:1,owner,peer:peers[0].id} : {version:2,owner,peers:peers.map(({id,platform})=>({id,platform}))}));
 const shared=Buffer.from('{"enabled":true}');
 const closed=Buffer.from('{"enabled":false}');
-const authorized=Buffer.from('{"enabled":true,"firstLogin":true}');
+const legacy=Buffer.from('{"enabled":true,"firstLogin":true}');
+const validInstallation=value=>typeof value==='string' && /^[a-f0-9]{32}$/.test(value);
+const marker=(installation,armed)=>Buffer.from(JSON.stringify(
+  armed ? {enabled:true,firstLogin:installation} : {enabled:true,firstLoginSetup:installation}));
 const error=()=>Error(t('main.loginEnrollment.recordUnavailable'));
 const denied=()=>Error(t('main.loginEnrollment.cannotEnable'));
 const sameFile=(a,b)=>a.dev===b.dev && a.ino===b.ino && a.ctimeNs===b.ctimeNs &&
@@ -72,7 +75,9 @@ function createEnrollment({dir,pairing,eligible}) {
   function sharing() {
     const record=readChecked(preference);
     if (!record || record.data.equals(closed)) return null;
-    if (record.data.equals(authorized)) return {active:true,original:record.original};
+    if (record.data.equals(legacy)) return {legacy:true,active:false,original:record.original};
+    const match=/^\{"enabled":true,"firstLogin(Setup)?":"([a-f0-9]{32})"\}$/.exec(record.data.toString('utf8'));
+    if (match) return {installation:match[2],active:!match[1],original:record.original};
     if (record.data.equals(shared)) return {active:false,original:record.original};
     throw error();
   }
@@ -101,12 +106,29 @@ function createEnrollment({dir,pairing,eligible}) {
       return written;
     } finally {if (!renamed) fs.unlinkSync(temp);}
   }
-  function clearMarker(snapshot) {
-    if (!snapshot?.active) return false;
+  function clearMarker(snapshot,keepMode=false) {
+    if (!snapshot?.installation && !snapshot?.legacy) return false;
     // Only downgrade a positively enabled, unchanged preference. A missing
     // or disabled preference is never created or rewritten by revocation.
-    publish(preference,shared,()=>unchanged(preference,snapshot.original),true);
+    const next=keepMode && snapshot.installation ? marker(snapshot.installation,false) : shared;
+    publish(preference,next,()=>unchanged(preference,snapshot.original),true);
     return true;
+  }
+  // Installer creates a fresh ID for every administrative approval. Device
+  // grants from another installation can never be imported into a new one.
+  function activate(installation) {
+    const gate=sharing();
+    if (!validInstallation(installation) || !gate || gate.installation || gate.legacy || load()) throw denied();
+    publish(preference,marker(installation,false),()=>{
+      unchanged(preference,gate.original);
+      if (load()) throw denied();
+    },true);
+  }
+  function mode() {
+    try {return sharing()?.installation??null;} catch {return null;}
+  }
+  function migrateLegacy() {
+    if (sharing()?.legacy) disable();
   }
   function trustedPlatform(owner,peer) {
     if (!fingerprint(owner) || !fingerprint(peer) || owner!==pairing.id || owner===peer) return;
@@ -138,7 +160,7 @@ function createEnrollment({dir,pairing,eligible}) {
     requireConsent();
     let stored,gate;
     try { stored=load();gate=sharing(); } catch {throw error();}
-    if (!gate) throw denied();
+    if (!gate?.installation) throw denied();
     const present=stored?.peers.find(p=>p.id===peer);
     if (stored && (stored.owner!==owner || (present && present.platform!==platform) ||
         (!gate.active && (stored.peers.length!==1 || !present)))) throw Error(t('main.loginEnrollment.revokeExistingFirst'));
@@ -165,8 +187,8 @@ function createEnrollment({dir,pairing,eligible}) {
     try {
       // If an earlier attempt to remove the marker failed, disarm that
       // orphan first. Only a fresh explicit consent may arm the new record.
-      if (!stored && clearMarker(gate)) gate=sharing();
-      if (!gate || gate.active) throw error();
+      if (!stored && gate.active && clearMarker(gate,true)) gate=sharing();
+      if (!gate?.installation || gate.active) throw error();
       if (!stored) {
         publish(file,encode(owner,[{id:peer,platform}]),()=>{
           requireConsent();
@@ -176,7 +198,7 @@ function createEnrollment({dir,pairing,eligible}) {
         if (stored?.owner!==owner || stored.peers.length!==1 || stored.peers[0].id!==peer || stored.peers[0].platform!==platform) throw error();
         created=stored.original;
       }
-      committed=publish(preference,authorized,()=>{
+      committed=publish(preference,marker(gate.installation,true),()=>{
         requireConsent();
         unchanged(file,stored.original);
         unchanged(preference,gate.original);
@@ -190,7 +212,7 @@ function createEnrollment({dir,pairing,eligible}) {
         try {
           const current=sharing();
           if (current?.active && current.original.dev===committed.dev && current.original.ino===committed.ino)
-            clearMarker(current);
+            clearMarker(current,true);
         } catch {}
       }
       // Clean up only our newly published grant. A racing replacement or
@@ -203,7 +225,12 @@ function createEnrollment({dir,pairing,eligible}) {
   }
   function disable(peer) {
     if (peer) {
-      const stored=load();
+      let stored;
+      try {stored=load();} catch {
+        // Even a corrupt grant file must not keep the independent gate armed.
+        clearMarker(sharing());
+        throw error();
+      }
       if (!stored || !stored.peers.some(p=>p.id===peer)) return false;
       const remaining=stored.peers.filter(p=>p.id!==peer);
       if (remaining.length) {
@@ -214,7 +241,7 @@ function createEnrollment({dir,pairing,eligible}) {
     // Both actions must be attempted. Either success by itself denies access
     // even after ordinary sharing is turned on or the same Mac is re-paired.
     let changed=false,failed=false;
-    try { changed=clearMarker(sharing()); } catch {failed=true;}
+    try { changed=clearMarker(sharing(),!!peer); } catch {failed=true;}
     try {
       const stored=load();
       if (stored) {
@@ -229,6 +256,6 @@ function createEnrollment({dir,pairing,eligible}) {
   // For removing a stale opt-in only. An orphaned record is never a grant.
   function recordedPeers() {try {return load()?.peers.map(p=>p.id)??[];} catch {return [];}}
   function recordedPeer() {return recordedPeers()[0]??null;}
-  return Object.freeze({read,readAll,recordedPeer,recordedPeers,enable,disable});
+  return Object.freeze({read,readAll,recordedPeer,recordedPeers,enable,disable,activate,mode,migrateLegacy});
 }
-module.exports={createEnrollment};
+module.exports={createEnrollment,validInstallation};

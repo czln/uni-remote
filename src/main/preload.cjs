@@ -14,10 +14,10 @@ contextBridge.exposeInMainWorld('uni',{
     if (action==='openLogin' && typeof process!=='undefined' && process.platform==='win32' &&
         ((payload!==null && !Number.isSafeInteger(payload)) || typeof id!=='string' || !id ||
          !document.hasFocus() || document.hidden || !navigator.userActivation?.isActive)) return false;
-    if (action==='loginItem' || action==='firstLogin' || action==='revokeFirstLogin' || action==='firstPermissions') {
-      if (id!==undefined || !document.hasFocus() || !navigator.userActivation?.isActive) return;
+    if (action==='loginItem' || action==='firstLogin' || action==='firstLoginMode' || action==='revokeFirstLogin') {
+      if (id!==undefined || !document.hasFocus() || document.hidden || !navigator.userActivation?.isActive) return;
+      if (action==='firstLoginMode' && !['enable','disable','remove'].includes(payload)) return;
       if (action==='loginItem' && typeof payload!=='boolean') return;
-      if (action==='firstPermissions' && payload!==undefined) return;
       if ((action==='revokeFirstLogin' || (action==='firstLogin' && payload!==null)) &&
           (typeof payload!=='string' || !/^[0-9a-f]{64}$/.test(payload))) return;
     }

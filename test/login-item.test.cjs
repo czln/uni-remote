@@ -132,12 +132,20 @@ test('the preload refuses login-item IPC without local focus and a recent activa
   }};
   vm.runInNewContext(fs.readFileSync(require.resolve('../src/main/preload.cjs'),'utf8'),context);
   const {command}=context.uni;
+  command('firstLoginMode','enable');
   command('loginItem',true);
   context.document.hasFocus=()=>true;
   command('loginItem',true);
   context.navigator.userActivation={isActive:false};
   command('loginItem',true);
+  command('firstLoginMode','enable');
   context.navigator.userActivation.isActive=true;
+  command('firstLoginMode','enable','session');
+  command('firstLoginMode',{action:'enable'});
+  command('firstLoginMode','/tmp/unknown.pkg');
+  context.document.hidden=true;
+  command('firstLoginMode','enable');
+  context.document.hidden=false;
   command('loginItem',true,'session');
   command('loginItem',{openAtLogin:true});
   context.document.hasFocus=()=>false;
@@ -146,6 +154,10 @@ test('the preload refuses login-item IPC without local focus and a recent activa
   context.document.hasFocus=()=>true;
   command('loginItem',true);
   assert.deepEqual(calls,[['uni:cmd','loginItem',true,undefined]]);
+  for (const action of ['enable','disable','remove']) {
+    command('firstLoginMode',action);
+    assert.deepEqual(calls.at(-1),['uni:cmd','firstLoginMode',action,undefined]);
+  }
 });
 
 test('unavailable app registration stays visibly unconfirmed until a successful OS readback',()=>{

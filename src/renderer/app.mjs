@@ -349,9 +349,9 @@ export function bootApp() {
     forget:id=>command('forget',id),
     setEnabled:enabled=>command('allow',enabled),
     setLoginItem:enabled=>command('loginItem',enabled),
+    firstLoginMode:action=>{if (!session) command('firstLoginMode',action);},
     firstLogin:id=>{if (!session) command('firstLogin',id);},
     revokeFirstLogin:id=>{if (!session) command('revokeFirstLogin',id);},
-    firstPermissions:()=>{if (!session) command('firstPermissions');},
     approve:remember=>command('approve',remember,session?.id),
     wakeDisplay:id=>{if (session?.id===id && session.phase==='wake') command('wakeDisplay',null,id);},
     openLogin:(id,code=null)=>{

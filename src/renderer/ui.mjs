@@ -219,7 +219,7 @@ export function createUI(actions) {
   let toastInViewer = false, addressToast = false;
   let hdrNoticeKey = '', hdrNoticeDismissedKey = '', uacNoticeOpen = false;
   let addressesKey, devicesKey, trustKey, sessionKey;
-  let firstOptionsKey, authorizedOptionsKey, permissionsOpened=false;
+  let firstOptionsKey, authorizedOptionsKey;
   let pointerImage;
   let displayOwner, displayKey, displayChoices=[];
   const viewerOnly=()=>state?.viewerProfile===true;
@@ -739,20 +739,24 @@ export function createUI(actions) {
   function selectedController() {
     const entry=state?.firstLogin;
     if (viewerOnly() || state?.platform!=='darwin' || state.session || entry?.installed!==true ||
-        entry.eligible!==true) return;
+        entry.enabled!==true || entry.busy || entry.eligible!==true) return;
     const granted=entry.enabledPeers??[entry.enabledPeer];
     return state.trusted?.find(peer=>trustedController(peer) && !granted.includes(peer.id) && peer.id===$('first-login-peer').value);
   }
 
   function renderFirstLogin(s) {
-    const entry=!viewerOnly() && s.platform==='darwin' && s.firstLogin;
-    const installed=entry?.installed===true;
+    const entry=!viewerOnly() && s.platform==='darwin' && s.standardProfile!==false && s.firstLogin;
+    const on=entry?.installed===true && entry.enabled===true;
     const assigned=typeof entry?.enabledPeer==='string' && entry.enabledPeer.length>0;
-    const visible=installed || assigned;
+    const visible=!!entry && typeof entry==='object';
+    const blocked=!visible || !!s.session || !!entry.busy;
     $('first-login-row').hidden=!visible;
-    $('first-permissions').hidden=!installed;
-    $('first-permissions').disabled=!installed || !!s.session || permissionsOpened;
-    $('first-permissions').textContent=permissionsOpened ? t('ui.trust.firstPermissionsOpened') : t('ui.trust.firstPermissionsBtn');
+    $('first-login-row').setAttribute('aria-busy',String(!!entry?.busy));
+    $('first-login-mode').disabled=blocked || (!on && entry.canEnable!==true);
+    $('first-login-mode').setAttribute('aria-checked',String(on));
+    $('first-login-hint').textContent=t(on?'ui.trust.firstLoginOn':'ui.trust.firstLoginHint');
+    $('first-login-remove').hidden=on || entry?.canRemove!==true;
+    $('first-login-remove').disabled=blocked || $('first-login-remove').hidden;
     const peers=visible ? (s.trusted || []).filter(trustedController) : [];
     const granted=assigned ? (entry.enabledPeers??[entry.enabledPeer]) : [];
     const labels=granted.map(id=>{
@@ -772,11 +776,11 @@ export function createUI(actions) {
       authorized.replaceChildren(...(multiple?granted.map((id,i)=>new Option(labels[i],id)):[]));
       if (multiple) authorized.value=granted.includes(prior) ? prior : granted[0];
     }
-    authorized.disabled=!multiple || !!s.session;
+    authorized.disabled=!multiple || blocked;
     $('first-login-revoke').hidden=!assigned;
-    $('first-login-revoke').disabled=!assigned || !!s.session;
+    $('first-login-revoke').disabled=!assigned || blocked;
     const choices=peers.filter(peer=>!granted.includes(peer.id));
-    $('first-login-choice').hidden=$('first-login-grant').hidden=assigned && !choices.length;
+    $('first-login-choice').hidden=$('first-login-grant').hidden=!on || (assigned && !choices.length);
     const select=$('first-login-peer');
     const key=JSON.stringify([getLocale(),choices.map(peer=>[peer.id,peer.name])]);
     if (key!==firstOptionsKey) {
@@ -784,7 +788,7 @@ export function createUI(actions) {
       select.replaceChildren(new Option(choices.length ? t('ui.trust.firstLoginSelectMac') : t('ui.trust.firstLoginNeedMac'),''),
         ...choices.map(peer=>new Option(peer.name+' · '+peer.id.slice(0,12),peer.id)));
     }
-    select.disabled=!choices.length || entry?.eligible!==true || !!s.session;
+    select.disabled=!on || !choices.length || entry?.eligible!==true || blocked;
     if (select.disabled) select.value='';
     $('first-login-grant').disabled=!selectedController();
     const message=visible ? translateKnownMessage(entry.message || '') : '';
@@ -935,10 +939,7 @@ export function createUI(actions) {
       winServiceVisible ? t('ui.topbar.trustAndService') :
       item || first ? t('ui.topbar.trustAndStartup') : t('ui.topbar.trustManage');
     $('login-item-row').hidden = !item;
-    const missingStartup=!!item && !first && s.firstLogin===null && s.standardProfile===true && s.enabled===true;
-    $('first-login-missing').hidden=!missingStartup;
-    $('login-item').setAttribute('aria-describedby','login-item-hint login-item-state'+(missingStartup?' first-login-missing':''));
-    $('login-item').disabled = !!s.session || item?.available!==true;
+    $('login-item').disabled = !!s.session || !!s.firstLogin?.busy || item?.available!==true;
     $('login-item').setAttribute('aria-checked', String(item?.enabled===true));
     const message = translateKnownMessage(item?.message || '');
     if ($('login-item-state').textContent!==message) $('login-item-state').textContent = message;
@@ -1418,6 +1419,15 @@ export function createUI(actions) {
     if (!localSetting(event) || !state.loginItem?.available) return;
     call('setLoginItem', !state.loginItem.enabled);
   };
+  $('first-login-mode').onclick = event => {
+    if (!localSetting(event) || state.standardProfile!==true || !state.firstLogin || state.firstLogin.busy) return;
+    if (state.firstLogin.enabled===true) call('firstLoginMode','disable');
+    else if (state.firstLogin.canEnable===true) call('firstLoginMode','enable');
+  };
+  $('first-login-remove').onclick = event => {
+    if (localSetting(event) && state.standardProfile===true && state.firstLogin?.canRemove===true &&
+        !state.firstLogin.enabled && !state.firstLogin.busy) call('firstLoginMode','remove');
+  };
   $('first-login-peer').onchange = () => {$('first-login-grant').disabled=!selectedController();};
   $('first-login-grant').onclick = event => {
     if (!localSetting(event)) return;
@@ -1430,12 +1440,6 @@ export function createUI(actions) {
     const id=granted.length>1 ? $('first-login-authorized').value : granted[0];
     if (granted.includes(id)) call('revokeFirstLogin',id);
   };
-  $('first-permissions').onclick = event => {
-    if (!localSetting(event) || state.firstLogin?.installed!==true || permissionsOpened) return;
-    permissionsOpened=true;
-    renderFirstLogin(state);
-    call('firstPermissions');
-  };
   $('refresh').onclick = () => {
     clearTimeout(refreshTimer);
     $('refresh').classList.add('busy');
@@ -1445,7 +1449,6 @@ export function createUI(actions) {
   function openTrustModal() {
     if (!state || state.session || $('trust').open) return;
     closePopovers();
-    permissionsOpened=false;
     $('first-login-peer').value='';
     renderFirstLogin(state);
     $('trust').showModal();

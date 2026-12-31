@@ -1,86 +1,118 @@
 'use strict';
-const {createEnrollment}=require('./login-enrollment.cjs');
+const {createEnrollment,validInstallation}=require('./login-enrollment.cjs');
 const {t}=require('../shared/i18n-main.mjs');
 
-// Only the standard profile of the administrator-selected account is eligible.
-// In particular, a test --user-data-dir cannot grant system login access.
-const agentPath='/Library/PrivilegedHelperTools/local.uniremote.firstlogin/UniLoginAgent.app';
-function firstLoginSettings({dir,pairing,enabled,approved,ready,installed,foreground,confirm,open,
-                             checkAccess,storage=createEnrollment}) {
-  let busy=false,revision=0,accessNotice='';
-  const verified=()=>{
-    try {return installed()===true;} catch {return false;}
-  };
-  function reason(active) {
-    if (!active) return t('main.firstLogin.unverifiedAgent');
-    if (!enabled()) return t('main.firstLogin.enableSharingFirst');
-    if (!approved()) return t('main.firstLogin.enableLoginItemFirst');
-    if (!ready()) return t('main.firstLogin.grantAppPermissionsFirst');
+// Only created for the packaged, standard host profile. Service installation,
+// local opt-in and each trusted controller's grant are independent decisions.
+function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,installer,foreground,
+                             available=foreground,confirm,storage=createEnrollment}) {
+  let busy=false,revision=0,notice='';
+  function verified() {
+    try {const id=installation();return validInstallation(id)?id:null;} catch {return null;}
+  }
+  function prerequisite() {
+    if (enabled()!==true) return t('main.firstLogin.enableSharingFirst');
+    if (approved()!==true) return t('main.firstLogin.enableLoginItemFirst');
+    if (ready()!==true) return t('main.firstLogin.grantAppPermissionsFirst');
     return '';
   }
-  const grants=storage({dir,pairing,eligible:()=>foreground() && !reason(verified())});
+  function current() {
+    const id=grants.mode();
+    return !!id && verified()===id;
+  }
+  const grants=storage({dir,pairing,eligible:()=>foreground() && current() && !prerequisite()});
+  // The old independent agent accepted a boolean marker. Disarm it before
+  // restoring ordinary hosting. Never write a new approval during migration.
+  function migrate() {
+    try {grants.migrateLegacy();} catch {notice=t('main.firstLogin.cleanupFailed');}
+  }
   function read() {
-    const active=verified();
-    const peer=grants.recordedPeer();
-    const peers=grants.recordedPeers?.()??(peer?[peer]:[]);
-    if (!active && !peer) return null;
-    let message=reason(active);
-    const eligible=!busy && !message;
-    if (peer && grants.read()!==peer) message=t('main.firstLogin.recordInvalid');
-    else if (peer && active && !approved())
-      message=t('main.firstLogin.loginItemInactive');
-    else if (!message) message=busy?t('main.firstLogin.checking'):peer
-      ?t('main.firstLogin.savedPendingReboot')
-      :accessNotice || t('main.firstLogin.checkBeforeGrant');
-    return {installed:active,enabledPeer:peer,enabledPeers:peers,eligible,message};
+    const saved=grants.mode(), present=installer.present();
+    const id=present ? verified() : null;
+    const on=!!saved && saved===id;
+    const peers=grants.recordedPeers();
+    const problem=installer.problem();
+    const reason=prerequisite();
+    let message=notice;
+    if (busy) message=t('main.firstLogin.checking');
+    else if (!message && on) {
+      if (peers.length && grants.read()!==peers[0]) message=t('main.firstLogin.recordInvalid');
+      else if (!approved()) message=t('main.firstLogin.loginItemInactive');
+      else message=reason || (peers.length ? t('main.firstLogin.savedPendingReboot'):t('main.firstLogin.checkBeforeGrant'));
+    } else if (!message) {
+      message=problem || (saved || peers.length ? t('main.firstLogin.unverifiedAgent') :
+        reason || (present ? t('main.firstLogin.offInstalled') : ''));
+    }
+    return {installed:!!id,enabled:on,enabledPeer:peers[0]??null,enabledPeers:peers,
+      eligible:on && !busy && !reason,canEnable:!busy && !on && !problem && !reason,
+      canRemove:!busy && !on && !problem && present,busy,message};
   }
   function revoke(peer) {
     revision++;
-    accessNotice='';
-    if (!peer || !grants.recordedPeer()) grants.disable();
-    else if (grants.recordedPeers?.().includes(peer) || grants.recordedPeer()===peer) grants.disable(peer);
+    notice='';
+    grants.disable(peer);
+  }
+  async function configure(action) {
+    if (busy || !foreground() || !['enable','disable','remove'].includes(action)) return;
+    if (action==='disable') {revoke();return;}
+    const remove=action==='remove',status=read();
+    if (remove ? !status.canRemove : !status.canEnable) return;
+    const request=++revision;
+    const before=verified();
+    const allowed=()=>request===revision && foreground() && !current() && !installer.problem() &&
+      (remove ? installer.present() : !prerequisite());
+    busy=true;
+    notice='';
+    try {
+      const yes=await confirm({type:'warning',defaultId:0,cancelId:0,
+        buttons:[t('main.firstLogin.cancel'),t('main.firstLogin.openInstaller')],
+        message:t(remove?'main.firstLogin.removeTitle':'main.firstLogin.enableTitle'),
+        detail:t(remove?'main.firstLogin.removeDetail':'main.firstLogin.enableDetail')});
+      if (yes!==true || !allowed()) return;
+      // Clear every prior grant before changing a protected job. Abandoning
+      // Installer must never enable an older or partially installed service.
+      grants.disable();
+      if (await installer.open(action,allowed)!==true) {
+        notice=t(remove?'main.firstLogin.removeIncomplete':'main.firstLogin.notEnabled');return;
+      }
+      if (revision!==request) return;
+      if (remove) {
+        notice=t(installer.present()?'main.firstLogin.removeIncomplete':'main.firstLogin.removed');
+        return;
+      }
+      const fresh=verified();
+      if (!fresh || fresh===before || !available() || prerequisite()) {
+        notice=t('main.firstLogin.notEnabled');return;
+      }
+      grants.activate(fresh);
+      if (!current() || !available() || prerequisite()) {
+        grants.disable();
+        notice=t('main.firstLogin.notEnabled');
+      }
+    } catch {
+      notice=t('main.firstLogin.setupFailed');
+    } finally {busy=false;}
   }
   async function change(peer) {
     if (busy || !foreground()) return;
     if (peer===null) return revoke();
     if (typeof peer!=='string' || !/^[a-f0-9]{64}$/.test(peer)) return;
     const status=read();
-    if (!status?.eligible || status.enabledPeers.includes(peer)) return;
+    if (!status.eligible || status.enabledPeers.includes(peer)) return;
     const selected=pairing.trusted().filter(d=>d.id===peer && ['darwin','win32'].includes(d.platform));
     if (selected.length!==1) return;
     const request=++revision;
+    const installation=grants.mode();
     busy=true;
+    notice='';
     try {
       const yes=await confirm({type:'warning',buttons:[t('main.firstLogin.cancel'),t('main.firstLogin.allowMac')],defaultId:0,cancelId:0,
         message:t('main.firstLogin.confirmMessage'),
         detail:t('main.firstLogin.confirmDetail',{name:selected[0].name,idPrefix:peer.slice(0,12)})});
-      const current=()=>revision===request && foreground() && !reason(verified());
-      if (yes!==true || !current()) return;
-      let result=null;
-      try {result=await checkAccess();} catch {}
-      if (!current()) return;
-      if (result?.screen!==true || result.input!==true) {
-        const missing=[];
-        if (result?.screen===false) missing.push(t('main.firstLogin.permScreen'));
-        if (result?.input===false) missing.push(t('main.firstLogin.permInput'));
-        accessNotice=missing.length
-          ? t('main.firstLogin.agentMissingPerms',{missing:missing.join(t('main.firstLogin.permSep'))})
-          : t('main.firstLogin.agentUnverifiedPerms');
-        return;
-      }
-      accessNotice='';
+      if (yes!==true || revision!==request || !foreground() || !current() || installation!==grants.mode() || prerequisite()) return;
       grants.enable(peer,selected[0].platform);
     } finally {busy=false;}
   }
-  async function permissions() {
-    if (busy || !foreground() || !verified()) return;
-    busy=true;
-    try {
-      accessNotice='';
-      const error=await open(agentPath);
-      if (error) throw Error(t('main.firstLogin.cannotOpenAgent'));
-    } finally {busy=false;}
-  }
-  return {read,revoke,change,permissions,get busy(){return busy;},active:()=>grants.read()!==null};
+  return {read,revoke,change,configure,migrate,get busy(){return busy;},active:()=>grants.read()!==null && current()};
 }
 module.exports={firstLoginSettings};

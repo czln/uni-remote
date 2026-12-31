@@ -42,6 +42,18 @@ test('gate requires both live signed builds, strict SSH and only fixed metadata 
   assert.doesNotMatch(probe,/\b(?:osascript|kill|launchctl|open|sudo|rm|mv|cp)\b|trusted\.json|identity\.json/);
 });
 
+test('an installed local viewer uses the system app for both running probes and never changes the SSH target',()=>{
+  const f=fake();
+  assert.equal(f.run([destination,'--local-applications']).ready,true);
+  const [before,remote,after]=f.calls;
+  assert.deepEqual(before.args,['-s','--','applications','running']);
+  assert.deepEqual(before,after);
+  assert.match(before.opts.input,/applications\) app="\/Applications\/Uni Remote\.app"/);
+  assert.deepEqual(remote.args.slice(-3),['--',destination,'/bin/sh -s -- remote running']);
+  assert.throws(()=>f.run([destination,'--local-applications','--local-applications']),/SSH/);
+  assert.equal(f.calls.length,3);
+});
+
 test('deployment-only success never marks a pair ready',()=>{
   for(const args of [['--installed-only','studio-mini'],['studio-mini','--installed-only']]) {
     const f=fake(),result=f.run(args);
@@ -50,6 +62,37 @@ test('deployment-only success never marks a pair ready',()=>{
     assert.equal(f.calls[0].args.at(-1),'installed');
     assert.equal(f.calls[1].args.at(-1),'/bin/sh -s -- remote installed');
   }
+});
+
+test('remote build probe distinguishes the integrated launch job from the legacy job', {skip:process.platform!=='darwin'},()=>{
+  const f=fake();
+  f.run();
+  const pathBlock=f.calls[1].opts.input.split('plist="$app/Contents/Info.plist"')[0];
+  // Run just path selection on a temporary fixture. Never probe an installed app.
+  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),'ur-pair-path-'));
+  const job=path.join(home,'fixture.plist');
+  const input=pathBlock.replace('job=/Library/LaunchAgents/local.uniremote.firstlogin.agent.plist','job="$HOME/fixture.plist"')
+    .replace('systemApp="/Applications/Uni Remote.app"','systemApp="$HOME/system.app"')+
+    'printf "%s" "$app"\n';
+  assert(input.includes('job="$HOME/fixture.plist"'));
+  const check=()=>execFileSync('/bin/sh',['-s','--','remote'],{input,env:{HOME:home},encoding:'utf8',stdio:'pipe'});
+  const write=args=>fs.writeFileSync(job,JSON.stringify({ProgramArguments:args}));
+  const executable='/Applications/Uni Remote.app/Contents/MacOS/Uni Remote';
+  try {
+    assert.equal(check(),home+'/Applications/Uni Remote.app');
+    write(['/Library/PrivilegedHelperTools/local.uniremote.firstlogin/UniLoginAgent.app/Contents/MacOS/UniLoginAgent']);
+    assert.equal(check(),home+'/Applications/Uni Remote.app');
+    fs.mkdirSync(path.join(home,'system.app'));
+    assert.equal(check(),home+'/system.app');
+    fs.rmdirSync(path.join(home,'system.app'));
+    write([executable,'--uni-login-window']);
+    assert.equal(check(),home+'/system.app');
+    for (const args of [[executable],[executable,'--other'],['/tmp/unexpected']]) {
+      write(args);
+      assert.throws(check,e=>e.status===20);
+    }
+  } finally { fs.rmSync(home,{recursive:true,force:true}); }
 });
 
 test('read-only output inspection pins both helpers before executing either and does not pass a session',()=>{

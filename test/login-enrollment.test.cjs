@@ -9,7 +9,10 @@ const {createEnrollment}=require('../src/main/login-enrollment.cjs');
 
 const owner='a'.repeat(64), peer='b'.repeat(64), other='c'.repeat(64);
 const entry=id=>({id,platform:'darwin',name:'模拟设备'});
-const sharing='{"enabled":true}', off='{"enabled":false}', armed='{"enabled":true,"firstLogin":true}';
+const installation='0123456789abcdef0123456789abcdef';
+const standard='{"enabled":true}',off='{"enabled":false}';
+const sharing=JSON.stringify({enabled:true,firstLoginSetup:installation});
+const armed=JSON.stringify({enabled:true,firstLogin:installation});
 const record=JSON.stringify({version:1,owner,peer});
 const local=(process.platform==='win32' || process.getuid?.()===0) ? test.skip : test;
 function setup(t) {
@@ -26,7 +29,12 @@ function setup(t) {
 local('enrollment is opt-in, private and idempotent for each controller',t=>{
   const f=setup(t), grant=f.create();
   assert.equal(grant.read(),null);
+  assert.equal(grant.mode(),installation);
+  assert.equal(grant.disable(),true);
+  assert.equal(f.state(),standard);
   assert.equal(grant.disable(),false);
+  assert.throws(()=>grant.enable(peer));
+  grant.activate(installation);
   assert.deepEqual(fs.readdirSync(f.dir),['sharing.json']);
   const initial=fs.lstatSync(f.pref).ino;
   assert.equal(grant.enable(peer),peer);
@@ -48,8 +56,9 @@ local('enrollment is opt-in, private and idempotent for each controller',t=>{
   assert.deepEqual(grant.readAll(),[peer]);
   assert.equal(fs.readFileSync(f.file,'utf8'),record);
   assert.equal(grant.disable(),true);
-  assert.equal(f.state(),sharing);
+  assert.equal(f.state(),standard);
   assert.equal(grant.read(),null);
+  grant.activate(installation);
   assert.equal(grant.enable(other),other);
   assert.equal(grant.read(),other);
 });
@@ -86,6 +95,7 @@ local('Mac and Windows opt-ins are platform-bound and individually revocable',t=
 local('revocation still works after losing eligibility, trust or the previous owner identity',t=>{
   const f=setup(t);
   for (const pairing of [{id:owner,trusted:()=>[]},{...f.opts.pairing,id:other}]) {
+    if (!f.create().mode()) f.create().activate(installation);
     f.create().enable(peer);
     const stale=f.create({pairing,eligible:()=>false});
     assert.equal(stale.read(),null);
@@ -180,7 +190,7 @@ local('revocation disarms sharing even if unlink fails, so re-trusting the same 
   });
   assert.throws(()=>grant.disable(),/记录不可用/);
   mock.mock.restore();
-  assert.equal(f.state(),sharing);
+  assert.equal(f.state(),standard);
   assert.equal(grant.recordedPeer(),peer);
   assert.equal(grant.read(),null);
   const saved=f.opts.pairing.trusted;
@@ -190,6 +200,7 @@ local('revocation disarms sharing even if unlink fails, so re-trusting the same 
   assert.equal(f.create().read(),null);
   assert.equal(grant.disable(),true);
   assert.equal(grant.recordedPeer(),null);
+  grant.activate(installation);
   assert.equal(grant.enable(peer),peer);
 });
 
@@ -213,7 +224,7 @@ local('a failed marker update cannot prevent deleting the grant or leave a new g
   assert.equal(grant.recordedPeer(),null);
   assert.equal(f.state(),armed);
   assert.equal(grant.disable(),true);
-  assert.equal(f.state(),sharing);
+  assert.equal(f.state(),standard);
   fs.writeFileSync(f.pref,armed);
   assert.equal(grant.enable(other),other);
   assert.equal(grant.read(),other);
@@ -276,7 +287,7 @@ local('unreadable grants do not prevent independently revoking a previously enab
   fs.chmodSync(f.file,0o644);
   assert.equal(grant.recordedPeer(),null);
   assert.throws(()=>grant.disable(),/记录不可用/);
-  assert.equal(f.state(),sharing);
+  assert.equal(f.state(),standard);
   fs.chmodSync(f.file,0o600);
   assert.equal(grant.read(),null);
   assert.equal(grant.recordedPeer(),peer);

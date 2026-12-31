@@ -42,7 +42,7 @@ const std::string host(64,'a'), mac(64,'b'), alt(64,'c');
 const std::string binding="{\"version\":1,\"owner\":\""+host+"\",\"peer\":\""+mac+"\"}";
 const std::string peer="{\"id\":\""+mac+"\",\"name\":\"测试 / Mac 🖥\",\"platform\":\"darwin\"}";
 const std::string consent="{\"owner\":\""+host+"\",\"peers\":["+peer+"]}";
-const std::string filesOK[]={binding,"{\"enabled\":true,\"firstLogin\":true}",consent,"opaque-test-fixture"};
+const std::string filesOK[]={binding,"{\"enabled\":true,\"firstLogin\":\"0123456789abcdef0123456789abcdef\"}",consent,"opaque-test-fixture"};
 std::string fileName(File key) { return dir+names[key]; }
 void put(File key,const std::string &data) {
     Descriptor out(open(fileName(key).c_str(),O_WRONLY|O_CREAT|O_EXCL,0600));
@@ -142,6 +142,14 @@ int main(int argc,const char *argv[]) {
         deny(grant,"{\"version\":true,\"owner\":\""+host+"\",\"peer\":\""+mac+"\"}");
         deny(grant,"{\"version\":1,\"owner\":\""+mac+"\",\"peer\":\""+mac+"\"}");
         deny(grant,"{\"version\":1,\"owner\":\""+host+"\",\"peer\":\""+alt+"\"}");
+        deny(sharing,"{\"enabled\":true,\"firstLogin\":true}"); // old service authorization
+        deny(sharing,"{\"enabled\":true,\"firstLoginSetup\":\"0123456789abcdef0123456789abcdef\"}");
+        deny(sharing,"{\"enabled\":true,\"firstLogin\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}");
+        unsetenv("UNI_FIRST_LOGIN_INSTALL");
+        assert(![UREnrollment readCurrent]);
+        setenv("UNI_FIRST_LOGIN_INSTALL","bad",1);
+        assert(![UREnrollment readCurrent]);
+        setenv("UNI_FIRST_LOGIN_INSTALL","0123456789abcdef0123456789abcdef",1);
         deny(sharing,"{\"enabled\":true}"); // a normal sharing restart cannot revive a saved grant
         deny(sharing,"{\"enabled\":true,\"firstLogin\":false}");
         deny(sharing,"{\"enabled\":true,\"firstLogin\":1}");

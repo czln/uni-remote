@@ -18,6 +18,12 @@ test('an ordinary sharing toggle never re-enables an older first login grant',t=
   assert.equal(pref.read(),false);
   fs.writeFileSync(file,'{"enabled":true,"firstLogin":true}',{mode:0o600});
   assert(pref.read());
+  for (const name of ['firstLoginSetup','firstLogin']) {
+    fs.writeFileSync(file,JSON.stringify({enabled:true,[name]:'b'.repeat(32)}));
+    assert(pref.read());
+    fs.writeFileSync(file,JSON.stringify({enabled:true,[name]:'b'.repeat(31)}));
+    assert(!pref.read());
+  }
   pref.save(false);
   assert(!pref.read());
   pref.save(true);

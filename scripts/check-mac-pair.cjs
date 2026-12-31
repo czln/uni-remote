@@ -13,13 +13,35 @@ const options=[
   'ProxyCommand=none','ProxyJump=none','RequestTTY=no'
 ].flatMap(option=>['-o',option]);
 
+// Legacy and integrated installations use the same launch job label.
+// Both verification and ZIP deployment must agree on which copy is active.
+const remoteApp=String.raw`app="$HOME/Applications/Uni Remote.app"
+systemApp="/Applications/Uni Remote.app"
+# The standard app can already occupy the system path before provisioning.
+if [ -e "$systemApp" ] || [ -L "$systemApp" ]; then app="$systemApp"; fi
+job=/Library/LaunchAgents/local.uniremote.firstlogin.agent.plist
+if [ -e "$job" ] || [ -L "$job" ]; then
+  [ -f "$job" ] && [ ! -L "$job" ] || exit 20
+  program=$(/usr/bin/plutil -extract ProgramArguments.0 raw "$job") || exit 20
+  case "$program" in
+    "/Applications/Uni Remote.app/Contents/MacOS/Uni Remote")
+      [ "$(/usr/bin/plutil -extract ProgramArguments.1 raw "$job")" = --uni-login-window ] || exit 20
+      app="$systemApp";;
+    /Library/PrivilegedHelperTools/local.uniremote.firstlogin/UniLoginAgent.app/Contents/MacOS/UniLoginAgent) ;;
+    *) exit 20;;
+  esac
+fi`;
+
 // Run the same fixed, read-only program on both Macs. No user input is
 // interpolated into this script. Only non-sensitive, typed fields leave it.
 const probe=String.raw`set -eu
 export LC_ALL=C
 case "$1" in
   local) app="$PWD/dist/Uni Remote.app";;
-  remote) app="$HOME/Applications/Uni Remote.app";;
+  applications) app="/Applications/Uni Remote.app";;
+  remote)
+    ${remoteApp}
+    ;;
   *) exit 20;;
 esac
 plist="$app/Contents/Info.plist"
@@ -91,14 +113,14 @@ function validTarget(value,lan=allowed) {
   return !!match && privateIP(match[1]) && lan(match[1])===true;
 }
 
-function readProbe(target,mode,run,expected) {
+function readProbe(target,mode,run,expected,localApplications=false) {
   const side=target?'远端':'本机';
   try {
     // Optional arguments can only be the already validated hexadecimal
     // signature and helper digest. No paths or flags come from the peer.
     const pins=expected ? [expected.hash,expected.tool] : [];
     const args=target?[...options,'--',target,['/bin/sh -s -- remote',mode,...pins].join(' ')]
-      :['-s','--','local',mode,...pins];
+      :['-s','--',localApplications?'applications':'local',mode,...pins];
     return run(target?'/usr/bin/ssh':'/bin/sh',args,{cwd:root,input:probe,encoding:'utf8',
       stdio:['pipe','pipe','pipe'],timeout:20000,maxBuffer:32768});
   } catch(error) {
@@ -107,9 +129,9 @@ function readProbe(target,mode,run,expected) {
   }
 }
 
-function inspect(target,mode,run) {
+function inspect(target,mode,run,localApplications=false) {
   const side=target?'远端':'本机';
-  let out=readProbe(target,mode,run);
+  let out=readProbe(target,mode,run,undefined,localApplications);
   let tool;
   if (mode==='output') {
     if (!/^[a-f0-9]{64}\t/.test(out)) throw new GateError(side+'显示状态工具标识无效。');
@@ -120,8 +142,8 @@ function inspect(target,mode,run) {
   return {version:record[1],source:record[2],hash:record[3],tool};
 }
 
-function readOutput(target,run,pins) {
-  const response=readProbe(target,'output',run,pins);
+function readOutput(target,run,pins,localApplications=false) {
+  const response=readProbe(target,'output',run,pins,localApplications);
   const fields=/^\{"state":([0-4]),"external":([0-3]),"canCapture":(true|false),"canChangeLayout":(true|false),"bare":(true|false)\}\n$/.exec(response);
   if (!fields || (fields[1]==='1')!==(fields[3]==='true') ||
       ((!['1','3'].includes(fields[1]) || fields[2]!=='1') && fields[4]==='true') ||
@@ -138,21 +160,22 @@ function checkPair(args,{run=execFileSync,lan=allowed,version=require('../packag
     identity=()=>require('./build-identity.cjs').buildIdentity(root)}={}) {
   const output=args.includes('--output-policy');
   const installed=args.includes('--installed-only');
-  const [target]=args.filter(arg=>!['--installed-only','--output-policy'].includes(arg));
-  if((installed && output) || args.length!==((installed || output)?2:1) || !validTarget(target,lan))
-    throw new GateError('请指定一个 SSH 别名或 用户名@同网段私有IPv4地址，可选 --installed-only 或 --output-policy。');
+  const localApplications=args.includes('--local-applications');
+  const [target]=args.filter(arg=>!['--installed-only','--output-policy','--local-applications'].includes(arg));
+  if((installed && output) || args.length!==1+Number(installed || output)+Number(localApplications) || !validTarget(target,lan))
+    throw new GateError('请指定一个 SSH 别名或 用户名@同网段私有IPv4地址，可选 --local-applications 及 --installed-only 或 --output-policy。');
   const mode=output?'output':installed?'installed':'running';
   const expected=identity();
-  const local=inspect(null,mode,run);
+  const local=inspect(null,mode,run,localApplications);
   if(local.version!==version || local.source!==expected) throw new GateError('本机安装包与当前源码不符，请重新构建并更新。');
   const remote=inspect(target,mode,run);
   if(remote.version!==version || remote.source!==expected || remote.hash!==local.hash || remote.tool!==local.tool)
     throw new GateError('远端与本机不是同一份最新签名构建，请同步更新。');
-  const after=inspect(null,mode,run);
+  const after=inspect(null,mode,run,localApplications);
   if(identity()!==expected || after.hash!==local.hash || after.source!==expected || after.version!==version || after.tool!==local.tool)
     throw new GateError('检查期间源码或本机应用发生变化，请重新核验。');
   if (output) {
-    const localState=readOutput(null,run,local);
+    const localState=readOutput(null,run,local,localApplications);
     const remoteState=readOutput(target,run,local);
     if (identity()!==expected) throw new GateError('检查期间源码发生变化，请重新核验。');
     return {ready:false,message:'双端 '+version+' 同版签名工具只读检查。\n本机'+localState+'。\n远端'+remoteState+
@@ -171,4 +194,4 @@ if(require.main===module) {
     process.exitCode=1;
   }
 }
-module.exports={checkPair,validTarget,sshOptions:Object.freeze([...options])};
+module.exports={checkPair,validTarget,remoteApp,sshOptions:Object.freeze([...options])};
