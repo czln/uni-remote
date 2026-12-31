@@ -159,6 +159,25 @@ test('headless power is acquired before the short assertion ends and never after
   assert.deepEqual(refused.calls,[]);
 });
 
+test('a cancelled handoff keeps power until headless retirement even after the active route is cleared',async()=>{
+  const stopped=[];
+  const power=createSessionPower({start:()=>7,stop:id=>stopped.push(id)});
+  const restoring=Promise.withResolvers();
+  power.start('prevent-display-sleep','headless');
+  // The stream ended before the desktop became available. No route at stop.
+  power.stop(restoring.promise);
+  assert.deepEqual(stopped,[]);
+  restoring.resolve();
+  await restoring.promise;
+  assert.deepEqual(stopped,[7]);
+
+  // Reusing the same assertion on a physical output must replace its policy.
+  power.start('prevent-display-sleep','headless');
+  power.start('prevent-display-sleep','physical');
+  power.stop(new Promise(()=>{}));
+  assert.deepEqual(stopped,[7,7]);
+});
+
 test('a late display restore cannot drop the successor power assertion across unlock or reconnect',async()=>{
   const events=[];
   let id=0;
@@ -166,11 +185,11 @@ test('a late display restore cannot drop the successor power assertion across un
     start(type){events.push(type);return id++;},stop(token){events.push(token);}
   });
   const first=Promise.withResolvers();
-  power.start('prevent-display-sleep');
-  power.start('prevent-display-sleep'); // In-place unlock.
+  power.start('prevent-display-sleep','headless');
+  power.start('prevent-display-sleep','headless'); // In-place unlock.
   power.stop(first.promise);
   assert.deepEqual(events,['prevent-display-sleep']);
-  power.start('prevent-display-sleep'); // Quick reconnect.
+  power.start('prevent-display-sleep','headless'); // Quick reconnect.
   first.resolve(true);
   await first.promise;
   assert.deepEqual(events,['prevent-display-sleep']);
