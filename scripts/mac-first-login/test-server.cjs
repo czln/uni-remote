@@ -129,6 +129,8 @@ async function fixture(test,application=false) {
     }
     async function control({client=viewer,known=true,display=true}={}) {
       const s=await dial(protocol,client);
+      let closeError;
+      s.once('error',error=>{closeError=error.code;});
       const q=[];
       let line='';
       s.setEncoding('utf8');
@@ -151,6 +153,7 @@ async function fixture(test,application=false) {
         await until(()=>s.closed,'control close for '+label,ms);
         assert.equal(q.length,0,'unexpected response or transition');
         assert.equal(line.length,0);
+        return closeError;
       };
       const next=async()=>{
         await until(()=>q.length || s.closed,'control response');
@@ -199,14 +202,14 @@ async function fixture(test,application=false) {
       };
       return {send,next,barrier,closed,prepare,connectMedia,open,bye:()=>s.write(encode({type:'bye'}))};
     }
-    await test({control,unknown,expect,dial,markers,command:c=>child.stdio[3].write(c),
+    await test({control,unknown,expect,dial,markers,ended,command:c=>child.stdio[3].write(c),
       pairing:viewer.pairing,hostPin:host.pin,port,receiveFrame,valid:viewer.valid,revoke:viewer.revoke,
       desktop:other=>desktopFixture(host,viewer.pin,port,other)});
     await expect('END',9000);
     const [code,signal]=await done;
     assert.equal(signal,null);
     assert.equal(code,0);
-    assert.equal(markers.length,0);
+    assert.deepEqual(markers,[]);
   } finally {
     for (const s of sockets) s.destroy();
     lines.close();
@@ -297,7 +300,7 @@ async function applicationClient({pairing,hostPin,port,expect,command,receiveFra
   }
 }
 
-// The mock desktop process starts *after* the broker is gone. It reuses
+// The mock desktop starts after the broker stops serving, during cleanup. It reuses
 // only its own synthetic certificate in the fresh build's private directory.
 // The listener and both controller guards reject every non-loopback address.
 async function desktopFixture(host,viewerPin,port,changedIdentity) {
@@ -335,7 +338,7 @@ async function desktopFixture(host,viewerPin,port,changedIdentity) {
   }};
 }
 
-async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,desktop,valid,revoke},outcome,nearFps=0) {
+async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers,ended,desktop,valid,revoke},outcome,nearFps=0) {
   const host='127.0.0.1';
   const quality=nearFps ? {width:3520,height:1980,fps:nearFps,virtual:true} :
     {width:3840,height:2160,fps:120,virtual:true};
@@ -393,6 +396,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
     // Keep the port closed for one genuine TCP refusal, then start an
     // independent loopback desktop. No other address may be tried.
     await until(()=>dials[1]?.connectionRefused && controller.active?.waiting,'first desktop retry');
+    assert(!ended(),'the broker must close the listener before leaving network cleanup to the OS');
     assert.equal(state.session.phase,'handoff');
     controller.command(loginId,'input',move.event);
     if (outcome==='cancel') {
@@ -419,6 +423,7 @@ async function handoff({pairing,hostPin,port,expect,command,receiveFrame,markers
       return;
     }
     service=await desktop(outcome==='changed');
+    assert(!ended(),'the desktop should be able to bind while the retired broker is still alive');
     await until(()=>!state.session || receivers.length===2,'fresh desktop TLS',4500);
     assert(!phases.includes('pairing'));
     assert.equal(dials.length,3);
@@ -617,7 +622,8 @@ async function run() {
     command('O');await expect('OWNER');
     assert.deepEqual(await notice.next(),{type:'message',payload:{type:'consoleReady'}});
     notice.send({type:'consoleConfirmed'});
-    await notice.closed();
+    // Keep the client write side open so a server FIN cannot pass as a reset.
+    assert.equal(await notice.closed(),'ECONNRESET','discard the acknowledged login connection');
     console.log('PASS notice dismissal keeps both links, fences input until fresh ACK, then allows login and verified handoff');
   });
   await fixture(delayedStartup);
@@ -641,7 +647,9 @@ async function run() {
     duplicate.write(encode(hello));
     await until(()=>duplicate.closed,'second controller');
     await first.barrier();
-    first.bye();await first.closed();await expect('CANCELLED');
+    first.bye();
+    assert.equal(await first.closed(),'ECONNRESET','a cancelled attempt must also release the login port');
+    await expect('CANCELLED');
     console.log('PASS only opted-in pinned peer, firstLogin consent, cancellation');
     for (const invalid of [{authentication:false},{stats:true},{settings:{...start.settings,virtual:true}},
       {settings:{...start.settings,fps:60}}, {loginDisplay:true},
@@ -769,7 +777,7 @@ async function run() {
     command('O');await expect('OWNER');
     // Neither the console signal nor a window loss qualifies a session
     // which never reached the viewer-confirmed watching phase.
-    command('G');
+    command('G');await expect('GONE');
     await c.closed();
     await until(()=>video.closed,'early surface teardown');
     console.log('PASS no handoff before viewer readiness');

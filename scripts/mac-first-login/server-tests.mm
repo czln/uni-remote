@@ -59,7 +59,7 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 - (void)planPreview:(preview::Strategy)strategy replace:(BOOL)replace;
 - (void)checkPreview;
 #endif
-- (void)finish;
+- (void)finishAfter:(dispatch_time_t)exitAfter;
 - (void)disconnect;
 - (void)holdNext;
 - (void)finishHeld;
@@ -72,6 +72,7 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 
 @implementation FixtureSurface {
     uint64_t _current,_closed;
+    dispatch_time_t _exitAfter;
     int _source;
     bool _started,_delayed,_denyPrepare,_denyInput,_ending,_notice;
     uint64_t _noticeFloor;
@@ -282,11 +283,12 @@ extern "C" bool URFirstTestConsoleOwner(void) {
 
 // A close sent by the server during shutdown is one-way. Do not terminate
 // the fixture before the simulated agent has processed it and closed its fd.
-- (void)finish {
+- (void)finishAfter:(dispatch_time_t)exitAfter {
     dispatch_assert_queue(dispatch_get_main_queue());
-    if (_current) { _ending=true;return; }
+    if (_current) { _ending=true;_exitAfter=exitAfter;return; }
     mark("END");
-    exit(0);
+    if (exitAfter==DISPATCH_TIME_NOW) exit(0);
+    dispatch_after(exitAfter,dispatch_get_main_queue(),^{ exit(0); });
 }
 - (void)disconnect {
     if (!_current) return;
@@ -300,7 +302,7 @@ extern "C" bool URFirstTestConsoleOwner(void) {
     _notice=false;
     _noticeFloor=0;
     _denyInput=false;
-    if (_ending) [self finish];
+    if (_ending) [self finishAfter:_exitAfter];
 }
 - (void)close:(uint64_t)session {
     assert(session>_closed && (!_current || _current==session));
@@ -327,7 +329,7 @@ int main(int argc,char **) {
         id<URFirstSurface> remote=surface;
 #endif
         URFirstServer *server=[[URFirstServer alloc] initWithAccess:grant surface:remote
-            ended:^{ [surface finish]; }];
+            ended:^(dispatch_time_t exitAfter) { [surface finishAfter:exitAfter]; }];
         assert(server);
         static dispatch_source_t commands;
         commands=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,3,0,dispatch_get_main_queue());
@@ -365,9 +367,11 @@ int main(int argc,char **) {
             }
             else if (event=='G') {
                 dispatch_block_t gone=^{
+                    // surfaceGone may synchronously end a session which
+                    // never confirmed a preview. Report its cause first.
+                    mark("GONE");
                     [server surfaceGone];
                     [surface disconnect];
-                    mark("GONE");
                 };
 #if UR_TEST_ANONYMOUS_XPC
                 [bridge invalidateAgent:gone];
