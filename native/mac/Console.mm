@@ -5,6 +5,12 @@
 #import <Security/Security.h>
 #include <atomic>
 #include "OutputPower.h"
+#ifdef UR_SYSTEM_LOGIN_ONLY
+#include "first-login/LoginConsole.hpp"
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)
 namespace {
 #ifndef UR_SYSTEM_LOGIN_ONLY
@@ -38,20 +44,34 @@ UR_CONSOLE int ur_console_flags() {
         return flags;
     }
 }
-bool ur_console_matches(bool authentication) {
 #ifdef UR_SYSTEM_LOGIN_ONLY
-    // A privileged LoginWindow process has exactly one legal target and
-    // never inherits authority over the Aqua desktop after a login.
-    if (!authentication || getuid()!=0 || geteuid()!=0) return false;
+preview::Console ur::login::currentLoginConsole() {
     @autoreleasepool {
         NSDictionary *dict=CFBridgingRelease(CGSessionCopyCurrentDictionary());
         id console=dict[(__bridge id)kCGSessionOnConsoleKey];
         id done=dict[(__bridge id)kCGSessionLoginDoneKey];
-        id uid=dict[(__bridge id)kCGSessionUserIDKey];
-        return console==(__bridge id)kCFBooleanTrue && done==(__bridge id)kCFBooleanFalse &&
-            [uid isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)uid)==CFNumberGetTypeID() &&
-            [uid longLongValue]==0;
+        NSNumber *uid=dict[(__bridge id)kCGSessionUserIDKey];
+        struct stat device{};
+        if (!uid || CFGetTypeID((__bridge CFTypeRef)uid)!=CFNumberGetTypeID() ||
+            CFNumberIsFloatType((__bridge CFNumberRef)uid) || uid.longLongValue<0 ||
+            uid.unsignedLongLongValue>=UINT32_MAX || lstat("/dev/console",&device) ||
+            !S_ISCHR(device.st_mode)) return {};
+        // Resolve this specific system account. No general system UID range
+        // or ordinary logged-in account is evidence of a login window.
+        static const uid_t windowServer=[]() -> uid_t {
+            struct passwd entry{},*result=nullptr;
+            char buffer[16384];
+            if (getpwnam_r("_windowserver",&entry,buffer,sizeof(buffer),&result) || !result) return 0;
+            return result->pw_uid;
+        }();
+        return loginConsole(console==(__bridge id)kCFBooleanTrue,done!=(__bridge id)kCFBooleanFalse,
+                            uid.unsignedIntValue,getuid(),geteuid(),device.st_uid,windowServer);
     }
+}
+#endif
+bool ur_console_matches(bool authentication) {
+#ifdef UR_SYSTEM_LOGIN_ONLY
+    return authentication && ur::login::currentLoginConsole().matches(preview::Role::loginWindow);
 #else
     int flags=ur_console_flags();
     return (flags&7)==7 && bool(flags&8)==authentication;

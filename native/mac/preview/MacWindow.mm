@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <vector>
 #ifdef UR_SYSTEM_LOGIN_ONLY
+#include "../first-login/LoginConsole.hpp"
 #include "../first-login/NoticeTransition.hpp"
 #include <pwd.h>
 #endif
@@ -28,6 +29,9 @@ std::optional<bool> boolean(id value) {
 }
 
 Console consoleState() {
+#ifdef UR_SYSTEM_LOGIN_ONLY
+    return ur::login::currentLoginConsole();
+#else
     NSDictionary *info=CFBridgingRelease(CGSessionCopyCurrentDictionary());
     auto on=boolean(info[(__bridge id)kCGSessionOnConsoleKey]);
     auto done=boolean(info[(__bridge id)kCGSessionLoginDoneKey]);
@@ -38,6 +42,7 @@ Console consoleState() {
     // An optional observation also used in Console.mm. A missing lock flag
     // cannot identify a locked Aqua session or prove that it unlocked.
     return {*on,*done,boolean(info[@"CGSSessionScreenIsLocked"]),uid.unsignedIntValue,getuid()};
+#endif
 }
 
 bool appleSigned(pid_t pid,CFStringRef requirement) {
@@ -197,7 +202,8 @@ extern "C" __attribute__((visibility("default"))) int ur_preview_topology() {
 int checkBoundWindow(const Source& expected) {
     if (expected.output ? !URDrawableTarget(expected.output->id) : !URCanUseExistingOutput()) return -25;
     const auto console=consoleState();
-    if (!console.matches(expected.role) || console.uid!=expected.uid) return -1;
+    if (!console.matches(expected.role) || console.uid!=expected.uid ||
+        console.sessionOwner!=expected.sessionOwner) return -1;
     if (!CGPreflightScreenCaptureAccess()) return -2;
     if (!verifiedOwner(expected.window.pid,expected.window.owner,expected.role,expected.strategy)) return -20;
     if (expected.role==Role::loginWindow && (!expected.output ||

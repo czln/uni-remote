@@ -15,6 +15,9 @@ struct Console {
     bool onConsole, loginDone;
     std::optional<bool> locked;
     uint32_t uid, agent;
+    // A boot-time LoginWindow may belong to WindowServer in Quartz while
+    // both the privileged process and the console device still belong to root.
+    uint32_t sessionOwner=uid;
     bool matches(Role role) const {
         if (!onConsole || agent!=uid) return false;
         if (role==Role::loginWindow) return agent==0 && !loginDone;
@@ -117,6 +120,7 @@ struct Source {
     std::optional<Output> output;
     Window window;
     Strategy strategy=Strategy::singleWindow;
+    uint32_t sessionOwner=uid;
     bool operator==(const Source&) const=default;
 };
 enum class Reason { candidate, wrongSession, noPermission, missingInventory, noOutput, noWindow, ambiguous };
@@ -137,7 +141,7 @@ inline Result choose(Role role,Console console,std::span<const Output> outputs,
         for (const auto& w:windows) {
             if (!w.eligible(role,strategy) || !allowedOwner(w.owner,role,strategy)) continue;
             if (found) return {Reason::ambiguous,{}};
-            found=Source{role,console.uid,{},w};
+            found=Source{role,console.uid,{},w,strategy,console.sessionOwner};
         }
     } else if (strategy==Strategy::existingOutput || strategy==Strategy::currentMain) {
         for (const auto& output:outputs) {
@@ -147,7 +151,7 @@ inline Result choose(Role role,Console console,std::span<const Output> outputs,
             for (const auto& w:windows) {
                 if (!w.eligible(role,strategy) || !allowedOwner(w.owner,role,strategy) || w.bounds!=output.bounds) continue;
                 if (found) return {Reason::ambiguous,{}};
-                found=Source{role,console.uid,output,w,strategy};
+                found=Source{role,console.uid,output,w,strategy,console.sessionOwner};
             }
         }
     }
