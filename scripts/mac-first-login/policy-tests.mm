@@ -1,6 +1,7 @@
 // Deterministic in-memory state machines. No service, window or OS input.
 #include "LoginInput.hpp"
 #include "LoginClick.hpp"
+#include "LoginConsole.hpp"
 #include "NoticeTransition.hpp"
 #include "LocalNetwork.hpp"
 #include "Phase.hpp"
@@ -26,6 +27,19 @@ static void loginSurfaces() {
     };
     const auto selected=select(agent);
     assert(selected.source && selected.source->window==agent && selected.source->output==output);
+    const auto boot=loginConsole(true,false,88,0,0,0,88);
+    const auto afterLogout=loginConsole(true,false,0,0,0,0,88);
+    assert(boot.matches(Role::loginWindow) && !boot.matches(Role::lockedAqua));
+    assert(afterLogout.matches(Role::loginWindow) && !afterLogout.matches(Role::lockedAqua));
+    auto initial=choose(Role::loginWindow,boot,{&output,1},{&agent,1},Strategy::currentMain);
+    assert(initial.source && initial.source->uid==0 && initial.source->sessionOwner==88);
+    assert(initial.source!=selected.source);
+    for (auto invalid : {loginConsole(false,false,88,0,0,0,88),loginConsole(true,true,88,0,0,0,88),
+                         loginConsole(true,false,88,501,0,0,88),loginConsole(true,false,88,0,501,0,88),
+                         loginConsole(true,false,88,0,0,501,88),loginConsole(true,false,88,0,0,0,0),
+                         loginConsole(true,false,89,0,0,0,88),loginConsole(true,false,501,0,0,0,501),
+                         loginConsole(true,false,0,0,0,501,88)})
+        assert(!invalid.matches(Role::loginWindow) && !invalid.matches(Role::lockedAqua));
     assert(select(agent,Strategy::existingOutput).source);
     assert(select(original).source);
     assert(!select(agent,Strategy::singleWindow).source);

@@ -437,7 +437,14 @@ int URLoginWindowMain() {
         for (int attempt=0;attempt<150 && !ur_console_matches(true);attempt++) {
             [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.1]];
         }
-        if (!permitted()) return 77;
+        if (!ur_console_matches(true)) {
+            os_log_error(OS_LOG_DEFAULT,"Uni Remote login startup stopped: system console not confirmed");
+            return 77;
+        }
+        if (!permitted()) {
+            os_log_error(OS_LOG_DEFAULT,"Uni Remote login startup stopped: permissions or console changed");
+            return 77;
+        }
         URLoginAgent *agent=[URLoginAgent new];
         [agent run];
         [NSApp run];
