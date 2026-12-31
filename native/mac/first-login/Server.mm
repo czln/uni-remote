@@ -64,7 +64,8 @@ bool permitted(LAN local,uint32_t peer) {
     NSUUID *_wakeChallenge;
     uint32_t _requestedMode;
     id<URFirstSurface> _surface;
-    dispatch_block_t _ended;
+    URServerEnded _ended;
+    dispatch_time_t _exitAfter;
     dispatch_source_t _timer;
     NSMutableDictionary<NSNumber *,nw_listener_t> *_listeners;
     NSMutableSet<nw_connection_t> *_pending;
@@ -81,7 +82,7 @@ bool permitted(LAN local,uint32_t peer) {
     unsigned _inflight,_sends;
     bool _leaving,_closed,_closing;
 }
-- (instancetype)initWithAccess:(UREnrollment *)grant surface:(id<URFirstSurface>)surface ended:(dispatch_block_t)ended {
+- (instancetype)initWithAccess:(UREnrollment *)grant surface:(id<URFirstSurface>)surface ended:(URServerEnded)ended {
     if (!grant || !surface || !ended || getuid()!=geteuid() || getuid()<501) return nil;
     if ((self=[super init])) {
         _grant=grant;
@@ -95,16 +96,23 @@ bool permitted(LAN local,uint32_t peer) {
     return self;
 }
 
+// A server FIN on either login channel can reserve the LAN port for ~30 s.
+// Even after a reset, exiting as soon as NW reports "cancelled" can strand
+// the flow for the same interval. Allow two seconds for kernel cleanup in
+// parallel with desktop startup. This never keeps a listener or session open.
+- (void)discard:(nw_connection_t)socket {
+    if (!socket) return;
+    nw_connection_force_cancel(socket);
+    _exitAfter=dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC);
+}
+
 - (void)stopMedia {
     [_relay stop];
     _relay=nil;
     [_pipe closeAndReturnError:nil];
     _pipe=nil;
-    // The pre-login video is no longer displayable. A graceful, server-first
-    // FIN can keep the shared port reserved for ~30s on a LAN interface,
-    // preventing the desktop app from taking over. Discard only this stream.
     // The authenticated control link still carries the console confirmation.
-    if (_video) nw_connection_force_cancel(_video);
+    [self discard:_video];
     _video=nil;
     _proof=nil;
     _inflight=0;
@@ -115,7 +123,10 @@ bool permitted(LAN local,uint32_t peer) {
     _session.reset();
     [self stopMedia];
     if (ticket) [_surface close:ticket];
-    if (_control) nw_connection_cancel(_control);
+    // Only an explicit failure has a final reply to deliver. On successful
+    // handoff the peer has already acknowledged consoleReady before shutdown.
+    if (_control && _closing) nw_connection_cancel(_control);
+    else [self discard:_control];
     _control=nil;
     _controller=nil;
     _wakeChallenge=nil;
@@ -132,7 +143,7 @@ bool permitted(LAN local,uint32_t peer) {
     [_listeners removeAllObjects];
     _bound.clear();
     [_ready removeAllObjects];
-    for (nw_connection_t socket in _pending) nw_connection_cancel(socket);
+    for (nw_connection_t socket in _pending) [self discard:socket];
     [_pending removeAllObjects];
 }
 
@@ -145,9 +156,9 @@ bool permitted(LAN local,uint32_t peer) {
     [self drop];
     _surface=nil;
     _grant=nil;
-    dispatch_block_t ended=_ended;
+    URServerEnded ended=_ended;
     _ended=nil;
-    if (ended) ended();
+    if (ended) ended(_exitAfter);
 }
 
 - (void)surfaceGone {

@@ -15,10 +15,15 @@
     NSXPCListener *_listener;
 }
 
-- (void)end {
+- (void)endAfter:(dispatch_time_t)exitAfter {
     [_listener invalidate];
     [_connection invalidate];
-    exit(0);
+    if (exitAfter==DISPATCH_TIME_NOW) exit(0);
+    dispatch_after(exitAfter,dispatch_get_main_queue(),^{ exit(0); });
+}
+
+- (void)end {
+    [self endAfter:DISPATCH_TIME_NOW];
 }
 
 - (void)start {
@@ -70,7 +75,9 @@
                 if (broker) [broker->_server surfaceGone];
             });
         }];
-        self->_server=[[URFirstServer alloc] initWithAccess:grant surface:remote ended:^{ [weakSelf end]; }];
+        self->_server=[[URFirstServer alloc] initWithAccess:grant surface:remote ended:^(dispatch_time_t exitAfter) {
+            [weakSelf endAfter:exitAfter];
+        }];
         if (!self->_server) {reply(NO);[self end];return;}
         reply(YES);
         [self->_server start];
