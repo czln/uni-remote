@@ -2,6 +2,7 @@
 #include "LoginInput.hpp"
 #include "LoginClick.hpp"
 #include "LoginConsole.hpp"
+#include "BrokerLifetime.hpp"
 #include "NoticeTransition.hpp"
 #include "LocalNetwork.hpp"
 #include "Phase.hpp"
@@ -315,6 +316,22 @@ static void transitions() {
     assert(state.heard(1001));
 }
 
+static void brokerLifetime() {
+    BrokerLifetime state;
+    assert(!state.remaining(0));
+    state.discarded(200);
+    assert(state.remaining(201)==1999);
+    state.discarded(900);
+    assert(state.remaining(2200)==700);
+    assert(!state.remaining(2900) && !state.until);
+    assert(!state.remaining(30000));
+    assert(BrokerLifetime::canRetry(1,false,1000,10000000));
+    assert(!BrokerLifetime::canRetry(2,false,1000,10000000));
+    assert(!BrokerLifetime::canRetry(1,true,1000,10000000));
+    assert(!BrokerLifetime::canRetry(1,false,8000000,10000000));
+    assert(!BrokerLifetime::canRetry(1,false,11000000,10000000));
+}
+
 static void inputs() {
     // Record only abstract actions with dummy, non-textual controls.
     std::vector<std::tuple<URAction,bool,bool>> seen;
@@ -368,7 +385,7 @@ static void confirmations() {
 
 int main() {
     @autoreleasepool {
-        loginSurfaces();noticeInput();sessionClicks();network();transitions();inputs();confirmations();
+        loginSurfaces();noticeInput();sessionClicks();network();transitions();brokerLifetime();inputs();confirmations();
         puts("PASS: login surfaces, notice dismissal, stale input, click routing, private LAN, session transitions, input release and confirmation timestamps");
     }
 }
