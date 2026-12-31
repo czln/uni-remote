@@ -18,6 +18,15 @@ void checkJobs(NSString *team,NSData *appHash,NSData *brokerHash,NSData *brokerD
     NSDictionary *agent=parse(test[agentFile]),*broker=parse(test[brokerFile]);
     assert(jobMatches(agent,true,team,user) && jobMatches(broker,false,team,user));
     assert(ours(agent,true,user) && ours(broker,false,user));
+    assert(recognizedJobs(@{},user));
+    assert(recognizedJobs(@{agentFile:test[agentFile]},user));
+    assert(recognizedJobs(@{brokerFile:test[brokerFile]},user));
+    assert(recognizedJobs(@{agentFile:test[agentFile],brokerFile:test[brokerFile]},user));
+    assert(!recognizedJobs(test,@"other"));
+    assert(!recognizedJobs(@{brokerFile:test[agentFile]},user));
+    assert(!recognizedJobs(@{agentFile:[NSData data]},user));
+    assert(!jobMatches(broker,false,@"BAD0000001",user));
+    assert(!jobMatches(agent,true,@"BAD0000001",user));
     assert(!ours(broker,false,@"other"));
     assert(!ours(agent,false,user));
     assert(!ours(@{@"Label":agentLabel,@"ProgramArguments":@[@"/tmp/unknown"],@"LimitLoadToSessionType":@"LoginWindow"},true,user));
@@ -62,12 +71,27 @@ void checkACL(NSString *path) {
     acl_free(acl);
 }
 void checkFiles() {
+    assert(prepareHelperDirectories(@"absent/helpers",true));
+    assert(absent(@"absent"));
+    assert(!symlink("missing","untrusted"));
+    assert(!prepareHelperDirectories(@"untrusted/helpers",true));
+    assert(!unlink("untrusted"));
     assert(!mkdir("fixture",0700));
     NSString *path=@"fixture/job";
     NSData *data=[@"test" dataUsingEncoding:NSUTF8StringEncoding];
     assert(publishFile(path,data,0644));
     assert([readSmall(path) isEqual:data]);
     assert(inspect(@"fixture"));
+    FD tree(open("fixture",readFlags|O_DIRECTORY));
+    struct stat root{};
+    assert(!fstat(tree.value,&root) && sameBundle(@"fixture",root));
+    assert(sealNode(tree.value,getuid(),root.st_dev,true,false));
+    assert(!rename("fixture","original"));
+    assert(!mkdir("fixture",0700) && !sameBundle(@"fixture",root));
+    assert(!rmdir("fixture") && !rename("original","fixture"));
+    assert(!mkfifo("fixture/added",0600));
+    assert(!sealNode(tree.value,getuid(),root.st_dev,true,false));
+    assert(!unlink("fixture/added"));
     checkACL(path);
     assert(!chmod("fixture",0775));
     assert(!chmod("fixture/job",0664));
@@ -106,6 +130,10 @@ void checkSigned(NSString *app,NSString *source,NSString *team) {
     assert(!checkedCode(source,team,true));
     assert(!checkedCode(app,team,false));
     assert(!checkedCode(app,@"BAD0000001",true));
+    assert(!checkedCode(source,@"BAD0000001",false));
+    assert(!checkedCode(source,nil,false));
+    assert([inspectCode(source,nil,Inspection::retiringBroker) isEqual:brokerHash]);
+    assert(!inspectCode(app,nil,Inspection::retiringBroker));
     checkJobs(team,appHash,brokerHash,readSmall(source));
 }
 }

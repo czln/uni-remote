@@ -70,20 +70,26 @@ NSString *setupTeam(NSString **source) {
     return team;
 }
 
-// Only the signed, running build is eligible. Never run anything from the
-// application during setup, including its desktop JavaScript or native tools.
-NSData *checkedCode(NSString *path,NSString *team,bool app) {
+// Never execute the inspected code. Retirement recognizes a protected old
+// Broker without making its signing team or its certificate a new trust anchor.
+enum class Inspection { desktop, broker, retiringBroker };
+NSData *inspectCode(NSString *path,NSString *team,Inspection purpose) {
+    const bool app=purpose==Inspection::desktop;
+    const bool retiring=purpose==Inspection::retiringBroker;
+    if (retiring ? team!=nil : !teamID(team)) return nil;
     NSURL *url=[NSURL fileURLWithPath:path isDirectory:app];
     SecStaticCodeRef code=nullptr;
     if (SecStaticCodeCreateWithPath((__bridge CFURLRef)url,kSecCSDefaultFlags,&code)) return nil;
     auto rule=compileRule(identityRule(app?desktopID:brokerID,team));
-    const bool valid=rule && SecStaticCodeCheckValidity(code,staticFlags,rule)==errSecSuccess;
+    const SecCSFlags flags=retiring ? staticFlags & ~kSecCSConsiderExpiration : staticFlags;
+    const bool valid=rule && SecStaticCodeCheckValidity(code,flags,rule)==errSecSuccess;
     NSDictionary *info=valid?signingInfo(code):nil;
     if (rule) CFRelease(rule);
     CFRelease(code);
     NSURL *executable=info[(__bridge id)kSecCodeInfoMainExecutable];
     NSData *hash=info[(__bridge id)kSecCodeInfoUnique];
-    if (!hardened(info,app) || ![hash isKindOfClass:NSData.class] || hash.length!=20 ||
+    if (!hardened(info,app) || !teamID(info[(__bridge id)kSecCodeInfoTeamIdentifier]) ||
+        ![hash isKindOfClass:NSData.class] || hash.length!=20 ||
         ![executable isKindOfClass:NSURL.class] || ![executable.path isEqual:app?[path stringByAppendingPathComponent:@"Contents/MacOS/Uni Remote"]:path])
         return nil;
     if (app) {
@@ -92,6 +98,10 @@ NSData *checkedCode(NSString *path,NSString *team,bool app) {
             ![plist[@"CFBundleIdentifier"] isEqual:desktopID] || ![plist[@"CFBundleExecutable"] isEqual:@"Uni Remote"]) return nil;
     }
     return hash;
+}
+
+NSData *checkedCode(NSString *path,NSString *team,bool app) {
+    return inspectCode(path,team,app?Inspection::desktop:Inspection::broker);
 }
 
 bool matchingBroker(NSData *digest) {
@@ -122,7 +132,9 @@ bool sealNode(int fd,uid_t owner,dev_t device,bool directory,bool apply,unsigned
             fstat(fd,&st) || !safeMetadata(st,directory,false) || !ur::login::noAdditionalGrants(fd)) return false;
     }
     if (!directory) return true;
-    int copy=dup(fd);
+    // Preflight and apply may share the same directory descriptor. dup()
+    // would also share its readdir offset and could skip the entire second pass.
+    int copy=openat(fd,".",readFlags|O_DIRECTORY);
     if (copy<0) return false;
     DIR *children=fdopendir(copy);
     if (!children) {close(copy);return false;}
@@ -145,15 +157,24 @@ bool sealNode(int fd,uid_t owner,dev_t device,bool directory,bool apply,unsigned
     return ok;
 }
 
-bool sealApplication(uid_t owner,NSString *team,NSData *hash) {
-    for (bool apply : {false,true}) {
-        FD bundle(open(agentBundle.fileSystemRepresentation,readFlags|O_DIRECTORY));
-        struct stat source{},parent{};
-        if (!sameConsole(owner) || bundle.value<0 || fstat(bundle.value,&source) || stat("/Applications",&parent) ||
-            !sealNode(bundle.value,owner,parent.st_dev,true,apply) ||
-            ![checkedCode(agentBundle,team,true) isEqual:hash]) return false;
-    }
-    return installedRule(URComponent::agent,team,hash,true)!=nil;
+bool sameBundle(NSString *path,const struct stat &source) {
+    struct stat current{};
+    return !lstat(path.fileSystemRepresentation,&current) && S_ISDIR(current.st_mode) &&
+        current.st_dev==source.st_dev && current.st_ino==source.st_ino;
+}
+
+NSData *sealApplication(uid_t owner,NSString *team) {
+    FD bundle(open(agentBundle.fileSystemRepresentation,readFlags|O_DIRECTORY));
+    struct stat source{},parent{};
+    if (bundle.value<0 || fstat(bundle.value,&source) || stat("/Applications",&parent) ||
+        !sealNode(bundle.value,owner,parent.st_dev,true,false)) return nil;
+    // Validate the build once before changing ownership. Pin the very same
+    // open directory for both passes, then validate the sealed bundle once.
+    NSData *hash=checkedCode(agentBundle,team,true);
+    if (!hash || !sameConsole(owner) || !sameBundle(agentBundle,source) ||
+        !sealNode(bundle.value,owner,parent.st_dev,true,true) || !sameBundle(agentBundle,source) ||
+        !installedRule(URComponent::agent,team,hash,true)) return nil;
+    return hash;
 }
 
 NSData *readSmall(NSString *path) {
@@ -183,19 +204,27 @@ NSArray<NSString *> *managedFiles() {
     return @[brokerPath,brokerFile,agentFile];
 }
 
-NSDictionary *snapshot(NSString *account,NSString *team) {
+bool recognizedJobs(NSDictionary *files,NSString *account) {
+    for (NSString *path in @[agentFile,brokerFile]) {
+        NSData *bytes=files[path];
+        if (!bytes) continue;
+        id job=[NSPropertyListSerialization propertyListWithData:bytes options:0 format:nil error:nil];
+        if (!ours(job,[path isEqual:agentFile],account)) return false;
+    }
+    return true;
+}
+
+NSDictionary *snapshot(NSString *account) {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for (NSString *path in managedFiles()) {
         if (absent(path)) continue;
         if (!safePath(path,[path isEqual:brokerPath])) return nil;
-        if ([path isEqual:brokerPath]) {
-            if (!checkedCode(path,team,false)) return nil;
-        } else if (!ours(readJob(path),[path isEqual:agentFile],account)) return nil;
         NSData *data=readSmall(path);
         if (!data) return nil;
+        if ([path isEqual:brokerPath] && !inspectCode(path,nil,Inspection::retiringBroker)) return nil;
         result[path]=data;
     }
-    return result;
+    return recognizedJobs(result,account) ? result : nil;
 }
 
 NSData *serialize(NSDictionary *job) {
@@ -246,47 +275,61 @@ bool launchctl(NSArray *arguments) {
     return task.terminationReason==NSTaskTerminationReasonExit && task.terminationStatus==0;
 }
 
-bool configure(bool remove) {
-    uid_t uid=0;
-    NSString *account=nil,*source=nil;
-    NSString *team=setupTeam(&source);
-    if (!team || !consoleUser(uid,&account) || !trustedDirectory(@"/Applications") ||
-        !trustedDirectory(@"/Library") || !trustedDirectory(@"/Library/LaunchDaemons") ||
-        !trustedDirectory(@"/Library/LaunchAgents")) return false;
-    NSData *appHash=checkedCode(agentBundle,team,true);
-    if (!appHash) return false;
-    NSString *base=brokerPath.stringByDeletingLastPathComponent;
+bool canRestart(NSString *team,NSString *account) {
+    NSDictionary *broker=readJob(brokerFile),*agent=readJob(agentFile);
+    return jobMatches(broker,false,team,account) && jobMatches(agent,true,team,account) &&
+        installedRule(URComponent::broker,team,broker[@"SpawnConstraint"][@"cdhash"],true) &&
+        installedRule(URComponent::agent,team,agent[@"SpawnConstraint"][@"cdhash"],true);
+}
+
+bool prepareHelperDirectories(NSString *base,bool remove) {
     for (NSString *dir in @[base.stringByDeletingLastPathComponent,base]) {
         if (absent(dir)) {
-            if (remove) return false;
+            if (remove) continue;
             if (mkdir(dir.fileSystemRepresentation,[dir isEqual:base]?0755:01755)) return false;
         }
         if (!trustedDirectory(dir)) return false;
     }
-    FD lock(open(base.fileSystemRepresentation,readFlags|O_DIRECTORY));
+    return true;
+}
+
+bool configure(bool remove) {
+    uid_t uid=0;
+    NSString *account=nil,*source=nil;
+    NSString *team=setupTeam(&source);
+    if (!team || !consoleUser(uid,&account) || (!remove && !trustedDirectory(@"/Applications")) ||
+        !trustedDirectory(@"/Library") || !trustedDirectory(@"/Library/LaunchDaemons") ||
+        !trustedDirectory(@"/Library/LaunchAgents")) return false;
+    // The helper directory may have already disappeared in a partial install.
+    FD lock(open("/Library/LaunchDaemons",readFlags|O_DIRECTORY));
     if (lock.value<0 || flock(lock.value,LOCK_EX|LOCK_NB)) return false;
-    NSDictionary *prior=snapshot(account,team);
+    if (!prepareHelperDirectories(brokerPath.stringByDeletingLastPathComponent,remove)) return false;
+    NSDictionary *prior=snapshot(account);
     if (!prior) return false;
-    NSData *brokerHash=nil;
+    NSData *appHash=nil,*brokerHash=nil;
     NSDictionary *next=@{};
     if (!remove) {
         brokerHash=checkedCode(source,team,false);
         if (!matchingBroker(brokerHash)) return false;
-        next=payload(account,team,appHash,brokerHash,readSmall(source));
-        if (!next || !sealApplication(uid,team,appHash)) return false;
+        NSData *broker=readSmall(source);
+        if (!broker || !(appHash=sealApplication(uid,team))) return false;
+        next=payload(account,team,appHash,brokerHash,broker);
+        if (!next) return false;
     }
-    if (!sameConsole(uid) || ![prior isEqual:snapshot(account,team)]) return false;
+    if (!sameConsole(uid) || ![prior isEqual:snapshot(account)]) return false;
     NSString *label=[@"system/" stringByAppendingString:brokerID];
     bool loaded=launchctl(@[@"print",label]);
-    if (loaded && (!prior[brokerFile] || !launchctl(@[@"bootout",label]))) return false;
-    bool ok=replaceFiles(next) && sameConsole(uid) && [next isEqual:snapshot(account,team)];
+    if (loaded && (!prior.count || !launchctl(@[@"bootout",label]))) return false;
+    bool ok=replaceFiles(next) && sameConsole(uid) && [next isEqual:snapshot(account)];
     if (!remove && ok) {
         ok=installedRule(URComponent::broker,team,brokerHash,true) &&
-            installedRule(URComponent::agent,team,appHash,true) &&
+            installedRule(URComponent::agent,team,appHash,false) &&
             launchctl(@[@"bootstrap",@"system",brokerFile]);
     }
     if (!ok) {
-        if (replaceFiles(prior) && loaded) launchctl(@[@"bootstrap",@"system",brokerFile]);
+        // Restoring the previous bytes must never make a retired pair runnable.
+        if (replaceFiles(prior) && loaded && sameConsole(uid) && canRestart(team,account))
+            launchctl(@[@"bootstrap",@"system",brokerFile]);
         return false;
     }
     return true;
