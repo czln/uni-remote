@@ -7,6 +7,8 @@ const path=require('node:path');
 const {setTimeout:wait}=require('node:timers/promises');
 const {makePairing}=require('../src/main/pairing.cjs');
 const {Controller}=require('../src/main/session.cjs');
+const {EventEmitter}=require('node:events');
+const {installFullscreen}=require('../src/main/window-fullscreen.cjs');
 
 const address='127.0.0.1';
 const settings={width:2560,height:1600,virtual:true,fps:120,audio:true,cursorMode:'local'};
@@ -92,6 +94,64 @@ async function setup(t,{direct=false,legacy=false,unified=false,request=settings
   f.phases.length=0;
   return f;
 }
+
+test('re-entering fullscreen with a transiently obscured 4K120 login view keeps the original connection',async t=>{
+  const request={...settings,width:3840,height:2160};
+  const f=await setup(t,{direct:true,unified:true,request});
+  const {client,original,id}=f;
+  const endpoint=client.active.video;
+  const win=Object.assign(new EventEmitter(),{isDestroyed:()=>false,isFullScreen:()=>false});
+  installFullscreen({win,state:client.state,changed(){}});
+  const sent=[];
+  const send=original.send;
+  original.send=message=>{if (message.type==='input') sent.push(message.event);return send(message);};
+  let pending=false;
+  endpoint.loginVisible=()=>!pending;
+  endpoint.loginLayoutPending=()=>pending;
+  win.emit('enter-full-screen');
+  win.emit('leave-full-screen');
+  pending=true;
+  win.emit('enter-full-screen');
+  client.command(id,'input',move);
+  client.command(id,'input',{type:'key',code:'Tab',down:true});
+  client.command(id,'input',{type:'button',button:0,down:true,x:.5,y:.5});
+  assert.equal(client.state.error,'');
+  assert.equal(client.active.link,original);
+  assert.equal(client.state.session.phase,'streaming');
+  assert.equal(client.state.session.loginControl,true);
+  assert.deepEqual(sent,[{type:'reset'}]);
+  assert.deepEqual(f.transitions,[]);
+  assert.equal(f.connections,2);
+  pending=false;
+  const next={...move,x:.85};
+  client.command(id,'input',next);
+  assert.deepEqual(sent,[{type:'reset'},next]);
+  await f.until(()=>f.inputs.length===3);
+  f.locked=false;
+  f.host.consoleReady();
+  await f.until(()=>f.transitions.length===2);
+  f.transitions[0].onReady();
+  await f.both('streaming');
+  assert.equal(client.active.link,original);
+  assert.equal(f.connections,2);
+  assert.equal(client.state.session.video.fps,120);
+  assert.equal(client.state.fullscreen,true);
+});
+
+test('a genuine frame loss after a local fullscreen pause still closes the unified stream',async t=>{
+  const f=await setup(t,{direct:true,unified:true});
+  const video=f.client.active.video;
+  video.loginVisible=()=>false;
+  video.loginLayoutPending=()=>true;
+  f.client.command(f.id,'input',move);
+  assert.equal(f.client.state.session.phase,'streaming');
+  video.loginLayoutPending=()=>false;
+  f.client.command(f.id,'input',move);
+  await f.both(undefined);
+  assert.match(f.client.state.error,/登录画面/);
+  assert.deepEqual(f.transitions,[]);
+  assert.equal(f.connections,2);
+});
 
 for (const route of ['headless','primary']) test('one 4K120 video endpoint survives Mac unlock on '+route,async t=>{
   const request={width:3840,height:2160,fps:120,audio:true,latestFrame:true,encoderSlots:1,

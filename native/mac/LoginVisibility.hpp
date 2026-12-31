@@ -1,5 +1,33 @@
 #pragma once
 #include "../common/LoginVisibility.hpp"
+
+namespace ur {
+// AppKit moves the content view between Spaces during native fullscreen.
+// Window visibility is independent of whether the remote frame is valid.
+// Called on the main thread, with no images or input retained here.
+class LoginViewport {
+    uint64_t movingUntil=0,settlingUntil=0;
+public:
+    enum class State { unavailable, pending, visible };
+    void willChange(uint64_t now) {
+        // A cancelled transition may never deliver its did-change notification.
+        movingUntil=now+3000000;
+        settlingUntil=0;
+    }
+    void didChange(uint64_t now) {
+        movingUntil=0;
+        settlingUntil=now+1000000;
+    }
+    State state(uint64_t now,bool frameValid,bool attached,bool drawable) const {
+        if (!frameValid) return State::unavailable;
+        if (now<movingUntil) return State::pending;
+        // AppKit may finish moving the window before reattaching its view.
+        if (!attached) return now<settlingUntil ? State::pending : State::unavailable;
+        return drawable ? State::visible : State::pending;
+    }
+};
+}
+
 #ifdef __OBJC__
 #include <CoreVideo/CoreVideo.h>
 

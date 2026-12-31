@@ -103,6 +103,7 @@ UR_BRIDGE_API bool ur_display_hdr(uint32_t display);
 UR_BRIDGE_API UrEndpoint *ur_open_login(uint32_t display, int w, int h, int *fd);
 UR_BRIDGE_API UrEndpoint *ur_open_login_viewer(uint64_t view, int w, int h, int *fd);
 UR_BRIDGE_API bool ur_login_visible(UrEndpoint *endpoint);
+UR_BRIDGE_API bool ur_login_layout_pending(UrEndpoint *endpoint);
 UR_BRIDGE_API int ur_login_owner(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_confirm_login_window(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_login_source_ready(UrEndpoint *endpoint);

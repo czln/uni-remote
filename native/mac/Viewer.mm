@@ -202,6 +202,8 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     ur::Image _latest;
     ur::PresentGate _presentGate;
     std::optional<ur::LoginVisibility> _login;
+    ur::LoginViewport _loginViewport;
+    __weak NSWindow *_loginWindow;
     ur::Timing _timing;
     uint64_t _seq;
     dispatch_queue_t _direct;
@@ -678,8 +680,22 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     [CATransaction commit];
 }
 
+- (void)loginFullScreenChanging:(NSNotification*)note {
+    if (NSThread.isMainThread && _login && note.object==_loginWindow)
+        _loginViewport.willChange(ur::nowUS());
+}
+
 - (void)fullScreenChanged:(NSNotification*)note {
-    if (!NSThread.isMainThread || !_hasLayout || _login) return;
+    if (!NSThread.isMainThread) return;
+    if (_login) {
+        if (note.object==_loginWindow) {
+            _loginViewport.didChange(ur::nowUS());
+            // The last occlusion notification can precede the Space change.
+            [self visibilityChanged:note];
+        }
+        return;
+    }
+    if (!_hasLayout) return;
     NSView *parent=_parent;
     if (!parent || !parent.window || !_link->alive()) return;
     NSRect rect=_lastRect;
@@ -789,7 +805,15 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
         _audio.reset();
 #endif
     }
-    if (NSThread.isMainThread) _lastChrome=NSZeroRect;
+    if (NSThread.isMainThread) {
+        _lastChrome=NSZeroRect;
+        _loginWindow=_parent.window;
+        if (_loginWindow) {
+            for (NSNotificationName name in @[NSWindowWillEnterFullScreenNotification,NSWindowWillExitFullScreenNotification])
+                [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(loginFullScreenChanging:)
+                    name:name object:_loginWindow];
+        }
+    }
     if (NSThread.isMainThread && _layer) {
         if (_hdr || _hdrMode!=HdrMode::sdr) (void)[self applyHdrMode:HdrMode::sdr];
         _link->format.hdr=false;
@@ -896,13 +920,21 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
 }
 #endif
 
-- (BOOL)loginVisible {
-    if (!NSThread.isMainThread || !_login || !_surface.window || _surface.layer!=_layer ||
-        !_surface.superview || _surface.hiddenOrHasHiddenAncestor || NSIsEmptyRect(_surface.visibleRect) ||
-        !(_surface.window.occlusionState&NSWindowOcclusionStateVisible)) return NO;
+- (ur::LoginViewport::State)loginViewportState {
+    if (!NSThread.isMainThread || !_login) return ur::LoginViewport::State::unavailable;
+    NSWindow *window=_loginWindow;
+    NSView *parent=_parent;
+    const bool attached=window && parent && parent.window==window && _surface.window==window &&
+        _surface.superview==parent && _surface.layer==_layer;
+    const bool drawable=attached && !_surface.hiddenOrHasHiddenAncestor && !NSIsEmptyRect(_surface.visibleRect) &&
+        (window.occlusionState&NSWindowOcclusionStateVisible);
     std::lock_guard lock(_mutex);
-    return _visible && _login->visible() && _link->status()==ur::running;
+    return _loginViewport.state(ur::nowUS(),_login->visible() && _link->status()==ur::running,
+                                attached,drawable && _visible);
 }
+
+- (BOOL)loginVisible { return [self loginViewportState]==ur::LoginViewport::State::visible; }
+- (BOOL)loginLayoutPending { return [self loginViewportState]==ur::LoginViewport::State::pending; }
 
 - (void)start {
 #ifdef UR_RENDER_COMPARE

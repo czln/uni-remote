@@ -117,7 +117,7 @@ function toU64(value) {
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error(t('main.nativeVideo.versionMismatch'));
-  let open,tcp,winLogin,winHost;
+  let open,tcp,winLogin,winHost,macLoginLayoutPending;
   try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
   const status=lib.func('int ur_status(void *)');
@@ -127,6 +127,9 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
   if (version===1) {
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
+    if (platform==='darwin') {
+      try {macLoginLayoutPending=lib.func('bool ur_login_layout_pending(void *)');} catch {}
+    }
     try {loginSourceReady=lib.func('bool ur_login_source_ready(void *)');} catch {}
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
     try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
@@ -564,6 +567,12 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
         }
       }),
       loginVisible() {return ready && visible();},
+      ...(loginViewer && macLoginLayoutPending ? {
+        loginLayoutPending() {
+          if (!loginViewer || !ready || !pointer) return false;
+          try {return macLoginLayoutPending(pointer)===true;} catch {return false;}
+        }
+      } : {}),
       ...(windowsHost ? {
         loginInput(kind,p1,p2,p3,flags) {
           if (!ready || !visible()) return -1;

@@ -1,7 +1,7 @@
 {
   "name": "uni-remote",
   "productName": "Uni Remote",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "局域网双向桌面控制",
   "private": true,
   "main": "src/main/entry.cjs",

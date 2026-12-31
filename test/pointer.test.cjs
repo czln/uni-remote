@@ -587,6 +587,27 @@ test('missing Meta-up is reconciled on the next ordinary key, blur clears stale 
   ]);
 });
 
+test('a login resize without blur cancels the drag, delayed move and held key exactly once',async t=>{
+  const {dispatch,key,mouse,events,timers,captured,advance}=await setup(t,{isLogin:()=>true});
+  key('keydown','ShiftLeft');
+  mouse('pointerdown',1,0);
+  mouse('pointermove',1,-1,{clientX:450});
+  mouse('pointermove',1,-1,{clientX:460});
+  assert.equal(timers.size,1);
+  assert.equal(captured.size,1);
+  events.length=0;
+  dispatch('resize',{},window);
+  dispatch('resize',{},window);
+  assert.equal(timers.size,0);
+  assert.equal(captured.size,0);
+  advance(20);
+  key('keyup','ShiftLeft');
+  mouse('pointerup',0,0);
+  assert.deepEqual(events,[{type:'reset'}]);
+  mouse('pointermove',0,-1,{clientX:600});
+  assert.deepEqual(events.at(-1),{type:'move',x:.75,y:.5});
+});
+
 test('login handoff discards held Enter until a new press and keeps normal auto-repeat', async t => {
   const {key, events, reset} = await setup(t);
   key('keydown', 'Enter');

@@ -241,6 +241,11 @@ UR_BRIDGE_API bool ur_login_visible(UrEndpoint *endpoint) {
         endpoint->host || endpoint->link->status()!=ur::running) return false;
     return [(URViewer *)endpoint->session loginVisible];
 }
+UR_BRIDGE_API bool ur_login_layout_pending(UrEndpoint *endpoint) {
+    if (!NSThread.isMainThread || !endpoint || !endpoint->started || !endpoint->authentication ||
+        endpoint->host || endpoint->link->status()!=ur::running) return false;
+    return [(URViewer *)endpoint->session loginLayoutPending];
+}
 UR_BRIDGE_API int ur_login_owner(UrEndpoint *endpoint) {
     if (!endpoint || !endpoint->host || !NSThread.isMainThread) return 0;
     return [(URHost *)endpoint->session loginOwnerPID];

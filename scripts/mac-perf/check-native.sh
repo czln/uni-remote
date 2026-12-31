@@ -305,8 +305,12 @@ uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
 
 @interface URTestWindow : NSWindow
 @property(nonatomic, assign) BOOL fakeFullScreen;
+@property(nonatomic, assign) BOOL fakeVisible;
 @end
 @implementation URTestWindow
+- (NSWindowOcclusionState)occlusionState {
+    return _fakeVisible ? NSWindowOcclusionStateVisible : (NSWindowOcclusionState)0;
+}
 - (NSWindowStyleMask)styleMask {
     NSWindowStyleMask mask = [super styleMask];
     return _fakeFullScreen ? (mask | NSWindowStyleMaskFullScreen) : (mask & ~NSWindowStyleMaskFullScreen);
@@ -325,6 +329,8 @@ uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
 - (bool)testFullscreenFill;
 - (bool)testDirectFullscreen;
 - (NSRect)testLastChrome;
+- (void)testLoginPresent;
+- (void)testLoginBlank;
 @end
 @implementation URViewer (URViewerUnitTest)
 - (NSView *)testSurface { return _surface; }
@@ -352,6 +358,16 @@ uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
     return _directFullscreen;
 }
 - (NSRect)testLastChrome { return _lastChrome; }
+- (void)testLoginPresent {
+    std::lock_guard lock(_mutex);
+    assert(_login->decoded(1,true)==ur::LoginVisibility::Action::draw);
+    assert(_login->presented(1));
+    _link->ready();
+}
+- (void)testLoginBlank {
+    std::lock_guard lock(_mutex);
+    assert(_login->decoded(2,false)==ur::LoginVisibility::Action::stop);
+}
 @end
 
 int main() {
@@ -518,7 +534,37 @@ int main() {
             assert(loginLayer.contentsHeadroom == 0.0);
         }
 #endif
+        // Real URViewer and Metal layer in an offscreen test window. No
+        // fullscreen command, capture, window activation or user input.
+        auto notify=[&](NSNotificationName event) {
+            [NSNotificationCenter.defaultCenter postNotificationName:event object:win];
+        };
+        assert(![loginViewer loginVisible] && ![loginViewer loginLayoutPending]);
+        [loginViewer testLoginPresent];
+        win.fakeVisible=YES;
+        notify(NSWindowDidChangeOcclusionStateNotification);
+        assert([loginViewer loginVisible] && ![loginViewer loginLayoutPending]);
+        for (int i=0;i<3;++i) {
+            notify(i==1 ? NSWindowWillExitFullScreenNotification : NSWindowWillEnterFullScreenNotification);
+            assert(![loginViewer loginVisible] && [loginViewer loginLayoutPending]);
+            win.fakeVisible=NO;
+            notify(NSWindowDidChangeOcclusionStateNotification);
+            win.fakeFullScreen=i!=1;
+            notify(i==1 ? NSWindowDidExitFullScreenNotification : NSWindowDidEnterFullScreenNotification);
+            assert(![loginViewer loginVisible] && [loginViewer loginLayoutPending]);
+            win.fakeVisible=YES;
+            notify(NSWindowDidChangeOcclusionStateNotification);
+            assert([loginViewer loginVisible] && ![loginViewer loginLayoutPending]);
+            assert([loginViewer testLayer]==loginLayer && loginLayer.maximumDrawableCount==2);
+        }
+        notify(NSWindowWillExitFullScreenNotification);
+        [loginViewer testLoginBlank];
+        assert(![loginViewer loginVisible] && ![loginViewer loginLayoutPending]);
+        notify(NSWindowDidExitFullScreenNotification);
+        assert(![loginViewer loginVisible] && ![loginViewer loginLayoutPending]);
+        win.fakeVisible=NO;
         [loginViewer stop];
+        std::puts("PASS Mac login fullscreen enter/exit/re-entry, occlusion recovery and true blank rejection");
 
         // 7. Trial session & trial overlay strictly stay at maximumDrawableCount == 2
         // even in fullscreen with displaySync == NO.

@@ -75,6 +75,7 @@ namespace preview { struct Source; }
 @interface URViewer (LoginVisibility)
 - (void)requireLoginSurface;
 - (BOOL)loginVisible;
+- (BOOL)loginLayoutPending;
 @end
 
 @interface URViewer (OverlayLayout)
