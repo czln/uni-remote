@@ -90,6 +90,10 @@ void checkFiles() {
     assert(!inspect(@"fixture"));
     assert(!unlink("fixture/bad"));
     assert(inspect(@"fixture"));
+    assert(!truncate("fixture/job",4*1024*1024));
+    assert(readSmall(path).length==4*1024*1024);
+    assert(!truncate("fixture/job",4*1024*1024+1));
+    assert(!readSmall(path));
     assert(publishFile(path,nil,0644) && absent(path));
     assert(!rmdir("fixture"));
 }

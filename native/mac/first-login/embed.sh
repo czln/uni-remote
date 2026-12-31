@@ -14,7 +14,7 @@ mkdir "$dest"
 chmod 0755 "$dest"
 dir=$(mktemp -d "$PWD/work/build-signin.XXXXXX")
 trap '/bin/rm -rf "$dir"' EXIT
-bash scripts/mac-first-login/build.sh --sign-development
+bash scripts/mac-first-login/build.sh --sign-development "$cert"
 broker="$PWD/work/first-login/unified/UniLoginBroker"
 brokerPin=$(codesign -dv --verbose=4 "$broker" 2>&1 | awk -F= '$1=="CDHash" {print $2}')
 [[ "$brokerPin" =~ ^[a-f0-9]{40}$ ]]

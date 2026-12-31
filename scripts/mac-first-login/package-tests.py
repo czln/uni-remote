@@ -351,6 +351,16 @@ class Expanded(unittest.TestCase):
                     original.write_bytes(self.data[str(original.relative_to(self.tree))])
         self.assertEqual(path.read_bytes(), self.data[pkg.LD])
 
+    def test_broker_limit_matches_setup(self):
+        target = self.tree / pkg.BROKER
+        with target.open("wb") as out:
+            out.truncate(4 * 1024**2)
+        self.assertEqual(len(pkg.read_source(target)), 4 * 1024**2)
+        with target.open("ab") as out:
+            out.write(b"x")
+        with self.assertRaises(ValueError):
+            pkg.read_source(target)
+
     def test_reject_symlinked_or_writable_sources(self):
         target = self.tree / pkg.BROKER
         self.assertEqual(pkg.read_source(target), self.data[pkg.BROKER])

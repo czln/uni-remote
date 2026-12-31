@@ -4,8 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
 ulimit -c 0
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --sign-development ) || $EUID -eq 0 ]]; then
-    echo 'Usage as an ordinary user: bash scripts/mac-first-login/build.sh [--sign-development]' >&2
+if [[ $# -gt 2 || ( $# -gt 0 && "$1" != --sign-development ) ||
+      ( $# -eq 2 && ! "$2" =~ ^[A-F0-9]{40}$ ) || $EUID -eq 0 ]]; then
+    echo 'Usage as an ordinary user: bash scripts/mac-first-login/build.sh [--sign-development [identity SHA-1]]' >&2
     exit 64
 fi
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || exit 69
@@ -40,7 +41,9 @@ if strings "$dir/$broker" | grep -E '^PORT %'; then
 fi
 id=local.uniremote.firstlogin
 cert=-
-if [[ $# -eq 1 ]]; then
+if [[ $# -eq 2 ]]; then
+    cert="$2"
+elif [[ $# -eq 1 ]]; then
     cert=$(node -e '
       const {execFileSync}=require("node:child_process");
       const {developmentIdentity}=require("./scripts/pack-mac.cjs");
@@ -52,7 +55,10 @@ fi
 chmod 0755 "$dir/$broker"
 codesign --force --options runtime --identifier "$id.broker" --timestamp=none --sign "$cert" "$dir/$broker"
 codesign --verify --strict "$dir/$broker"
-if [[ "$cert" != "-" ]]; then codesign --verify --strict '-R=anchor apple generic' "$dir/$broker"; fi
+if [[ "$cert" != "-" ]]; then
+    codesign --verify --strict '-R=anchor apple generic and certificate leaf[subject.CN] = "Apple Development: "*' "$dir/$broker"
+fi
+[[ $(stat -f %z "$dir/$broker") -le 4194304 ]] || { echo 'Broker exceeds the 4 MiB installer limit' >&2; exit 1; }
 [[ ! -L "$out/$broker" ]]
 mv -f "$dir/$broker" "$out/$broker"
 echo '已编译并验证 UniLoginBroker。图形登录入口由主应用打包器编译。未安装或启动服务。'
