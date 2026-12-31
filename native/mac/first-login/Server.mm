@@ -6,6 +6,7 @@
 #import "Wire.h"
 #import "VideoRelay.h"
 #include "Phase.hpp"
+#include "BrokerLifetime.hpp"
 #include "LocalNetwork.hpp"
 #ifndef UR_FIRST_LOOPBACK
 #include "Beacon.h"
@@ -65,7 +66,7 @@ bool permitted(LAN local,uint32_t peer) {
     uint32_t _requestedMode;
     id<URFirstSurface> _surface;
     URServerEnded _ended;
-    dispatch_time_t _exitAfter;
+    BrokerLifetime _lifetime;
     dispatch_source_t _timer;
     NSMutableDictionary<NSNumber *,nw_listener_t> *_listeners;
     NSMutableSet<nw_connection_t> *_pending;
@@ -103,7 +104,7 @@ bool permitted(LAN local,uint32_t peer) {
 - (void)discard:(nw_connection_t)socket {
     if (!socket) return;
     nw_connection_force_cancel(socket);
-    _exitAfter=dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC);
+    _lifetime.discarded(monotonicMS());
 }
 
 - (void)stopMedia {
@@ -158,7 +159,8 @@ bool permitted(LAN local,uint32_t peer) {
     _grant=nil;
     URServerEnded ended=_ended;
     _ended=nil;
-    if (ended) ended(_exitAfter);
+    const auto delay=_lifetime.remaining(monotonicMS());
+    if (ended) ended(delay ? dispatch_time(DISPATCH_TIME_NOW,delay*NSEC_PER_MSEC) : DISPATCH_TIME_NOW);
 }
 
 - (void)surfaceGone {
@@ -500,6 +502,7 @@ bool permitted(LAN local,uint32_t peer) {
 - (void)check {
     if (_closed) return;
     const auto now=monotonicMS();
+    _lifetime.remaining(now);
     if (now>=_nextRecheck) {
         _nextRecheck=now+(_control?250:1500);
         if (![_grant stillAuthorized]) { [self shutdown];return; }

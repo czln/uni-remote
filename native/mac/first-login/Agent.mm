@@ -11,6 +11,7 @@
 #include "preview/MacWindow.h"
 #include "preview/Headless.h"
 #include "Endpoints.hpp"
+#include "BrokerLifetime.hpp"
 #include "LoginInput.hpp"
 #include "LoginClick.hpp"
 #include "NoticeTransition.hpp"
@@ -53,6 +54,7 @@ CGDirectDisplayID loginOutput() {
 
 @implementation URLoginAgent {
     NSXPCConnection *_connection;
+    unsigned _attempt;
     uint64_t _ticket,_lastTicket,_deadline;
     bool _registered,_playing,_ending,_confirmed,_canOfferWake,_refreshing;
     CGDirectDisplayID _sleepingMain;
@@ -385,17 +387,54 @@ CGDirectDisplayID loginOutput() {
     });
 }
 
-- (void)run {
+- (void)connectBroker {
+    if (_ending) return;
+    if (_registered || !permitted() || ur::nowUS()>=_deadline) { [self end];return; }
+    const unsigned attempt=++_attempt;
     _connection=[[NSXPCConnection alloc] initWithMachServiceName:URMachName options:NSXPCConnectionPrivileged];
     if (!URRestrictConnection(_connection,URComponent::broker)) { [self end];return; }
     _connection.exportedInterface=[NSXPCInterface interfaceWithProtocol:@protocol(URFirstSurface)];
     _connection.exportedObject=self;
     _connection.remoteObjectInterface=[NSXPCInterface interfaceWithProtocol:@protocol(URFirstRegistrar)];
     __weak URLoginAgent *weakSelf=self;
-    dispatch_block_t stop=^{dispatch_async(dispatch_get_main_queue(),^{[weakSelf end];});};
+    dispatch_block_t stop=^{
+        dispatch_async(dispatch_get_main_queue(),^{
+            URLoginAgent *agent=weakSelf;
+            if (!agent || agent->_ending || agent->_attempt!=attempt || !agent->_connection) return;
+            if (!ur::login::BrokerLifetime::canRetry(attempt,agent->_registered,ur::nowUS(),agent->_deadline)) {
+                [agent end];return;
+            }
+            // Only transport loss during initial registration is retryable.
+            // Invalidate the old attempt before any stale callbacks can run.
+            NSXPCConnection *old=agent->_connection;
+            agent->_connection=nil;
+            [old invalidate];
+            const auto delay=ur::login::BrokerLifetime::retryUS*NSEC_PER_USEC;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),dispatch_get_main_queue(),^{
+                [weakSelf connectBroker];
+            });
+        });
+    };
     _connection.interruptionHandler=stop;
     _connection.invalidationHandler=stop;
     [_connection resume];
+    id<URFirstRegistrar> broker=[_connection remoteObjectProxyWithErrorHandler:^(NSError *error){stop();}];
+    [broker registerSurface:^(BOOL accepted){
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (self->_ending || self->_attempt!=attempt) return;
+            if (!accepted || !permitted() || ur::nowUS()>=self->_deadline) { [self end];return; }
+            if (!self->_connection) return;
+            self->_registered=true;
+            // Non-interactive capability check, once per agent. A private
+            // state table probes WindowServer access without creating or
+            // posting any input, querying keyboard state or opening a UI.
+            auto probe=CGEventSourceCreate(kCGEventSourceStatePrivate);
+            os_log(OS_LOG_DEFAULT,"Uni Remote login event source available: %{public}d",int(probe!=nullptr));
+            if (probe) CFRelease(probe);
+        });
+    }];
+}
+- (void)run {
     _deadline=ur::nowUS()+10000000;
     _timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
     dispatch_source_set_timer(_timer,DISPATCH_TIME_NOW,250*NSEC_PER_MSEC,20*NSEC_PER_MSEC);
@@ -409,19 +448,7 @@ CGDirectDisplayID loginOutput() {
         }
     });
     dispatch_resume(_timer);
-    id<URFirstRegistrar> broker=[_connection remoteObjectProxyWithErrorHandler:^(NSError *error){stop();}];
-    [broker registerSurface:^(BOOL accepted){
-        dispatch_async(dispatch_get_main_queue(),^{
-            if (!accepted || !permitted()) { [self end];return; }
-            self->_registered=true;
-            // Non-interactive capability check, once per agent. A private
-            // state table probes WindowServer access without creating or
-            // posting any input, querying keyboard state or opening a UI.
-            auto probe=CGEventSourceCreate(kCGEventSourceStatePrivate);
-            os_log(OS_LOG_DEFAULT,"Uni Remote login event source available: %{public}d",int(probe!=nullptr));
-            if (probe) CFRelease(probe);
-        });
-    }];
+    [self connectBroker];
 }
 @end
 
