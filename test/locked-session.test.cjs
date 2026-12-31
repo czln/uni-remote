@@ -79,6 +79,45 @@ function viewingLogin(t,flags={}) {
   return f;
 }
 
+test('Mac fullscreen preview never replays a confirmation or authorizes input while hidden',t=>{
+  const f=fixture(t,'viewer',{},desktop,true);
+  f.state.platform='darwin';
+  f.command('openLogin');
+  f.link.receive(authReady);
+  f.video.onReady();
+  let visible=false;
+  f.c.active.video.loginVisible=()=>visible;
+  f.c.active.video.loginLayoutPending=()=>!visible;
+  f.command('confirmLoginSurface',null);
+  assert.equal(f.state.session.loginControl,false);
+  visible=true;
+  f.command('input',event);
+  assert.deepEqual(f.link.sent,[independentAuthStart]);
+  f.command('confirmLoginSurface',null);
+  assert.equal(f.state.session.loginControl,true);
+  visible=false;
+  f.command('input',event);
+  assert.deepEqual(f.link.sent.at(-1),{type:'input',event:{type:'reset'}});
+  f.pins.length=0;
+  f.command('input',event);
+  assert.equal(f.phase,undefined);
+  assert.equal(f.link.sent.length,3);
+});
+
+test('a Mac login layout pause fails closed if releasing held input fails',t=>{
+  for (const send of [()=>false,()=>{throw Error('send failed');}]) {
+    const f=viewingLogin(t);
+    f.state.platform='darwin';
+    f.c.active.video.loginVisible=()=>false;
+    f.c.active.video.loginLayoutPending=()=>true;
+    f.link.send=send;
+    f.command('input',event);
+    assert.equal(f.phase,undefined);
+    assert.equal(f.stops,1);
+    assert.match(f.state.error,/按键|键鼠|输入/);
+  }
+});
+
 test('a visible notice preserves normal login input and requires independent desktop confirmation',t=>{
   t.mock.timers.enable({apis:['setTimeout']});
   for (const mediaFirst of [false,true]) {

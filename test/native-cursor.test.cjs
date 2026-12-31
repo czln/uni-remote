@@ -8,7 +8,7 @@ const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../src/main/native-video.cjs'),'utf8');
 
 function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=true,flashLab=false,
-    visibility=()=>true,status=()=>1,missingVisibility=false,desktopReady=()=>false}={}) {
+    visibility=()=>true,status=()=>1,missingVisibility=false,desktopReady=()=>false,layoutPending=()=>false}={}) {
   const events=[];
   const timers=new Map();
   const poll=()=>{for (const [id,ms] of timers) if (ms===20) id();};
@@ -30,6 +30,7 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
     const name=signature.match(/ur_\w+/)[0];
     if (legacy && ['ur_use_local_cursor','ur_use_latest_frame'].includes(name)) throw Error('unsupported symbol');
     if (['ur_login_visible','ur_login_source_ready'].includes(name) && missingVisibility) throw Error('unsupported symbol');
+    if (name==='ur_login_layout_pending' && legacy) throw Error('unsupported symbol');
     return (...args)=>{
       if (name==='ur_version') return version;
       events.push(name);
@@ -51,6 +52,7 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
       if (name==='ur_use_local_cursor') return enable();
       if (name==='ur_use_latest_frame') return latest();
       if (name==='ur_login_visible' || name==='ur_login_source_ready') return visibility();
+      if (name==='ur_login_layout_pending') return layoutPending();
       if (name==='ur_status') return status();
       if (name==='ur_hold_locked_stream') return 12n;
       if (name==='ur_resume_locked_stream') return args[1]===12;
@@ -76,7 +78,7 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
 
 for (const role of ['host','viewer']) test('Mac locked bridge keeps one endpoint through the first desktop frame on '+role,()=>{
   let ready=false;
-  const {launch,events,poll}=fixture({desktopReady:()=>ready});
+  const {launch,events,poll}=fixture({desktopReady:()=>ready,layoutPending:()=>true});
   const format={width:3840,height:2160,fps:120,codec:'H265',kbps:100000};
   const keys=()=>({localAddress:'127.0.0.1',remoteAddress:'127.0.0.1',certDer:Buffer.alloc(1,1),
     peerPin:Buffer.alloc(32,1),rawKey:Buffer.alloc(97,1),proof:Buffer.alloc(32,1)});
@@ -90,15 +92,18 @@ for (const role of ['host','viewer']) test('Mac locked bridge keeps one endpoint
   assert.deepEqual(events,[]);
   const directTls=keys();
   const video=launch({...opts,directTls});
+  assert.equal(video.loginLayoutPending?.(),role==='viewer'?false:undefined);
   assert.ok(directTls.rawKey.every(x=>!x) && directTls.proof.every(x=>!x));
   const desktop={role,format,authentication:false,audio:true,onReady:()=>events.push('desktop')};
   assert.equal(video.resumeDesktop(12,desktop),false);
   poll();
   assert.equal(video.loginVisible(),true);
+  assert.equal(video.loginLayoutPending?.(),role==='viewer'?true:undefined);
   assert.equal(video.holdForUnlock(),role==='host'?12:0);
   assert.equal(video.resumeDesktop(12,{...desktop,format:{...format,width:1920}}),false);
   assert.equal(video.resumeDesktop(12,desktop),true);
   assert.equal(video.loginVisible(),false);
+  assert.equal(video.loginLayoutPending?.(),role==='viewer'?false:undefined);
   assert.equal(video.resumeDesktop(12,desktop),false);
   poll();
   assert.ok(!events.includes('desktop'));
@@ -206,6 +211,25 @@ test('only an isolated, visibly presented login surface allows viewer input',()=
     assert.equal(events.filter(e=>e==='ur_close').length,1);
     assert(!events.includes('ur_metrics'));
   }
+});
+
+test('Mac login layout status is limited to a ready viewer and requires a positive native check',()=>{
+  for (const pending of [false,true,1,undefined,()=>{throw Error('unavailable');}]) {
+    const f=fixture({layoutPending:()=>typeof pending==='function'?pending():pending});
+    const video=f.open({role:'viewer',authentication:true,onReady(){}});
+    assert.equal(video.loginLayoutPending(),false);
+    f.poll();
+    assert.equal(video.loginLayoutPending(),pending===true);
+    video.stop();
+    assert.equal(video.loginLayoutPending(),false);
+    assert.equal(f.events.filter(e=>e==='ur_login_layout_pending').length,1);
+  }
+  const old=fixture({legacy:true});
+  const video=old.open({role:'viewer',authentication:true,onReady(){}});
+  old.poll();
+  assert.equal(video.loginLayoutPending,undefined);
+  assert.equal(video.loginVisible(),true);
+  video.stop();
 });
 
 test('host login requires a guarded capture source and checks it between status polls',()=>{

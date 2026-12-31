@@ -138,12 +138,18 @@ class Controller {
       return this.state.platform!=='win32' && this.pairing.trusted().some(peer=>peer.id===peerId);
     } catch {return false;}
   }
-  canControlLogin(video) {
-    if (!loginVisible(video)) return false;
-    // Windows reports the first present before Chromium has published the
-    // login viewport. Require its unmasked, foreground surface for input.
-    if (this.state.platform!=='win32') return true;
-    try {return video?.loginCanControl?.()===true;} catch {return false;}
+  loginControlState(video) {
+    try {
+      // Windows can have an old visible present while the new layout is
+      // pending. On macOS the ordinary visible path needs just one FFI call.
+      if (this.state.platform==='win32' && video?.loginLayoutPending?.()===true) return 'pending';
+      if (!loginVisible(video)) {
+        if (this.state.platform==='darwin' && video?.loginLayoutPending?.()===true) return 'pending';
+        return 'unavailable';
+      }
+      if (this.state.platform==='win32' && video?.loginCanControl?.()!==true) return 'unavailable';
+      return 'visible';
+    } catch {return 'unavailable';}
   }
   liveLockedPeer(c) {
     const {link,view}=c;
@@ -1188,16 +1194,17 @@ class Controller {
     if (action==='confirmLoginSurface') {
       if (!c.manualLogin || payload!==null || view.role!=='viewer' || view.phase!=='streaming' ||
           c.confirming || view.loginControl===true) return;
-      if (this.state.platform==='win32' && this.liveLogin(c) && c.video?.loginLayoutPending?.()===true)
-        return this.update(); // Require a fresh click after the redraw.
-      if (!this.liveLogin(c) || !this.canControlLogin(c.video)) return this.stop(loginFrameUnavailableMessage());
+      if (!this.liveLogin(c)) return this.stop(loginFrameUnavailableMessage());
+      const surface=this.loginControlState(c.video);
+      if (surface==='pending') return this.update(); // Require a fresh click after the redraw.
+      if (surface!=='visible') return this.stop(loginFrameUnavailableMessage());
       c.confirming=true;
       let sent=false;
       c.continueUnlock=link.unlockContinuation===true && !link.firstLogin &&
         this.state.platform==='darwin' && link.peer?.platform==='darwin';
       try {sent=link.send({type:'watching',loginControl:true,...(c.continueUnlock?{unlockContinuation:true}:{})})!==false;} catch {}
       if (this.active!==c) return;
-      if (!sent || view.phase!=='streaming' || !this.liveLogin(c) || !this.canControlLogin(c.video))
+      if (!sent || view.phase!=='streaming' || !this.liveLogin(c) || this.loginControlState(c.video)!=='visible')
         return this.stop(t('main.session.loginSurfaceConfirmFailed'));
       view.loginControl=true;
       this.update();
@@ -1244,16 +1251,19 @@ class Controller {
         // A reset contains no user data and may be needed after focus loss.
         // Never forward renderer-supplied fields on this privileged path.
         if (payload?.type==='reset') return link.send({type:'input',event:{type:'reset'}});
-        // A new window size needs a successful present of its own. Never
-        // queue input for later playback or treat a resize as an unlock.
-        if (this.state.platform==='win32' && c.mediaReady && c.video?.loginLayoutPending?.()===true) {
+        // Local occlusion or a fullscreen move is not a lost remote frame.
+        // Release held controls once. Never queue events for later playback.
+        const surface=c.mediaReady ? this.loginControlState(c.video) : 'unavailable';
+        if (surface==='pending') {
           if (c.loginInputPaused) return;
           c.loginInputPaused=true;
-          if (link.send({type:'input',event:{type:'reset'}})===false) this.stop(t('main.session.resetInputFailed'));
+          let sent=false;
+          try {sent=link.send({type:'input',event:{type:'reset'}})!==false;} catch {}
+          if (!sent && this.active===c) this.stop(t('main.session.resetInputFailed'));
           return;
         }
         c.loginInputPaused=false;
-        if (!c.mediaReady || !this.canControlLogin(c.video)) return this.endLoginMedia(true);
+        if (surface!=='visible') return this.endLoginMedia(true);
         return link.send({type:'input',event:payload});
       }
       const mark=c.native && payload?.type!=='reset' && c.video?.input?.();
@@ -1270,6 +1280,7 @@ class Controller {
     if (c.view.role==='viewer' && this.state.platform==='darwin' && c.view.peer?.platform==='darwin')
       c.view.desktopTransition='verifying';
     if (c.lockedCapture) {
+      if (frameLost && c.view.role==='viewer') return this.stop(loginFrameUnavailableMessage());
       if (frameLost || !c.continueUnlock || !this.liveLockedPeer(c))
         return this.stop(t('main.session.cannotVerifyDesktopResume'));
       if (c.view.role==='host') {

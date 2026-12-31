@@ -318,7 +318,12 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   video.addEventListener('blur',reset,{signal});
   window.addEventListener('blur',reset,{signal});
   window.addEventListener('pagehide',reset,{signal});
-  window.addEventListener('resize',invalidateRect,{signal,passive:true});
+  window.addEventListener('resize',()=>{
+    invalidateRect();
+    // A fullscreen resize can happen without a blur. Retire the old
+    // coordinates, pointer capture and held login keys before the next event.
+    if (isLogin() && (keys.size || pointerId!==null || move)) reset();
+  },{signal,passive:true});
   window.addEventListener('scroll',invalidateRect,{signal,passive:true});
   if (page) {
     page.addEventListener('visibilitychange',()=>{

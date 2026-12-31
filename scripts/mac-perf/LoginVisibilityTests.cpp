@@ -60,8 +60,31 @@ static void captureAdmission() {
     assert(!inFlight.expire() && inFlight.observe(true)==Action::discard);
 }
 
+static void fullscreenViewport() {
+    using State=ur::LoginViewport::State;
+    ur::LoginViewport viewport;
+    assert(viewport.state(0,false,true,true)==State::unavailable);
+    assert(viewport.state(0,true,true,true)==State::visible);
+    assert(viewport.state(0,true,false,false)==State::unavailable);
+    viewport.willChange(100000);
+    assert(viewport.state(200000,true,true,true)==State::pending);
+    assert(viewport.state(200000,false,true,false)==State::unavailable);
+    viewport.didChange(600000);
+    assert(viewport.state(608000,true,false,false)==State::pending);
+    assert(viewport.state(609000,true,true,false)==State::pending);
+    assert(viewport.state(610000,true,true,true)==State::visible);
+    assert(viewport.state(1600000,true,false,true)==State::unavailable);
+    viewport.willChange(2000000);
+    // A missing did-change notification cannot unlock an invisible surface.
+    assert(viewport.state(5000000,true,true,false)==State::pending);
+    assert(viewport.state(5000000,true,false,false)==State::unavailable);
+    assert(viewport.state(5000000,true,true,true)==State::visible);
+    assert(viewport.state(5000000,false,true,true)==State::unavailable);
+}
+
 int main() {
     captureAdmission();
+    fullscreenViewport();
     surfaces(16,16);
     surfaces(1728,1080);
     surfaces(1920,1080);
