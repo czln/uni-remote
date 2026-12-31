@@ -173,7 +173,7 @@ def read_source(path):
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW_ANY)
     with os.fdopen(fd, "rb") as source:
         current = os.fstat(fd)
-        require(os.path.samestat(before, current) and 0 < current.st_size <= 64 * 1024**2,
+        require(os.path.samestat(before, current) and 0 < current.st_size <= 4 * 1024**2,
                 "签名文件已变更或尺寸异常")
         data = source.read(current.st_size + 1)
         require(len(data) == current.st_size, "签名文件读取不完整")
