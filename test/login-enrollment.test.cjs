@@ -119,7 +119,43 @@ local('eligibility changes and a concurrent writer never overwrite a new decisio
   assert.deepEqual(fs.readdirSync(f.dir).sort(),['first-login.json','sharing.json']);
 });
 
-local('malformed records, links and insecure modes are never followed or overwritten',t=>{
+local('only full revocation can remove malformed private records and allow a clean reinstall',t=>{
+  const f=setup(t),grant=f.create();
+  for (const data of ['',record+'\n','{',record.replace('1','true'),record.replace(peer,owner),
+        record.replace('"version":1','"version":1,"version":1'),record.replace('}',',"x":1}'),'x'.repeat(1048577)]) {
+    fs.writeFileSync(f.file,data,{mode:0o600});
+    assert.equal(grant.read(),null);
+    assert.throws(()=>grant.enable(peer));
+    assert.throws(()=>grant.disable(peer),/记录不可用/);
+    assert.equal(fs.readFileSync(f.file,'utf8'),data);
+    assert.equal(grant.disable(),true);
+    assert.equal(fs.existsSync(f.file),false);
+    grant.activate(installation);
+    assert.equal(grant.enable(peer),peer);
+  }
+});
+
+local('full and targeted revocation leave a racing replacement untouched',t=>{
+  for (const target of [undefined,peer]) {
+    const f=setup(t),grant=f.create();
+    grant.enable(peer);
+    const newer=record.replace(peer,other);
+    const rename=fs.renameSync;
+    const hook=t.mock.method(fs,'renameSync',(source,dest)=>{
+      rename(source,dest);
+      if (dest===f.pref) {
+        fs.writeFileSync(f.file+'.new',newer,{mode:0o600});
+        rename(f.file+'.new',f.file);
+      }
+    });
+    assert.throws(()=>grant.disable(target),/记录不可用/);
+    hook.mock.restore();
+    assert.equal(fs.readFileSync(f.file,'utf8'),newer);
+    assert.equal(grant.read(),null);
+  }
+});
+
+local('links and insecure modes are never followed or overwritten',t=>{
   const f=setup(t);
   const sibling=path.join(f.root,'original');
   fs.writeFileSync(sibling,record,{mode:0o600});
@@ -127,13 +163,6 @@ local('malformed records, links and insecure modes are never followed or overwri
     assert.equal(view.read(),null);
     assert.throws(()=>view.disable(),/记录不可用/);
     assert.throws(()=>view.enable(peer),/记录不可用/);
-  }
-  for (const data of ['',record+'\n','{',record.replace('1','true'),record.replace(peer,owner),
-        record.replace('"version":1','"version":1,"version":1'),record.replace('}',',"x":1}'),'x'.repeat(257)]) {
-    fs.writeFileSync(f.file,data,{mode:0o600});
-    denied(f.create());
-    assert.equal(fs.readFileSync(f.file,'utf8'),data);
-    fs.unlinkSync(f.file);
   }
   fs.symlinkSync(sibling,f.file);
   denied(f.create());

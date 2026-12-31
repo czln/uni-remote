@@ -34,9 +34,13 @@ function createEnrollment({dir,pairing,eligible}) {
     const d=fs.lstatSync(dir);
     if (!d.isDirectory() || d.uid!==uid || (d.mode&0o022)) throw error();
   }
-  function validate(f) {
+  function validatePrivate(f) {
     if (!f.isFile() || f.uid!==BigInt(uid) || f.nlink!==1n ||
-        (f.mode&0o7777n)!==0o600n || f.size<1n || f.size>1048576n) throw error();
+        (f.mode&0o7777n)!==0o600n) throw error();
+  }
+  function validate(f) {
+    validatePrivate(f);
+    if (f.size<1n || f.size>1048576n) throw error();
   }
   function unchanged(target,original) {
     const now=fs.lstatSync(target,{bigint:true});
@@ -224,6 +228,7 @@ function createEnrollment({dir,pairing,eligible}) {
     }
   }
   function disable(peer) {
+    let original,changed=false,failed=false;
     if (peer) {
       let stored;
       try {stored=load();} catch {
@@ -237,15 +242,23 @@ function createEnrollment({dir,pairing,eligible}) {
         publish(file,encode(stored.owner,remaining),()=>unchanged(file,stored.original),true);
         return true;
       }
+      original=stored.original;
+    } else {
+      // Full revocation needs no data from a damaged grant. Pin the private
+      // file before updating the gate so we never remove a newer decision.
+      try {
+        checkDirectory();
+        const candidate=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+        if (candidate) {validatePrivate(candidate);original=candidate;}
+      } catch {failed=true;}
     }
     // Both actions must be attempted. Either success by itself denies access
     // even after ordinary sharing is turned on or the same Mac is re-paired.
-    let changed=false,failed=false;
     try { changed=clearMarker(sharing(),!!peer); } catch {failed=true;}
     try {
-      const stored=load();
-      if (stored) {
-        unchanged(file,stored.original);
+      if (original) {
+        checkDirectory();
+        if (!sameFile(original,fs.lstatSync(file,{bigint:true}))) throw error();
         fs.unlinkSync(file);
         changed=true;
       }
