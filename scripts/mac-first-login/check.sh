@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
 ulimit -c 0
-for name in policy wire peercode enrollment beacon relay xpc xpc-requirement tls server; do
+for name in policy wire peercode setup enrollment beacon relay xpc xpc-requirement tls server; do
     printf '\n[%s]\n' "$name"
     bash "scripts/mac-first-login/check-$name.sh"
 done

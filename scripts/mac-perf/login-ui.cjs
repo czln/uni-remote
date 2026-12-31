@@ -65,7 +65,7 @@ async function run() {
     if (action==='connect') quality=payload.quality;
     if (action==='exportStats') exported=payload;
     if (action==='exportChunk') pages.push({id,...payload});
-    if (['firstLogin','revokeFirstLogin','firstPermissions','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
+    if (['firstLoginMode','firstLogin','revokeFirstLogin','loginItem','permission','allow','failure'].includes(action)) unexpected=true;
     calls.push({action,id,...(action==='openLogin'?{choice:payload}:{})});
   }
   ipcMain.on('uni:cmd',sink);
@@ -188,57 +188,57 @@ async function run() {
     assert.equal(count('loginItem'),0);
     await verify('$("trust").open && !$("login-item-row").hidden && $("startup-probe").hidden','Startup controls');
     await snapshot('ui-startup');
-    await verify('$("first-login-missing").hidden','No host startup notice for viewers');
-    await state(null,{enabled:true,loginItem:{...loginItem,enabled:true},firstLogin:null,standardProfile:true});
-    await verify('!$("first-login-missing").hidden && $("first-login-row").hidden && '+
-      '$("first-login-missing").textContent.includes("首次登录尚未就绪") && !$("first-login-missing").querySelector("button")',
-      'Starting after login cannot imply first-login support');
-    await fits(['trust-close','login-item','first-login-missing']);
-    await snapshot('ui-startup-missing');
+    const off={installed:false,enabled:false,eligible:false,enabledPeer:null,canEnable:true};
+    await state(null,{enabled:true,loginItem:{...loginItem,enabled:true},firstLogin:off,standardProfile:true});
+    await verify('!$("first-login-row").hidden && !$("first-login-mode").disabled && '+
+      '$("first-login-mode").getAttribute("aria-checked")==="false" && $("first-login-choice").hidden',
+      'Starting after login cannot imply first-login access');
+    await js('$("first-login-mode").click()');
+    await flush();
+    assert.equal(count('firstLoginMode'),0,'No installer from scripted clicks');
+    await fits(['trust-close','login-item','first-login-mode']);
+    await snapshot('ui-startup-off');
     await state(null,{enabled:true,loginItem,standardProfile:true,firstLogin:{
-      installed:false,eligible:false,enabledPeer:peer.id,message:'旧授权待撤销'}});
-    await verify('$("first-login-missing").hidden && !$("first-login-revoke").hidden','Prior grant remains revocable');
-    await state(null,{enabled:true,loginItem,firstLogin:null,standardProfile:true});
-    await verify('!$("first-login-missing").hidden && $("first-login-row").hidden','Notice returns after revoking a stale grant');
-    await state(null,{enabled:true,loginItem,firstLogin:null,standardProfile:false});
-    await verify('$("first-login-missing").hidden','Nonstandard controller profile has no setup path');
-    await state(null,{enabled:false,loginItem,firstLogin:null,standardProfile:true});
-    await verify('$("first-login-missing").hidden && !$("login-item").getAttribute("aria-describedby").includes("first-login-missing")',
-      'Do not show deployment status for an inactive host');
+      ...off,enabledPeer:peer.id,message:'旧授权待撤销'}});
+    await verify('!$("first-login-revoke").hidden','Prior grant remains revocable');
+    await state(null,{enabled:true,loginItem,firstLogin:off,standardProfile:false});
+    await verify('$("first-login-row").hidden','Nonstandard controller profile has no setup path');
+    await state(null,{enabled:false,loginItem,firstLogin:{...off,canEnable:false},standardProfile:true});
+    await verify('$("first-login-mode").disabled','Inactive sharing cannot start setup');
     await state(null,{loginItem,preLogin:{status:'current',available:true,console:true,loginDone:false,
       screen:false,accessibility:true,canPost:false,display:true}});
     await verify('!$("startup-probe").hidden && $("startup-probe").textContent.includes("录屏、输入投递")','Unavailable prelogin capabilities');
     await state(null,{loginItem,preLogin:{status:'stale'}});
     await verify('$("startup-probe").textContent.includes("过期")','Old probe result');
     await verify('$("first-login-row").hidden','First login is hidden without a verified component or prior grant');
-    const firstLogin={eligible:true,installed:true,enabledPeer:null,message:''};
+    const firstLogin={eligible:true,enabled:true,installed:true,enabledPeer:null,message:''};
     const winPeer={...peer,platform:'win32',id:'b'.repeat(64)};
     const badPeer={...peer,id:'C'.repeat(64)};
     await state(null,{loginItem,firstLogin:{...firstLogin,installed:false}});
-    await verify('$("first-login-row").hidden','Missing component');
+    await verify('$("first-login-choice").hidden','Missing component has no grant controls');
     await state(null,{loginItem,firstLogin,platform:'win32'});
     await verify('$("first-login-row").hidden','Mac-only setting');
     await state(null,{loginItem,firstLogin,trusted:[badPeer,winPeer]});
     await verify('!$("first-login-peer").disabled && $("first-login-peer").options.length===2 && $("first-login-grant").disabled','Only the trusted Windows controller can be selected');
     const trusted=[winPeer,peer,badPeer];
     await state(null,{loginItem,firstLogin,trusted});
-    await verify('!$("first-login-row").hidden && !$("first-permissions").disabled && !$("first-login-peer").disabled'+
+    await verify('!$("first-login-row").hidden && !$("first-permissions") && !$("first-login-peer").disabled'+
       ' && $("first-login-peer").options.length===3 && !$("first-login-peer").value && $("first-login-grant").disabled'+
       ' && !$("first-login-row").querySelector("input,textarea")','No preselection or local credentials');
     await js('$("first-login-peer").value="a".repeat(64);$("first-login-peer").dispatchEvent(new Event("change"));');
     await state(null,{loginItem,firstLogin,trusted});
     await verify('!$("first-login-grant").disabled && $("first-login-peer").value==="a".repeat(64)','Stable Mac selection');
-    await js('$("first-login-grant").click();$("first-permissions").click();');
+    await js('$("first-login-grant").click();');
     await flush();
-    assert.equal(count('firstLogin')+count('firstPermissions'),0,'No privileged IPC from scripted clicks');
+    assert.equal(count('firstLogin'),0,'No privileged IPC from scripted clicks');
     await state(null,{loginItem,firstLogin,trusted:[winPeer]});
     await verify('$("first-login-grant").disabled && !$("first-login-peer").value','Revocation clears a stale choice');
-    const restricted={...firstLogin,eligible:false,message:'请先允许组件使用屏幕录制。'};
+    const restricted={...firstLogin,eligible:false,message:'请先允许 Uni Remote 使用屏幕录制。'};
     await state(null,{loginItem,firstLogin:restricted});
-    await verify('$("first-login-peer").disabled && $("first-login-grant").disabled && !$("first-permissions").disabled'+
+    await verify('$("first-login-peer").disabled && $("first-login-grant").disabled && !$("first-permissions")'+
       ' && $("first-login-state").textContent.includes("屏幕录制")','Eligibility and manual system permissions');
     await state(null,{loginItem:{...loginItem,enabled:true},firstLogin});
-    await fits(['trust-close','login-item','first-login-row','first-login-peer','first-login-grant','first-permissions']);
+    await fits(['trust-close','login-item','first-login-row','first-login-peer','first-login-grant']);
     await snapshot('ui-first-startup');
     await state(null,{loginItem,firstLogin:{...firstLogin,enabledPeer:peer.id,enabledPeers:[peer.id]},trusted});
     await verify('!$("first-login-choice").hidden && $("first-login-peer").options.length===2 && !$("first-login-revoke").disabled','Keep the first grant when adding a second');
@@ -253,7 +253,7 @@ async function run() {
     const prior={...restricted,enabledPeer:peer.id,installed:false};
     await state(null,{firstLogin:prior});
     await verify('!$("first-login-row").hidden && $("first-login-choice").hidden && $("first-login-grant").hidden'+
-      ' && $("first-permissions").hidden && !$("first-login-revoke").disabled && !$("first-login-revoke").hidden'+
+      ' && !$("first-permissions") && !$("first-login-revoke").disabled && !$("first-login-revoke").hidden'+
       ' && $("first-login-name").textContent.includes("测试 Mac mini")','Prior authorization can still be revoked');
     await js('$("first-login-revoke").click();');
     await flush();

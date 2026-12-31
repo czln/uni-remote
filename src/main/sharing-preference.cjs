@@ -22,7 +22,9 @@ function sharingPreference(dir) {
         const n=fs.readSync(fd,data,0,data.length,0);
         if (n!==opened.size) return false;
         const raw=data.toString('utf8',0,n);
-        return raw==='{"enabled":true}' || raw==='{"enabled":true,"firstLogin":true}';
+        // Both pending device selection and enrolled mode preserve ordinary hosting.
+        return raw==='{"enabled":true}' || raw==='{"enabled":true,"firstLogin":true}' ||
+          /^\{"enabled":true,"firstLogin(?:Setup)?":"[a-f0-9]{32}"\}$/.test(raw);
       } finally {fs.closeSync(fd);}
     } catch {return false;}
   }

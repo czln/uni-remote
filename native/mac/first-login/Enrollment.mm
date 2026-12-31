@@ -190,7 +190,12 @@ NSDictionary *verify(int dir,Snapshot &result) {
     }
     if (![bytes isEqualToData:[expected dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     NSData *enabled=contents(dir,sharing,result.files[sharing]);
-    if (![enabled isEqualToData:[@"{\"enabled\":true,\"firstLogin\":true}" dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
+    // The generation is supplied by the protected launch job and also
+    // checked against its plist by PeerCode. A prior install cannot opt in.
+    const char *installation=getenv("UNI_FIRST_LOGIN_INSTALL");
+    if (!installation || strlen(installation)!=32 || strspn(installation,"0123456789abcdef")!=32) return nil;
+    NSString *marker=[NSString stringWithFormat:@"{\"enabled\":true,\"firstLogin\":\"%s\"}",installation];
+    if (![enabled isEqualToData:[marker dataUsingEncoding:NSUTF8StringEncoding]]) return nil;
     if (!trusted(contents(dir,trust,result.files[trust]),owner,controllers)) return nil;
     Descriptor local(openFile(dir,identity,result.files[identity]));
     if (local.fd<0) return nil;

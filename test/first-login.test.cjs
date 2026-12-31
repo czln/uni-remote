@@ -7,19 +7,28 @@ const fs=require('node:fs');
 const {firstLoginSettings}=require('../src/main/first-login.cjs');
 
 const peer='a'.repeat(64);
-function setup(t) {
+const original='1'.repeat(32),fresh='2'.repeat(32);
+function setup(t,active=true) {
   const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'ur-first-settings-')));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  fs.writeFileSync(path.join(dir,'sharing.json'),'{"enabled":true}',{mode:0o600});
+  fs.writeFileSync(path.join(dir,'sharing.json'),JSON.stringify(active ? {enabled:true,firstLoginSetup:original}:{enabled:true}),{mode:0o600});
   const state={enabled:true,approved:true,ready:true,installed:true,foreground:true,yes:true,
-      checks:0,access:{screen:true,input:true},
-      trusted:[{id:peer,name:'测试机',platform:'darwin'}],dialogs:[],opens:[]};
+      trusted:[{id:peer,name:'测试机',platform:'darwin'}],dialogs:[]};
   const settings=firstLoginSettings({dir,pairing:{id:'b'.repeat(64),trusted:()=>state.trusted},
     enabled:()=>state.enabled,approved:()=>state.approved,ready:()=>state.ready,
-    installed:()=>state.installed,foreground:()=>state.foreground,
-    checkAccess:async ()=>{state.checks++;return state.access;},
-    confirm:async options=>{state.dialogs.push(options);return state.yes;},
-    open:async target=>{state.opens.push(target);return '';}});
+    installation:()=>state.installed?(state.token??original):null,foreground:()=>state.foreground,
+    installer:{
+      present:()=>state.installed,problem:()=>state.problem??'',
+      open:async (action,allowed)=>{
+        assert(allowed());
+        state.action=action;
+        if (state.open) return state.open();
+        state.installed=action==='enable';
+        state.token=fresh;
+        return true;
+      }
+    },
+    confirm:async options=>{state.dialogs.push(options);return state.yes;}});
   return {settings,state,dir};
 }
 
@@ -42,7 +51,7 @@ test('enrollment requires the foreground, system readiness and a separate confir
   for (const field of ['installed','enabled','approved','ready','foreground','yes']) {
     const {settings,state}=setup(t);
     state[field]=false;
-    if (field==='installed') assert.equal(settings.read(),null);
+    if (field==='installed') assert.equal(settings.read().enabled,false);
     await settings.change(peer);
     assert.equal(settings.active(),false);
     assert.equal(state.dialogs.length,field==='yes'?1:0);
@@ -71,7 +80,7 @@ test('enrollment requires the foreground, system readiness and a separate confir
   state.installed=false;
   state.approved=false;
   await settings.change(null);
-  assert.equal(settings.read(),null);
+  assert.equal(settings.read().enabled,false);
 });
 
 test('revocation, a changed device, an incoming session or lost permissions beat a pending local approval',async t=>{
@@ -82,9 +91,7 @@ test('revocation, a changed device, an incoming session or lost permissions beat
     const first=settings.change(peer);
     assert(settings.busy);
     await settings.change(peer);
-    await settings.permissions();
     assert.equal(state.dialogs.length,1);
-    assert.deepEqual(state.opens,[]);
     if (field==='revoke') settings.revoke(peer);
     else state[field]=field==='trusted'?[]:false;
     resolve(true);
@@ -93,20 +100,6 @@ test('revocation, a changed device, an incoming session or lost permissions beat
     assert.equal(settings.active(),false);
     assert.equal(settings.read()?.enabledPeer??null,null);
   }
-});
-
-test('the component permission UI accepts no user-selected program or argument and requires a local foreground action',async t=>{
-  const {settings,state}=setup(t);
-  state.foreground=false;
-  await settings.permissions();
-  state.foreground=true;
-  state.installed=false;
-  await settings.permissions();
-  assert.deepEqual(state.opens,[]);
-  state.installed=true;
-  await settings.permissions('unexpected');
-  assert.deepEqual(state.opens,['/Library/PrivilegedHelperTools/local.uniremote.firstlogin/UniLoginAgent.app']);
-  assert.equal(settings.active(),false);
 });
 
 test('a broken consent file cannot leave the independent sharing marker enabled on revocation',async t=>{
@@ -118,57 +111,176 @@ test('a broken consent file cannot leave the independent sharing marker enabled 
   assert(!settings.active());
 });
 
-test('independent component access is verified after consent and cannot be inferred from the desktop app',async t=>{
-  for(const result of [null,undefined,{},false,{input:true,screen:false},{input:false,screen:true},{screen:1,input:1}]){
-    const {settings,state,dir}=setup(t);
-    state.access=result;
+test('one app permission check gates enrollment without opening a separate helper',async t=>{
+  const {settings,state,dir}=setup(t);
+  assert.equal(settings.permissions,undefined);
+  for (const value of [undefined,null,0,1,false,'true',{}]) {
+    state.ready=value;
+    assert.equal(settings.read().eligible,false);
+    assert.match(settings.read().message,/Uni Remote/);
     await settings.change(peer);
-    assert.equal(state.checks,1);
-    assert(!settings.active());
     assert(!fs.existsSync(path.join(dir,'first-login.json')));
-    assert.match(settings.read().message,/登录组件/);
-    assert(settings.read().eligible);
-    state.access={screen:true,input:true};
-    await settings.change(peer);
-    assert(settings.active());
-    assert.equal(state.checks,2);
   }
-});
-
-test('changing eligibility during component access verification cannot publish a stale grant',async t=>{
-  for(const field of ['enabled','approved','ready','installed','foreground','trusted','revoke']){
-    const {settings,state}=setup(t);
-    let release;
-    state.access=new Promise(resolve=>{release=resolve;});
-    const pending=settings.change(peer);
-    await new Promise(resolve=>setImmediate(resolve));
-    assert(settings.busy);
-    assert.equal(state.checks,1);
-    if (field==='revoke') settings.revoke(peer);
-    else state[field]=field==='trusted'?[]:false;
-    release({screen:true,input:true});
-    if(field==='trusted') await assert.rejects(pending);
-    else await pending;
-    assert(!settings.active());
-    assert(!settings.busy);
-  }
+  assert.equal(state.dialogs.length,0);
+  state.ready=true;
+  await settings.change(peer);
+  assert.equal(state.dialogs.length,1);
+  assert(settings.active());
+  state.ready=false;
+  assert(!settings.read().eligible);
+  settings.revoke(peer);
+  assert(!settings.active());
 });
 
 test('external login item revocation warns that prior host consent is still recorded',async t=>{
   const {settings,state}=setup(t);
   await settings.change(peer);
   state.approved=false;
-  assert.match(settings.read().message,/授权仍保留.*无法自动接管/);
+  assert.match(settings.read().message,/授权仍保留.*未生效/);
   assert.equal(settings.read().enabledPeer,peer);
   assert.equal(settings.read().eligible,false);
   await settings.change(null);
   assert.equal(settings.read().enabledPeer,null);
 });
 
-test('declining the dialog does not run a component check or save permission',async t=>{
+test('declining the dialog does not save permission',async t=>{
   const {settings,state}=setup(t);
   state.yes=false;
   await settings.change(peer);
-  assert.equal(state.checks,0);
   assert(!settings.active());
+});
+
+test('standard mode never provisions or grants until confirmed, including an already installed host',async t=>{
+  for(const installed of [false,true]) {
+    const {settings,state,dir}=setup(t,false);
+    state.installed=installed;
+    settings.migrate();
+    assert.equal(settings.read().enabled,false);
+    assert.equal(settings.read().eligible,false);
+    assert.equal(settings.read().canEnable,true);
+    assert.equal(settings.read().canRemove,installed);
+    await settings.change(peer);
+    for(const op of [true,false,null,{},'','reinstall','Enable','../enable']) await settings.configure(op);
+    assert.deepEqual(state.dialogs,[]);
+    assert.equal(state.action,undefined);
+    assert.equal(settings.active(),false);
+    state.yes=false;
+    await settings.configure('enable');
+    assert.equal(state.dialogs[0].defaultId,0);
+    assert.match(state.dialogs[0].detail,/安装器/);
+    assert.equal(state.action,undefined);
+    assert.equal(fs.readFileSync(path.join(dir,'sharing.json'),'utf8'),'{"enabled":true}');
+    state.yes=true;
+    await settings.configure('enable');
+    assert.equal(state.action,'enable');
+    assert.equal(settings.read().enabled,true);
+    assert.equal(settings.read().canRemove,false);
+    assert.equal(settings.read().eligible,true);
+    assert.equal(settings.active(),false);
+    assert.equal(settings.read().enabledPeer,null);
+    assert(!fs.existsSync(path.join(dir,'first-login.json')));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir,'sharing.json'))).firstLoginSetup,fresh);
+    await settings.change(peer);
+    assert(settings.active());
+    const count=state.dialogs.length;
+    await settings.configure('enable');
+    await settings.configure('remove');
+    assert.equal(state.dialogs.length,count);
+    await settings.configure('disable');
+    assert.equal(state.dialogs.length,count);
+    assert.equal(settings.read().enabled,false);
+    assert.equal(settings.read().canRemove,true);
+    assert.equal(state.installed,true);
+    assert.equal(settings.read().enabledPeer,null);
+    assert.equal(fs.readFileSync(path.join(dir,'sharing.json'),'utf8'),'{"enabled":true}');
+    assert.equal(state.trusted.length,1);
+    assert(!fs.existsSync(path.join(dir,'first-login.json')));
+    state.yes=false;
+    await settings.configure('remove');
+    assert.equal(state.installed,true);
+    state.yes=true;
+    await settings.configure('remove');
+    assert.equal(state.action,'remove');
+    assert(!state.installed);
+    assert(!settings.read().canRemove);
+    assert(!settings.active());
+  }
+});
+
+test('only an eligible local host can open setup and only a new verified generation enables it',async t=>{
+  for(const key of ['enabled','approved','ready','foreground','problem']) {
+    const {settings,state}=setup(t,false);
+    state[key]=key==='problem'?'fixture':false;
+    await settings.configure('enable');
+    assert.equal(state.dialogs.length,0);
+    assert.equal(state.action,undefined);
+  }
+  for(const scenario of ['no-change','missing','wrong-id','installer-error','disabled','permission','locked','stale','unverified']) {
+    const {settings,state,dir}=setup(t,false);
+    state.open=async()=>{
+      if(scenario==='installer-error') throw Error('do not expose this text');
+      if(scenario==='unverified') return false;
+      if(scenario!=='no-change') state.token=fresh;
+      if(scenario==='wrong-id') state.token='A'.repeat(32);
+      if(scenario==='missing') state.installed=false;
+      if(scenario==='disabled') state.enabled=false;
+      if(scenario==='permission') state.ready=false;
+      if(scenario==='locked') state.foreground=false;
+      if(scenario==='stale') settings.revoke();
+      return true;
+    };
+    await settings.configure('enable');
+    assert.equal(state.action,'enable');
+    assert.equal(settings.busy,false);
+    assert.equal(settings.read().enabled,false,scenario);
+    assert(!settings.active());
+    assert.doesNotMatch(settings.read().message,/do not expose/);
+    assert.equal(fs.readFileSync(path.join(dir,'sharing.json'),'utf8'),'{"enabled":true}');
+  }
+});
+
+test('installer requests are serialized and never survive lost local focus before confirmation',async t=>{
+  for(const key of ['foreground','ready','approved','enabled','revoke']) {
+    const {settings,state}=setup(t,false);
+    let resolve;
+    state.yes=new Promise(r=>resolve=r);
+    const first=settings.configure('enable');
+    assert(settings.busy && !settings.read().canEnable);
+    await settings.configure('enable');
+    await settings.change(peer);
+    assert.equal(state.dialogs.length,1);
+    if (key==='revoke') settings.revoke(); else state[key]=false;
+    resolve(true);
+    await first;
+    assert(!settings.busy && !settings.read().enabled);
+    assert.equal(state.action,undefined);
+  }
+});
+
+test('upgrade retires the boolean pre-login authorization while retaining ordinary access and pairing',async t=>{
+  const {settings,state,dir}=setup(t,false);
+  const file=path.join(dir,'first-login.json'),preference=path.join(dir,'sharing.json');
+  const trust=path.join(dir,'trusted.json');
+  fs.writeFileSync(preference,'{"enabled":true,"firstLogin":true}');
+  fs.writeFileSync(file,JSON.stringify({version:1,owner:'b'.repeat(64),peer}),{mode:0o600});
+  fs.writeFileSync(trust,'opaque-pairing-test',{mode:0o600});
+  assert(!settings.active());
+  settings.migrate();
+  assert(!settings.read().enabled && settings.read().enabledPeers.length===0);
+  assert.equal(fs.readFileSync(preference,'utf8'),'{"enabled":true}');
+  assert.equal(fs.readFileSync(trust,'utf8'),'opaque-pairing-test');
+  assert(!fs.existsSync(file));
+  assert.equal(state.dialogs.length,0);
+  await settings.configure('enable');
+  assert(!settings.active());
+  await settings.change(peer);
+  assert(settings.active());
+  settings.migrate();
+  assert(settings.active());
+  state.token='c'.repeat(32);
+  assert(!settings.active() && !settings.read().enabled);
+  await settings.change(peer);
+  assert(!settings.active());
+  await settings.configure('disable');
+  assert.equal(fs.readFileSync(preference,'utf8'),'{"enabled":true}');
 });

@@ -24,7 +24,7 @@ function changeInfo(bundle, name, identifier, version, main = false, inputs) {
     for (const key of ['ElectronAsarIntegrity', 'NSAudioCaptureUsageDescription',
       'NSBluetoothAlwaysUsageDescription', 'NSBluetoothPeripheralUsageDescription',
       'NSCameraUsageDescription', 'NSMicrophoneUsageDescription', 'NSAppTransportSecurity']) delete info[key];
-    info.NSScreenCaptureUsageDescription='仅在配对并允许控制的会话中共享主屏，可随时停止。';
+    info.NSScreenCaptureUsageDescription='与获准的主控共享桌面或锁屏窗口。启用首次登录后，只有另行授权的设备才能查看系统登录窗口。';
     info.NSLocalNetworkUsageDescription = '在局域网发现电脑，并与已获授权的电脑传输桌面画面和键鼠操作。';
     info.LSApplicationCategoryType = 'public.app-category.utilities';
     info.CFBundleIconFile = 'UniRemote.icns';
@@ -69,13 +69,7 @@ function buildUUID(executable) {
 function buildLauncher(bundle, name) {
   const main=join(bundle,'Contents/MacOS',name);
   const original=buildUUID(main);
-  // Match the native module when the local 27 SDK is newer than ld.
-  const compatible='/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk';
-  const sdk=fs.existsSync(compatible) ? compatible : run('xcrun','--sdk','macosx','--show-sdk-path').trim();
-  run('xcrun','clang++','-isysroot',sdk,'-std=c++17','-O2','-arch','arm64','-mmacosx-version-min=13.0',
-    '-Wall','-Wextra','-Werror','-DUR_APP_ID="'+id+'"',
-    join(__dirname,'../native/mac/launcher/Main.cc'),'-F',join(bundle,'Contents/Frameworks'),
-    '-framework','Electron Framework','-Wl,-rpath,@executable_path/../Frameworks','-o',main);
+  execFileSync('/bin/bash',[join(__dirname,'../native/mac/launcher/build.sh'),main],{stdio:'inherit'});
   if (buildUUID(main)===original) throw Error('主程序仍与通用 Electron 启动器共用构建 UUID。');
 }
 
@@ -90,6 +84,8 @@ function prepareMac(bundle, pkg, binding, inputs) {
   buildLauncher(bundle,pkg.productName);
   sign(binding);
   if (identity!=='-') {
+    execFileSync('/bin/bash',[join(__dirname,'../native/mac/first-login/embed.sh'),
+      bundle,inputs,pkg.version,identity],{stdio:'inherit'});
     sign(join(frameworks,'UniVideo.dylib'));
     sign(join(bundle,'Contents/Helpers/UniDisplayMode'));
   }
@@ -116,7 +112,11 @@ function prepareMac(bundle, pkg, binding, inputs) {
       sign(helper);
     }
   }
-  sign(bundle);
+  // Only the desktop loads V8. Do not disable library validation or allow
+  // injected libraries. Ad-hoc development ZIPs cannot enroll for first login.
+  if (identity==='-') sign(bundle);
+  else run('codesign','--force','--sign',identity,'--timestamp=none','--options','runtime',
+    '--entitlements',join(__dirname,'../native/mac/launcher/desktop.entitlements'),bundle);
 }
 
 function verifyMac(bundle, pkg, inputs) {
@@ -134,6 +134,10 @@ function verifyMac(bundle, pkg, inputs) {
   const probe=join(bundle,'Contents/Helpers/UniDisplayMode');
   run('lipo',probe,'-verify_arch','arm64');
   run('codesign','--verify','--strict',probe);
+  for (const name of ['Enable.pkg','Remove.pkg']) {
+    const file=join(bundle,'Contents/Resources/FirstLogin',name);
+    assert.equal(fs.existsSync(file),process.argv.includes('--sign-development'));
+  }
   if (process.argv.includes('--sign-development')) {
     for (const binary of [bundle,video,native,probe]) {
       run('codesign','--verify','--strict','-R=anchor apple generic',binary);
@@ -152,7 +156,10 @@ function verifyMac(bundle, pkg, inputs) {
     assert.equal(process.arch, 'arm64');
     assert.equal(typeof resolve('selfsigned').generate, 'function');
     if (parseInt(require('node:os').release(),10)>=23) {
-      assert.equal(typeof resolve('./src/main/native-video.cjs').loadVideo('../../Frameworks/UniVideo.dylib',null),'function');
+      const loaded=resolve('./src/main/native-video.cjs').loadVideo(require('node:path').resolve('../../Frameworks/UniVideo.dylib'),null);
+      assert.equal(typeof loaded,'function');
+      assert.equal(loaded.directTls,true);
+      assert.equal(loaded.lockedCapture,true);
     }
     assert.equal(resolve('koffi').version, resolve('./package.json').dependencies.koffi);
     assert.ok(Object.keys(require.cache).some(f => f.startsWith(process.cwd() + '/') && f.endsWith('/darwin_arm64/koffi.node')));

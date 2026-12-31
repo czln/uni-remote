@@ -461,9 +461,25 @@ test('stageDir, cleanupStage, cleanStale, swapLaunch, and stopLocal enforce safe
   const fakeTmp = makeTempDir('uni-deploy-tmp-');
   try {
     const env = { ...process.env, HOME: fakeHome };
+    // All launch-job lookups, including the ZIP guard, use this isolated home.
+    const isolated = {};
+    for (const name of ['cleanStale','stageDir','swapLaunch']) {
+      isolated[name] = SCRIPTS[name].replace('job=/Library/LaunchAgents/local.uniremote.firstlogin.agent.plist',
+        'job="$HOME/test.plist"').replace('systemApp="/Applications/Uni Remote.app"','systemApp="$HOME/system.app"');
+      assert(isolated[name].includes('job="$HOME/test.plist"'));
+    }
+    const job = path.join(fakeHome, 'test.plist');
+    fs.writeFileSync(job, JSON.stringify({ProgramArguments:[
+      '/Applications/Uni Remote.app/Contents/MacOS/Uni Remote', '--uni-login-window']}));
+    for (const input of Object.values(isolated)) {
+      assert.throws(()=>execFileSync('/bin/sh', ['-s', '--', FAKE_TOKEN],
+        {input:input.replaceAll('/private/tmp',fakeTmp),env,stdio:'pipe'}), err=>err.status===37);
+    }
+    assert(!fs.existsSync(path.join(fakeHome, 'Applications')));
+    fs.unlinkSync(job);
     // 1. stageDir creates ~/Applications/.uni-update.<token>
     const stageOut = execFileSync('/bin/sh', ['-s', '--', FAKE_TOKEN], {
-      input: SCRIPTS.stageDir,
+      input: isolated.stageDir,
       env,
       encoding: 'utf8',
     }).trim();
@@ -473,7 +489,7 @@ test('stageDir, cleanupStage, cleanStale, swapLaunch, and stopLocal enforce safe
 
     // Duplicate stageDir must fail closed (exit 22).
     assert.throws(
-      () => execFileSync('/bin/sh', ['-s', '--', FAKE_TOKEN], { input: SCRIPTS.stageDir, env, stdio: 'pipe' }),
+      () => execFileSync('/bin/sh', ['-s', '--', FAKE_TOKEN], { input: isolated.stageDir, env, stdio: 'pipe' }),
       (err) => err.status === 22
     );
 
@@ -493,7 +509,7 @@ test('stageDir, cleanupStage, cleanStale, swapLaunch, and stopLocal enforce safe
     fs.mkdirSync(staleOld);
     const activeStage = path.join(fakeHome, 'Applications', '.uni-update.fedcba987654');
     fs.mkdirSync(activeStage);
-    const sandboxedClean = SCRIPTS.cleanStale.replaceAll('/private/tmp', fakeTmp);
+    const sandboxedClean = isolated.cleanStale.replaceAll('/private/tmp', fakeTmp);
     const cleanOut = execFileSync('/bin/sh', ['-s', '--', 'fedcba987654'], {
       input: sandboxedClean,
       env,
@@ -509,14 +525,14 @@ test('stageDir, cleanupStage, cleanStale, swapLaunch, and stopLocal enforce safe
     // 4. swapLaunch fails closed BEFORE stopping any process on invalid token (exit 20),
     //    missing/unsigned staged bundle (exit 30), or symlink target (exit 30).
     assert.throws(
-      () => execFileSync('/bin/sh', ['-s', '--', 'bad;token'], { input: SCRIPTS.swapLaunch, env, stdio: 'pipe' }),
+      () => execFileSync('/bin/sh', ['-s', '--', 'bad;token'], { input: isolated.swapLaunch, env, stdio: 'pipe' }),
       (err) => err.status === 20
     );
     const unsignedApp = path.join(activeStage, 'unpacked', 'Uni Remote.app', 'Contents', 'MacOS');
     fs.mkdirSync(unsignedApp, { recursive: true });
     fs.writeFileSync(path.join(unsignedApp, 'Uni Remote'), 'unsigned');
     assert.throws(
-      () => execFileSync('/bin/sh', ['-s', '--', 'fedcba987654'], { input: SCRIPTS.swapLaunch, env, stdio: 'pipe' }),
+      () => execFileSync('/bin/sh', ['-s', '--', 'fedcba987654'], { input: isolated.swapLaunch, env, stdio: 'pipe' }),
       (err) => err.status === 30
     );
 
@@ -638,6 +654,27 @@ test('--skip-package skips package.cjs but fails closed on buildIdentity, signin
     assert.equal(badZip.calls.some((c) => c.file === '/usr/bin/ssh' || c.file === '/usr/bin/scp'), false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ZIP deployment stops on an integrated host even if installation changes after staging', async () => {
+  for (const step of ['cleanStale', 'stageDir', 'swapLaunch']) {
+    const root = makeTempDir('uni-installed-host-');
+    try {
+      const h = createMockHarness(root, {
+        onRun(file, _args, opts) {
+          if (file === '/usr/bin/ssh' && opts.input === SCRIPTS[step])
+            throw Object.assign(new Error('fixture'), {status:37});
+        },
+      });
+      const args = ['--skip-package', '--status-file', path.join(root, 'st', 'status')];
+      if (step === 'cleanStale') args.push('--clean-stale');
+      await assert.rejects(() => deployPair(args, h.deps),
+        err => err.code === 'INTEGRATED_HOST' && /整合包/.test(err.message));
+      assert(!h.calls.some(c => c.opts.input === SCRIPTS.stopLocal || c.file === '/usr/bin/open'));
+      assert.equal(h.calls.some(c => c.opts.input === SCRIPTS.cleanupStage), step === 'swapLaunch');
+      if (step !== 'swapLaunch') assert(!h.calls.some(c => c.file === '/usr/bin/scp'));
+    } finally { fs.rmSync(root, {recursive:true,force:true}); }
   }
 });
 

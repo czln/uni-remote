@@ -15,7 +15,8 @@ function fixture(t) {
     fs.writeFileSync(file,contents);
   };
   const sources=['package.json','package-lock.json','scripts/build-identity.cjs','scripts/pack-mac.cjs',
-    'scripts/package.cjs','src/main/app.cjs','src/renderer/index.html','native/mac/Host.mm','native/mac/launcher/Main.cc'];
+    'scripts/package.cjs','scripts/mac-first-login/build.sh','src/main/app.cjs','src/renderer/index.html',
+    'native/mac/Host.mm','native/mac/launcher/Main.cc','native/mac/first-login/embed.sh'];
   for(const item of sources) write(item,'initial');
   return {dir,write,sources};
 }

@@ -16,6 +16,7 @@ compile() {
     xcrun clang++ -isysroot "$sdk" -mmacosx-version-min=14.4 -std=c++20 -fobjc-arc -arch arm64 \
         -O2 -Wall -Wextra -Werror "$@"
 }
+export UNI_FIRST_LOGIN_INSTALL=0123456789abcdef0123456789abcdef
 compile -c native/mac/first-login/Enrollment.mm -o "$temp/Enrollment.o"
 compile scripts/mac-first-login/enrollment-tests.mm -framework Foundation -o "$temp/verify"
 if nm -u "$temp/verify" | grep -E 'getpwuid|NSHomeDirectory|NSUserName'; then
@@ -35,7 +36,9 @@ const write=(name,data)=>fs.writeFileSync(path.join(dir,name),data,{flag:'wx',mo
 write('identity.json','opaque-test-fixture');
 write('sharing.json',JSON.stringify({enabled:true}));
 write('trusted.json',JSON.stringify({owner,peers}));
-createEnrollment({dir,pairing:{id:owner,trusted:()=>peers},eligible:()=>true}).enable(peer);
+const grants=createEnrollment({dir,pairing:{id:owner,trusted:()=>peers},eligible:()=>true});
+grants.activate(process.env.UNI_FIRST_LOGIN_INSTALL);
+grants.enable(peer);
 EOF
 (cd "$temp/cross" && ../verify --check-js-profile)
 TMPDIR="$temp" node --test test/login-enrollment.test.cjs

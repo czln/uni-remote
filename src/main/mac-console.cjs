@@ -116,6 +116,11 @@ function macConsole(packaged) {
     } catch { /* Existing outputs can still be checked. */ }
     if (packaged) {
       try { base.firstLoginInstalled=lib.func('bool URInstalledPair()'); } catch {}
+      try {
+        base.firstLoginInstallation=lib.func('const char *URFirstLoginInstallation()');
+        const verify=lib.func('bool URCanManageFirstLogin()');
+        base.verifyLoginInstaller=()=>new Promise(resolve=>verify.async((error,result)=>resolve(!error && result===true)));
+      } catch { /* Standard hosting needs no installer. */ }
     }
     // Optional display symbols must never affect the lock check.
     try {

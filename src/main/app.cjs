@@ -21,7 +21,6 @@ const {installHostWindow}=require('./host-window.cjs');
 const {stopIncoming,mergeServiceState,stopServiceSession}=require('./host-lifecycle.cjs');
 const {installUIRecovery}=require('./ui-recovery.cjs');
 const {installFullscreen,fullscreenMenu,measureMacFullscreenTopInset,createMacFullscreenTopMonitor}=require('./window-fullscreen.cjs');
-const {createAgentAccess}=require('./login-agent-access.cjs');
 const {createLoginItem}=require('./login-item.cjs');
 const {firstLoginSettings}=require('./first-login.cjs');
 const {setTimeout:wait}=require('node:timers/promises');
@@ -291,18 +290,19 @@ async function boot() {
   state.viewerProfile=viewerProfile;
   const loginItem=createLoginItem({app,platform,standardProfile,busy:()=>disposed || !!state.session});
   state.standardProfile=standardProfile;
-  const installed=()=>machine?.firstLoginInstalled?.()===true;
   const firstLogin=standardProfile
     ? firstLoginSettings({dir,pairing,enabled:()=>state.enabled,
-        installed,checkAccess:createAgentAccess({installed}),
+        installation:()=>machine?.firstLoginInstallation?.(),
+        installer:require('./mac-login-installer.cjs').macLoginInstaller({machine}),
         approved:()=>loginItem.read()?.enabled===true,
         ready:()=>{
           const p=permissions();
           return canAuthenticate && p.screen && p.input && access.canPost()===true;
         },
-        foreground:()=>!state.session && available() && !win.isDestroyed() && win.isFocused(),
-        confirm:async options=>(await dialog.showMessageBox(win,options)).response===1,
-        open:target=>shell.openPath(target)}) : null;
+        available:()=>!state.session && !hostingChanges && !state.listenerPending && available() && !win.isDestroyed(),
+        foreground:()=>!state.session && !hostingChanges && !state.listenerPending && available() &&
+          !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused(),
+        confirm:async options=>(await dialog.showMessageBox(win,options)).response===1}) : null;
   function readStartup() {
     state.loginItem=viewerProfile?null:loginItem.read();
     state.firstLogin=firstLogin?.read()??null;
@@ -321,7 +321,8 @@ async function boot() {
   }
   const available=()=>!disposed && !suspended && !(isWin ? isWinSessionLocked(native,locked,controller?.active?.video ?? null) : locked) && (!machine || mode()==='desktop');
   local=()=>available() && mode()==='desktop' && !state.session && !firstLogin?.busy;
-  canChoose=()=>!hostingChanges && !server && !state.enabled;
+  canChoose=()=>!hostingChanges && !server && !state.enabled && !firstLogin?.busy;
+  firstLogin?.migrate();
   readStartup();
   const canHost=()=>!viewerProfile && !state.listenerPending && !serviceActive() && !serviceQueryFailed && !viewerLease?.busy() &&
     state.enabled && !firstLogin?.busy && mode()!=='blocked';
@@ -911,12 +912,12 @@ async function boot() {
         if (!disposed) {readStartup();update();}
         return;
       }
-      if (action!=='firstLogin' && payload!==undefined) return;
-      const operation=action==='firstLogin'?firstLogin.change(payload):firstLogin.permissions();
+      const operation=action==='firstLoginMode'?firstLogin.configure(payload):firstLogin.change(payload);
       if (firstLogin.busy && !disposed) {state.firstLogin=firstLogin.read();update();}
       await operation;
     } catch {
-      if (action==='revokeFirstLogin' || (action==='firstLogin' && payload===null)) failedRevocation();
+      if (action==='revokeFirstLogin' || (action==='firstLogin' && payload===null) ||
+          (action==='firstLoginMode' && payload==='disable')) failedRevocation();
       else warn(t('core.app.firstLoginUpdateFailed'));
     }
     if (!disposed) {readStartup();update();}
@@ -1158,7 +1159,8 @@ async function boot() {
     if (recovery && !recovery.ready() && action!=='stop') return;
     if ((state.winService?.busy || serviceChecking || viewerLease?.pending) &&
         ['allow','connect','forget'].includes(action)) return;
-    if (viewerProfile && ['loginItem','firstLogin','revokeFirstLogin','firstPermissions','allow','permission','forget'].includes(action)) return;
+    if (viewerProfile && ['loginItem','firstLogin','firstLoginMode','revokeFirstLogin','allow','permission','forget'].includes(action)) return;
+    if (firstLogin?.busy && ['loginItem','allow','connect','forget'].includes(action)) return;
     try {
       switch(action) {
         case 'initial': return update();
@@ -1177,8 +1179,8 @@ async function boot() {
           }
           return update();
         case 'firstLogin':
+        case 'firstLoginMode':
         case 'revokeFirstLogin':
-        case 'firstPermissions':
           if (id===undefined) void configureFirstLogin(action,payload);
           return;
         case 'stop':

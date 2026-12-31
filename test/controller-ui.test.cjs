@@ -51,7 +51,7 @@ async function setup(t,actions={},localStorage) {
     viewerProfile:true,platform:'darwin',nativeVideo:true,name:'测试主控',
     enabled:true,addresses:['192.0.2.10'],port:peer.port,trusted:[peer],devices:[peer,other],
     permissions:{screen:false,input:false},loginItem:{available:true,enabled:true},
-    firstLogin:{installed:true,eligible:true,enabledPeer:null},session:null,...changes
+    firstLogin:{installed:true,enabled:true,eligible:true,enabledPeer:null},session:null,...changes
   });
   const click=id=>get(id).onclick({isTrusted:true,currentTarget:get(id)});
   const manual=host=>{get('host').value=host;get('manual').onsubmit({preventDefault(){}});};
@@ -59,6 +59,72 @@ async function setup(t,actions={},localStorage) {
   const trusted=()=>get('trusted').children[0].children.at(-1);
   return {html,get,render,calls,click,manual,device,trusted};
 }
+
+test('remote sign-in starts off, only an intentional local action can request Installer',async t=>{
+  const {get,render,calls,click}=await setup(t);
+  const off={installed:false,enabled:false,canEnable:true,eligible:false,enabledPeers:[]};
+  const host={viewerProfile:false,standardProfile:true,firstLogin:off};
+  render(host);
+  const mode=get('first-login-mode'),remove=get('first-login-remove');
+  assert.equal(mode.attributes['aria-checked'],'false');
+  assert(!mode.disabled && remove.hidden && get('first-login-choice').hidden);
+  click('first-login-mode');
+  click('manage');
+  mode.onclick({isTrusted:false,currentTarget:mode});
+  document.hasFocus=()=>false;
+  click('first-login-mode');
+  document.hasFocus=()=>true;
+  assert.deepEqual(calls,[]);
+  click('first-login-mode');
+  assert.deepEqual(calls,[['firstLoginMode','enable']]);
+  assert.equal(mode.attributes['aria-checked'],'false');
+  render({...host,firstLogin:{...off,busy:true}});
+  assert(mode.disabled && get('login-item').disabled);
+  click('first-login-mode');
+  assert.equal(calls.length,1);
+  render({...host,firstLogin:{...off,enabled:true,installed:true,canEnable:false,eligible:true}});
+  assert(!mode.disabled && !get('first-login-choice').hidden && get('first-login-grant').disabled);
+  assert.equal(mode.attributes['aria-checked'],'true');
+  click('first-login-mode');
+  render({...host,firstLogin:{...off,installed:true,canRemove:true}});
+  assert(!remove.hidden && !remove.disabled);
+  assert.equal(mode.attributes['aria-checked'],'false');
+  click('first-login-remove');
+  assert.deepEqual(calls,[['firstLoginMode','enable'],['firstLoginMode','disable'],['firstLoginMode','remove']]);
+  for(const changes of [{platform:'win32'},{standardProfile:false},{viewerProfile:true}]) {
+    render({...host,...changes});
+    assert(get('first-login-row').hidden && mode.disabled && remove.disabled);
+    click('first-login-mode');click('first-login-remove');
+    assert.equal(calls.length,3);
+  }
+});
+
+test('one Mac permission panel keeps first sign-in grants explicit and independently revocable',async t=>{
+  const {get,render,calls,click}=await setup(t);
+  const host={viewerProfile:false,standardProfile:true,permissions:{screen:true,input:true}};
+  render(host);
+  click('manage');
+  assert.equal(get('first-permissions'),undefined);
+  assert(!get('permissions').hidden && !get('first-login-row').hidden);
+  assert(get('first-login-grant').disabled);
+  assert.deepEqual(calls,[]);
+  const select=get('first-login-peer');
+  select.value=peer.id;
+  select.onchange();
+  assert(!get('first-login-grant').disabled);
+  click('first-login-grant');
+  assert.deepEqual(calls,[['firstLogin',peer.id]]);
+  // Losing access after a grant must disable new grants but allow removal.
+  render({...host,permissions:{screen:false,input:false},trusted:[peer,other],
+    firstLogin:{installed:true,enabled:true,eligible:false,enabledPeer:peer.id,enabledPeers:[peer.id]}});
+  assert(select.disabled && get('first-login-grant').disabled);
+  assert(!get('first-login-revoke').disabled);
+  click('first-login-grant');
+  click('first-login-revoke');
+  assert.deepEqual(calls,[['firstLogin',peer.id],['revokeFirstLogin',peer.id]]);
+  render({...host,firstLogin:null});
+  assert(get('first-login-row').hidden);
+});
 
 test('latest frame persists across windows and applies to both connection paths at 60 and 120 FPS',async t=>{
   const data=new Map();
@@ -132,11 +198,11 @@ test('viewer-only mode hides and disables every host setting, including stale pe
   assert.equal(trusted().onclick,undefined);
   assert.equal(trusted().children[0].textContent,peer.name);
   for (const id of ['addresses','access','permissions','permission-tip','login-item-row','first-login-row',
-    'startup-probe','first-login-missing','trust-hint']) assert(get(id).hidden,id);
+    'startup-probe','trust-hint']) assert(get(id).hidden,id);
   get('first-login-peer').value=peer.id;
   get('first-login-peer').onchange();
   assert(get('first-login-peer').disabled);
-  for (const id of ['allow','permit-input','permit-screen','login-item','first-permissions',
+  for (const id of ['allow','permit-input','permit-screen','login-item',
     'first-login-revoke','first-login-grant']) {
     assert(get(id).disabled,id);
     click(id);

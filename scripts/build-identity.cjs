@@ -25,7 +25,7 @@ function buildIdentity(root) {
     }
   }
   for (const entry of ['package.json','package-lock.json','scripts/build-identity.cjs',
-    'scripts/package.cjs','scripts/pack-mac.cjs','src','native/mac']) visit(entry);
+    'scripts/package.cjs','scripts/pack-mac.cjs','scripts/mac-first-login/build.sh','src','native/mac']) visit(entry);
   let hasCommon=false;
   try {
     fs.lstatSync(path.join(root,'native/common'));

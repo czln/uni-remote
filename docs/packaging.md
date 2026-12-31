@@ -31,7 +31,8 @@ npm run package
 | 路径 | 用途 |
 | --- | --- |
 | `dist/Uni Remote.app` | 本机直接测试。再次构建前先退出此副本。 |
-| `dist/Uni-Remote-<版本>-macOS-arm64.zip` | 解压后将完整的应用移到“应用程序”中。原生视频要求 Apple 芯片、macOS 14 或更新版本。 |
+| `dist/Uni-Remote-<版本>-macOS-arm64.zip` | 默认使用标准模式。Apple 芯片、macOS 14 起可使用原生视频。开发签名版在应用内附带首次登录选项，解压与普通启动都不会安装服务。 |
+| `work/first-login/unified/Uni-Remote-First-Login.pkg` | 可选的离线部署检查包，保留给开发和管理员审核。常规安装使用上面的 ZIP，设备授权只在设置中办理。 |
 | `dist/Uni-Remote-<版本>-Windows-x64.zip` | 双平台构建时生成。完整解压后，从 `Uni Remote` 文件夹启动 `Uni Remote.exe`。保留所有 DLL、`resources` 和 `locales`。 |
 | `dist/SHA256SUMS.txt` | 两个 ZIP 的 SHA-256 清单。每次打包后与当前 ZIP 一起保存。 |
 
@@ -66,7 +67,7 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
 
 [4K 无屏对照](mac-flash-4k.md)的开发包单独使用 `UNI_FLASH_LAB=1 npm run package -- --mac --sign-development` 构建。普通打包包含「连接偏好」里的最新帧策略开关，无需任何实验参数。普通包不包含对照场景、变化块传输或 QUIC 实验接口。两种构建的源码指纹可以相同，仍须核对两端实际签名。实验还要求双方显式启用 `--flash-lab`、已有的无屏联调启动参数、单一已配对 Mac，并由机主从首页启动。
 
-此处的 SSH 仅供开发者只读检查部署，日常使用 Uni Remote 无需 SSH。测试使用同一个签名 ZIP，主控位于项目的 `dist/Uni Remote.app`，被控端位于用户的 `~/Applications/Uni Remote.app`。如两端已有信任，沿用原用户资料。
+此处的 SSH 仅供开发者只读检查部署，日常使用 Uni Remote 无需 SSH。默认检查项目的 `dist/Uni Remote.app`。主控安装到 `/Applications/Uni Remote.app` 时，在下列命令中加上 `--local-applications`。在被控端优先检查 `/Applications/Uni Remote.app`，即使未开启首次登录或仍留有旧版启动配置。没有系统目录副本和统一登录启动任务时，沿用用户目录中的 `~/Applications/Uni Remote.app`。运行版本检查还核对实际进程和文件映射。
 
 1. 在当前源码目录执行 `npm run package -- --mac --sign-development`。安装同一份构建后，用 `npm run check:mac-pair -- <SSH别名> --installed-only` 核对磁盘上的两个包。也可将别名替换成已配置免密连接的 `用户名@局域网IPv4地址`。
 2. 完全退出旧进程并启动新版。每轮实机测试开始前执行 `npm run check:mac-pair -- <SSH别名>`。只有默认模式成功才可开始。无法确认、少一端、跑着多个实例、路径不对、旧进程仍映射被替换的文件或源码已经变化时一律停止。检查后如重新打包、替换、重启应用或修改源码，应重新核验。
@@ -84,7 +85,7 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
 
 ### 本地网络和主程序标识
 
-从 0.4.9 开始，macOS 包使用本项目的 [主程序入口](../native/mac/launcher/Main.cc) 链接固定版本的 Electron Framework。打包时用 dwarfdump 校验原始运行时和新主程序的构建 UUID 不同。更新主程序不会更换应用标识或指定的签名要求。渲染、图形及沙箱辅助进程沿用 Electron 的入口。
+从 0.4.9 开始，macOS 包使用本项目的[主程序入口](../native/mac/launcher/Main.cc)。0.8.6 在确认普通用户身份后才加载固定版本的 Electron Framework。系统登录窗口只走原生入口。打包时用 dwarfdump 核对主程序和通用 Electron 启动器的构建 UUID 不同。渲染、图形及沙箱辅助进程沿用 Electron 的入口。
 
 [Apple TN3178](https://developer.apple.com/documentation/technotes/tn3178-checking-for-and-resolving-build-uuid-problems) 和 [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) 说明了复用主程序 UUID 对网络权限识别的影响。本次实机上，旧版主程序与通用 Electron.app 的 UUID 相同。仅运行命令行检查目标端口无法证明打包应用拥有本地网络访问权。连接异常时，应用仅向原目标核实网络路径，不发送应用数据。只有系统明确返回 localNetworkDenied 才会提示 macOS 阻止访问。请勿通过关闭防火墙或重置所有隐私授权来排查该问题。
 
@@ -94,7 +95,7 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
 
 在持有有效开发身份并获授权的构建机上，用 `npm run package -- --mac --sign-development`。该选项要求恰好一个有效 Apple Development 签名身份，仅在本机钥匙串使用签名能力，不导出私钥。签名不可用时构建失败，避免误发临时签名包。同一开发身份及标识的后续版本可维持一致的指定要求。首次切换签名方式、换证或改用 Developer ID 分发时仍可能需要重新授权。
 
-1. 退出旧版，将验证过的新版替换到原来位置。只运行这一份。不要清空用户数据目录，设备配对与系统隐私授权相互独立。
+1. 从 0.9.0 起，标准模式可以从用户可写的位置运行。若以后需要首次登录，请将完整应用放在 `/Applications/Uni Remote.app`。从旧版升级时，在无远控会话时退出旧副本，再打开新路径，核对「登录后启动」。不要清空用户数据目录。以下示例使用系统应用路径，标准模式请按实际路径替换。
 2. 若系统开关已开，先核对当前运行的副本及版本，在 Finder 中正常打开并检查应用本身。0.4.6 在同一台机器上直接从 SSH 运行包内可执行文件时，三项许可全为否。经 LaunchServices 正常启动后，录屏、辅助功能和事件投递都为是，实机也解出了锁屏流首帧。不要凭一次从终端运行的诊断就删除授权。
 3. 如需复核，可用下面的命令在 Mac 上正常启动一个隐藏的诊断实例。它使用临时资料，不新建配对或监听网络。只有在已锁定且录屏授权有效时，`--diagnose-session` 才核对系统窗口的所有者与覆盖状态，不读取像素。若正常运行的主应用和同条件诊断均显示未获授权，请先退出并重开。必须重置时由机主在系统设置重新添加当前应用，或明确选择[针对指定应用的系统授权重置](https://developer.apple.com/documentation/xcode/resetting-access-to-protected-resources-in-macos)。重置会撤销已有选择，应用不会自动执行。
 
@@ -104,14 +105,14 @@ macOS 包的标识符为 `local.uniremote.desktop`。脚本按嵌套顺序签名
      umask 077
      d=$(mktemp -d)
      /usr/bin/open -n -g -j -W --stdout "$d/check.json" --stderr "$d/diagnostic.log" \
-       "$HOME/Applications/Uni Remote.app" --args "--user-data-dir=$d" --diagnose --diagnose-session
+       "/Applications/Uni Remote.app" --args "--user-data-dir=$d" --diagnose --diagnose-session
      /usr/bin/plutil -extract permissions json -o - "$d/check.json"
      /usr/bin/plutil -extract canPost raw -o - "$d/check.json"
      /usr/bin/plutil -extract session json -o - "$d/check.json"
    )
    ```
 
-4. 主应用安装包不含开机登录服务。[首次登录组件](../scripts/mac-first-login/README.md)有独立的编译、签名、目标账户核对和离线解包检查。该测试包使用本机开发签名的可执行文件，安装容器本身未签名且未公证。未获机主批准前不安装、不注册、不启动。
+4. 开发签名 ZIP 已含两份按需安装包。普通模式不会写入系统启动配置。开启[首次登录](../scripts/mac-first-login/README.md)时，系统安装器要求管理员批准，保护应用目录并安装 Broker。后续更换主程序需要重新核对启动配置和授权。旧版本记录不会为新安装自动授予登录窗口访问权。内部程序已签名，安装包容器未单独签名、未公证。
 5. [登录窗口预检包](../scripts/mac-prelogin/README.md)仅供获准的系统能力测试。应用安装及正常升级均不安装该包，也不会自动注册登录项。
 
 Windows 保留官方运行时二进制文件，仅为主程序改名，文件资源管理器中的图标可能仍为 Electron 图标。打包脚本核对可执行文件与原生模块的 x64 架构、压缩包完整性和关键文件。项目未加 Windows 发布者签名。上述检查不能替代在 Windows 设备上实际启动和双向操控，也不能验证真实帧率和关屏表现。

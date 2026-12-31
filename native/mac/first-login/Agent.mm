@@ -17,8 +17,6 @@
 #include "PeerCode.h"
 #include "Surface.h"
 #include <algorithm>
-#include <cstdio>
-#include <cstring>
 #include <os/log.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -33,41 +31,6 @@ constexpr unsigned char loginWindowRole=0;
 bool permitted() {
     return ur_console_matches(true) && CGPreflightScreenCaptureAccess() &&
            CGPreflightPostEventAccess() && AXIsProcessTrusted();
-}
-
-// The owner can open the installed, verified GUI component as an ordinary
-// user to review permissions. No XPC or video is possible on this path.
-int showPermissions(bool preflightOnly) {
-    if (!URConsentUIAllowed() || (ur_console_flags()&15)!=7) return 77;
-    if (preflightOnly) {
-        const bool screen=CGPreflightScreenCaptureAccess();
-        const bool input=AXIsProcessTrusted() && CGPreflightPostEventAccess();
-        // Restricted to the logged-in console user. This says nothing about
-        // TCC decisions in the separate system LoginWindow environment.
-        if ((ur_console_flags()&15)!=7 || !URConsentUIAllowed()) return 77;
-        return std::printf("UR_ACCESS %d %d\n",int(screen),int(input))==14 ? 0:74;
-    }
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [NSApp finishLaunching];
-    [NSApp activate];
-    NSAlert *alert=[NSAlert new];
-    alert.messageText=@"Uni Remote 登录窗口权限";
-    const bool screen=CGPreflightScreenCaptureAccess();
-    const bool input=AXIsProcessTrusted() && CGPreflightPostEventAccess();
-    alert.informativeText=[NSString stringWithFormat:
-        @"屏幕录制%@，辅助功能%@。这些权限只供受信任并获单独授权的主控设备在首次登录时访问系统登录窗口。是否允许由你和 macOS 决定。此处的状态不能证明重启后系统会接收输入。",
-        screen?@"已授权":@"未确认",input?@"已授权":@"未确认"];
-    [alert addButtonWithTitle:@"关闭"];
-    if (!screen) [alert addButtonWithTitle:@"请求屏幕录制"];
-    if (!input) [alert addButtonWithTitle:@"请求辅助功能"];
-    auto choice=[alert runModal];
-    if (!screen && choice==NSAlertSecondButtonReturn) CGRequestScreenCaptureAccess();
-    if (!input && choice==(screen?NSAlertSecondButtonReturn:NSAlertThirdButtonReturn)) {
-        NSDictionary *options=@{(__bridge id)kAXTrustedCheckOptionPrompt:@YES};
-        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
-    }
-    return 0;
 }
 
 bool screenReady(CGDirectDisplayID display) {
@@ -462,15 +425,12 @@ CGDirectDisplayID loginOutput() {
 }
 @end
 
-int main(int argc,char **argv) {
+int URLoginWindowMain() {
     @autoreleasepool {
         const rlimit none={0,0};
         if (setrlimit(RLIMIT_CORE,&none)) return 64;
-        if (getuid()!=0 && argc==2 && !std::strcmp(argv[1],"--check-access"))
-            return showPermissions(true);
-        if (argc!=1) return 64;
-        if (getuid()!=0) return showPermissions(false);
-        if (getppid()!=1 || !URVerifySelf(URComponent::agent)) return 77;
+        // This path cannot fall through to the desktop or request TCC access.
+        if (getuid()!=0 || geteuid()!=0 || getppid()!=1 || !URVerifySelf(URComponent::agent)) return 77;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         [NSApp finishLaunching];

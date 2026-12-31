@@ -311,16 +311,15 @@
         <button type="button" id="login-item" role="switch" aria-checked="false" aria-labelledby="login-item-label" aria-describedby="login-item-hint login-item-state" disabled></button>
       </div>
       <p id="login-item-hint" data-i18n="ui.trust.loginItemHint">进入这台 Mac 的桌面后自动打开 Uni Remote。</p>
-      <p id="first-login-missing" hidden><strong data-i18n="ui.trust.firstLoginMissingTitle">重启后首次登录尚未就绪</strong><span data-i18n="ui.trust.firstLoginMissingBody">尚未验证首次登录组件。请先让管理员核对安装，再为组件单独授权。仅开启上方开关无法在登录前连接。</span></p>
       <p id="login-item-state" role="status"></p>
       <p id="startup-probe" hidden></p>
     </section>
     <section id="first-login-row" aria-labelledby="first-login-label" hidden>
       <div class="row">
-        <h3 id="first-login-label"><span data-i18n="ui.trust.firstLoginTitle">重启后首次登录</span> <span class="exp-badge" data-i18n="ui.badge.experimental">实验</span></h3>
-        <button type="button" id="first-permissions" title="请在系统窗口中自行确认组件权限" data-i18n-title="ui.trust.firstPermissionsTitle" data-i18n="ui.trust.firstPermissionsBtn" disabled>打开组件授权窗口</button>
+        <h3 id="first-login-label"><span data-i18n="ui.trust.firstLoginTitle">允许重启或注销后远程登录</span> <span class="exp-badge" data-i18n="ui.badge.experimental">实验</span></h3>
+        <button type="button" id="first-login-mode" role="switch" aria-checked="false" aria-labelledby="first-login-label" aria-describedby="first-login-hint first-login-state" disabled></button>
       </div>
-      <p id="first-login-hint" data-i18n="ui.trust.firstLoginHint">重启后仍需在 Uni Remote 内向 macOS 认证。系统可能拒绝远程输入，无法保证登录成功。</p>
+      <p id="first-login-hint" data-i18n="ui.trust.firstLoginHint">开启时需要管理员批准。关闭时仍可远控已登录的桌面和解锁屏幕。</p>
       <div class="row first-login-controls">
         <span class="select flexible" id="first-login-choice">
           <select id="first-login-peer" aria-label="允许发起首次登录的设备" data-i18n-aria="ui.trust.firstLoginPeerAria" disabled></select>
@@ -337,6 +336,7 @@
         <button type="button" id="first-login-revoke" aria-describedby="first-login-name first-login-state" data-i18n="ui.trust.firstLoginRevoke" hidden disabled>撤销授权</button>
       </div>
       <p id="first-login-state" role="status"></p>
+      <button type="button" class="secondary" id="first-login-remove" data-i18n="ui.trust.firstLoginRemove" hidden disabled>移除首次登录服务</button>
     </section>
     <section id="win-service-row" class="panel-row" aria-labelledby="win-service-label" hidden>
       <div class="row">

@@ -13,7 +13,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 const { allowed, privateIP } = require('../../src/main/discovery.cjs');
 const { buildIdentity: computeBuildIdentity } = require('../build-identity.cjs');
-const { validTarget, sshOptions } = require('../check-mac-pair.cjs');
+const { validTarget, sshOptions, remoteApp } = require('../check-mac-pair.cjs');
 
 const DEFAULT_ROOT = path.resolve(__dirname, '../..');
 const DEFAULT_PEER = 'zelin@192.168.0.104';
@@ -38,11 +38,17 @@ class DeployError extends Error {
   }
 }
 
-// Fixed, non-interpolated POSIX /bin/sh programs passed over stdin to /bin/sh -s.
+// Never replace or start a per-user rollback copy on an integrated host.
+const zipHostOnly = String.raw`${remoteApp}
+[ "$app" = "$HOME/Applications/Uni Remote.app" ] || exit 37`;
+const integratedHost = '远端已安装在系统应用目录或使用首次登录整合包，请在原路径升级。未替换或启动用户目录中的副本。';
+
+// Fixed POSIX /bin/sh programs passed over stdin to /bin/sh -s.
 // All arguments are strictly validated both in Node and inside each script.
 const SCRIPTS = Object.freeze({
   cleanStale: String.raw`set -eu
 export LC_ALL=C
+${zipHostOnly}
 current_token=""
 if [ "$#" -ge 1 ]; then
   current_token="$1"
@@ -96,6 +102,7 @@ printf 'removed=%s\n' "$removed"
 
   stageDir: String.raw`set -eu
 export LC_ALL=C
+${zipHostOnly}
 [ "$#" -eq 1 ] || exit 20
 token="$1"
 case "$token" in
@@ -192,6 +199,7 @@ printf '%s\t%s\t%s\n' "$expected_version" "$expected_identity" "$actual_cdhash"
 
   swapLaunch: String.raw`set -eu
 export LC_ALL=C
+${zipHostOnly}
 [ "$#" -eq 1 ] || exit 20
 token="$1"
 case "$token" in
@@ -1115,7 +1123,8 @@ async function deployPair(argvOrConfig, deps = {}) {
       const out = String(runRemoteScript(plan.peer, SCRIPTS.cleanStale, [plan.remote.stageToken], deps, 30000));
       const match = /^removed=(\d+)$/m.exec(out);
       staleCleaned = match ? Number(match[1]) : 0;
-    } catch {
+    } catch (error) {
+      if (error?.status === 37) throw new DeployError(integratedHost, 'INTEGRATED_HOST');
       throw new DeployError('清理远端残留临时目录失败。', 'CLEAN_STALE_FAILED');
     }
   }
@@ -1138,7 +1147,8 @@ async function deployPair(argvOrConfig, deps = {}) {
     try {
       runRemoteScript(plan.peer, SCRIPTS.stageDir, [plan.remote.stageToken], deps, 20000);
       remoteStageCreated = true;
-    } catch {
+    } catch (error) {
+      if (error?.status === 37) throw new DeployError(integratedHost, 'INTEGRATED_HOST');
       throw new DeployError('无法在远端创建 ~/Applications/.uni-update 暂存目录。', 'REMOTE_STAGE_FAILED');
     }
 
@@ -1191,6 +1201,10 @@ async function deployPair(argvOrConfig, deps = {}) {
       }
     } catch (error) {
       if (error instanceof DeployError) throw error;
+      if (error?.status === 37) {
+        swapStarted = false;
+        throw new DeployError(integratedHost, 'INTEGRATED_HOST');
+      }
       const code = error?.status === 33 || error?.status === 35
         ? 'REMOTE_SWAP_ROLLED_BACK'
         : error?.status === 34
