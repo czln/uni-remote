@@ -36,6 +36,7 @@ function loadNativeVideoFixture({
   hasEnableHdr = true,
   hasDisplayHdr = true,
   hasViewerHdr = true,
+  screenMetrics,
   hasWinHdrSupported = false,
   hasWinVddSetHdr = false,
   enableHdrResult = true,
@@ -58,6 +59,10 @@ function loadNativeVideoFixture({
       if (name === 'ur_viewer_hdr' && !hasViewerHdr) throw Error('missing ur_viewer_hdr');
       if (name === 'ur_win_hdr_supported' && !hasWinHdrSupported) throw Error('missing ur_win_hdr_supported');
       if (name === 'ur_win_vdd_set_hdr' && !hasWinVddSetHdr) throw Error('missing ur_win_vdd_set_hdr');
+      if (name === 'ur_window_screen_metrics') {
+        if (!screenMetrics) throw Error('missing ' + name);
+        return screenMetrics;
+      }
       if (name === 'ur_version') return () => 1;
       if (name === 'ur_open_direct_host') {
         return (...args) => {
@@ -139,6 +144,27 @@ function loadNativeVideoFixture({
   );
   return { launch: mod.exports.loadVideo('fixture', win, 1, { flashLab, platform }), calls };
 }
+
+test('Mac screen metrics include the display ID and reject non-finite output', () => {
+  const handle = Buffer.alloc(8, 1);
+  const values = [1512, 982, 2, 32, 33, 0, 42];
+  const probe = (view, out) => {
+    assert.equal(view, handle.readBigUInt64LE());
+    assert.equal(out.length, 7);
+    out.set(values);
+    return 1;
+  };
+  const { launch } = loadNativeVideoFixture({ screenMetrics: probe });
+  assert.deepEqual(launch.windowScreenMetrics(handle), {
+    frameWidth: 1512, frameHeight: 982, scaleFactor: 2, safeTop: 32, visibleTop: 33,
+    menuBarVisibleInFullscreen: false, screenNumber: 42,
+  });
+  values[6] = Infinity;
+  assert.equal(launch.windowScreenMetrics(handle), null);
+  values[6] = 42;
+  values[4] = NaN;
+  assert.equal(launch.windowScreenMetrics(handle), null);
+});
 
 test('HDR negotiation follows the current viewer screen and never falls back to any connected display', () => {
   const handle = Buffer.alloc(8);

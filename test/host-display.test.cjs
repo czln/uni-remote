@@ -241,8 +241,20 @@ test('near-4K can support a headless login without increasing authentication vid
     await selectHostDisplay({...request,screen:{getPrimaryDisplay:()=>display}});
     await assert.rejects(selectHostDisplay({...request,mayCreateLoginDisplay:false}),/无可用|没有可用/);
     await assert.rejects(selectHostDisplay({...request,authentication:false}),/没有可用/);
-    for (const wrong of [{height:1978},{width:3518},{fps:30},{fps:'120'}])
+    for (const wrong of [{height:1979},{width:3519},{fps:30},{fps:'120'}])
       await assert.rejects(selectHostDisplay({...request,loginMode:{...loginMode,...wrong}}),/无效/);
     assert.deepEqual(f.requests,[loginMode]);
   }
+});
+
+test('supported sizes include presets and even dimensions within the display limits',()=>{
+  const {supportedSize,DISPLAY_SIZES,MIN_DISPLAY_WIDTH,MAX_DISPLAY_WIDTH,
+    MIN_DISPLAY_HEIGHT,MAX_DISPLAY_HEIGHT}=require('../src/main/host-display.cjs');
+  assert.deepEqual([MIN_DISPLAY_WIDTH,MAX_DISPLAY_WIDTH,MIN_DISPLAY_HEIGHT,MAX_DISPLAY_HEIGHT],[640,3840,480,2160]);
+  for (const pair of DISPLAY_SIZES) assert(supportedSize(...pair));
+  for (const pair of [[640,480],[1512,948],[3024,1898],[3520,1978],[1080,1920]])
+    assert(supportedSize(...pair));
+  for (const pair of [[638,480],[3842,2160],[640,478],[640,2162],[1512,949],[3023,1898],
+      ['1512',948],[640,480.5],[NaN,1080],[1920,Infinity]])
+    assert(!supportedSize(...pair));
 });

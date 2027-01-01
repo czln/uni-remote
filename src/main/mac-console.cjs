@@ -21,7 +21,9 @@ function decodeFlags(bits) {
 function modeMatches(data,id,display,settings,sourceHz,extensionMain) {
   if (typeof data!=='object' || !data || !display?.bounds || !Number.isInteger(id) || id<=0 || id>0xffffffff) return false;
   if (![30,60,120].includes(settings?.fps) || !supportedSize(settings.width,settings.height)) return false;
-  if (settings.width===3520 && (display.scaleFactor!==2 || data.pointWidth!==1760 || data.pointHeight!==990)) return false;
+  const expectedScale=settings.width>=2560 ? 2 : 1;
+  if (display.scaleFactor!==expectedScale || data.pointWidth!==settings.width/expectedScale ||
+      data.pointHeight!==settings.height/expectedScale) return false;
   if (extensionMain!==undefined && (!Number.isInteger(extensionMain) || extensionMain<=0 ||
       extensionMain>=0xffffffff || extensionMain===id || data.main!==extensionMain ||
       !Number.isInteger(data.x) || !Number.isInteger(data.y) ||

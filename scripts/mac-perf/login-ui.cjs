@@ -137,6 +137,17 @@ async function run() {
   try {
     await win.loadFile(page);
     await until(()=>initial>0,'initial state');
+    win.setSize(840,640);
+    const controllerDisplay={low:{width:1512,height:948},high:{width:3024,height:1898}};
+    for (const locale of ['en','zh-CN']) {
+      await state(null,{controllerDisplay,locale});
+      await fits(['resolution','fps','display-mode-row','advanced-trigger']);
+      await verify('$("resolution").value==="native-high" && $("resolution").options.length===6',
+        'Native display default and standard presets');
+      await verify('Math.abs($("resolution").getBoundingClientRect().top-$("advanced-trigger").getBoundingClientRect().top)<3',
+        'Single-row footer at minimum window width');
+    }
+    win.setSize(860,640);
     await state(null);
     await verify('$("display-original").checked && !$("display-mode-row").hidden','Physical default');
     await verify('!$("res-near4k").hidden && !$("res-near4k").disabled','Native 16:9 high-refresh option');

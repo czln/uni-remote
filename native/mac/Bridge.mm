@@ -29,6 +29,29 @@ namespace {
 using Endpoint = UrEndpoint;
 }
 
+// The Electron handle is an NSView, available before any media endpoint exists.
+UR_BRIDGE_API int ur_window_screen_metrics(void *nsViewHandle, double *out7) {
+    if (!NSThread.isMainThread || !nsViewHandle || !out7) return 0;
+    @autoreleasepool {
+        NSView *view=(__bridge NSView *)nsViewHandle;
+        NSScreen *screen=view.window.screen;
+        if (!screen) return 0;
+        const NSRect frame=screen.frame;
+        double safeTop=0;
+        if (@available(macOS 12.0,*)) safeTop=screen.safeAreaInsets.top;
+        NSDictionary *defaults=[[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
+        id visible=defaults[@"AppleMenuBarVisibleInFullscreen"];
+        out7[0]=frame.size.width;
+        out7[1]=frame.size.height;
+        out7[2]=screen.backingScaleFactor;
+        out7[3]=safeTop;
+        out7[4]=std::max(0.0,NSMaxY(frame)-NSMaxY(screen.visibleFrame));
+        out7[5]=[visible respondsToSelector:@selector(boolValue)] && [visible boolValue] ? 1.0 : 0.0;
+        out7[6]=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        return 1;
+    }
+}
+
 UR_BRIDGE_API uint32_t ur_version() {
 #if defined(UR_SUNSHINE_WINDOW) && defined(UR_FIXTURE)
     return 104;

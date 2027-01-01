@@ -46,10 +46,14 @@ async function boot(t, { running = false, query, snapshot = {}, viewer = true, l
   f.command = (...args) => ipcMain.emit('uni:cmd', event, ...args);
   f.connect = () => f.command('connect', target);
   const win = Object.assign(new EventEmitter(), {
+    getBounds: () => ({x:0,y:0,width:960,height:640}),
     webContents, isDestroyed: () => false, isFullScreen: () => false, isVisible: () => f.visible,
     isFocused: () => f.focused, isMinimized: () => f.minimized,
     setTitle: noop, loadFile: async () => { f.command('initial'); },
   });
+  f.display = {id:7,bounds:{width:1920,height:1080},scaleFactor:1};
+  f.screen = Object.assign(new EventEmitter(), {getDisplayMatching: () => f.display});
+  f.resize = () => win.emit('resize');
   f.move = () => win.emit('move');
   f.hdrQueries = 0;
   f.timers = new Set();
@@ -122,7 +126,7 @@ async function boot(t, { running = false, query, snapshot = {}, viewer = true, l
   const modules = {
     electron: {
       app, ipcMain, BrowserWindow: class { constructor() { return win; } },
-      screen: new EventEmitter(), powerMonitor: new EventEmitter(), globalShortcut: { unregister: noop },
+      screen: f.screen, powerMonitor: new EventEmitter(), globalShortcut: { unregister: noop },
       powerSaveBlocker: { start: () => 1, stop: noop },
       Menu: { setApplicationMenu: noop }, dialog: { showErrorBox: (_title, message) => errors.push(message) },
     },
@@ -137,6 +141,7 @@ async function boot(t, { running = false, query, snapshot = {}, viewer = true, l
     './native-video.cjs': { nativeVideo: () => native },
     './mac-console.cjs': { macConsole: () => null },
     './mac-permissions.cjs': { makePermissions: () => ({ check: () => ({}), canPost: () => true }) },
+    './controller-display.cjs': require('../src/main/controller-display.cjs'),
     './win-display.cjs': { createWinDisplay: () => null },
     './output-policy.cjs': { outputPolicy: () => ({ ready: () => true }) },
     './host-window.cjs': { installHostWindow: noop },
@@ -289,6 +294,9 @@ test('losing the service pipe during handoff cancels the pending desktop redial'
 
 test('Windows movement coalesces DXGI output probes and cancels the last one on close', async t => {
   const f = await boot(t);
+  assert.deepEqual(f.state.controllerDisplay.high,{width:1920,height:1080});
+  f.display = {id:9,bounds:{width:1707,height:960},scaleFactor:1.5};
+  f.resize();
   const before = f.hdrQueries;
   f.hdr = true;
   for (let i = 0; i < 50; i++) f.move();
@@ -297,6 +305,11 @@ test('Windows movement coalesces DXGI output probes and cancels the last one on 
   for (const fire of f.timers) { f.timers.delete(fire); fire(); }
   assert.equal(f.state.nativeHdr, true);
   assert.equal(f.hdrQueries, before + 1);
+  assert.deepEqual(f.state.controllerDisplay.low,{width:1706,height:960});
+  assert.equal(f.state.controllerDisplay.displayId,9);
+  f.display.scaleFactor=1;
+  f.screen.emit('display-metrics-changed',{},f.display,['scaleFactor']);
+  assert.equal(f.state.controllerDisplay.low,null);
   f.move();
   assert.equal(f.timers.size, 1);
 });

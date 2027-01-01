@@ -83,6 +83,12 @@ export const catalog = {
 
     // Footer quality & Advanced Settings
     'ui.quality.label': '串流规格',
+    'ui.quality.nativeGroup': '本机匹配',
+    'ui.quality.nativeLow': '本机低档 · {width} × {height}',
+    'ui.quality.nativeHigh': '本机高档 · {width} × {height}',
+    'ui.quality.nativeSingle': '本机匹配 · {width} × {height}',
+    'ui.quality.presetGroup': '标准预设',
+    'ui.storage.resolutionFailed': '无法保存分辨率设置，当前窗口内仍可使用。',
     'ui.quality.resolutionSr': '分辨率',
     'ui.quality.resolutionAria': '目标分辨率',
     'ui.quality.fpsSr': '帧率',
@@ -395,6 +401,12 @@ export const catalog = {
 
     // Footer quality & Advanced Settings
     'ui.quality.label': 'Stream',
+    'ui.quality.nativeGroup': 'This Display',
+    'ui.quality.nativeLow': 'Native Low · {width} × {height}',
+    'ui.quality.nativeHigh': 'Native High · {width} × {height}',
+    'ui.quality.nativeSingle': 'Native · {width} × {height}',
+    'ui.quality.presetGroup': 'Standard',
+    'ui.storage.resolutionFailed': 'Could not save the resolution. It stays active for this window.',
     'ui.quality.resolutionSr': 'Resolution',
     'ui.quality.resolutionAria': 'Target resolution',
     'ui.quality.fpsSr': 'Frame rate',

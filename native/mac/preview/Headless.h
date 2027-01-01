@@ -2,7 +2,6 @@
 #include "../OutputPower.h"
 #include "../VirtualScreen.h"
 #include "../Console.h"
-#include "../first-login/Wire.h"
 
 namespace preview {
 // Sole owner in this graphical session. No promotion, display mode writes
@@ -28,10 +27,7 @@ public:
         if (live() || !check() || (hz!=60 && hz!=120)) return false;
         const CGDirectDisplayID main=parallel ? CGMainDisplayID() : 0;
         const CGRect bounds=main ? CGDisplayBounds(main) : CGRectZero;
-        bool accepted=false;
-        for (const auto& size:URLoginDisplaySizes)
-            if (width==size[0] && height==size[1]) accepted=true;
-        if (!accepted) return false;
+        if (!ur::virtualScreen::supportedSize(width,height)) return false;
         @try {
             id<URCreatedDisplay> created=ur::virtualScreen::create(width,height,hz,check);
             if (!created || !created.displayID || !allowed()) return false;

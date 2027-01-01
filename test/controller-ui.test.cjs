@@ -39,7 +39,7 @@ async function setup(t,actions={},localStorage) {
   global.window=new EventTarget();
   global.window.localStorage=localStorage;
   global.Option=Control;
-  get('resolution').value='3840x2160';
+  get('resolution').value='2560x1600';
   get('fps').value='60';
   get('display-virtual').checked=true;
   get('local-cursor').checked=true;
@@ -147,7 +147,7 @@ test('latest frame persists across windows and applies to both connection paths 
   assert(!box.disabled && box.checked);
   get('display-virtual').checked=false;
   device(0).onclick();
-  assert.deepEqual(calls[2][3],{width:3840,height:2160,fps:120,cursorMode:'local',latestFrame:true});
+  assert.deepEqual(calls[2][3],{width:2560,height:1600,fps:120,cursorMode:'local',latestFrame:true});
   render({nativeVideo:false});
   assert.equal(box.disabled,true);
   assert.equal(get('connect').disabled,true);
@@ -229,7 +229,7 @@ test('remembered discovery entries and manual IP keep quality controls, known un
   device(0).onclick();
   manual(peer.host);
   manual('192.0.2.3:5555'); // No beacon. TLS must check the pin.
-  const quality={width:3840,height:2160,fps:60,virtual:true,virtualExclusive:true,cursorMode:'local'};
+  const quality={width:2560,height:1600,fps:60,virtual:true,virtualExclusive:true,cursorMode:'local'};
   assert.deepEqual(calls,[
     ['connect',peer.host,peer.port,quality],['connect',peer.host,peer.port,quality],
     ['connect','192.0.2.3',5555,quality]
@@ -567,4 +567,74 @@ test('resolution selector exposes only standard presets without device-specific 
   assert(select);
   const values=[...select[0].matchAll(/<option[^>]*value="([^"]+)"/g)].map(m=>m[1]);
   assert.deepEqual(values,['1920x1080','2560x1600','3520x1980','3840x2160']);
+});
+
+const retina={low:{width:1512,height:948},high:{width:3024,height:1898}};
+const hdMonitor={low:null,high:{width:1920,height:1080}};
+const resKey='uni-remote.resolution';
+
+test('native tiers track the monitor and locale without erasing a saved low preference',async t=>{
+  const data=new Map([[resKey,'untrusted-value']]);
+  const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
+  const {render,get,manual,calls}=await setup(t,{},storage);
+  const select=get('resolution');
+  render({controllerDisplay:retina,locale:'zh-CN'});
+  assert.equal(select.value,'native-high');
+  assert.deepEqual(select.children.map(g=>g.label),['本机匹配','标准预设']);
+  assert.deepEqual(select.children[0].children.map(o=>[o.value,o.textContent]),[
+    ['native-low','本机低档 · 1512 × 948'],['native-high','本机高档 · 3024 × 1898']]);
+  assert.deepEqual(select.children[1].children.map(o=>o.value),['1920x1080','2560x1600','3520x1980','3840x2160']);
+  assert.deepEqual(select.children[1].children.slice(2).map(o=>o.id),['res-near4k','res-4k']);
+  const connect=(w,h)=>{
+    manual(peer.host);
+    const {width,height}=calls.filter(([name])=>name==='connect').at(-1)[3];
+    assert.deepEqual([width,height],[w,h]);
+  };
+  connect(3024,1898);
+  select.value='native-low';
+  select.onchange();
+  connect(1512,948);
+  get('lang-mode').value='en';
+  get('lang-mode').onchange();
+  assert.deepEqual(select.children.map(g=>g.label),['This Display','Standard']);
+  assert.equal(select.children[0].children[0].textContent,'Native Low · 1512 × 948');
+  assert.equal(select.value,'native-low');
+  render({controllerDisplay:hdMonitor,locale:'en'});
+  assert.equal(select.value,'native-high');
+  assert.equal(select.children[0].children.length,1);
+  assert.equal(select.children[0].children[0].textContent,'Native · 1920 × 1080');
+  connect(1920,1080);
+  render({controllerDisplay:null});
+  assert.equal(select.value,'2560x1600');
+  connect(2560,1600);
+  assert.equal(data.get(resKey),'native-low');
+  render({controllerDisplay:retina});
+  assert.equal(select.value,'native-low');
+  const next=await setup(t,{},storage);
+  next.render({controllerDisplay:retina});
+  assert.equal(next.get('resolution').value,'native-low');
+  next.get('resolution').value='native-high';
+  next.get('resolution').onchange();
+  assert.equal(data.get(resKey),'native-high');
+  next.get('resolution').value='3520x1980';
+  next.get('resolution').onchange();
+  next.render({controllerDisplay:hdMonitor});
+  assert.equal(next.get('resolution').value,'3520x1980');
+  assert.equal(data.get(resKey),'3520x1980');
+});
+
+test('review selection is window-local and resolution storage failure retains the chosen tier',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const {get,render,manual,calls}=await setup(t,{},{
+    getItem:key=>key===resKey?'native-low':null,setItem(){throw Error('denied');}
+  });
+  render({controllerDisplay:retina,reviewTarget:peer.host,locale:'zh-CN'});
+  assert.equal(get('resolution').value,'3840x2160');
+  get('resolution').value='native-low';
+  get('resolution').onchange();
+  assert.match(get('notice').textContent,/无法保存分辨率/);
+  render({controllerDisplay:hdMonitor});
+  render({controllerDisplay:retina});
+  manual(peer.host);
+  assert.equal(calls.at(-1)[3].height,948);
 });

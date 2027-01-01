@@ -5,19 +5,16 @@ const {allowed,PORT} = require('./discovery.cjs');
 const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
 const {resolveFormat,validateFormat,loginFrameUnavailableMessage,isLoginFrameUnavailable}=require('./native-video.cjs');
 const {t,translateKnownMessage}=require('../shared/i18n-main.mjs');
+const {DISPLAY_SIZES,supportedSize}=require('./host-display.cjs');
 const REDIAL_MS=450, MAX_REDIAL_MS=2000;
-const NEAR_4K=[3520,1980];
-const near4kError=()=>t('main.session.near4kUnsupported');
 const HDR_FALLBACK_REASONS=new Set(['mac-virtual','host-sdr']);
-// Append only. The original display-mode codes 1–8 are already on the wire.
-const SIZES = [[1920,1080],[2560,1600],[3024,1964],[3840,2160],NEAR_4K];
 // A one-based, paired 60/120 Hz display-mode table shared with the native
 // boot service. This sizes the fallback display, never the login video.
-const LOGIN_MODES=SIZES.flatMap(([width,height])=>[60,120].map(fps=>({width,height,fps})));
+const LOGIN_MODES=DISPLAY_SIZES.flatMap(([width,height])=>[60,120].map(fps=>({width,height,fps})));
 // Reuse the same append-only mode codes as loginMode. No raw system fields
 // are forwarded. One entry per virtual size reports its highest usable Hz.
 function usableDisplays(probed) {
-  if (!Array.isArray(probed) || probed.length>SIZES.length) return [];
+  if (!Array.isArray(probed) || probed.length>DISPLAY_SIZES.length) return [];
   const widths=new Set(), codes=[];
   for (const item of probed) {
     const code=1+LOGIN_MODES.findIndex(m=>m.width===item?.width && m.height===item?.height && m.fps===item?.hz);
@@ -29,7 +26,7 @@ function usableDisplays(probed) {
 }
 
 function displayChoices(codes,request) {
-  if (!Array.isArray(codes) || codes.length>SIZES.length) throw Error('invalid display list');
+  if (!Array.isArray(codes) || codes.length>DISPLAY_SIZES.length) throw Error('invalid display list');
   const alternatives=[];
   let previous=0;
   for (const code of codes) {
@@ -47,7 +44,7 @@ function displayChoices(codes,request) {
 
 function quality(q,native=true) {
   if (native!==true) throw Error(t('main.session.nativeOnly'));
-  if (!q || !SIZES.some(([w,h]) => w === q.width && h === q.height) ||
+  if (!q || !supportedSize(q.width,q.height) ||
       ![30,60,120].includes(q.fps)) throw Error(t('main.session.invalidQuality'));
   if (q.virtual!==undefined && q.virtual!==true)
     throw Error(t('main.session.virtualNeedsNative'));
@@ -211,8 +208,11 @@ class Controller {
     const winViewer=role==='viewer' && this.state.platform==='win32';
     // A capability belongs only to this authenticated connection. In particular
     // the new desktop host must advertise it again after login.
-    const unsupported=()=>role==='viewer' && requested.width===NEAR_4K[0] &&
-      (link.nativeVideo!==true || link.near4k!==true);
+    const unsupported=()=>{
+      if (role!=='viewer') return;
+      if (requested.width===3520 && requested.height===1980 && (link.nativeVideo!==true || link.near4k!==true))
+        return t('main.session.near4kUnsupported');
+    };
     const id=resume?.nextId || randomUUID();
     const view=resume ? {id,role,host,phase:'handoff',authentication:true,peer:resume.peer,
         ...(resume.firstLogin?{firstLogin:true}:{})}
@@ -298,7 +298,8 @@ class Controller {
     listen('pair',({code,peer})=>{
       if (requested?.trial) return link.close(t('main.session.trialNoNewPair'));
       if (resume) return link.close(t('main.session.trustChangedCancelResume'));
-      if (unsupported()) return link.close(near4kError());
+      const issue=unsupported();
+      if (issue) return link.close(issue);
       show('pairing',peer,code);
       this.onPair(role);
     });
@@ -348,7 +349,8 @@ class Controller {
         return link.close(t('main.session.peerNoNativeVideo'));
       current.native=true;
       if (view.authentication && !authorizeLogin()) return link.close(t('main.session.trustExpired'));
-      if (unsupported()) return link.close(near4kError());
+      const issue=unsupported();
+      if (issue) return link.close(issue);
       if (requested.virtual && !link.independentDisplay)
         return link.close(t('main.session.peerNoVirtual'));
       current.requested=true;
@@ -377,8 +379,12 @@ class Controller {
       }
       if (view.authentication && requested.virtual===true && link.independentDisplay===true) {
         fallback.loginDisplay=true;
-        fallback.loginMode=1+LOGIN_MODES.findIndex(m=>m.width===requested.width && m.height===requested.height &&
-          m.fps===(requested.fps===120?120:60));
+        const {width,height}=requested;
+        const fps=requested.fps===120 ? 120 : 60;
+        const index=LOGIN_MODES.findIndex(m=>m.width===width && m.height===height && m.fps===fps);
+        if (index>=0) fallback.loginMode=index+1;
+        else if (view.firstLogin) fallback.loginMode=fps===120 ? 2 : 1;
+        else fallback.loginSize={width,height,fps};
       }
       if (!view.authentication && requested.trial!==undefined) {
         if (!canTrial(requested.trial,settings))
@@ -439,7 +445,8 @@ class Controller {
       current.native=true;
       if (link.loginRequired) {
         if (!authorizeLogin()) return link.close(t('main.session.lockScreenNeedsTrust'));
-        if (unsupported()) return link.close(near4kError());
+        const issue=unsupported();
+        if (issue) return link.close(issue);
         view.authentication=true;
         if (link.windowsLock===true) view.windowsLock=true;
         if (link.firstLogin===true) view.firstLogin=true;
@@ -685,10 +692,10 @@ class Controller {
             msg.type!=='videoReady' || !current.native || !current.requested ||
             !['local','remote'].includes(msg.cursorMode) || msg.cursorMode!==settings?.cursorMode)))
         return fail(Error(t('main.session.unnegotiatedCursorMode')));
-      const hasLoginDisplayOptions=msg.loginDisplay!==undefined || msg.loginMode!==undefined;
+      const hasLoginDisplayOptions=msg.loginDisplay!==undefined || msg.loginMode!==undefined || msg.loginSize!==undefined;
       if ((hasLoginDisplayOptions && (role!=='host' || msg.type!=='start' || !view.authentication || view.phase!=='login' ||
           msg.loginDisplay!==true || link.independentDisplay!==true)) ||
-          msg.settings?.loginMode!==undefined || msg.settings?.loginDisplay!==undefined)
+          msg.settings?.loginMode!==undefined || msg.settings?.loginDisplay!==undefined || msg.settings?.loginSize!==undefined)
         return fail(Error(t('main.session.loginDisplayNotAllowed')));
       if (msg.type==='queryDisplays') {
         if (Object.keys(msg).length!==1 || role!=='host' || !canSuggest() || view.phase!=='login' ||
@@ -958,7 +965,13 @@ class Controller {
         current.statsRequested=!view.authentication && msg.stats===true;
         if (!!view.authentication!==(msg.authentication===true)) return fail(Error(t('main.session.recheckSystemState')));
         let loginMode;
-        if (hasLoginDisplayOptions) {
+        if (msg.loginSize!==undefined) {
+          const size=msg.loginSize;
+          if (msg.loginMode!==undefined || !size || typeof size!=='object' || Object.keys(size).length!==3 ||
+              !supportedSize(size.width,size.height) || ![60,120].includes(size.fps))
+            return fail(Error(t('main.session.invalidLoginDisplayMode')));
+          loginMode={width:size.width,height:size.height,fps:size.fps};
+        } else if (hasLoginDisplayOptions) {
           const code=msg.loginMode===undefined ? 1 : msg.loginMode;
           if (!Number.isInteger(code) || code<1 || code>LOGIN_MODES.length)
             return fail(Error(t('main.session.invalidLoginDisplayMode')));

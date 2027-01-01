@@ -202,10 +202,9 @@ function sanitizeControlRtt(raw) {
 }
 
 function validDrawableAxis(size,source,transport) {
-  // A D3D11 swap chain follows the window size even when the video is upscaled.
-  // Metal still caps the texture at the received dimensions.
+  // Fullscreen Metal drawables and D3D11 swap chains can upscale the source.
   return Number.isInteger(size) && size>=1 && Number.isSafeInteger(source) && source>=1 &&
-    (transport==='d3d11' ? size<=16384 : size<=8192 && size<=source);
+    (transport==='d3d11' ? size<=16384 : size<=8192 && (transport==='metal' || size<=source));
 }
 
 function sanitizeMetrics(input) {

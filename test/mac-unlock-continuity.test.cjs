@@ -340,3 +340,19 @@ for (const legacy of ['host','viewer']) test('Mac unlock with legacy '+legacy+' 
   assert.equal(f.client.active.link.peerId,f.original.peerId);
   assert.equal(f.viewer[2].format.fps,120);
 });
+
+test('locked headless capture carries a non-preset HiDPI stream through unlock at the same size',async t=>{
+  const request={...settings,width:3024,height:1898};
+  const f=await setup(t,{direct:true,unified:true,request});
+  const locked=f.source[1];
+  assert.equal(locked.lockedCapture.route,'headless');
+  assert.deepEqual(locked.format,{width:3024,height:1898,fps:120,kbps:100000,codec:'H265'});
+  f.locked=false;
+  f.host.consoleReady();
+  await f.until(()=>f.transitions.length===2);
+  for (const next of f.transitions) assert.deepEqual(next.format,locked.format);
+  f.transitions[0].onReady();
+  await f.both('streaming');
+  assert.equal(f.client.active.link,f.original);
+  assert.equal(f.source.length,2);
+});

@@ -358,7 +358,6 @@ test('UI persists encoderSlots, preserves preference across 30 FPS toggles, and 
       createElement:()=>new Control(),createElementNS:()=>new Control()});
     global.window=Object.assign(new EventTarget(),{localStorage:storage});
     global.Option=Control;
-    get('resolution').value='3840x2160';
     get('fps').value='60';
     get('local-cursor').checked=true;
     const calls=[];
@@ -374,6 +373,7 @@ test('UI persists encoderSlots, preserves preference across 30 FPS toggles, and 
   const storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)};
   const first=await mount(storage);
   first.render();
+  first.get('resolution').value='3840x2160';
   const sel=first.get('encoder-slots');
   assert.equal(sel.disabled,false);
   assert.equal(sel.value,'2');

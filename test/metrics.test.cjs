@@ -451,3 +451,13 @@ test('sanitizeMetrics validates full flat schema and rejects malformed fields', 
   assert.equal(sanitizeMetrics({ fps: -1 }), null);
   assert.equal(sanitizeMetrics({ rtt: NaN }), null);
 });
+
+test('fullscreen Metal drawable can exceed the stream size up to 8192 per axis',()=>{
+  const row={transport:'metal',width:1512,height:948,drawableWidth:3024,drawableHeight:1898};
+  const sample=sanitizeMetrics(row);
+  assert.deepEqual([sample.drawableWidth,sample.drawableHeight],[3024,1898]);
+  for (const key of ['drawableWidth','drawableHeight']) {
+    assert.equal(sanitizeMetrics({...row,[key]:8192})[key],8192);
+    assert.equal(sanitizeMetrics({...row,[key]:8193}),null);
+  }
+});

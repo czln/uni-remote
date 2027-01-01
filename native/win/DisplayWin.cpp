@@ -93,14 +93,6 @@ constexpr std::array<int, 12> kWindowsDpiSteps = {
     100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
 };
 
-constexpr std::array<std::pair<int, int>, 5> kAllowedSizes = {{
-    {1920, 1080},
-    {2560, 1600},
-    {3024, 1964},
-    {3840, 2160},
-    {3520, 1980},
-}};
-
 constexpr uint32_t kOpenPollTimeoutMs = 3000;
 constexpr uint32_t kOpenPollSliceMs = 50;
 constexpr uint32_t kPromoteInitialWaitMs = 1200;
@@ -333,10 +325,8 @@ DisplayManager::~DisplayManager() {
 }
 
 bool DisplayManager::isSupportedSize(int width, int height) noexcept {
-    for (const auto &[w, h] : kAllowedSizes) {
-        if (width == w && height == h) return true;
-    }
-    return false;
+    return width >= 640 && width <= 3840 && height >= 480 && height <= 2160 &&
+           width % 2 == 0 && height % 2 == 0;
 }
 
 int DisplayManager::normalizeFps(int fps) noexcept {

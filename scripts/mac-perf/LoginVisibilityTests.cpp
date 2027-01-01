@@ -1,6 +1,7 @@
 // Only generated luma planes and sequence numbers. No app, screen, socket
 // or login service is opened. Run with -std=c++20, assertions enabled.
 #include "../../native/mac/LoginVisibility.hpp"
+#include "preview/Preview.hpp"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -91,6 +92,11 @@ static void fullscreenViewport() {
 }
 
 int main() {
+    // Keep the even-pixel fit identical to resolveFormat in native-video.cjs.
+    assert((preview::previewSize({0,0,2148,1080})==preview::Size{1920,964}));
+    assert((preview::previewSize({0,0,2162,1080})==preview::Size{1920,958}));
+    assert((preview::previewSize({0,0,1920,2140})==preview::Size{968,1080}));
+    assert((preview::previewSize({0,0,2560,1415})==preview::Size{1920,1060}));
     captureAdmission();
     fullscreenViewport();
     surfaces(16,16);

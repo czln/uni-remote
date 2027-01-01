@@ -28,8 +28,10 @@ const KNOWN_FAILURE_KEYS=['restore','promoteMac','unchangedMac','promoteWin','un
 function displayFailure(platform) {
   return platform==='win32' ? WIN_DISPLAY_FAILURE : DISPLAY_FAILURE;
 }
+const MIN_DISPLAY_WIDTH=640, MAX_DISPLAY_WIDTH=3840, MIN_DISPLAY_HEIGHT=480, MAX_DISPLAY_HEIGHT=2160;
 function supportedSize(width,height) {
-  return DISPLAY_SIZES.some(([w,h])=>w===width && h===height);
+  return Number.isInteger(width) && width>=MIN_DISPLAY_WIDTH && width<=MAX_DISPLAY_WIDTH && width%2===0 &&
+    Number.isInteger(height) && height>=MIN_DISPLAY_HEIGHT && height<=MAX_DISPLAY_HEIGHT && height%2===0;
 }
 
 function currentPrimary(screen) {
@@ -142,4 +144,5 @@ async function selectHostDisplay({screen,primary,settings,alive,authentication=f
     throw Error(t('main.hostDisplay.loginPrepareFailed'));
   }
 }
-module.exports={selectHostDisplay,settleHostDisplays,currentPrimary,DISPLAY_SIZES,supportedSize,DISPLAY_FAILURE,WIN_DISPLAY_FAILURE,displayFailure};
+module.exports={selectHostDisplay,settleHostDisplays,currentPrimary,DISPLAY_SIZES,supportedSize,
+  MIN_DISPLAY_WIDTH,MAX_DISPLAY_WIDTH,MIN_DISPLAY_HEIGHT,MAX_DISPLAY_HEIGHT,DISPLAY_FAILURE,WIN_DISPLAY_FAILURE,displayFailure};

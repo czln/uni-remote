@@ -30,6 +30,7 @@ const {consoleMode,sameScreen}=require('./console-state.cjs');
 const {createVirtualDisplay}=require('./virtual-display.cjs');
 const {createWinDisplay}=require('./win-display.cjs');
 const {Controller}=require('./session.cjs');
+const {readControllerDisplay}=require('./controller-display.cjs');
 const {selectHostDisplay,settleHostDisplays,currentPrimary}=require('./host-display.cjs');
 const {createExporter}=require('./export.cjs');
 const {createInput}=require('./input.cjs');
@@ -252,7 +253,9 @@ async function boot() {
   const viewerProfile=typeof valid==='function';
   const wc=win.webContents;
   const wifiProbe=createWifiProbe({platform});
-  const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,nativeVideo:!!native,
+  const topExclusionCache=new Map();
+  const controllerDisplay=()=>readControllerDisplay({win,screen,native,platform,topExclusionCache});
+  const state={name,platform,version:app.getVersion(),theme:themeMode,locale:localeMode,systemLocale,controllerDisplay:controllerDisplay(),nativeVideo:!!native,
     nativeViewer:!!native && (!isWin || native.directTlsViewer===true),
     canViewLogin,canHostLogin:canAuthenticate,
     nativeAudio:native?.audioViewer===true,
@@ -452,6 +455,7 @@ async function boot() {
     }
   });
   const setFullscreen=installFullscreen({win,state,changed:()=>{
+    state.controllerDisplay=controllerDisplay();
     if (!state.fullscreen) hudOverlay?.clear();
     fullscreenTopMonitor.sync();
     syncFullscreenTopInset();
@@ -826,20 +830,22 @@ async function boot() {
     }
     if (state.session?.host && !allowed(state.session.host)) controller.stop(t('core.app.networkChanged'));
   }
-  function checkEnvironment() {
+  function checkEnvironment(event,display) {
     if (disposed) return;
-    const before=JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr]);
+    const before=JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr,state.controllerDisplay]);
     if (state.session?.role!=='viewer') {
       permissionEpoch++;
       state.permissions=permissions();
       state.canPost=access.canPost();
     }
+    if (display) topExclusionCache.delete(display.id);
+    state.controllerDisplay=controllerDisplay();
     state.nativeHdr=native?.hdrViewer===true;
     state.addresses=interfaces().map(i=>i.address);
     reconcileConsole();
     if (!enforceHostPermissions()) checkDisplayAndNetwork();
     else if (state.session?.host && !allowed(state.session.host)) controller.stop(t('core.app.networkChanged'));
-    if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr])) update();
+    if (before!==JSON.stringify([state.permissions,state.canPost,state.addresses,state.nativeHdr,state.controllerDisplay])) update();
   }
   function pollEnvironment() {
     if (disposed) return;
@@ -1374,20 +1380,23 @@ async function boot() {
   for(const [event,handlePower] of handlers) powerMonitor.on(event,handlePower);
   const displayEvents=['display-removed','display-added','display-metrics-changed'];
   for(const event of displayEvents) screen.on(event,checkEnvironment);
-  let hdrMoveTimer;
-  const checkWindowHdr=()=>{
-    hdrMoveTimer=undefined;
+  let displayTimer;
+  const checkWindowDisplay=()=>{
     if (disposed || win.isDestroyed()) return;
+    const next=controllerDisplay();
     const supported=native?.hdrViewer===true;
-    if (state.nativeHdr!==supported) { state.nativeHdr=supported; update(); }
+    if (state.nativeHdr===supported && JSON.stringify(state.controllerDisplay)===JSON.stringify(next)) return;
+    state.controllerDisplay=next;
+    state.nativeHdr=supported;
+    update();
   };
-  const refreshWindowHdr=()=>{
-    // A Windows HDR query enumerates DXGI outputs. Coalesce move events
-    // during a drag without delaying the actual swap-chain color change.
-    if (!isWin) return checkWindowHdr();
-    if (!hdrMoveTimer) hdrMoveTimer=setTimeout(checkWindowHdr,100);
+  const refreshWindowDisplay=()=>{
+    clearTimeout(displayTimer);
+    displayTimer=setTimeout(checkWindowDisplay,100);
   };
-  if (isMac || isWin) win.on('move',refreshWindowHdr);
+  win.once('ready-to-show',checkWindowDisplay);
+  win.on('move',refreshWindowDisplay);
+  win.on('resize',refreshWindowDisplay);
   win.on('focus',()=>{
     if (disposed) return;
     checkEnvironment();
@@ -1451,8 +1460,10 @@ async function boot() {
     clearInterval(gate);
     for(const [event,handlePower] of handlers) powerMonitor.off(event,handlePower);
     for(const event of displayEvents) screen.off(event,checkEnvironment);
-    if (isMac || isWin) win.off('move',refreshWindowHdr);
-    clearTimeout(hdrMoveTimer);
+    win.off('ready-to-show',checkWindowDisplay);
+    win.off('move',refreshWindowDisplay);
+    win.off('resize',refreshWindowDisplay);
+    clearTimeout(displayTimer);
     controller.stop(); try { primary?.release(); } catch {} server?.close(); lan?.close();
   });
   await win.loadFile(page);

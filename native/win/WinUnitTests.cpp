@@ -14,6 +14,8 @@
 #include "DesktopStateWin.hpp"
 #include "DirectTls.hpp"
 #include "DirectTlsWin.hpp"
+#include "DisplayWin.hpp"
+#include "ViewerLayout.hpp"
 #include "EncoderWin.hpp"
 #include "HevcBitstream.hpp"
 #include "HostWin.hpp"
@@ -38,6 +40,35 @@ namespace {
 
 using ur::win::test::TestIdentity;
 using ur::win::test::generateSelfSignedP256;
+
+bool testDynamicDisplay() {
+    using namespace ur::win::viewer_layout;
+    using ur::win::DisplayManager;
+    const auto fills = [](int w, int h, int cw, int ch, unsigned dpi) {
+        const auto placement = fit(w, h, cw, ch, dpi, {0, 0, cw * 96.0 / dpi, ch * 96.0 / dpi}, {}, {});
+        return placement && placement->image == PixelRect{0, 0, cw, ch};
+    };
+    const auto mismatch = fit(2560, 1600, 3024, 1898, 192, {0, 0, 1512, 949}, {}, {});
+    const auto wide = fit(3840, 2160, 3024, 1898, 192, {0, 0, 1512, 949}, {}, {});
+    const auto windowed = fit(1512, 948, 3024, 2000, 192, {0, 51, 1512, 949}, {}, {});
+    const auto inset = fit(1706, 960, 2560, 1440, 144, {0, 0, 1706, 960}, {}, {});
+    if (!fills(1920, 1060, 2560, 1415, 96) || !fills(1512, 948, 3024, 1898, 192) ||
+        !fills(3024, 1898, 3024, 1898, 192) || !fills(1706, 960, 2560, 1440, 144) ||
+        !fills(1462, 822, 2560, 1440, 168) || !fills(1706, 960, 3840, 2160, 216) ||
+        !fills(1138, 628, 2560, 1415, 216) || fills(852, 480, 1920, 1080, 216) ||
+        !mismatch || mismatch->image != PixelRect{0, 4, 3024, 1894} ||
+        !wide || wide->image != PixelRect{0, 99, 3024, 1800} ||
+        !windowed || windowed->image != PixelRect{0, 103, 3024, 1999} ||
+        !inset || inset->image.right != 2559 ||
+        !DisplayManager::isSupportedSize(1512, 948) || !DisplayManager::isSupportedSize(3024, 1898) ||
+        !DisplayManager::isSupportedSize(640, 480) || !DisplayManager::isSupportedSize(3840, 2160) ||
+        DisplayManager::isSupportedSize(1512, 949) || DisplayManager::isSupportedSize(3023, 1898) ||
+        DisplayManager::isSupportedSize(638, 480) || DisplayManager::isSupportedSize(3842, 2160)) {
+        std::fprintf(stderr, "FAIL: dynamic display sizes or fullscreen placement\n");
+        return false;
+    }
+    return true;
+}
 
 bool testHevcBitstreamRoundTrip() {
     // Minimal synthetic HEVC VPS(32), SPS(33), PPS(34), AUD(35), IDR_W_RADL(19) with 3-byte & 4-byte start codes.
@@ -1476,6 +1507,7 @@ bool testHostWinPacerAndReinitSafety() {
 } // namespace
 
 int main() {
+    if (!testDynamicDisplay()) return 1;
     if (!testHevcBitstreamRoundTrip()) return 1;
     if (!testDirectTlsLoopback()) return 1;
     if (!testDirectTlsRejectsBadProof()) return 1;

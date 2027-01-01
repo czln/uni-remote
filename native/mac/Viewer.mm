@@ -56,6 +56,17 @@ extern "C" void displayed(uint64_t index,double time);
 #endif
 
 namespace {
+constexpr MTLViewport fullscreenViewport(double ow,double oh,double width,double height) {
+    const MTLViewport full={0,0,ow,oh,0,1};
+    if (ow<=0 || oh<=0 || width<=0 || height<=0) return full;
+    const double k=std::min(ow/width,oh/height);
+    const double vw=std::min(ow,width*k), vh=std::min(oh,height*k);
+    // Absorb only the tiny gap left by even-aligned 4:2:0 dimensions.
+    if (ow-vw<=2.5 && oh-vh<=2.5 && (ow-vw)/ow<=0.0025 && (oh-vh)/oh<=0.0025)
+        return full;
+    return {(ow-vw)*0.5,(oh-vh)*0.5,vw,vh,0,1};
+}
+
 enum class HdrMode : uint8_t {
     sdr = 0,       // BGRA8Unorm (default SDR)
     hdr10Pq = 1,   // BGR10A2Unorm + kCGColorSpaceITUR_2100_PQ + CAEDRMetadata (UR_HDR_PQ=1 or UR_HDR_FP16=0)
@@ -1363,22 +1374,11 @@ id<MTLRenderPipelineState> hudPipeline(id<MTLDevice> device,HdrMode mode) {
     // texture so mid-resize drawables never draw out-of-bounds and pointer
     // mapping matches pointer.mjs mapPoint() identically.
     bool letterbox=false;
-    MTLViewport viewport={0.0,0.0,0.0,0.0,0.0,1.0};
-    if (fullscreenFill && output.width>0 && output.height>0) {
+    MTLViewport viewport{};
+    if (fullscreenFill) {
         const auto f=link->format;
-        if (f.width>0 && f.height>0) {
-            const double ow=double(output.width);
-            const double oh=double(output.height);
-            const double k=std::min(ow/f.width,oh/f.height);
-            const double vw=std::min(ow,f.width*k);
-            const double vh=std::min(oh,f.height*k);
-            const double vx=std::max(0.0,(ow-vw)*0.5);
-            const double vy=std::max(0.0,(oh-vh)*0.5);
-            if (vw<ow-0.5 || vh<oh-0.5) {
-                letterbox=true;
-                viewport=MTLViewport{vx,vy,vw,vh,0.0,1.0};
-            }
-        }
+        viewport=fullscreenViewport(stamp.drawableWidth,stamp.drawableHeight,f.width,f.height);
+        letterbox=viewport.width<stamp.drawableWidth || viewport.height<stamp.drawableHeight;
     }
     if (letterbox) {
         pass.colorAttachments[0].loadAction=MTLLoadActionClear;

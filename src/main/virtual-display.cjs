@@ -26,10 +26,10 @@ function matches(display,slot,isWin=false) {
   const {id,scaleFactor:k,bounds,displayFrequency:hz}=display??{};
   const did=unsignedId(id);
   if (!isWin) {
-    return did===slot.id && Number.isFinite(k) && k>0 &&
+    const expectedScale=slot.width>=2560 ? 2 : 1;
+    return did===slot.id && k===expectedScale &&
       Number.isFinite(bounds?.width) && Number.isFinite(bounds.height) &&
       bounds.width*k===slot.width && bounds.height*k===slot.height &&
-      (slot.width!==3520 || k===2) &&
       (hz==null || hz===0 || (Number.isFinite(hz) && Math.abs(hz-slot.hz)<=1));
   }
   if (id===-1 || !did || did===0xffffffff) return false;

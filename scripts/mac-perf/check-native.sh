@@ -303,6 +303,14 @@ namespace ur::flash {
 uint32_t readPresentedScene(CVPixelBufferRef, double&) { return 0; }
 }
 
+static_assert(fullscreenViewport(2560,1415,1920,1060).height==1415);
+static_assert(fullscreenViewport(3024,1898,1512,948).height==1898);
+static_assert(fullscreenViewport(3024,1898,3024,1898).height==1898);
+constexpr auto desktop16x10=fullscreenViewport(3024,1898,2560,1600);
+constexpr auto desktop16x9=fullscreenViewport(3024,1898,3840,2160);
+static_assert(desktop16x10.originY>3.999 && desktop16x10.originY<4.001);
+static_assert(desktop16x9.height>1700.999 && desktop16x9.height<1701.001);
+
 @interface URTestWindow : NSWindow
 @property(nonatomic, assign) BOOL fakeFullScreen;
 @property(nonatomic, assign) BOOL fakeVisible;

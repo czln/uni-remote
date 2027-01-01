@@ -40,7 +40,7 @@ struct Size {
 inline std::optional<Size> previewSize(Rect bounds) {
     if (!bounds.valid()) return {};
     const double scale=std::min({1920./bounds.w,1080./bounds.h,1.});
-    const int w=2*int(scale*bounds.w/2),h=2*int(scale*bounds.h/2);
+    const int w=2*int(scale*bounds.w/2+1e-6),h=2*int(scale*bounds.h/2+1e-6);
     if (w<16 || h<16) return {};
     return Size{w,h};
 }

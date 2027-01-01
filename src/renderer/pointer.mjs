@@ -21,11 +21,18 @@ function now() {
 
 const EDGE_EPS = 1e-6;
 
-export function mapPoint(rect,w,h,x,y,clamp=false) {
+export function mapPoint(rect,w,h,x,y,options) {
+  // Older callers pass the drag-clamp flag as the sixth argument.
+  const clamp=typeof options==='boolean' ? options : options?.clamp;
+  const dpr=options?.dpr;
+  const threshold=Number.isFinite(dpr) && dpr>0 ? 2.5/dpr : options?.fullscreen===true ? 2.5 : 1.5;
   if (!rect || ![w,h,rect.width,rect.height].every(v=>Number.isFinite(v)&& v>0)) return null;
   const scale=Math.min(rect.width/w,rect.height/h);
-  x=(x-rect.left-(rect.width-w*scale)/2)/(w*scale);
-  y=(y-rect.top-(rect.height-h*scale)/2)/(h*scale);
+  let dw=rect.width-w*scale, dh=rect.height-h*scale;
+  if (options?.fullscreen!==false && rect.width>=64 && rect.height>=64 && dw<=threshold && dh<=threshold &&
+      dw/rect.width<=0.0025 && dh/rect.height<=0.0025) dw=dh=0;
+  x=(x-rect.left-dw/2)/(rect.width-dw);
+  y=(y-rect.top-dh/2)/(rect.height-dh);
   if (!Number.isFinite(x+y) || (!clamp && (x<-EDGE_EPS||x>1+EDGE_EPS||y<-EDGE_EPS||y>1+EDGE_EPS))) return null;
   const limit=v=>Math.min(1,Math.max(0,v));
   return {x:limit(x),y:limit(y)};
@@ -58,7 +65,7 @@ function localShortcut(platform,{code,metaKey,ctrlKey,altKey,shiftKey}) {
 }
 
 export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=()=>false,isPaused=()=>false,
-  platform,getPlatform,getPeerPlatform,swapCtrlMeta}={}) {
+  platform,getPlatform,getPeerPlatform,swapCtrlMeta,isFullscreen}={}) {
   const interval=Number.isFinite(moveIntervalMs)&&moveIntervalMs>0?moveIntervalMs:MOVE_INTERVAL_MS;
   // Remember the wire code chosen on the physical down. A release must match
   // it even if the local preference or a peer label changes in the meantime.
@@ -160,7 +167,7 @@ export function attachInput(video,send,{moveIntervalMs=MOVE_INTERVAL_MS,isLogin=
   function point(e) {
     return mapPoint(getRect(),Number(video.dataset?.nativeWidth)||video.videoWidth,
       Number(video.dataset?.nativeHeight)||video.videoHeight,
-      e.clientX,e.clientY,buttons!==0);
+      e.clientX,e.clientY,{clamp:buttons!==0,fullscreen:isFullscreen?.(),dpr:window.devicePixelRatio});
   }
   function updateButtons(next,p) {
     const allowed=isLogin()?1:7;

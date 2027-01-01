@@ -223,7 +223,7 @@ test('the activity, selector and virtual-display adapter share one checked snaps
   const f=fixture();
   let now=0,awake=false,retired=false;
   const initial={id:-2147483647,scaleFactor:2,bounds:{width:1920,height:1080}};
-  const virtual={id:81,scaleFactor:1,bounds:{width:2560,height:1600},displayFrequency:60};
+  const virtual={id:81,scaleFactor:2,bounds:{width:1280,height:800},displayFrequency:60};
   let display=initial;
   const token={};
   const screen={getPrimaryDisplay:()=>display};

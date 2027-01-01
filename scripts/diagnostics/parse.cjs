@@ -18,7 +18,7 @@ function parseSession(text, schema) {
   const nativeStart = CSV_COLUMNS.indexOf('hostCpuPct');
   const validAxis = (size,source,transport) => Number.isInteger(size) && size >= 1 &&
     Number.isSafeInteger(source) && source >= 1 &&
-    (transport==='d3d11' ? size<=16384 : size<=8192 && size<=source);
+    (transport==='d3d11' ? size<=16384 : size<=8192 && (transport==='metal' || size<=source));
   const v14 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('freezeMaxMs')+1);
   const v13 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('controlRttCount')+1);
   const v12 = CSV_COLUMNS.slice(0,CSV_COLUMNS.indexOf('displaySync')+1);

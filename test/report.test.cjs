@@ -291,7 +291,7 @@ test('export and import reject impossible continuous presentation and media feed
       key==='hostSampleId' ? [0,1.5,Number.MAX_SAFE_INTEGER+1,-1] :
       key==='hostSampleAgeMs' ? [2500.01,-1] :
       key==='hostLateMs' ? [0,1.5,-1,501] :
-      key.startsWith('drawable') ? [0,-1,1.5,8193,2161] :
+      key.startsWith('drawable') ? [0,-1,1.5,8193] :
       key==='inputPending' ? [33,0.5,-1] :
       key.startsWith('input') ? [129,0.5,-1] :
       key==='rttSamples' ? [65,0.5,-1] :
@@ -455,13 +455,13 @@ test('latency tail and CPU metrics survive chunking while 94-column v13 reports 
   for (const key of EXPECTED_COLUMNS.slice(94)) assert.equal(old[key],null,key);
 });
 
-test('export and import require both drawable axes and matching source bounds',()=>{
+test('export and import require both drawable axes and valid source dimensions',()=>{
   const row=makeFullRow({width:8193,height:8193,drawableWidth:1,drawableHeight:8192});
   const csv=serializeCsv([row]);
   assert.deepEqual(parseSession(csv,schema),[row]);
   const [header,raw]=splitCsvLines(csv);
   for (const [key,value] of [['width',null],['height',null],['drawableWidth',null],['drawableHeight',null],
-    ['height',8191],['height',8192.1],['width',0],['drawableWidth',8193],['drawableHeight',8193]]) {
+    ['height',8192.1],['width',0],['drawableWidth',8193],['drawableHeight',8193]]) {
     assert.throws(()=>serializeCsv([{...row,[key]:value}]),TypeError);
     const cells=raw.split(',');
     cells[EXPECTED_COLUMNS.indexOf(key)]=value??'';
@@ -657,4 +657,9 @@ test('host report ids may skip reports but never repeat across missing fields',(
   const series=[{hostSampleId:5},{}, {hostSampleId:8}];
   assert.doesNotThrow(()=>serializeCsv(series));
   for (const hostSampleId of [4,5]) assert.throws(()=>serializeCsv([series[0],{}, {hostSampleId}]),/host sample/);
+});
+
+test('a low-tier Metal stream retains the upscaled fullscreen drawable through CSV export',()=>{
+  const row=makeFullRow({transport:'metal',width:1512,height:948,drawableWidth:3024,drawableHeight:1898});
+  assert.deepEqual(parseSession(serializeCsv([row]),schema),[row]);
 });

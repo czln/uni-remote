@@ -154,6 +154,15 @@ function isConnectInterruptedError(error, code) {
 
 export function createUI(actions) {
   const video = $('remote-video');
+  const resolution = $('resolution');
+  const resKey = 'uni-remote.resolution';
+  const presets = ['1920x1080', '2560x1600', '3520x1980', '3840x2160'];
+  const resolutionValues = new Set(['native-high', 'native-low', ...presets]);
+  let preferResolution = 'native-high', resolutionKey;
+  try {
+    const saved = window.localStorage.getItem(resKey);
+    if (resolutionValues.has(saved)) preferResolution = saved;
+  } catch { /* Keep the window default when storage is unavailable. */ }
   const latestFrame = $('latest-frame');
   const latestKey = 'uni-remote.latestFrame';
   let preferLatest = false;
@@ -267,7 +276,8 @@ export function createUI(actions) {
   function updateCursor(event) {
     if (!pointerImage) return;
     const inside=!document.hidden && document.hasFocus() && document.activeElement===video &&
-      mapPoint(getVideoRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY);
+      mapPoint(getVideoRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY,
+        {fullscreen:state.fullscreen===true,dpr:window.devicePixelRatio});
     video.classList.toggle('remote-pointer',!!inside);
   }
   for (const type of ['pointerenter','pointermove','pointerdown']) video.addEventListener(type,updateCursor);
@@ -481,10 +491,11 @@ export function createUI(actions) {
     if (localeChanged) setLocale(resolved);
     if (localeChanged || domChanged) {
       appliedDomLocale = resolved;
-      addressesKey = devicesKey = trustKey = firstOptionsKey = displayKey = undefined;
+      addressesKey = devicesKey = trustKey = firstOptionsKey = displayKey = resolutionKey = undefined;
       applyTranslations(document, resolved);
       if (inlineIssue) renderConnectionError();
       if (rerender) {
+        renderResolutionOptions(state?.controllerDisplay);
         updateFrameLimit();
         if (state) {
           renderHome(state);
@@ -625,8 +636,39 @@ export function createUI(actions) {
     updateAdvancedSummary();
   }
 
+  function renderResolutionOptions(controllerDisplay) {
+    const {low, high} = controllerDisplay || {};
+    const key = JSON.stringify([low, high]);
+    if (key === resolutionKey) return;
+    resolutionKey = key;
+    const groups = [];
+    if (high) {
+      const native = document.createElement('optgroup');
+      native.label = t('ui.quality.nativeGroup');
+      if (low) native.append(new Option(t('ui.quality.nativeLow', low), 'native-low'));
+      native.append(new Option(t(low ? 'ui.quality.nativeHigh' : 'ui.quality.nativeSingle', high), 'native-high'));
+      groups.push(native);
+    }
+    const standard = document.createElement('optgroup');
+    standard.label = t('ui.quality.presetGroup');
+    for (const value of presets) {
+      const option = new Option(value.replace('x', ' × '), value);
+      if (value === '3520x1980') option.id = 'res-near4k';
+      if (value === '3840x2160') option.id = 'res-4k';
+      standard.append(option);
+    }
+    resolution.replaceChildren(...groups, standard);
+    // A temporary fallback must never overwrite the preferred tier.
+    resolution.value = presets.includes(preferResolution) ? preferResolution :
+      !high ? '2560x1600' : preferResolution === 'native-low' && low ? 'native-low' : 'native-high';
+  }
+
   function quality() {
-    const [width, height] = $('resolution').value.split('x').map(Number);
+    const value = resolution.value;
+    const display = state?.controllerDisplay;
+    const size = value === 'native-low' ? display?.low || display?.high : display?.high;
+    const [width, height] = presets.includes(value) ? value.split('x').map(Number) :
+      size ? [size.width, size.height] : [2560, 1600];
     const fps = Number($('fps').value);
     const opts = {width, height, fps, cursorMode: $('local-cursor').checked ? 'local' : 'remote'};
     if ($('display-virtual').checked) {
@@ -1227,7 +1269,7 @@ export function createUI(actions) {
     // Never replace edits on refresh, timeout or a later session.
     if (!state && next.nativeVideo && next.reviewTarget) {
       $('host').value=next.reviewTarget;
-      $('resolution').value='3840x2160';
+      preferResolution='3840x2160';
       $('fps').value='60';
       $('display-virtual').checked=true;
     }
@@ -1253,6 +1295,7 @@ export function createUI(actions) {
     } else if (localeMode === 'system' && next.systemLocale !== prevSystemLocale) {
       applyLocale('system', {persist: false, notifyMain: false, rerender: false});
     }
+    renderResolutionOptions(next.controllerDisplay);
     updateFrameLimit();
     renderHome(next);
     renderSession(next.session);
@@ -1270,7 +1313,14 @@ export function createUI(actions) {
     if (previousError && !next.error) notify('');
   }
 
-  $('resolution').onchange = $('fps').onchange = updateFrameLimit;
+  $('fps').onchange = updateFrameLimit;
+  resolution.onchange = () => {
+    if (state?.session || !resolutionValues.has(resolution.value)) return;
+    preferResolution = resolution.value;
+    updateFrameLimit();
+    try { window.localStorage.setItem(resKey, preferResolution); }
+    catch { notify(t('ui.storage.resolutionFailed')); }
+  };
   latestFrame.onchange = () => {
     if (latestFrame.disabled || state?.session) return;
     preferLatest = latestFrame.checked;
