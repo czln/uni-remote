@@ -3,15 +3,29 @@
 
 @implementation URPattern {
     CALayer *_rows, *_cursor;
+    NSColor *_background;
     CADisplayLink *_link;
     CFTimeInterval _start;
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    if (!(self=[super initWithFrame:frameRect])) return nil;
+    _redrawEachFrame=YES;
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if (!(self=[super initWithCoder:coder])) return nil;
+    _redrawEachFrame=YES;
+    return self;
 }
 
 - (BOOL)isFlipped {return YES;}
 
 - (void)begin {
     self.wantsLayer=YES;
-    self.layer.backgroundColor=[NSColor colorWithSRGBRed:.05 green:.14 blue:.2 alpha:1].CGColor;
+    _background=[NSColor colorWithSRGBRed:.05 green:.14 blue:.2 alpha:1];
+    self.layer.backgroundColor=_background.CGColor;
     self.layer.masksToBounds=YES;
     CGFloat width=self.bounds.size.width,height=self.bounds.size.height;
     CGFloat rowHeight=29,cycle=58*16;
@@ -44,10 +58,19 @@
     if(!_start)_start=link.timestamp;
     double t=link.timestamp-_start;
     _frames++;
+    // Marking the view dirty each frame keeps macOS compositor / ScreenCaptureKit
+    // delivering full refresh-rate frames; transform-only sublayer animation can be
+    // paced down to 60 Hz after ~20 s on 120 Hz virtual displays.
+    if(_redrawEachFrame)[self setNeedsDisplay:YES];
     [CATransaction begin];[CATransaction setDisableActions:YES];
     _rows.transform=CATransform3DMakeTranslation(0,-floor(fmod(t*350.,58.*16.)),0);
     _cursor.transform=CATransform3DMakeTranslation(floor(fmod(t/1.5,1.)*(self.bounds.size.width-12)),0,0);
     [CATransaction commit];
+}
+- (void)drawRect:(NSRect)dirty {
+    if(!_redrawEachFrame || !_background)return;
+    [_background setFill];
+    NSRectFill(dirty);
 }
 - (void)end {[_link invalidate];_link=nil;}
 @end
