@@ -1,11 +1,13 @@
 // One-shot component of the macOS Installer packages. No listener, IPC,
 // password handling, remote input, arbitrary commands or user-provided paths.
 #include "PeerPolicy.hpp"
+#include <copyfile.h>
 #include <dirent.h>
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <string>
+#include <vector>
 
 #if !defined(UR_BUILD_INPUT) || !defined(UR_BROKER_PIN)
 #error "Setup must be bound to a specific release"
@@ -120,14 +122,49 @@ bool sealable(const struct stat &st,uid_t owner,bool directory) {
         (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink==1);
 }
 
+// chmod/chown cannot recall a descriptor another group member already opened.
+// Recreate the file in its now-protected parent, preserving data and metadata
+// but never inheriting the source's ownership or writable mode.
+bool replaceGroupFile(int parent,const char *name,int source,const struct stat &original) {
+    std::string tmp=std::string(".uni-seal-")+NSUUID.UUID.UUIDString.UTF8String;
+    FD out(openat(parent,tmp.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW_ANY|O_CLOEXEC,0600));
+    if (out.value<0) return false;
+    struct stat copy{},current{};
+    const mode_t mode=(original.st_mode&S_IXUSR)?0755:0644;
+    const bool ok=!fcopyfile(source,out.value,nullptr,COPYFILE_DATA|COPYFILE_XATTR|COPYFILE_ACL) &&
+        !fchmod(out.value,mode) && !fstat(out.value,&copy) && S_ISREG(copy.st_mode) &&
+        copy.st_uid==geteuid() && copy.st_gid==getegid() && (copy.st_mode&07777)==mode &&
+        copy.st_nlink==1 && copy.st_size==original.st_size && ur::login::noAdditionalGrants(out.value) &&
+        !fstatat(parent,name,&current,AT_SYMLINK_NOFOLLOW) && current.st_dev==original.st_dev &&
+        current.st_ino==original.st_ino && current.st_ctimespec.tv_sec==original.st_ctimespec.tv_sec &&
+        current.st_ctimespec.tv_nsec==original.st_ctimespec.tv_nsec &&
+        !renameat(parent,tmp.c_str(),parent,name);
+    if (!ok) unlinkat(parent,tmp.c_str(),0);
+    return ok;
+}
+
+struct Bundle {
+    uid_t owner;
+    dev_t device;
+    ino_t launcher;
+};
+
 // Seal the existing bundle in place, preserving its executable inode, path,
 // login item and TCC identity. Only the console owner's ordinary single-link
 // files or already-protected root nodes may occur. Never follow framework links.
-bool sealNode(int fd,uid_t owner,dev_t device,bool directory,bool apply,unsigned depth=0) {
+bool sealNode(int fd,const Bundle &bundle,bool directory,bool apply,unsigned depth=0,
+              int parent=-1,const char *name=nullptr) {
     struct stat st{};
-    if (fd<0 || depth>48 || fstat(fd,&st) || st.st_dev!=device ||
-        !sealable(st,owner,directory) || !ur::login::noAdditionalGrants(fd)) return false;
-    if (apply && st.st_uid==owner) {
+    if (fd<0 || depth>48 || fstat(fd,&st) || st.st_dev!=bundle.device ||
+        !sealable(st,bundle.owner,directory) || !ur::login::noAdditionalGrants(fd)) return false;
+    if (!directory && (st.st_mode&S_IWGRP)) {
+        // The running launcher must keep its inode. Only wheel/admin can
+        // share write access to it, as for the /Applications container.
+        if (st.st_ino==bundle.launcher) {
+            if (st.st_gid!=0 && st.st_gid!=80) return false;
+        } else if (apply) return parent>=0 && name && replaceGroupFile(parent,name,fd,st);
+    }
+    if (apply && st.st_uid==bundle.owner) {
         if (fchown(fd,0,0) || fchmod(fd,directory || (st.st_mode & S_IXUSR)?0755:0644) ||
             fstat(fd,&st) || !safeMetadata(st,directory,false) || !ur::login::noAdditionalGrants(fd)) return false;
     }
@@ -138,23 +175,27 @@ bool sealNode(int fd,uid_t owner,dev_t device,bool directory,bool apply,unsigned
     if (copy<0) return false;
     DIR *children=fdopendir(copy);
     if (!children) {close(copy);return false;}
-    bool ok=true;
+    // Finish enumeration before replacing any directory entry.
+    std::vector<std::string> names;
     for (;;) {
         errno=0;
         auto item=readdir(children);
-        if (!item) {ok=errno==0;break;}
-        const char *name=item->d_name;
-        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        if (!item) break;
+        if (strcmp(item->d_name,".") && strcmp(item->d_name,"..")) names.emplace_back(item->d_name);
+    }
+    const bool complete=errno==0;
+    if (closedir(children) || !complete) return false;
+    for (const auto &entry:names) {
+        const char *name=entry.c_str();
         struct stat child{};
-        if (fstatat(fd,name,&child,AT_SYMLINK_NOFOLLOW)) {ok=false;break;}
+        if (fstatat(fd,name,&child,AT_SYMLINK_NOFOLLOW)) return false;
         if (S_ISLNK(child.st_mode)) continue; // validated by kSecCSRestrictSymlinks on both sides of the change
         bool dir=S_ISDIR(child.st_mode);
-        if (!dir && !S_ISREG(child.st_mode)) {ok=false;break;}
+        if (!dir && !S_ISREG(child.st_mode)) return false;
         FD next(openat(fd,name,readFlags|(dir?O_DIRECTORY:0)));
-        if (!sealNode(next.value,owner,device,dir,apply,depth+1)) {ok=false;break;}
+        if (!sealNode(next.value,bundle,dir,apply,depth+1,fd,name)) return false;
     }
-    closedir(children);
-    return ok;
+    return true;
 }
 
 bool sameBundle(NSString *path,const struct stat &source) {
@@ -165,14 +206,18 @@ bool sameBundle(NSString *path,const struct stat &source) {
 
 NSData *sealApplication(uid_t owner,NSString *team) {
     FD bundle(open(agentBundle.fileSystemRepresentation,readFlags|O_DIRECTORY));
-    struct stat source{},parent{};
+    FD launcher(open(agentPath.fileSystemRepresentation,readFlags));
+    struct stat source{},parent{},main{};
     if (bundle.value<0 || fstat(bundle.value,&source) || stat("/Applications",&parent) ||
-        !sealNode(bundle.value,owner,parent.st_dev,true,false)) return nil;
+        launcher.value<0 || fstat(launcher.value,&main) || !S_ISREG(main.st_mode) || main.st_dev!=parent.st_dev) return nil;
+    const Bundle policy{owner,parent.st_dev,main.st_ino};
+    if (!sealNode(bundle.value,policy,true,false)) return nil;
     // Validate the build once before changing ownership. Pin the very same
     // open directory for both passes, then validate the sealed bundle once.
     NSData *hash=checkedCode(agentBundle,team,true);
     if (!hash || !sameConsole(owner) || !sameBundle(agentBundle,source) ||
-        !sealNode(bundle.value,owner,parent.st_dev,true,true) || !sameBundle(agentBundle,source) ||
+        !sealNode(bundle.value,policy,true,true) || !sameBundle(agentBundle,source) ||
+        lstat(agentPath.fileSystemRepresentation,&main) || main.st_dev!=policy.device || main.st_ino!=policy.launcher ||
         !installedRule(URComponent::agent,team,hash,true)) return nil;
     return hash;
 }
@@ -264,15 +309,58 @@ bool replaceFiles(NSDictionary *contents) {
     return ok;
 }
 
-bool launchctl(NSArray *arguments) {
+int runLaunchctl(NSArray *arguments,NSData **output=nullptr) {
     NSTask *task=[NSTask new];
     task.executableURL=[NSURL fileURLWithPath:@"/bin/launchctl"];
     task.arguments=arguments;
     task.environment=@{@"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin"};
-    task.standardOutput=task.standardError=task.standardInput=NSFileHandle.fileHandleWithNullDevice;
-    if (![task launchAndReturnError:nil]) return false;
+    NSPipe *pipe=output?[NSPipe pipe]:nil;
+    task.standardInput=task.standardError=NSFileHandle.fileHandleWithNullDevice;
+    task.standardOutput=pipe ?: NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:nil]) return -1;
+    if (output) *output=[pipe.fileHandleForReading readDataToEndOfFileAndReturnError:nil];
     [task waitUntilExit];
-    return task.terminationReason==NSTaskTerminationReasonExit && task.terminationStatus==0;
+    return task.terminationReason==NSTaskTerminationReasonExit ? task.terminationStatus : -1;
+}
+
+enum class BrokerState { absent, loaded, unknown };
+
+// A missing plist does not unload its job. Never boot out a label alone.
+// Reject ambiguous or unfamiliar launchctl output rather than guessing.
+BrokerState brokerState(int status,NSData *output,NSString *account) {
+    if (status==113 && output && !output.length) return BrokerState::absent; // service not found
+    if (status!=0 || !output.length || output.length>65536) return BrokerState::unknown;
+    NSString *text=[[NSString alloc] initWithData:output encoding:NSUTF8StringEncoding];
+    NSString *header=[NSString stringWithFormat:@"system/%@ = {\n",brokerID];
+    if (![text hasPrefix:header] || ![text hasSuffix:@"\n}\n"]) return BrokerState::unknown;
+    NSArray<NSString *> *lines=[text componentsSeparatedByString:@"\n"];
+    NSDictionary *fields=@{@"\tpath = ":brokerFile,@"\ttype = ":@"LaunchDaemon",
+        @"\tprogram = ":brokerPath,@"\tusername = ":account,@"\targuments = ":@"{"};
+    for (NSString *prefix in fields) {
+        NSString *expected=[prefix stringByAppendingString:fields[prefix]];
+        bool found=false;
+        for (NSString *line in lines) {
+            if (![line hasPrefix:prefix]) continue;
+            if (found || ![line isEqual:expected]) return BrokerState::unknown;
+            found=true;
+        }
+        if (!found) return BrokerState::unknown;
+    }
+    NSString *args=[NSString stringWithFormat:@"\n\targuments = {\n\t\t%@\n\t}\n",brokerPath];
+    return [text containsString:args] ? BrokerState::loaded : BrokerState::unknown;
+}
+
+BrokerState queryBroker(NSString *label,NSString *account) {
+    NSData *output=nil;
+    const int status=runLaunchctl(@[@"print",label],&output);
+    return brokerState(status,output,account);
+}
+
+bool takeSetupLock(int fd,uid_t owner,gid_t group) {
+    struct stat st{};
+    return fd>=0 && !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_nlink==1 &&
+        st.st_uid==owner && st.st_gid==group && (st.st_mode&07777)==0600 &&
+        ur::login::noAdditionalGrants(fd) && !flock(fd,LOCK_EX|LOCK_NB);
 }
 
 bool canRestart(NSString *team,NSString *account) {
@@ -299,13 +387,18 @@ bool configure(bool remove) {
     NSString *team=setupTeam(&source);
     if (!team || !consoleUser(uid,&account) || (!remove && !trustedDirectory(@"/Applications")) ||
         !trustedDirectory(@"/Library") || !trustedDirectory(@"/Library/LaunchDaemons") ||
-        !trustedDirectory(@"/Library/LaunchAgents")) return false;
-    // The helper directory may have already disappeared in a partial install.
-    FD lock(open("/Library/LaunchDaemons",readFlags|O_DIRECTORY));
-    if (lock.value<0 || flock(lock.value,LOCK_EX|LOCK_NB)) return false;
+        !trustedDirectory(@"/Library/LaunchAgents") || !trustedDirectory(@"/private/var/db")) return false;
+    // Keep one root-only inode across installs, including removals where the
+    // helper directory has gone away. Unlinking a lock would split contenders.
+    FD lock(open("/private/var/db/local.uniremote.firstlogin.setup.lock",
+                 O_RDWR|O_CREAT|O_NOFOLLOW_ANY|O_CLOEXEC|O_NONBLOCK,0600));
+    if (!takeSetupLock(lock.value,0,0)) return false;
     if (!prepareHelperDirectories(brokerPath.stringByDeletingLastPathComponent,remove)) return false;
     NSDictionary *prior=snapshot(account);
     if (!prior) return false;
+    NSString *label=[@"system/" stringByAppendingString:brokerID];
+    const auto state=queryBroker(label,account);
+    if (state==BrokerState::unknown) return false;
     NSData *appHash=nil,*brokerHash=nil;
     NSDictionary *next=@{};
     if (!remove) {
@@ -316,20 +409,21 @@ bool configure(bool remove) {
         next=payload(account,team,appHash,brokerHash,broker);
         if (!next) return false;
     }
-    if (!sameConsole(uid) || ![prior isEqual:snapshot(account)]) return false;
-    NSString *label=[@"system/" stringByAppendingString:brokerID];
-    bool loaded=launchctl(@[@"print",label]);
-    if (loaded && (!prior.count || !launchctl(@[@"bootout",label]))) return false;
+    // Recheck after the potentially lengthy bundle seal, before touching jobs.
+    if ((!remove && queryBroker(label,account)!=state) || !sameConsole(uid) ||
+        ![prior isEqual:snapshot(account)]) return false;
+    const bool loaded=state==BrokerState::loaded;
+    if (loaded && runLaunchctl(@[@"bootout",label])!=0) return false;
     bool ok=replaceFiles(next) && sameConsole(uid) && [next isEqual:snapshot(account)];
     if (!remove && ok) {
         ok=installedRule(URComponent::broker,team,brokerHash,true) &&
             installedRule(URComponent::agent,team,appHash,false) &&
-            launchctl(@[@"bootstrap",@"system",brokerFile]);
+            runLaunchctl(@[@"bootstrap",@"system",brokerFile])==0;
     }
     if (!ok) {
         // Restoring the previous bytes must never make a retired pair runnable.
         if (replaceFiles(prior) && loaded && sameConsole(uid) && canRestart(team,account))
-            launchctl(@[@"bootstrap",@"system",brokerFile]);
+            runLaunchctl(@[@"bootstrap",@"system",brokerFile]);
         return false;
     }
     return true;

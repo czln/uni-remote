@@ -15,6 +15,8 @@
 
 0.9.4 允许清理缺少应用或已有部分文件被删除的安装。旧 Broker 仍须位于受保护的固定目录，具有可信 Apple 签名、强化运行时和正确的程序标识。移除时可识别证书已过期或由其他团队签署的历史组件。新安装和回滚重启使用严格的团队、证书有效期、任务配置和签名摘要校验。回滚只恢复文件时不会把旧服务视为已获授权。
 
+若两个启动配置和 Broker 文件都已删除，设置页会在后台检查系统是否仍加载该账户的 Broker。残留任务可以单独移除。安装器会核对任务标签、类型、配置路径、程序、参数和账户。无法确认身份时会停止操作，查询失败也不会显示移除成功。
+
 设置页在后台核对安装状态。管理员确认前须在本机前台操作，确认后验签期间可以切换窗口。锁屏、开始新会话、撤销许可和安装标识未变仍会阻止启用。完全关闭时可移除当前账户私有的损坏记录，按设备撤销时仍需解析完整名单。显示状态不能作为开始远控的授权依据。
 
 **无屏测试恢复条件**　实机验证过，单独恢复屏幕共享的端口监听仍可能被系统拒绝。自动登录偏好中的账户名也不能证明自动登录可用。请在有可用现场恢复方式时测试，不要仅依赖 SSH。详见[实际重启记录](../../docs/mac-login-architecture.md#094-登录窗口身份与交接)。
@@ -62,7 +64,7 @@ npm run test:first-login
 bash scripts/mac-first-login/check-notice.sh
 bash scripts/mac-first-login/check-server.sh --anonymous-xpc
 bash scripts/mac-perf/check-locked-stream.sh
-node --test test/first-login.test.cjs test/login-item.test.cjs test/locked-session.test.cjs
+node --test test/first-login.test.cjs test/mac-login-installer.test.cjs test/login-window-capability.test.cjs test/login-item.test.cjs test/locked-session.test.cjs
 ```
 
 测试使用临时身份、本机回环、匿名 XPC、合成画面和模拟输入。覆盖启动角色、签名、设备授权与撤销、过期回调、登录提示消失、加密视频、桌面重连和普通锁屏时的单流切换。硬件编解码测试需要可用的 VideoToolbox。以上命令不会注册系统服务，也不执行真实登录。
@@ -78,6 +80,8 @@ npm run package -- --mac --sign-development &&
 
 交付 `dist/Uni-Remote-<版本>-macOS-arm64.zip`。应用内的 `Contents/Resources/FirstLogin/Enable.pkg` 与 `Remove.pkg` 已纳入主应用签名。前者包含签名的 UniLoginSetup 和 UniLoginBroker，后者仅包含签名的 UniLoginSetup。两个安装包使用固定的安装后操作，只能面向本机系统卷。应用不会接受来自网络或渲染进程的程序、路径、账号或密码。菜单操作固定调用系统安装器。**开发签名只覆盖应用和内部程序。两个 pkg 容器没有独立的安装器签名和公证。** 如果 macOS 拒绝安装，保留系统安全设置并检查分发方式。
 
+启用和移除时，Uni Remote 只读取 root 或当前用户拥有的单链接普通文件，并把读取的内容与应用签名中对应操作的资源记录核对。系统安装器打开的是本次核验过的只读副本。副本保存在私有临时目录，安装器关闭或启动失败后清理。等待管理员认证期间不会因超过 10 分钟而提前删除副本。安装器打开时，Uni Remote 暂停接受远程连接。如要放弃本次设置，请取消并关闭安装器。
+
 `check-setup.sh --signed` 会检查 ZIP 摘要、重新展开应用和两个安装包，核验文件权限、签名团队、程序身份、Broker 签名摘要与启动配置。它不运行 Installer 或包内程序。测试临时目录不使用真实配对。
 
 ### 系统安装范围
@@ -88,6 +92,9 @@ npm run package -- --mac --sign-development &&
 | `/Library/LaunchAgents/local.uniremote.firstlogin.agent.plist` | 仅在系统 `LoginWindow` 会话启动 `Uni Remote --uni-login-window`。 |
 | `/Library/LaunchDaemons/local.uniremote.firstlogin.broker.plist` | 指定当前控制台账户，以本机 XPC 服务 `local.uniremote.firstlogin.ipc` 按需启动 Broker。 |
 | `/Library/PrivilegedHelperTools/local.uniremote.firstlogin/UniLoginBroker` | 核对设备身份、双向配对、当次安装标识、被控开关和逐设备许可，处理登录前网络通信。 |
+| `/private/var/db/local.uniremote.firstlogin.setup.lock` | 启用与移除共用的空锁文件，仅 root 可读写。移除后保留，以便并发安装始终锁定同一文件。 |
+
+安装器会在受保护的父目录中替换机主拥有且组可写的普通文件，避免旧写入句柄继续修改这些资源。正在运行的主程序保留原文件身份，若它本身组可写，则只接受 `wheel` 或 `admin` 组。其他组可写的主程序会在更改应用权限前被拒绝，请重新解压并使用保留原始权限的签名副本。
 
 - 系统登录实例以 root 身份启动，只有受限的原生图形逻辑。它不加载 Electron，不运行 Node，不处理网络和设备私钥。两个启动任务使用 [Apple 启动约束](https://developer.apple.com/documentation/security/defining-launch-environment-and-library-constraints)固定签名团队、程序标识和代码摘要。XPC 两端还要验证对方及自身身份。
 - Broker 以普通用户身份运行，UID 至少为 501。只对支持的本地以太网或无线网卡的私有或链路本地 IPv4 同网段开放。TCP 49762 使用双向 TLS 1.3 认证，UDP 49762 用于局域网发现。登录窗口不能新增配对。
@@ -98,7 +105,7 @@ npm run package -- --mac --sign-development &&
 
 ### 管理员离线核对
 
-具备项目源码、Python 3 和命令行工具的被控 Mac 可在指定账户下运行只读核验。安装缺失、旧版任务或签名不符时不会报告成功。
+具备项目源码、Python 3 和命令行工具的被控 Mac 可在指定账户下运行只读核验。核验与安装器都接受仅含拒绝条目的访问控制列表，发现额外授权或读取失败时停止。安装缺失、旧版任务或签名不符时不会报告成功。
 
 ```sh
 /usr/bin/python3 -I -B scripts/mac-first-login/verify-package.py --check-target

@@ -1,4 +1,6 @@
 """Build and re-expand an offline two-component installer. No signing or installation."""
+import ctypes
+import errno
 import hashlib
 import json
 from contextlib import nullcontext
@@ -96,6 +98,41 @@ def check_node(path, directory, owner, group=None):
     return entry
 
 
+def no_additional_grants(fd):
+    # Darwin <sys/acl.h>. Mirror FileAccess.hpp without parsing localized ls
+    # output, account names or inherited flags as access decisions.
+    extended, deny, first, next_entry = 0x100, 2, 0, -1
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    pointer, integer = ctypes.c_void_p, ctypes.c_int
+    libc.acl_get_fd_np.argtypes = [integer, integer]
+    libc.acl_get_fd_np.restype = pointer
+    libc.acl_get_entry.argtypes = [pointer, integer, ctypes.POINTER(pointer)]
+    libc.acl_get_tag_type.argtypes = [pointer, ctypes.POINTER(integer)]
+    libc.acl_free.argtypes = [pointer]
+    acl = libc.acl_get_fd_np(fd, extended)
+    if not acl:
+        return ctypes.get_errno() == errno.ENOENT
+    try:
+        which, entry, tag = first, pointer(), integer()
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) >= 0:
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) or tag.value != deny:
+                return False
+            which = next_entry
+        return ctypes.get_errno() == errno.EINVAL
+    finally:
+        libc.acl_free(acl)
+
+
+def check_acl(path, expected):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW_ANY)
+    try:
+        current = os.fstat(fd)
+        require(os.path.samestat(expected, current) and expected.st_ctime_ns == current.st_ctime_ns
+                and no_additional_grants(fd), "目标路径已变更或访问控制列表含额外授权")
+    finally:
+        os.close(fd)
+
+
 def check_target():
     # Inspect only. Missing installation, standalone legacy jobs or mismatched
     # pins never count as success.
@@ -105,12 +142,12 @@ def check_target():
     require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and parent.st_gid in (0, 80)
             and not parent.st_mode & 0o6002 and (parent.st_gid == 80 or not parent.st_mode & 0o020),
             "应用目录权限异常")
+    check_acl(apps, parent)
     items = [(root / name, name in DIRECTORIES) for name in MODES]
     items += [(apps / name, name not in (AGENT, INFO, SEAL)) for name in
               (APP, CONTENTS, CONTENTS + "/MacOS", CONTENTS + "/_CodeSignature", AGENT, INFO, SEAL)]
     for path, directory in items:
-        check_node(path, directory, 0, 0)
-        require(len(run("/bin/ls", "-ldne", path).stdout.splitlines()) == 1, "目标路径含额外访问控制列表")
+        check_acl(path, check_node(path, directory, 0, 0))
     import pwd
     account = pwd.getpwuid(os.getuid()).pw_name
     pins = verify_signatures(apps, root)

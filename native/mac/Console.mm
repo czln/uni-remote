@@ -7,7 +7,6 @@
 #include "OutputPower.h"
 #ifdef UR_SYSTEM_LOGIN_ONLY
 #include "first-login/LoginConsole.hpp"
-#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -58,14 +57,9 @@ preview::Console ur::login::currentLoginConsole() {
             !S_ISCHR(device.st_mode)) return {};
         // Resolve this specific system account. No general system UID range
         // or ordinary logged-in account is evidence of a login window.
-        static const uid_t windowServer=[]() -> uid_t {
-            struct passwd entry{},*result=nullptr;
-            char buffer[16384];
-            if (getpwnam_r("_windowserver",&entry,buffer,sizeof(buffer),&result) || !result) return 0;
-            return result->pw_uid;
-        }();
+        static SystemAccount windowServer("_windowserver");
         return loginConsole(console==(__bridge id)kCFBooleanTrue,done!=(__bridge id)kCFBooleanFalse,
-                            uid.unsignedIntValue,getuid(),geteuid(),device.st_uid,windowServer);
+                            uid.unsignedIntValue,getuid(),geteuid(),device.st_uid,windowServer.resolve());
     }
 }
 #endif

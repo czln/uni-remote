@@ -18,4 +18,18 @@ xcrun clang++ -isysroot "$sdk" -mmacosx-version-min=14.4 -arch arm64 \
 /usr/bin/codesign --force --sign - --options runtime --timestamp=none \
     --identifier local.uniremote.firstlogin.broker "$tmp/check"
 /usr/bin/codesign --verify --strict "$tmp/check"
+# A temporary resource seal with two inert, distinct package stand-ins.
+app="$tmp/Fixture.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/FirstLogin"
+cp "$tmp/check" "$app/Contents/MacOS/check"
+printf '%s' 'enable' > "$app/Contents/Resources/FirstLogin/Enable.pkg"
+printf '%s' 'remove' > "$app/Contents/Resources/FirstLogin/Remove.pkg"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.uniremote.fixture</string>
+<key>CFBundleExecutable</key><string>check</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+/usr/bin/codesign --force --sign - --options runtime --timestamp=none "$app"
 (cd "$tmp" && ./check)

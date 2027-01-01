@@ -55,18 +55,21 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
   let probe;
   function refresh() {
     const present=installer.present();
-    if (!present || busy) {
+    if (busy || (!present && (!installer.loaded || installer.problem()))) {
       probe=undefined;
       return Promise.resolve(describe(present,null));
     }
-    if (probe?.revision===revision) return probe.result;
-    const request={revision};
+    if (probe?.revision===revision && probe.present===present) return probe.result;
+    const request={revision,present};
     probe=request;
-    request.result=Promise.resolve().then(()=>installationAsync?.()).catch(()=>null).then(id=>{
+    request.result=Promise.resolve().then(()=>{
+      if (!present) return installer.loaded();
+      return installationAsync ? installationAsync() : verified();
+    }).catch(()=>null).then(result=>{
       if (probe!==request || revision!==request.revision || busy) return null;
       probe=undefined;
-      const installed=installer.present();
-      return describe(installed,installed && validInstallation(id) ? id : null);
+      if (installer.present()!==present) return refresh();
+      return describe(present || result===true,present && validInstallation(result) ? result : null);
     });
     return request.result;
   }
@@ -80,14 +83,16 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
     if (action==='disable') {revoke();return;}
     const remove=action==='remove',present=installer.present();
     const before=present ? verified() : null;
-    const status=describe(present,before);
+    const checkLoaded=remove && !present && typeof installer.loaded==='function';
+    const status=describe(present || checkLoaded,before);
     if (remove ? !status.canRemove : !status.canEnable) return;
     const request=++revision;
     const allowed=()=>request===revision && available() && !installer.problem() &&
-      (remove ? installer.present() : !prerequisite());
+      (remove ? installer.present()===present : !prerequisite());
     busy=true;
     notice='';
     try {
+      if (checkLoaded && (await installer.loaded()!==true || !foreground() || !allowed())) return;
       const yes=await confirm({type:'warning',defaultId:0,cancelId:0,
         buttons:[t('main.firstLogin.cancel'),t('main.firstLogin.openInstaller')],
         message:t(remove?'main.firstLogin.removeTitle':'main.firstLogin.enableTitle'),
@@ -101,7 +106,9 @@ function firstLoginSettings({dir,pairing,enabled,approved,ready,installation,ins
       }
       if (revision!==request) return;
       if (remove) {
-        notice=t(installer.present()?'main.firstLogin.removeIncomplete':'main.firstLogin.removed');
+        const unloaded=!installer.loaded || await installer.loaded()===false;
+        if (revision===request) notice=t(unloaded && !installer.present() ?
+          'main.firstLogin.removed':'main.firstLogin.removeIncomplete');
         return;
       }
       const fresh=verified();

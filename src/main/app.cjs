@@ -294,7 +294,7 @@ async function boot() {
   const firstLogin=standardProfile
     ? firstLoginSettings({dir,pairing,enabled:()=>state.enabled,
         installation:()=>machine?.firstLoginInstallation?.(),
-        installationAsync:()=>machine?.firstLoginInstallationAsync?.(),
+        installationAsync:machine?.firstLoginInstallationAsync,
         installer:require('./mac-login-installer.cjs').macLoginInstaller({machine}),
         approved:()=>loginItem.read()?.enabled===true,
         ready:()=>{
