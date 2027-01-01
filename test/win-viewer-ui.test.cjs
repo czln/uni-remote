@@ -788,3 +788,49 @@ test('UAC releases held keys locally and keeps paused input out of the next desk
   fire(video,'keydown',{code:'KeyX'});
   assert.deepEqual(calls('input').at(-1)[1],{type:'key',code:'KeyX',down:true});
 });
+
+test('local cursor pauses for UAC without losing keyboard focus or requiring a click',async t=>{
+  const {render,begin,listener,calls,video}=await fixture(t);
+  const session={...desktop(pc),video:{...videoFormat,cursorMode:'local'}};
+  const move=()=>fire(video,'pointermove',{clientX:640,clientY:425.5,buttons:0});
+  render({session});
+  begin(session);
+  listener('cursor',{id:session.id,cursor:{visible:true,std:'text'}});
+  move();
+  assert.equal(document.activeElement,video);
+  assert(video.classList.has('synced-pointer'));
+  const sent=calls('input').length;
+  render({session:{...session,hostDesktopState:'uacBlocked'}});
+  assert.equal(video.inert,false);
+  assert.equal(document.activeElement,video);
+  assert(!video.classList.has('synced-pointer'));
+  move();
+  assert(!video.classList.has('synced-pointer'));
+  fire(document.activeElement,'keydown',{code:'KeyX'});
+  fire(document.activeElement,'keyup',{code:'KeyX'});
+  assert.equal(calls('input').length,sent);
+  render({session});
+  assert.equal(video.inert,false);
+  assert.equal(document.activeElement,video);
+  fire(document.activeElement,'keydown',{code:'KeyZ'});
+  assert.deepEqual(calls('input').at(-1)[1],{type:'key',code:'KeyZ',down:true});
+  move();
+  assert(video.classList.has('synced-pointer'));
+});
+
+test('cursor IPC only affects the current local desktop session',async t=>{
+  const {render,begin,listener,video}=await fixture(t);
+  const session={...desktop(pc),video:{...videoFormat,cursorMode:'local'}};
+  const styles=new Map();
+  video.style={setProperty:(k,v)=>styles.set(k,v),removeProperty:k=>styles.delete(k)};
+  render({session});
+  begin(session);
+  fire(video,'pointermove',{clientX:640,clientY:425.5,buttons:0});
+  listener('cursor',{id:session.id,cursor:{visible:true,std:'nesw-resize'}});
+  assert.equal(styles.get('--remote-cursor'),'nesw-resize');
+  listener('cursor',{id:'other',cursor:{visible:false}});
+  assert.equal(styles.get('--remote-cursor'),'nesw-resize');
+  render({session:desktop(pc)});
+  listener('cursor',{id:session.id,cursor:{visible:false}});
+  assert.equal(styles.has('--remote-cursor'),false);
+});

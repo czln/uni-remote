@@ -203,6 +203,12 @@ UR_BRIDGE_API void ur_source_hz(UrEndpoint *ep, double hz) {
     }
 }
 
+UR_BRIDGE_API int ur_cursor_poll(UrEndpoint *ep, uint64_t *seq, int32_t *meta,
+                                 uint64_t *hash, uint8_t *rgba, int capacity) try {
+    if (!ep || !ep->host || ep->loginHost || !ep->started) return -1;
+    return ep->host->pollCursor(seq, meta, hash, rgba, capacity);
+} catch (...) { return -1; }
+
 UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *ep) {
     if (!ep || ep->started || !ep->host) return false;
     return ep->host->useLocalCursor();

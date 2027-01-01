@@ -716,6 +716,7 @@ void HostWin::runCaptureLoop() {
 
     auto capture = std::make_unique<CaptureWin>();
     capture->setDesktopStateSink(&desktopState_);
+    if (localCursor_) capture->setCursorSink(&cursorSlot_);
     if (!capture->init(localCursor_)) {
         capture->setDesktopStateSink(nullptr);
         capture->shutdown();

@@ -23,6 +23,9 @@ struct UrEndpoint {
     bool host,authentication;
     bool started=false;
     bool singleSlot=false;
+#ifdef UR_DESKTOP_CURSOR
+    ur::CursorMac cursor{};
+#endif
 };
 namespace {
 // Kept for test harnesses that #include "Bridge.mm" directly.
@@ -295,6 +298,16 @@ UR_BRIDGE_API void ur_source_hz(UrEndpoint *endpoint,double hz) {
         [(URHost *)endpoint->session setSourceHz:hz];
 }
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && !defined(UR_SYSTEM_LOGIN_ONLY)
+#ifdef UR_DESKTOP_CURSOR
+UR_BRIDGE_API int ur_cursor_poll(UrEndpoint *ep,uint64_t *seq,int32_t *meta,uint64_t *hash,
+                                 uint8_t *rgba,int capacity) try {
+    if (!NSThread.isMainThread || !ep || !ep->host || ep->authentication || !ep->link) return -1;
+#ifdef UR_FLASH_LAB
+    if (ep->link->trial) return -1;
+#endif
+    return ep->cursor.poll(seq,meta,hash,rgba,capacity);
+} catch (...) { return -1; }
+#endif
 // Only the regular desktop host may opt out of capturing the cursor.
 UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *endpoint) {
     if (!NSThread.isMainThread || !endpoint || !endpoint->host ||

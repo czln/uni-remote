@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Uni Remote</title>
   <link rel="icon" href="./icon.svg">
@@ -243,12 +243,12 @@
                   </span>
                   <input type="checkbox" id="latest-frame" aria-description="仅用于原生桌面的 60 或 120 FPS 档。画面积压时优先编码最新帧，可能提升动态帧率。下次连接生效。" data-i18n-aria-desc="ui.advanced.latestTooltip">
                 </label>
-                <label class="video-choice" title="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。" data-i18n-title="ui.advanced.localCursorTooltip">
+                <label class="video-choice" title="本机指针移动无需等待视频，光标形状与远端实时同步。取消勾选后，指针随远端画面显示。" data-i18n-title="ui.advanced.localCursorTooltip">
                   <span class="choice-copy">
                     <strong data-i18n="ui.advanced.localCursorTitle">本机指针</strong>
-                    <small data-i18n="ui.advanced.localCursorDesc">零等待移动，不显示远端光标形状</small>
+                    <small data-i18n="ui.advanced.localCursorDesc">零延迟移动，实时同步远端光标形状</small>
                   </span>
-                  <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，但不显示远端光标形状。取消勾选后，指针随远端画面显示。" data-i18n-aria-desc="ui.advanced.localCursorTooltip">
+                  <input type="checkbox" id="local-cursor" checked aria-description="本机指针移动无需等待视频，光标形状与远端实时同步。取消勾选后，指针随远端画面显示。" data-i18n-aria-desc="ui.advanced.localCursorTooltip">
                 </label>
                 <label class="video-choice" id="swap-ctrl-meta-choice" hidden>
                   <span class="choice-copy">

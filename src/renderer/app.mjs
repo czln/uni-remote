@@ -758,6 +758,8 @@ export function bootApp() {
       }
       catch { command('failure',t('ui.app.videoCreateFailed'),session.id); }
     }
+    if(type==='cursor' && session.role==='viewer' && session.phase==='streaming' &&
+        !session.trial && session.video?.cursorMode==='local') ui.setCursor(payload.cursor);
     if(type==='nativeStats' && session.video) sampleRow(payload.id,payload.sample);
     if(type==='controlRtt') history?.ping(payload.ms);
     if(type==='hostStats') history?.host(payload.sample);

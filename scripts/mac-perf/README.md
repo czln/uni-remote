@@ -40,8 +40,8 @@ UR_TEST_DIR=$(fixture_ssh 'umask 077 && mktemp -d /private/tmp/uni-remote-perf.X
 [[ "$UR_TEST_DIR" =~ ^/private/tmp/uni-remote-perf\.[A-Za-z0-9]+$ ]]
 export UR_TEST_DIR
 COPYFILE_DISABLE=1 tar -cf - work/bench/Fixture.dylib scripts/mac-perf/fixture-host.cjs \
-  src/shared/{i18n,i18n-core,i18n-main}.mjs \
-  src/main/{discovery,session,host-display,pairing,media-tls,metrics,native-video}.cjs |
+  src/shared/{i18n,i18n-core,i18n-main,cursor}.mjs \
+  src/main/{discovery,session,cursor-png,host-display,pairing,media-tls,metrics,native-video}.cjs |
   fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
 ```
 
@@ -85,8 +85,8 @@ bash scripts/mac-perf/build-local-window.sh
 bash scripts/mac-perf/compare/build-window-reference.sh
 COPYFILE_DISABLE=1 tar -cf - work/bench/{Window.dylib,TestWindow.dylib,LocalWindow} \
   work/ref-window/Reference.dylib scripts/mac-perf/window-host.cjs \
-  src/shared/{i18n,i18n-core,i18n-main}.mjs \
-  src/main/{discovery,session,host-display,pairing,media-tls,metrics,native-video}.cjs |
+  src/shared/{i18n,i18n-core,i18n-main,cursor}.mjs \
+  src/main/{discovery,session,cursor-png,host-display,pairing,media-tls,metrics,native-video}.cjs |
   fixture_ssh "cd '$UR_TEST_DIR' && tar -xf -"
 ```
 

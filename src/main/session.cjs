@@ -1,5 +1,7 @@
 'use strict';
 
+const {EventEmitter}=require('node:events');
+const {createCursorCache,cursorMessage,readCursor}=require('./cursor-png.cjs');
 const {randomUUID} = require('node:crypto');
 const {allowed,PORT} = require('./discovery.cjs');
 const {HOST_STATS_INTERVAL_MS,sanitizeHostStats,sanitizeControlRtt} = require('./metrics.cjs');
@@ -86,9 +88,12 @@ function loginVisible(video) {
 
 // Capture and native input are capabilities of the current, authenticated host session only.
 // A renderer message must carry the local, unguessable session id even after a reconnect.
-class Controller {
+class Controller extends EventEmitter {
   constructor({pairing, state, update, emit, prepare, onEnd, onPair, native, inspectDisplays, trialAllowed, manualLoginConfirmation=false, canResume=()=>true, isLocal = allowed, now = () => performance.now()}) {
-    Object.assign(this,{pairing, state, update, emit, prepare, onEnd, onPair, native, inspectDisplays, canResume, isLocal, now});
+    super();
+    for (const type of ['begin','controlRtt','nativeStats','hostStats'])
+      this.on(type,payload=>emit(type,payload));
+    Object.assign(this,{pairing, state, update, prepare, onEnd, onPair, native, inspectDisplays, canResume, isLocal, now});
     this.trialAllowed=trialAllowed;
     this.manualLoginConfirmation=manualLoginConfirmation===true;
     this.pendingResume=null;
@@ -227,9 +232,26 @@ class Controller {
       current.video=carried.video;
       if (macViewer) view.keepPicture=true;
     }
+    let cursorInterval,cursorAfterInput,sentCursors;
+    const syncCursor=()=>this.active===current && link.ready && !current.resetting && !current.cancelled &&
+      view.phase==='streaming' && !view.authentication && !current.trial && current.cursorMode==='local';
+    const pollCursor=()=>{
+      if (!sentCursors || !syncCursor()) return;
+      const snapshot=current.video.pollCursor();
+      if (!snapshot) return;
+      const msg=cursorMessage(snapshot,sentCursors);
+      if (link.send(msg)!==false && msg.png) sentCursors?.set(msg.id,snapshot.scale);
+    };
+    current.stopCursor=()=>{
+      clearInterval(cursorInterval);
+      clearTimeout(cursorAfterInput);
+      sentCursors?.clear();
+      sentCursors=cursorInterval=cursorAfterInput=undefined;
+    };
     const handlers=[];
     const listen=(name,handler)=>{handlers.push([name,handler]);link.on(name,handler);};
     const retire=()=>{
+      current.stopCursor();
       for (const [name,handler] of handlers) link.off(name,handler);
       handlers.length=0;
     };
@@ -246,6 +268,12 @@ class Controller {
       }
       Object.assign(view,{phase,peer,code});
       this.update();
+      if (role==='host' && syncCursor() && !cursorInterval && current.video?.pollCursor) {
+        sentCursors=createCursorCache();
+        cursorInterval=setInterval(pollCursor,16);
+        cursorInterval.unref?.();
+        pollCursor();
+      }
     };
     const resetWinVddHdr=()=>{
       if (!current.winVddHdrArmed) return;
@@ -253,6 +281,7 @@ class Controller {
       try { this.native?.winVddSetHdr?.(false); } catch {}
     };
     listen('close',reason=>{
+      current.stopCursor();
       if (this.active!==current) return;
       current.waitWake?.(false);
       current.waitWake=null;
@@ -535,6 +564,7 @@ class Controller {
     const pause=()=>{
       if (current.resetting) return;
       current.resetting=true;
+      current.stopCursor();
       clearTimeout(current.timeout);
       // Release keys while the original source is still valid on a media
       // interruption. A changed output or console has already frozen input.
@@ -566,6 +596,13 @@ class Controller {
     });
     listen('message',msg=>{
       if (this.active!==current || !link.ready) return;
+      if (msg.type==='cursor') {
+        if (role==='viewer' && syncCursor()) {
+          const cursor=readCursor(msg);
+          if (cursor) this.emit('cursor',{id,cursor});
+        }
+        return;
+      }
       if (current.reconfigurable && !view.authentication) {
         if (role==='viewer' && msg.type==='displayReset' && typeof msg.token==='string' &&
             /^[a-f0-9-]{36}$/.test(msg.token)) {
@@ -786,6 +823,7 @@ class Controller {
         link.send({type:'hostDesktopState',state:next});
       };
       const startNative=(format,display,cursorMode,latestFrame,encoderSlots,directTls,directPort,audio,hdr)=>{
+        current.cursorMode=role==='host'?cursorMode:view.video?.cursorMode;
         const alive=()=>this.active===current && link.ready && !current.resetting;
         const hostPlatform=this.state?.platform || process.platform;
         const makeOptions=extra=>({role,format,
@@ -1135,6 +1173,11 @@ class Controller {
             return;
           }
           const accepted=current.input.handle(msg.event);
+          if (cursorInterval && !cursorAfterInput && accepted!==false &&
+              (msg.event?.type==='move' || msg.event?.type==='button')) {
+            cursorAfterInput=setTimeout(()=>{cursorAfterInput=undefined;pollCursor();},4);
+            cursorAfterInput.unref?.();
+          }
           if (!view.authentication && accepted===true && msg.event?.type!=='reset' && current.native && msg.mark) {
             current.video?.input?.(msg.mark);
           }
@@ -1355,6 +1398,7 @@ class Controller {
       delete this.active.view.hostDesktopState;
       this.active.resume=false;
       this.active.cancelled=true;
+      this.active.stopCursor?.();
       this.active.localStop=!message;
       this.active.link.close(message);
     }

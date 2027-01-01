@@ -12,6 +12,8 @@
 #include <wrl/client.h>
 
 #include "DesktopStateWin.hpp"
+#include "../common/CursorCore.hpp"
+#include <mutex>
 
 #include <atomic>
 #include <cstdint>
@@ -19,6 +21,27 @@
 #include <vector>
 
 namespace ur::win {
+
+// One capture-thread producer, polled by the Electron main thread.
+class CursorSlot {
+    std::atomic<uint64_t> cursorSeq_{0};
+    std::mutex mutex_;
+    CursorSnapshot snapshot_;
+public:
+    void publish(const CursorSnapshot &value) {
+        std::lock_guard lock(mutex_);
+        const auto seq = snapshot_.seq + 1;
+        snapshot_ = value;
+        snapshot_.seq = seq;
+        cursorSeq_.store(seq, std::memory_order_release);
+    }
+    int poll(uint64_t *seq, int32_t *meta, uint64_t *hash, uint8_t *rgba, int capacity) {
+        if (!seq || !meta || !hash) return -1;
+        if (*seq == cursorSeq_.load(std::memory_order_acquire)) return 0;
+        std::lock_guard lock(mutex_);
+        return copyCursor(snapshot_, seq, meta, hash, rgba, capacity);
+    }
+};
 
 struct DisplayInfo {
     uint32_t width = 0;
@@ -107,6 +130,7 @@ public:
     CaptureWin &operator=(const CaptureWin &) = delete;
 
     bool init(bool localCursor);
+    void setCursorSink(CursorSlot *sink) noexcept { cursorSink_ = sink; }
     void shutdown();
 
     void setLocalCursor(bool enabled) noexcept { localCursor_ = enabled; }
@@ -177,6 +201,9 @@ private:
     bool createStagingTransferTexture(const D3D11_TEXTURE2D_DESC &desc);
     bool transferDesktopToEncodeDevice(bool copiedDirectToShared);
     ID3D11Texture2D *outputDesktopTexture() const noexcept;
+    void syncPointer(const DXGI_OUTDUPL_FRAME_INFO &frameInfo);
+    bool readPointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo,
+                          DXGI_OUTDUPL_POINTER_SHAPE_INFO &shapeInfo, UINT &requiredSize);
     bool updatePointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo);
     bool uploadCursorTexture(uint32_t width, uint32_t height, const uint8_t *bgra, CursorMode mode);
     void setDesktopState(WinDesktopState state) noexcept;
@@ -189,6 +216,10 @@ private:
     uint64_t lastDesktopProbeUs_ = 0;
 
     bool localCursor_ = false;
+    CursorSlot *cursorSink_ = nullptr;
+    CursorSnapshot localShape_;
+    float cursorScale_ = 1;
+    bool havePointer_ = false;
     bool captureHasVideoSupport_ = false;
     bool encodeHasVideoSupport_ = false;
     bool hasDesktopFrame_ = false;

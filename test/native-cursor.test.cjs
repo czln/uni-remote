@@ -7,7 +7,7 @@ const path=require('node:path');
 const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../src/main/native-video.cjs'),'utf8');
 
-function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=true,flashLab=false,
+function fixture({version=1,legacy=false,cursorPoll,enable=()=>true,latest=()=>true,adopt=true,flashLab=false,
     visibility=()=>true,status=()=>1,missingVisibility=false,desktopReady=()=>false,layoutPending=()=>false}={}) {
   const events=[];
   const timers=new Map();
@@ -49,6 +49,7 @@ function fixture({version=1,legacy=false,enable=()=>true,latest=()=>true,adopt=t
         return 42;
       }
       assert.equal(args[0],42);
+      if (name==='ur_cursor_poll') return cursorPoll(...args.slice(1));
       if (name==='ur_use_local_cursor') return enable();
       if (name==='ur_use_latest_frame') return latest();
       if (name==='ur_login_visible' || name==='ur_login_source_ready') return visibility();
@@ -354,4 +355,34 @@ test('control QoS helper binds ur_control_qos optionally and validates fd',()=>{
   assert.deepEqual(calls,[7,8]);
   assert.equal(loadWith(null).classifyControl(7),false);
   assert.equal(loadWith(()=>{throw Error('boom');}).classifyControl(7),false);
+});
+
+test('cursor ABI reuses scratch storage, preserves uint64 values and decodes hundredths of a DIP',()=>{
+  let buffers;
+  const {open}=fixture({cursorPoll(seq,meta,hash,rgba,capacity) {
+    assert.equal(capacity,128*128*4);
+    if (buffers) {
+      for (const [i,current] of [seq,meta,hash,rgba].entries()) assert.equal(current,buffers[i]);
+      assert.equal(seq[0],0xffffffffffffffffn);
+      return 0;
+    }
+    buffers=[seq,meta,hash,rgba];
+    assert.equal(seq[0],0n);
+    seq[0]=0xffffffffffffffffn;
+    hash[0]=0xabcde123456789n;
+    meta.set([1,0,3,2,125,50,150]);
+    rgba[23]=42;
+    return 1;
+  }});
+  const video=open();
+  const cursor=video.pollCursor();
+  assert.equal(cursor.id,'00abcde123456789');
+  assert.equal(cursor.hx,1.25);
+  assert.equal(cursor.hy,.5);
+  assert.equal(cursor.scale,1.5);
+  assert.equal(cursor.rgba.length,24);
+  assert.equal(cursor.rgba[23],42);
+  assert.equal(video.pollCursor(),undefined);
+  video.stop();
+  assert.equal(video.pollCursor(),undefined);
 });

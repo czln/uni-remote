@@ -4,6 +4,8 @@
 #if !defined(UR_SYSTEM_LOGIN_ONLY) && !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE) && \
     !defined(UR_COMPARE) && !defined(UR_RENDER_COMPARE) && !defined(UR_LAN_RECEIVER) && \
     !defined(UR_STILL_CPU)
+#define UR_DESKTOP_CURSOR
+#include "CursorMac.hpp"
 #ifndef UR_DESKTOP_AUDIO
 #define UR_DESKTOP_AUDIO
 #endif
