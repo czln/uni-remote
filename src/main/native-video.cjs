@@ -117,7 +117,7 @@ function toU64(value) {
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error(t('main.nativeVideo.versionMismatch'));
-  let open,tcp,winLogin,winHost,macLoginLayoutPending;
+  let open,tcp,winLogin,winHost,macLoginLayoutPending,screenMetrics;
   try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
   const status=lib.func('int ur_status(void *)');
@@ -128,6 +128,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
     try {openLoginViewer=lib.func('void *ur_open_login_viewer(uint64_t,int,int,void *)');} catch {}
     try {loginVisible=lib.func('bool ur_login_visible(void *)');} catch {}
     if (platform==='darwin') {
+      try {screenMetrics=lib.func('int ur_window_screen_metrics(void *, double *)');} catch {}
       try {macLoginLayoutPending=lib.func('bool ur_login_layout_pending(void *)');} catch {}
     }
     try {loginSourceReady=lib.func('bool ur_login_source_ready(void *)');} catch {}
@@ -676,6 +677,16 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       const view=viewerHandle();
       return view!==0n && viewerHdr(view)===true;
     } catch { return false; }
+  }});
+  Object.defineProperty(launch,'windowScreenMetrics',{value:nativeWindowHandle=>{
+    if (!screenMetrics || !Buffer.isBuffer(nativeWindowHandle) || nativeWindowHandle.length!==8) return null;
+    try {
+      const view=nativeWindowHandle.readBigUInt64LE();
+      const out=new Float64Array(7);
+      if (!view || screenMetrics(view,out)!==1 || !out.every(Number.isFinite)) return null;
+      const [frameWidth,frameHeight,scaleFactor,safeTop,visibleTop,menuVisible,screenNumber]=out;
+      return {frameWidth,frameHeight,scaleFactor,safeTop,visibleTop,menuBarVisibleInFullscreen:menuVisible===1,screenNumber};
+    } catch { return null; }
   }});
   Object.defineProperty(launch,'displayHdr',{value:id=>{
     if (typeof displayHdr!=='function') return false;

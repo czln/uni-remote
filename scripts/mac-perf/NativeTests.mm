@@ -402,7 +402,11 @@ static void checkOutputSize() {
     viewer.present({.drawableWidth=2560,.drawableHeight=1440},t+100);
     report=viewer.report(false);
     assert([report[@"drawableWidth"] isEqual:@2560] && [report[@"drawableHeight"] isEqual:@1440]);
-    viewer.present({.drawableWidth=2561,.drawableHeight=1440},t+200);
+    Metrics upscaled(StreamFormat{1512,948,60,40000,true});
+    upscaled.present({.drawableWidth=3024,.drawableHeight=1898},t);
+    report=upscaled.report(false);
+    assert([report[@"drawableWidth"] isEqual:@3024] && [report[@"drawableHeight"] isEqual:@1898]);
+    viewer.present({.drawableWidth=8193,.drawableHeight=1440},t+200);
     report=viewer.report(false);
     assert(report[@"drawableWidth"]==NSNull.null && report[@"drawableHeight"]==NSNull.null);
     viewer.present({.drawableWidth=1280},t+300);

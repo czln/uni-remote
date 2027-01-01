@@ -108,7 +108,7 @@ void Metrics::present(Timing t,uint64_t when) {
     }
     if (when>lastPresent) {
         const bool measured=t.drawableWidth && t.drawableHeight &&
-            t.drawableWidth<=uint32_t(format.width) && t.drawableHeight<=uint32_t(format.height);
+            t.drawableWidth<=8192 && t.drawableHeight<=8192;
         lastWidth=measured ? t.drawableWidth : 0;
         lastHeight=measured ? t.drawableHeight : 0;
         if (!count.newPresentation) count.previousPresentation=lastPresent;

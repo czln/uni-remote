@@ -11,6 +11,8 @@
 
 static bool allowCreation=false;
 static unsigned created=0;
+static CGSize lastMillimeters;
+static unsigned lastScaleFlag;
 @interface FakeDisplayType : NSObject
 @property(nonatomic) unsigned int vendorID,productID,serialNum,serialNumber,maxPixelsWide,maxPixelsHigh,hiDPI;
 @property(nonatomic) CGSize sizeInMillimeters;
@@ -28,9 +30,10 @@ static unsigned created=0;
 - (instancetype)initWithDescriptor:(id)descriptor {
     assert(allowCreation);
     ++created;
+    lastMillimeters=[descriptor sizeInMillimeters];
     return [super init];
 }
-- (BOOL)applySettings:(id)settings { return YES; }
+- (BOOL)applySettings:(id)settings { lastScaleFlag=[settings hiDPI]; return YES; }
 - (CGDirectDisplayID)displayID { return 8; }
 @end
 
@@ -815,6 +818,26 @@ static void parallelExtension() {
     }
     external=URExternalClear;
 }
+static void dynamicModes() {
+    using namespace ur::virtualScreen;
+    assert(supportedSize(1512,948) && supportedSize(3024,1898));
+    assert(!supportedSize(1512,949) && !supportedSize(3023,1898) && !supportedSize(3842,2160));
+    // These sizes collide when width and height overlap at bit 16.
+    assert(modelSerial(1512,1080,60)!=modelSerial(1514,1592,60));
+    allowCreation=true;
+    const auto permit=[] {return true;};
+    for (int width:{2560,3024}) {
+        assert(create(width,1898,60,permit));
+        assert(lastScaleFlag==1 && lastMillimeters.width==width*25.4/220.0 &&
+               lastMillimeters.height==1898*25.4/220.0);
+    }
+    assert(create(1512,948,120,permit));
+    assert(lastScaleFlag==0 && lastMillimeters.width==600 && lastMillimeters.height<600);
+    assert(create(1080,1920,60,permit));
+    assert(lastScaleFlag==0 && lastMillimeters.height==600 && lastMillimeters.width<600);
+    allowCreation=false;
+}
+
 int main() {
     @autoreleasepool {
         fresh();
@@ -834,6 +857,7 @@ int main() {
         automaticRouting();
         parallelExtension();
         deferredHeadlessRemoval();
+        dynamicModes();
         puts("Display restoration tests passed (simulated topology)");
     }
 }

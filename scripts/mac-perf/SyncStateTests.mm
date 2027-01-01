@@ -127,6 +127,34 @@ static void testAudioBridgeGuards() {
     std::puts("PASS ur_enable_audio & ur_viewer_set_audio bridge guards");
 }
 
+static void testWindowScreenMetrics() {
+    double out[7]={};
+    NSView *view=[NSView new];
+    assert(!ur_window_screen_metrics(nullptr,out));
+    assert(!ur_window_screen_metrics((__bridge void *)view,nullptr));
+    assert(!ur_window_screen_metrics((__bridge void *)view,out));
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    if (NSScreen *target=NSScreen.screens.firstObject) {
+        // Attach to an invisible window. Never order it on screen or make it key.
+        NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(32,32,200,100)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO screen:target];
+        window.contentView=view;
+        NSScreen *screen=window.screen;
+        assert(screen && !window.visible);
+        void *handle=(__bridge void *)view;
+        std::thread bg([&] { assert(!ur_window_screen_metrics(handle,out)); });
+        bg.join();
+        assert(ur_window_screen_metrics(handle,out)==1);
+        assert(out[6]==[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]);
+        assert(out[0]==screen.frame.size.width && out[1]==screen.frame.size.height);
+        assert(out[2]==screen.backingScaleFactor && out[3]==screen.safeAreaInsets.top);
+        assert(out[4]==std::max(0.0,NSMaxY(screen.frame)-NSMaxY(screen.visibleFrame)));
+        assert(out[5]==0 || out[5]==1);
+    }
+    std::puts("PASS window screen metrics, display ID, detached view and thread guards");
+}
+
 static void testHdrBridgeGuards() {
     viewerHdrEnableCalls=0;
     viewerHdrAccept=true;
@@ -198,6 +226,7 @@ int main() {
     @autoreleasepool {
         testLatestFrame();
         testAudioBridgeGuards();
+        testWindowScreenMetrics();
         testHdrBridgeGuards();
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
         Endpoint viewer{link,[URViewer new],false,false};

@@ -372,7 +372,7 @@ test('invalid address, port, or unsupported target settings cannot open a sessio
   assert.throws(() => connect('203.0.113.1', host.port, quality), /局域网/);
   assert.throws(() => connect(address, 80, quality), /端口/);
   assert.throws(() => connect(address, host.port, { ...quality, fps: 240 }), /帧率/);
-  assert.throws(() => connect(address, host.port, { ...quality, width: 3010 }), /画质/);
+  assert.throws(() => connect(address, host.port, { ...quality, width: 3023 }), /画质/);
   assert.equal(viewer.controller.active, undefined);
   assert.equal(host.preparations, 0);
 });
@@ -838,4 +838,15 @@ test('Controller sends virtualExclusive only to win32 peers, strips it for darwi
   assert.ok(hostLink.sent.some(m => m.type === 'videoReady' && m.virtual === true));
   assert.equal(hostLink.closed, undefined);
   hostCtrl.stop();
+});
+
+test('quality accepts even non-preset desktop sizes and keeps HEVC bounds strict',()=>{
+  const select=require('../src/main/session.cjs').quality;
+  for (const [width,height] of [[1512,948],[3024,1898],[1706,960],[3520,1978],[640,480]]) {
+    const target={width,height,fps:120,virtual:true};
+    assert.deepEqual(select(target),target);
+    assert.throws(()=>select({...target,height:height+1}));
+  }
+  for (const [width,height] of [[638,480],[3842,2160],[640,478],[640,2162]])
+    assert.throws(()=>select({width,height,fps:60}));
 });

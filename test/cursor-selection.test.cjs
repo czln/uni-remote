@@ -31,9 +31,8 @@ async function setup(t) {
   t.after(()=>{for(const [k,v] of Object.entries(saved)) if(v===undefined) delete global[k]; else global[k]=v;});
   global.document=Object.assign(new EventTarget(),{hasFocus:()=>true,getElementById:get,
     createElement:()=>new Element(),createElementNS:()=>new Element()});
-  global.window=new EventTarget();
+  global.window=Object.assign(new EventTarget(),{localStorage:{getItem:()=>null,setItem(){}}});
   global.Option=Element;
-  get('resolution').value='3840x2160';
   get('host').value=peer.host;
   get('local-cursor').checked=/<input [^>]*id="local-cursor"[^>]*\bchecked\b/.test(html);
   const calls=[];
@@ -47,6 +46,7 @@ async function setup(t) {
 test('native cursor preference defaults to local for both connection methods and non-native UI blocks connection',async t=>{
   const {state,get,calls}=await setup(t);
   state(null);
+  get('resolution').value='3840x2160';
   get('fps').value='120';
   assert.equal(get('display-mode-row').hidden,false);
   get('devices').children[0].children.at(-1).onclick();

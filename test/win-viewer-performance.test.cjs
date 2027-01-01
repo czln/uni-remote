@@ -18,7 +18,7 @@ const sample = {
   audioActive:false, audioRcvPps:0, audioBufMs:0, audioUnderruns:0, audioOverruns:0
 };
 
-test('D3D11 swap-chain dimensions survive chunked CSV export without relaxing Metal bounds', async () => {
+test('D3D11 swap-chain dimensions survive chunked CSV export with separate Metal bounds', async () => {
   const csv = await report.serializeCsvChunks([[sample], [{
     ...format, transport:'d3d11', elapsedMs:2000, presentFps:0, drawableWidth:16384, drawableHeight:1
   }]]);
@@ -30,7 +30,7 @@ test('D3D11 swap-chain dimensions survive chunked CSV export without relaxing Me
     assert.equal(rows[1][key], null, key);
   }
   for (const bad of [{drawableWidth:0}, {drawableHeight:16385}, {drawableWidth:1.5},
-    {drawableHeight:null}, {width:null}, {height:0}, {transport:'metal'}]) {
+    {drawableHeight:null}, {width:null}, {height:0}, {transport:'metal',drawableWidth:8193}]) {
     assert.equal(sanitizeMetrics({...sample,...bad}), null);
     const [header,first] = csv.split('\r\n');
     const values = first.split(',');

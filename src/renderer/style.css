@@ -997,6 +997,13 @@ button[role=switch]:disabled { opacity: 0.45; }
   white-space: nowrap;
 }
 .spec-control { display: inline-flex; align-items: center; }
+#resolution {
+  max-width: clamp(170px, 23vw, 224px);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: inherit;
+}
 
 .select { position: relative; display: inline-flex; align-items: center; }
 select {
@@ -1605,6 +1612,11 @@ body.platform-win32 .stage-top #toast {
   .bar { gap: 9px; }
 }
 @media (max-width: 920px) {
+  .quality { padding-inline: 14px; }
+  .spec-label { display: none; }
+  .segmented span { padding-inline: 7px; }
+  #fps { font-family: inherit; }
+  .spec-summary { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
   .topbar-sep, .local-chip { display: none; }
   .topbar { gap: 8px; padding-right: 10px; }
   .topbar-right { gap: 5px; }

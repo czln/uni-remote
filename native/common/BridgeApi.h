@@ -97,6 +97,7 @@ UR_BRIDGE_API bool ur_viewer_hdr(uint64_t view);
 
 // macOS-only C ABI exports (native/mac/Bridge.mm).
 #ifdef __APPLE__
+UR_BRIDGE_API int ur_window_screen_metrics(void *nsViewHandle, double *out7);
 UR_BRIDGE_API bool ur_display_hdr(uint32_t display);
 
 #if !defined(UR_FIXTURE) && !defined(UR_WINDOW_FIXTURE)

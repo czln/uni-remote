@@ -279,6 +279,7 @@ test('Ctrl and Win swap is local, opt-in, persistent and applied only on connect
   box.checked=true;
   box.onchange();
   assert.equal(storage.get('uni-remote.swapCtrlMeta'),'1');
+  get('resolution').value='1920x1080';
   get('audio-stream').checked=false;
   get('audio-stream').onchange();
   get('hdr-stream').checked=true;

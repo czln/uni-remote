@@ -67,7 +67,8 @@ function computeMetalFullscreenViewport(outputWidth,outputHeight,formatWidth,for
   const vh=Math.min(oh,formatHeight*k);
   const vx=Math.max(0,(ow-vw)*0.5);
   const vy=Math.max(0,(oh-vh)*0.5);
-  const letterbox=vw<ow-0.5 || vh<oh-0.5;
+  const letterbox=ow-vw>2.5 || oh-vh>2.5 || (ow-vw)/ow>0.0025 || (oh-vh)/oh>0.0025;
+  if (!letterbox) return {letterbox,vx:0,vy:0,vw:ow,vh:oh};
   return {letterbox,vx,vy,vw,vh};
 }
 
@@ -410,6 +411,9 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
   const {mapPoint}=await import('../src/renderer/pointer.mjs');
 
   const cases=[
+    {name:'1x performance tier',dispW:2560,dispH:1415,scale:1,fw:1920,fh:1060,expectLetterbox:false},
+    ...[[3024,1898,false],[1512,948,false],[2560,1600,true],[3840,2160,true]].map(([fw,fh,expectLetterbox])=>
+      ({name:fw+'x'+fh+' on 14-inch fullscreen',dispW:3024,dispH:1898,scale:2,fw,fh,expectLetterbox})),
     // 14" MacBook Pro (3024x1964 @ 2x) with 4K 16:9 remote desktop (top/bottom letterbox)
     {name:'3024x1964 display + 3840x2160 video',dispW:3024,dispH:1964,scale:2,fw:3840,fh:2160,expectLetterbox:true},
     // Exact native aspect match (zero letterbox, MTLLoadActionDontCare)
@@ -431,6 +435,7 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
     assert(vp.vx+vp.vw<=c.dispW+1e-9 && vp.vy+vp.vh<=c.dispH+1e-9,c.name);
 
     const rect={left:0,top:0,width:c.dispW/c.scale,height:c.dispH/c.scale};
+    const options={fullscreen:true,dpr:c.scale};
     const interiorU=[0.5/c.fw,0.125,0.25,0.5,0.75,0.875,(c.fw-0.5)/c.fw];
     const interiorV=[0.5/c.fh,0.125,0.25,0.5,0.75,0.875,(c.fh-0.5)/c.fh];
     for (const u of interiorU) {
@@ -438,7 +443,7 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
         // Rendered pixel coordinate in Metal's drawable texture -> CSS points.
         const xPt=(vp.vx+u*vp.vw)/c.scale;
         const yPt=(vp.vy+v*vp.vh)/c.scale;
-        const mapped=mapPoint(rect,c.fw,c.fh,xPt,yPt,false);
+        const mapped=mapPoint(rect,c.fw,c.fh,xPt,yPt,options);
         assert.ok(mapped,`${c.name} (${u},${v}) must map inside video`);
         const errX=Math.abs(mapped.x-u)*c.fw;
         const errY=Math.abs(mapped.y-v)*c.fh;
@@ -450,7 +455,7 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
       for (const v of [0,1]) {
         const xPt=(vp.vx+u*vp.vw)/c.scale;
         const yPt=(vp.vy+v*vp.vh)/c.scale;
-        const mapped=mapPoint(rect,c.fw,c.fh,xPt,yPt,true);
+        const mapped=mapPoint(rect,c.fw,c.fh,xPt,yPt,{...options,clamp:true});
         assert.ok(mapped,`${c.name} corner (${u},${v}) must map`);
         const errX=Math.abs(mapped.x-u)*c.fw;
         const errY=Math.abs(mapped.y-v)*c.fh;
@@ -466,15 +471,15 @@ test('Metal fullscreen viewport math matches pointer.mjs mapPoint() with 0.00px 
       assert.equal(vp.vw,3024);
       assert.equal(vp.vh,1701);
       // Inside top/bottom black bars: unclamped returns null, clamped snaps to edge.
-      assert.equal(mapPoint(rect,c.fw,c.fh,756,20,false),null);
-      assert.equal(mapPoint(rect,c.fw,c.fh,756,960,false),null);
-      assert.deepEqual(mapPoint(rect,c.fw,c.fh,756,20,true),{x:0.5,y:0});
-      assert.deepEqual(mapPoint(rect,c.fw,c.fh,756,960,true),{x:0.5,y:1});
+      assert.equal(mapPoint(rect,c.fw,c.fh,756,20,options),null);
+      assert.equal(mapPoint(rect,c.fw,c.fh,756,960,options),null);
+      assert.deepEqual(mapPoint(rect,c.fw,c.fh,756,20,{...options,clamp:true}),{x:0.5,y:0});
+      assert.deepEqual(mapPoint(rect,c.fw,c.fh,756,960,{...options,clamp:true}),{x:0.5,y:1});
     }
     if (vp.vx>1) {
       // Pillarbox left/right bars return null unclamped.
-      assert.equal(mapPoint(rect,c.fw,c.fh,(vp.vx*0.5)/c.scale,rect.height*0.5,false),null);
-      assert.equal(mapPoint(rect,c.fw,c.fh,(c.dispW-vp.vx*0.5)/c.scale,rect.height*0.5,false),null);
+      assert.equal(mapPoint(rect,c.fw,c.fh,(vp.vx*0.5)/c.scale,rect.height*0.5,options),null);
+      assert.equal(mapPoint(rect,c.fw,c.fh,(c.dispW-vp.vx*0.5)/c.scale,rect.height*0.5,options),null);
     }
   }
 });

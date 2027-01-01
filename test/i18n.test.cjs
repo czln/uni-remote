@@ -926,3 +926,13 @@ test('README.md contains CJK ONLY in the top [简体中文](README.zh-CN.md) lan
   assert.match(readmeEn, /Bilingual UI \(Follow System \/ English \/ Simplified Chinese\)/);
   assert.match(readmeZh, /双语界面（跟随系统 \/ English \/ 简体中文）/);
 });
+
+test('localized native display options include both dimensions',()=>{
+  for (const locale of ['zh-CN','en']) {
+    for (const key of ['nativeLow','nativeHigh','nativeSingle']) {
+      const label=t('ui.quality.'+key,{width:1512,height:948},locale);
+      assert.match(label,/1512 × 948$/);
+      assert.equal(CJK_RE.test(label),locale==='zh-CN');
+    }
+  }
+});

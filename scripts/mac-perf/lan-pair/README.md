@@ -45,7 +45,7 @@ parts=(work/bench/{Fixture,Window}.dylib work/window-diagnostic/TestWindow.dylib
        work/ref-{window,synthetic}/Reference.dylib
        scripts/mac-perf/{window-host,fixture-host,event-loop-sampler}.cjs
        src/shared/{i18n,i18n-core,i18n-main}.mjs
-       src/main/{discovery,session,pairing,media-tls,metrics,native-video}.cjs)
+       src/main/{discovery,session,host-display,pairing,media-tls,metrics,native-video}.cjs)
 shasum -a 256 "${parts[@]}" >work/fixture-LIST
 COPYFILE_DISABLE=1 tar -cf - work/fixture-LIST "${parts[@]}" |
   fixture_ssh "cd '$UR_TEST_DIR' && tar -xf - && shasum -a 256 -c work/fixture-LIST"

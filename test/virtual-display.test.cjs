@@ -28,6 +28,7 @@ function fixture({primary=display(),timeoutMs=500,wait,screen,api,restoreTimeout
 
 test('supports each physical mode and promotes a 30 fps request at 60 Hz',async()=>{
   for (const [width,height,fps,scale,hz] of [
+    [1512,948,60,1,60],[3024,1898,120,2,120],[3520,1978,120,2,120],
     [1920,1080,30,1,60],[2560,1600,60,2,59.5],[3024,1964,120,2,120.8],[3840,2160,30,2,0],
     [3520,1980,60,2,59.94],[3520,1980,120,2,119.88]
   ]) {
@@ -214,9 +215,9 @@ test('converts signed native and Chromium IDs to the same unsigned ID',async()=>
 });
 
 test('needs two consecutive matching polls, including stable point scaling and refresh',async()=>{
-  const target=display(101,hd,2,61);
+  const target=display(101,hd,1,61);
   const sequence=[null,display(1),display(101,{...hd,width:1919}),display(101,hd,1,30),
-    display(101,hd,1,61.1),display(),null,display(),display(101,hd,2,59),target];
+    display(101,hd,1,61.1),display(),null,display(101,hd,2,59),display(),target];
   let i=0;
   const f=fixture({screen:{getPrimaryDisplay:()=>sequence[i++]}});
   assert.equal(await f.vd.acquire(hd),target);
@@ -346,11 +347,14 @@ test('active lease revalidates primary, geometry and native handle without closi
 
 test('a probe must pass and the primary must still match after it resolves',async()=>{
   let attempts=0;
-  const f=fixture({api:{async verify(id,primary){
+  const f=fixture({wait:async ms=>{
+    f.time+=ms;
+    if (attempts===2) f.primary=display();
+  },api:{async verify(id,primary){
     attempts++;
     if (attempts===1) return false;
     if (attempts===2) f.primary=display(101,hd,2);
-    if (attempts===3) assert.equal(primary.scaleFactor,2);
+    if (attempts===3) assert.equal(primary.scaleFactor,1);
     return true;
   }}});
   assert.equal(await f.vd.acquire(hd),f.primary);
@@ -658,7 +662,8 @@ test('blocked screen suggestions reflect the measured near-4K mode and preserve 
   }
   const f=fixture();
   await f.vd.acquire(hd);
-  await assert.rejects(f.vd.acquire({width:3520,height:1978,fps:120}),/参数无效/);
+  for (const [width,height] of [[638,480],[3842,2160],[1512,949],[3023,1898]])
+    await assert.rejects(f.vd.acquire({width,height,fps:120}),/参数无效/);
   assert(f.vd.valid());
   assert.deepEqual(f.closed,[]);
   await f.vd.release();

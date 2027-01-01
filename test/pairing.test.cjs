@@ -658,6 +658,7 @@ test('first-login TLS handshake survives a refused desktop port and resumes only
         assert.equal(frame.known,true);
         assert.equal(frame.firstLogin,undefined);
         assert.equal(Object.hasOwn(frame,'near4k'),false);
+        assert.equal(Object.keys(frame).length,frame.independentDisplay ? 7 : 6);
         return send(firstHello);
       }
       if (frame.type==='ping') return send({type:'pong'});

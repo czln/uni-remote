@@ -1034,3 +1034,55 @@ test('mapPoint tolerates IEEE-754 edge rounding while rejecting out-of-frame and
   assert.equal(mapPoint(fsRect, 1920, 1080, 756, 945, false), null);
   assert.deepEqual(mapPoint(fsRect, 1920, 1080, 756, 945, true), {x: 0.5, y: 1});
 });
+
+test('native tiers cover both fullscreen edges and genuine letterboxes reject clicks',async()=>{
+  const {mapPoint}=await import('../src/renderer/pointer.mjs');
+  const rect={left:0,top:0,width:1512,height:949};
+  for (const [w,h] of [[1512,948],[3024,1898]]) {
+    for (const x of [0,378,756,1512]) for (const y of [0,0.25,474.5,948.75,949])
+      assert.deepEqual(mapPoint(rect,w,h,x,y),{x:x/1512,y:y/949});
+    assert.equal(mapPoint(rect,w,h,756,-1),null);
+  }
+  for (const [w,h] of [[2560,1600],[3840,2160]]) {
+    for (const y of [0,1,948,949]) assert.equal(mapPoint(rect,w,h,756,y),null);
+  }
+  const win={left:0,top:0,width:2560/1.5,height:960};
+  assert.deepEqual(mapPoint(win,1706,960,0,480),{x:0,y:0.5});
+  assert.deepEqual(mapPoint(win,1706,960,win.width,480),{x:1,y:0.5});
+});
+
+test('fullscreen snap uses physical pixels at native and fractional display scales',async()=>{
+  const {mapPoint}=await import('../src/renderer/pointer.mjs');
+  for (const [w,h,width,height,dpr] of [[1920,1060,2560,1415,1],[1512,948,3024,1898,2],
+      [3024,1898,3024,1898,2],[1706,960,2560,1440,1.5],[1462,822,2560,1440,1.75],
+      [1706,960,3840,2160,2.25],[1138,628,2560,1415,2.25]]) {
+    const rect={left:0,top:0,width:width/dpr,height:height/dpr};
+    const options={fullscreen:true,dpr};
+    assert.deepEqual(mapPoint(rect,w,h,0,0,options),{x:0,y:0});
+    assert.deepEqual(mapPoint(rect,w,h,rect.width,rect.height,options),{x:1,y:1});
+  }
+  const rect={left:0,top:0,width:1512,height:949};
+  for (const [w,h] of [[2560,1600],[3840,2160]])
+    assert.equal(mapPoint(rect,w,h,756,0,{fullscreen:true,dpr:2}),null);
+  assert.equal(mapPoint(rect,1512,948,756,0,{fullscreen:false,dpr:2}),null);
+  assert.deepEqual(mapPoint(rect,1512,948,756,0,{fullscreen:false,dpr:2,clamp:true}),{x:0.5,y:0});
+  assert.equal(mapPoint({left:0,top:0,width:1920/2.25,height:480},852,480,0,240,{fullscreen:true,dpr:2.25}),null);
+});
+
+test('input reads live fullscreen state and display scale on each pointer event',async t=>{
+  let fullscreen=false;
+  const {video,events,mouse}=await setup(t,{isFullscreen:()=>fullscreen});
+  video.getBoundingClientRect=()=>({left:0,top:0,width:1512,height:949});
+  video.videoWidth=1512;
+  video.videoHeight=948;
+  const move=()=>mouse('pointermove',0,-1,{clientX:756,clientY:0});
+  window.devicePixelRatio=2;
+  move();
+  fullscreen=true;
+  window.devicePixelRatio=3;
+  move();
+  assert.deepEqual(events,[]);
+  window.devicePixelRatio=2;
+  move();
+  assert.deepEqual(events,[{type:'move',x:0.5,y:0}]);
+});

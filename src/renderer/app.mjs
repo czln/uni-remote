@@ -516,6 +516,7 @@ export function bootApp() {
     command('input',data,session.id);
   },{
     isLogin:()=>session?.authentication===true,
+    isFullscreen:()=>fullscreenBar.isActive(),
     isPaused:inputPaused,
     getPlatform:()=>platform,
     getPeerPlatform:()=>session?.peer?.platform,

@@ -64,12 +64,21 @@ inline std::optional<Placement> fit(int width, int height, int clientWidth, int 
     const double zoom = (std::min)(viewport.width / width, viewport.height / height);
     const double left = viewport.x + (viewport.width - width * zoom) / 2.0;
     const double top = viewport.y + (viewport.height - height * zoom) / 2.0;
-    const PixelRect image{
+    PixelRect image{
         (std::max)(0, px(left)), (std::max)(0, px(top)),
         (std::min)(clientWidth, px(left + width * zoom)),
         (std::min)(clientHeight, px(top + height * zoom))
     };
     if (image.empty()) return std::nullopt;
+    // Compare the unrounded gap, as in Metal and mapPoint. Rounding both
+    // edges first can turn a real gap larger than 2.5 pixels into two pixels.
+    const double dw = viewport.width - width * zoom, dh = viewport.height - height * zoom;
+    if (px(viewport.x) == 0 && px(viewport.y) == 0 &&
+        px(viewport.width) == clientWidth && px(viewport.height) == clientHeight &&
+        dw * scale <= 2.5 && dh * scale <= 2.5 &&
+        dw <= viewport.width * 0.0025 && dh <= viewport.height * 0.0025) {
+        image = {0, 0, clientWidth, clientHeight};
+    }
     return Placement{image, exclusion(hud, image, scale), exclusion(chrome, image, scale)};
 }
 

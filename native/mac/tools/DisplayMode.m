@@ -34,8 +34,9 @@ static int reusableModes(void) {
         for (unsigned j=0;j<sizeof(sizes)/sizeof(*sizes);j++) {
             if (CGDisplayModeGetPixelWidth(mode)!=sizes[j][0] ||
                 CGDisplayModeGetPixelHeight(mode)!=sizes[j][1]) continue;
-            if (sizes[j][0]==3520 && (CGDisplayModeGetWidth(mode)!=1760 ||
-                CGDisplayModeGetHeight(mode)!=990)) continue;
+            const size_t scale=sizes[j][0]>=2560 ? 2 : 1;
+            if (CGDisplayModeGetWidth(mode)!=sizes[j][0]/scale ||
+                CGDisplayModeGetHeight(mode)!=sizes[j][1]/scale) continue;
             if (fabs(rate-60)<1) mask|=1u<<(2*j);
             if (fabs(rate-120)<1) mask|=2u<<(2*j);
         }

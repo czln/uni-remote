@@ -846,7 +846,7 @@ test('near-4K is opt-in on native links, including hosts without independent dis
     assert.equal(fallback.prepared.length,0);
     assert.equal(fallback.link.opens,0);
   }
-  for (const bad of [{height:1984},{width:3584},{fps:119}])
+  for (const bad of [{height:1983},{width:3842},{fps:119}])
     assert.throws(()=>quality({...near,...bad},true));
 });
 
@@ -1386,4 +1386,58 @@ test('authentication viewer cannot change desktop synchronization or record its 
   assert.equal(changes,0);
   assert.equal(f.events.filter(e=>e.type==='nativeStats').length,0);
   assert.equal(f.phase,'streaming');
+});
+
+const dynamicSizes=[[3024,1898],[1512,948],[3520,1978]];
+
+test('dynamic desktop requests send the exact size in start',t=>{
+  for (const [width,height] of dynamicSizes) {
+    const request={width,height,fps:60,virtual:true};
+    const viewer=fixture(t,'viewer',{loginRequired:false},request);
+    assert.deepEqual(viewer.link.sent,[{type:'start',settings:request,video:'metal',stats:true}]);
+  }
+});
+
+test('first-login broker gets 1080p display codes and desktop resumes at the requested size',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const [width,height] of dynamicSizes) for (const fps of [30,60,120]) {
+    const request={width,height,fps,virtual:true};
+    const f=fixture(t,'viewer',{firstLogin:true},request);
+    f.command('openLogin');
+    assert.deepEqual(f.link.sent,[{...authStart,loginDisplay:true,loginMode:fps===120?2:1}]);
+    f.link.receive(authReady);
+    f.video.onReady();
+    f.link.receive({type:'consoleReady'});
+    t.mock.timers.tick(500);
+    const next=f.dials[1].link;
+    next.authorize();
+    assert.deepEqual(next.sent,[{type:'start',settings:request,video:'metal',stats:true}]);
+    f.c.stop();
+  }
+});
+
+test('locked Aqua negotiates validated loginSize separately from the isolated login video',async t=>{
+  for (const [width,height] of dynamicSizes) for (const fps of [30,60,120]) {
+    const request={width,height,fps,virtual:true};
+    const viewer=fixture(t,'viewer',{},request);
+    viewer.command('openLogin');
+    const loginSize={width,height,fps:Math.max(60,fps)};
+    assert.deepEqual(viewer.link.sent,[{...authStart,loginDisplay:true,loginSize}]);
+    const host=fixture(t,'host');
+    host.link.receive(viewer.link.sent[0]);
+    await drain();
+    assert.deepEqual(host.prepared,[[true,login,true,true,loginSize]]);
+    viewer.c.stop();
+    host.c.stop();
+  }
+  const size={width:1512,height:948,fps:60};
+  for (const bad of [{loginSize:null},{loginSize:[]},{loginMode:1},{loginDisplay:false},
+      {settings:{...login,loginSize:size}},...[{width:638},{width:3023},{height:949},{height:2162},
+        {fps:30},{fps:'60'},{extra:true}].map(change=>({loginSize:{...size,...change}}))]) {
+    const f=fixture(t,'host');
+    f.link.receive({...authStart,loginDisplay:true,loginSize:size,...bad});
+    await drain();
+    assert.equal(f.state.session,null);
+    assert.deepEqual(f.prepared,[]);
+  }
 });
