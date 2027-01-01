@@ -1,4 +1,5 @@
 #include "CaptureWin.hpp"
+#include <shellscalingapi.h>
 #include "GpuSelectWin.hpp"
 #include "NvidiaPerfBoostWin.hpp"
 #include "TimeWin.hpp"
@@ -768,6 +769,13 @@ void CaptureWin::refreshDisplayMetadata() {
 
     DXGI_OUTPUT_DESC oDesc{};
     if (SUCCEEDED(output_->GetDesc(&oDesc))) {
+        if (localCursor_) {
+            UINT dpiX = 96, dpiY = 96;
+            cursorScale_ = SUCCEEDED(GetDpiForMonitor(oDesc.Monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY))
+                ? float(dpiX)/96.f : 1.f;
+            havePointer_ = false;
+            localShape_ = {};
+        }
         info_.outputDeviceName = oDesc.DeviceName;
         info_.deviceName = oDesc.DeviceName;
         info_.rotation = oDesc.Rotation;
@@ -1398,19 +1406,84 @@ bool CaptureWin::uploadCursorTexture(uint32_t width, uint32_t height, const uint
     return true;
 }
 
-bool CaptureWin::updatePointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo) {
+static CursorStd standardCursor(HCURSOR cursor) {
+    // IDC_* expands to an integer resource, even in non-UNICODE builds.
+    static const struct { HCURSOR handle; CursorStd code; } known[] = {
+#define UR_CURSOR(id, code) { LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(id)), CursorStd::code }
+        UR_CURSOR(IDC_ARROW, Arrow), UR_CURSOR(IDC_IBEAM, Text), UR_CURSOR(IDC_HAND, Pointer),
+        UR_CURSOR(IDC_SIZEWE, EW), UR_CURSOR(IDC_SIZENS, NS), UR_CURSOR(IDC_SIZENWSE, NWSE),
+        UR_CURSOR(IDC_SIZENESW, NESW), UR_CURSOR(IDC_SIZEALL, Move), UR_CURSOR(IDC_CROSS, Crosshair),
+        UR_CURSOR(IDC_NO, Forbidden), UR_CURSOR(IDC_WAIT, Wait), UR_CURSOR(IDC_APPSTARTING, Progress),
+        UR_CURSOR(IDC_HELP, Help)
+#undef UR_CURSOR
+    };
+    for (const auto &entry : known)
+        if (cursor && cursor == entry.handle) return entry.code;
+    return CursorStd::Custom;
+}
+
+void CaptureWin::syncPointer(const DXGI_OUTDUPL_FRAME_INFO &frameInfo) {
+    const bool moved = frameInfo.LastMouseUpdateTime.QuadPart != 0;
+    if (!cursorSink_ || (havePointer_ && !moved && !frameInfo.PointerShapeBufferSize)) return;
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    const bool valid = GetCursorInfo(&ci) != FALSE;
+    const bool visible = moved ? frameInfo.PointerPosition.Visible != FALSE :
+        (havePointer_ ? localShape_.visible : !valid || (ci.flags & CURSOR_SHOWING) != 0);
+    const auto code = valid ? standardCursor(ci.hCursor) : CursorStd::Custom;
+    const bool visibilityChanged = !havePointer_ || visible != localShape_.visible;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
+    UINT bytes = 0;
+    const bool fresh = frameInfo.PointerShapeBufferSize && readPointerShape(frameInfo, shape, bytes);
+    if (code != CursorStd::Custom && visible) {
+        if (!visibilityChanged && localShape_.stdCode == code) return;
+        localShape_ = {};
+        localShape_.stdCode = code;
+    } else if (fresh) {
+        CursorFormat format;
+        switch (shape.Type) {
+            case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR: format = CursorFormat::Color; break;
+            case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR: format = CursorFormat::Masked; break;
+            case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME: format = CursorFormat::Mono; break;
+            default: return;
+        }
+        CursorSnapshot next;
+        if (!decodeCursor(next, format, pointerRawBuf_.data(), bytes, shape.Width, shape.Height, shape.Pitch))
+            return;
+        next.hotX = float(shape.HotSpot.x);
+        next.hotY = float(shape.HotSpot.y);
+        next.scale = cursorScale_;
+        finishCursor(next);
+        if (!visibilityChanged && next.hash == localShape_.hash && next.scale == localShape_.scale) return;
+        localShape_ = std::move(next);
+    } else if (!visibilityChanged) {
+        return;
+    } else if (localShape_.stdCode == CursorStd::Custom && localShape_.rgba.empty()) {
+        localShape_.stdCode = CursorStd::Arrow;
+    }
+    havePointer_ = true;
+    localShape_.visible = visible;
+    cursorSink_->publish(localShape_);
+}
+
+bool CaptureWin::readPointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo,
+                                  DXGI_OUTDUPL_POINTER_SHAPE_INFO &shapeInfo, UINT &requiredSize) {
     if (frameInfo.PointerShapeBufferSize == 0 || !duplication_) return false;
     if (frameInfo.PointerShapeBufferSize > 4 * 1024 * 1024) return false;
 
     pointerRawBuf_.resize(frameInfo.PointerShapeBufferSize);
-    UINT requiredSize = 0;
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
     const HRESULT hr = duplication_->GetFramePointerShape(
         static_cast<UINT>(pointerRawBuf_.size()),
         pointerRawBuf_.data(),
         &requiredSize,
         &shapeInfo);
-    if (FAILED(hr) || shapeInfo.Width == 0 || shapeInfo.Height == 0) return false;
+    return SUCCEEDED(hr) && shapeInfo.Width && shapeInfo.Height && requiredSize <= pointerRawBuf_.size();
+}
+
+bool CaptureWin::updatePointerShape(const DXGI_OUTDUPL_FRAME_INFO &frameInfo) {
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
+    UINT requiredSize = 0;
+    if (!readPointerShape(frameInfo, shapeInfo, requiredSize)) return false;
 
     if (shapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR ||
         shapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
@@ -1597,7 +1670,9 @@ AcquireResult CaptureWin::acquire(uint32_t timeoutMs, CapturedFrame &out) {
     }
 
     bool cursorChanged = false;
-    if (!localCursor_) {
+    if (localCursor_) {
+        syncPointer(frameInfo);
+    } else {
         if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
             const bool newVis = frameInfo.PointerPosition.Visible != FALSE;
             const int32_t newX = frameInfo.PointerPosition.Position.x;

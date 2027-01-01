@@ -65,6 +65,11 @@ UR_BRIDGE_API int ur_metrics(UrEndpoint *endpoint, void *out, int capacity);
 UR_BRIDGE_API uint32_t ur_input(UrEndpoint *endpoint, uint32_t marker);
 
 UR_BRIDGE_API void ur_source_hz(UrEndpoint *endpoint, double hz);
+// Desktop host only. 0 unchanged, 1 updated, negative on error. Initialize *ioSeq to 0.
+// outMeta[7] = visible, CursorStd, pixel width/height, DIP hotspot x/y * 100,
+// pixels per DIP * 100. Custom shapes use at most 128*128*4 straight RGBA bytes.
+UR_BRIDGE_API int ur_cursor_poll(UrEndpoint *endpoint, uint64_t *ioSeq, int32_t *outMeta,
+                                 uint64_t *outHash, uint8_t *outRgba, int rgbaCapacity);
 UR_BRIDGE_API bool ur_use_local_cursor(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_use_latest_frame(UrEndpoint *endpoint);
 UR_BRIDGE_API bool ur_use_single_slot_encoder(UrEndpoint *endpoint);

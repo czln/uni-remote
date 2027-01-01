@@ -715,6 +715,7 @@ async function boot() {
       win.showInactive();
     }
   }});
+  controller.on('cursor',payload=>emit('cursor',payload));
   installPermissions(wc,controller,state);
   hudOverlay=createHudOverlayController({
     getViewer:()=>controller.active?.view?.role==='viewer' && controller.active.native ? controller.active.video : null,

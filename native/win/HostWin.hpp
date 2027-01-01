@@ -54,6 +54,9 @@ public:
 
     void setSourceHz(double hz) noexcept;
     bool useLocalCursor() noexcept;
+    int pollCursor(uint64_t *seq, int32_t *meta, uint64_t *hash, uint8_t *rgba, int capacity) {
+        return localCursor_ ? cursorSlot_.poll(seq, meta, hash, rgba, capacity) : -1;
+    }
     bool useSingleSlotEncoder() noexcept;
     bool enableAudio() noexcept;
     bool enableHdr() noexcept;
@@ -94,6 +97,7 @@ private:
 
     double sourceHz_ = 0.0;
     bool localCursor_ = false;
+    CursorSlot cursorSlot_;
     bool singleSlot_ = false;
     bool adaptive_ = true;
     bool audioEnabled_ = false;

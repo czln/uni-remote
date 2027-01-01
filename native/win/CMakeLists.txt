@@ -49,6 +49,7 @@ set(UR_WIN_SDK_LIBS
     ole32.lib
     gdi32.lib
     user32.lib
+    shcore.lib
     setupapi.lib
     advapi32.lib
     shell32.lib

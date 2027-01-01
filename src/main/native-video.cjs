@@ -117,7 +117,7 @@ function toU64(value) {
 function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=false,platform=hostPlatform()}={}) {
   const lib=require('koffi').load(file);
   if (lib.func('uint32_t ur_version()')()!==version) throw Error(t('main.nativeVideo.versionMismatch'));
-  let open,tcp,winLogin,winHost,macLoginLayoutPending,screenMetrics;
+  let cursorPoll,open,tcp,winLogin,winHost,macLoginLayoutPending,screenMetrics;
   try {open=lib.func('void *ur_open(uint64_t, uint32_t, int, int, int, int, bool, void *)');} catch {}
   const start=lib.func('void ur_start(void *)');
   const status=lib.func('int ur_status(void *)');
@@ -132,6 +132,7 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       try {macLoginLayoutPending=lib.func('bool ur_login_layout_pending(void *)');} catch {}
     }
     try {loginSourceReady=lib.func('bool ur_login_source_ready(void *)');} catch {}
+    try {cursorPoll=lib.func('int ur_cursor_poll(void *, void *, void *, void *, void *, int)');} catch {}
     try {useLocalCursor=lib.func('bool ur_use_local_cursor(void *)');} catch {}
     try {useLatestFrame=lib.func('bool ur_use_latest_frame(void *)');} catch {}
     try {useSingleSlotEncoder=lib.func('bool ur_use_single_slot_encoder(void *)');} catch {}
@@ -527,7 +528,23 @@ function loadVideo(file,win,version=1,{responsive=true,onServiceClass,flashLab=f
       stop();
       throw error;
     }
+    // A locked host can resume this same endpoint as a local-cursor desktop.
+    const trackCursor=!viewer && (requestCursor || unified) && trialMode===undefined && cursorPoll;
+    const seq=trackCursor && new BigUint64Array(1);
+    const hash=trackCursor && new BigUint64Array(1);
+    const meta=trackCursor && new Int32Array(7);
+    const pixels=trackCursor && new Uint8Array(128*128*4);
     const sessionHandle={
+      ...(trackCursor ? {
+        pollCursor() {
+          if (!pointer || authentication || cursorPoll(pointer,seq,meta,hash,pixels,pixels.length)!==1) return;
+          if (!meta[0]) return {visible:false};
+          if (meta[1]) return {visible:true,stdCode:meta[1]};
+          const w=meta[2],h=meta[3];
+          return {visible:true,stdCode:0,id:hash[0].toString(16).padStart(16,'0'),w,h,
+            hx:meta[4]/100,hy:meta[5]/100,scale:meta[6]/100,rgba:pixels.subarray(0,w*h*4)};
+        }
+      } : {}),
       stop,
       ...(unified?{
         holdForUnlock(){

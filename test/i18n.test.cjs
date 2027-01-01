@@ -936,3 +936,10 @@ test('localized native display options include both dimensions',()=>{
     }
   }
 });
+
+test('local pointer descriptions explain latency and remote shape sync in both languages',()=>{
+  for (const [locale,pattern] of [['zh-CN',/实时同步远端光标形状/],['en',/real-time remote cursor shapes/]]) {
+    assert.match(uiCatalog[locale]['ui.advanced.localCursorDesc'],pattern);
+    assert.match(uiCatalog[locale]['ui.advanced.localCursorTooltip'],/实时同步|real time/);
+  }
+});

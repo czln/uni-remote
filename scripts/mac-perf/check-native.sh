@@ -11,6 +11,9 @@ xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-
     scripts/mac-perf/NativeTests.mm -framework CoreFoundation -framework Foundation \
     -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o work/native/check
 work/native/check
+xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -DUR_CURSOR_TEST_ONLY \
+    -mmacosx-version-min=14.0 native/win/WinUnitTests.cpp -o work/native/cursor-core
+work/native/cursor-core
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 scripts/mac-perf/DisplayRestoreTests.mm \
     -framework Foundation -framework CoreGraphics -o work/native/display-restore
@@ -37,7 +40,7 @@ xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Inative/mac
 work/native/source-skip
 
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-    -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 native/mac/{Channel,Metrics}.mm \
+    -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 native/mac/{Channel,Metrics,CursorMac}.mm \
     scripts/mac-perf/SyncStateTests.mm -framework Foundation -framework CoreFoundation \
     -framework AppKit -framework QuartzCore -framework CoreGraphics \
     -o work/native/sync-state
@@ -72,7 +75,7 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 work/native/direct-tls
 # Compile and run Metal shader + HUD overlay GPU readback & bridge guard checks.
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -fobjc-arc -Inative/mac -mmacosx-version-min=14.0 -x objective-c++ \
-    native/mac/{Channel,Metrics}.mm - -framework Foundation -framework CoreFoundation \
+    native/mac/{Channel,Metrics,CursorMac}.mm - -framework Foundation -framework CoreFoundation \
     -framework AppKit -framework Metal -framework QuartzCore -framework CoreGraphics \
     -o work/native/hud-overlay-check <<'EOF'
 #import <Metal/Metal.h>
@@ -1666,7 +1669,7 @@ work/native/hdr-viewer-check
 # Verify UR_FLASH_LAB mutual exclusion between ur_enable_hdr and ur_flash_enable in both orders.
 xcrun clang++ -isysroot "$sdk" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -fobjc-arc -DUR_FLASH_LAB=1 -Inative/mac -mmacosx-version-min=14.0 -x objective-c++ \
-    native/mac/{Channel,Metrics}.mm native/mac/flash/Stats.mm - -framework Foundation \
+    native/mac/{Channel,Metrics,CursorMac}.mm native/mac/flash/Stats.mm - -framework Foundation \
     -framework CoreFoundation -framework AppKit -framework QuartzCore -framework CoreGraphics \
     -o work/native/flash-hdr-guard-check <<'EOF'
 #include "Bridge.mm"
@@ -1719,6 +1722,11 @@ int main() {
         Endpoint v2{ch2,[URViewer new],false,false};
         assert(ur_flash_enable(&v2,1) && ch2->trial);
         assert(!ur_enable_hdr(&v2) && !ch2->format.hdr);
+        Endpoint trialHost{ch2,[URHost new],true,false};
+        uint64_t seq=0, hash=0;
+        int32_t meta[7]{};
+        uint8_t rgba[128*128*4]{};
+        assert(ur_cursor_poll(&trialHost,&seq,meta,&hash,rgba,sizeof(rgba))<0);
 
         std::puts("PASS ur_enable_hdr <-> ur_flash_enable mutual exclusion (both orders)");
     }

@@ -1,5 +1,5 @@
-// Compile with Channel.mm and Metrics.mm only. The bridge is real, both
-// endpoint classes below are fakes. No application, window or socket opens.
+// The bridge and read-only cursor sampler are real. Endpoint classes are fakes.
+// No socket opens and no window is presented.
 #include "Bridge.mm"
 #include <cassert>
 #include <cstdio>
@@ -222,11 +222,46 @@ static void testHdrBridgeGuards() {
     std::puts("PASS ur_enable_hdr, ur_display_hdr & ur_viewer_hdr bridge guards");
 }
 
+static void testCursorPolling() {
+    ur::CursorMac visibility;
+    assert(visibility.visibility(false,false));
+    assert(visibility.visibility(true,false));
+    assert(!visibility.visibility(false,false));
+    visibility.current.visible=false;
+    assert(!visibility.visibility(false,false));
+    assert(visibility.visibility(false,true));
+    assert(visibility.visibility(true,false));
+
+    auto link=std::make_shared<ur::Channel>(ur::StreamFormat{1920,1080,60,40000,true});
+    Endpoint viewer{link,[URViewer new],false,false};
+    Endpoint login{link,[URHost new],true,true};
+    Endpoint host{link,[URHost new],true,false};
+    uint64_t seq=0,hash=0;
+    int32_t meta[7]{};
+    uint8_t bitmap[128*128*4]{};
+    auto poll=[&](Endpoint *ep){return ur_cursor_poll(ep,&seq,meta,&hash,bitmap,sizeof(bitmap));};
+    assert(poll(nullptr)<0 && poll(&login)<0 && poll(&viewer)<0);
+    std::thread other([&]{assert(poll(&host)<0);});
+    other.join();
+    assert(!seq && poll(&host)==1 && seq && meta[0] && hash);
+    assert(meta[1]>=0 && meta[1]<=27 && meta[2]>0 && meta[2]<=128 && meta[3]>0 && meta[3]<=128);
+    // A real cursor can change between samples, so allow a new seed.
+    for (int i=0;i<5;++i) {
+        if (poll(&host)==0) {
+            std::printf("PASS live macOS cursor polling (code %d, %dx%d), visibility and endpoint guards\n",
+                        meta[1],meta[2],meta[3]);
+            return;
+        }
+    }
+    assert(false);
+}
+
 int main() {
     @autoreleasepool {
         testLatestFrame();
         testAudioBridgeGuards();
         testWindowScreenMetrics();
+        testCursorPolling();
         testHdrBridgeGuards();
         auto link=std::make_shared<ur::Channel>(ur::StreamFormat{2560,1600,120,60000,true});
         Endpoint viewer{link,[URViewer new],false,false};

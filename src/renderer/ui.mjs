@@ -1,3 +1,4 @@
+import {createCursorCache,isStandardCursor} from '../shared/cursor.mjs';
 import {mapPoint} from './pointer.mjs';
 import {
   getLocale,
@@ -256,7 +257,7 @@ export function createUI(actions) {
   }
 
   // Only the negotiated desktop stream can supply the cursor. Use the
-  // same unclamped image bounds as input, including during a captured drag.
+  // same image bounds as input and preserve local drag feedback under capture.
   let videoRect=null, videoRectObserver=null;
   const invalidateVideoRect=()=>{videoRect=null;};
   if (typeof ResizeObserver==='function') {
@@ -272,16 +273,84 @@ export function createUI(actions) {
     if (rect && rect.width>0 && rect.height>0) videoRect=rect;
     return rect;
   }
-  const showCursor=()=>video.classList.remove('remote-pointer');
+  const cursorCache=createCursorCache();
+  let cursorGen=0,cursorCss='default',lastPointerInImage=false,appliedCss;
+  let uacPaused=false;
+  const localPointer=()=>pointerImage?.cursorMode==='local';
+  function applyCursor() {
+    const active=localPointer() && !uacPaused && lastPointerInImage && !document.hidden && document.hasFocus() && !video.inert;
+    const css=active ? cursorCss : undefined;
+    if (css===appliedCss) return;
+    appliedCss=css;
+    video.classList.toggle('synced-pointer',active);
+    if (active) video.style?.setProperty('--remote-cursor',css);
+    else video.style?.removeProperty('--remote-cursor');
+  }
+  function setCursor(cursor) {
+    if (!localPointer() || !cursor || typeof cursor.visible!=='boolean') return;
+    if (!cursor.visible || isStandardCursor(cursor.std)) {
+      ++cursorGen;
+      cursorCss=cursor.visible ? cursor.std : 'none';
+      applyCursor();
+      return;
+    }
+    const {id,png,hx,hy,scale}=cursor;
+    if (!id) return;
+    if (!png) {
+      const entry=cursorCache.get(id);
+      if (!entry) return;
+      entry.gen=++cursorGen;
+      if (entry.ready) {
+        cursorCss=entry.css;
+        applyCursor();
+      }
+      return;
+    }
+    const url='data:image/png;base64,'+png;
+    const source=scale===1 ? `url("${url}")` : `image-set(url("${url}") ${scale}x)`;
+    const img=new Image();
+    const entry={img,css:`${source} ${hx} ${hy}, default`,gen:++cursorGen,ready:false};
+    // Insert in wire order, including pending images, to mirror the host LRU.
+    cursorCache.set(id,entry);
+    img.onload=()=>{
+      entry.ready=true;
+      if (entry.gen!==cursorGen) return;
+      cursorCss=entry.css;
+      applyCursor();
+    };
+    img.onerror=()=>{
+      entry.ready=true;
+      entry.css='default';
+      if (entry.gen!==cursorGen) return;
+      cursorCss='default';
+      applyCursor();
+    };
+    img.src=url;
+  }
+  function showCursor() {
+    lastPointerInImage=false;
+    applyCursor();
+    video.classList.remove('remote-pointer');
+  }
+  const captured=e=>localPointer() && video.hasPointerCapture?.(e.pointerId);
   function updateCursor(event) {
     if (!pointerImage) return;
-    const inside=!document.hidden && document.hasFocus() && document.activeElement===video &&
+    const inside=!uacPaused && !video.inert && !document.hidden && document.hasFocus() &&
+      (localPointer() || document.activeElement===video) &&
       mapPoint(getVideoRect(),pointerImage.width,pointerImage.height,event.clientX,event.clientY,
-        {fullscreen:state.fullscreen===true,dpr:window.devicePixelRatio});
-    video.classList.toggle('remote-pointer',!!inside);
+        {fullscreen:state.fullscreen===true,dpr:window.devicePixelRatio,
+          clamp:event.type!=='lostpointercapture' && captured(event)});
+    if (localPointer()) {
+      lastPointerInImage=!!inside;
+      applyCursor();
+    } else video.classList.toggle('remote-pointer',!!inside);
   }
   for (const type of ['pointerenter','pointermove','pointerdown']) video.addEventListener(type,updateCursor);
-  for (const type of ['pointerleave','pointercancel','blur']) video.addEventListener(type,showCursor);
+  video.addEventListener('pointerleave',e=>{if (!captured(e)) showCursor();});
+  video.addEventListener('lostpointercapture',e=>{if (localPointer()) updateCursor(e);});
+  video.addEventListener('pointercancel',showCursor);
+  video.addEventListener('blur',()=>{if (!localPointer()) showCursor();});
+  $('stage').querySelector?.('.bar')?.addEventListener('pointerenter',showCursor);
   for (const type of ['blur','resize','pagehide']) window.addEventListener(type,showCursor);
   for (const type of ['resize','scroll']) window.addEventListener(type,invalidateVideoRect,{passive:true});
   document.addEventListener('visibilitychange',showCursor);
@@ -1099,9 +1168,18 @@ export function createUI(actions) {
     const changed = key !== sessionKey;
     sessionKey = key;
     const uacBlocked = watching && !authentication && !s.trial && s.hostDesktopState === 'uacBlocked';
-    const image=watching && !authentication && !uacBlocked && state.nativeVideo===true && s.video?.cursorMode==='remote'
-      ? s.video : null;
-    if (changed || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) {
+    // Pause cursor display without making the video inert and losing keyboard focus.
+    uacPaused = uacBlocked;
+    const image=watching && !authentication && !s.trial && state.nativeVideo===true &&
+      (!uacBlocked || s.video?.cursorMode==='local') &&
+      ['local','remote'].includes(s.video?.cursorMode) ? s.video : null;
+    const resetCursor=changed || image?.cursorMode!==pointerImage?.cursorMode;
+    if (resetCursor) {
+      ++cursorGen;
+      cursorCache.clear();
+      cursorCss='default';
+    }
+    if (resetCursor || uacBlocked || !image || image.width!==pointerImage?.width || image.height!==pointerImage?.height) {
       invalidateVideoRect();
       showCursor();
     }
@@ -1656,6 +1734,6 @@ export function createUI(actions) {
   $('dismiss').onclick = () => notify('');
   stats();
   uiReady = true;
-  return {render, stats, video, notify, retryLogin, swapCtrlMeta: () => state?.platform === 'win32' && preferSwapCtrlMeta,
+  return {render, stats, video, setCursor, notify, retryLogin, swapCtrlMeta: () => state?.platform === 'win32' && preferSwapCtrlMeta,
     applyTranslations: (root) => applyTranslations(root)};
 }

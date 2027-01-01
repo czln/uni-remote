@@ -1,3 +1,57 @@
+#include "../common/CursorCore.hpp"
+#include <cstdio>
+#include <utility>
+
+static bool testCursorCore() {
+    using namespace ur;
+    static_assert(int(CursorStd::Help)==27 && int(CursorStd::NWSE)==7);
+    CursorSnapshot s;
+    for (auto [w,h] : {std::pair<uint16_t,uint16_t>{0,0}, {0,1}, {1,0}}) {
+        s.width=w; s.height=h;
+        finishCursor(s);
+        if (s.hash || s.hotX || s.hotY) return false;
+    }
+    s.width = s.height = 1;
+    s.rgba = {1,2,3,4};
+    if (cursorHash(s) != 0xabe872b8da2fb7e5ULL) return false;
+    s.hotX = .5f;
+    if (cursorHash(s) == 0xabe872b8da2fb7e5ULL) return false;
+    s.rgba = {16,32,64,128,1,2,3,0};
+    straightenCursor(s.rgba, true);
+    if (s.rgba != std::vector<uint8_t>{128,64,32,128,0,0,0,0}) return false;
+    const uint8_t mono[] = {0xff,0xff,0xff, 0,0x20,0};
+    if (!decodeCursor(s,CursorFormat::Mono,mono,sizeof(mono),5,6,1) ||
+        s.height!=3 || s.rgba[7*4]!=0 || s.rgba[7*4+3]!=255 || s.rgba[3]!=0 ||
+        s.rgba[1*4]!=255 || s.rgba[6*4+3]!=255 || s.rgba[13*4]!=255 ||
+        decodeCursor(s,CursorFormat::Mono,mono,sizeof(mono)-1,5,6,1)) return false;
+    const uint8_t color[] = {1,2,3,0, 0,0,0,255, 4,5,6,255, 0,0,0,255, 0,0,0,255};
+    if (!decodeCursor(s,CursorFormat::Color,color,sizeof(color),1,1,8) ||
+        s.rgba!=std::vector<uint8_t>{3,2,1,0}) return false;
+    if (!decodeCursor(s,CursorFormat::Masked,color,sizeof(color),5,1,20) ||
+        s.rgba!=std::vector<uint8_t>{3,2,1,255, 255,255,255,255, 6,5,4,255, 255,255,255,255, 0,0,0,0}) return false;
+    const uint8_t whiteXor[] = {0,0,0,255, 255,255,255,255, 0,0,0,255};
+    if (!decodeCursor(s,CursorFormat::Masked,whiteXor,sizeof(whiteXor),3,1,12) ||
+        s.rgba!=std::vector<uint8_t>{0,0,0,255, 255,255,255,255, 0,0,0,255}) return false;
+    s.width=256; s.height=96; s.hotX=32; s.hotY=48; s.scale=3;
+    s.rgba.assign(256*96*4,200);
+    finishCursor(s);
+    if (s.width!=128 || s.height!=48 || s.hotX!=16 || s.hotY!=24 ||
+        s.scale!=1.5f || s.rgba.size()!=128*48*4 || s.hash!=cursorHash(s)) return false;
+    s.seq=1;
+    uint64_t seq=0, hash=0;
+    int32_t meta[7]{};
+    std::vector<uint8_t> out(128*128*4);
+    if (copyCursor(s,&seq,meta,&hash,out.data(),1)>=0 || seq ||
+        copyCursor(s,&seq,meta,&hash,out.data(),int(out.size()))!=1 ||
+        seq!=1 || hash!=s.hash || meta[4]!=1067 || meta[5]!=1600 || meta[6]!=150 ||
+        copyCursor(s,&seq,meta,&hash,out.data(),int(out.size()))!=0) return false;
+    std::puts("PASS cursor hash, straight alpha, DXGI color/mono/masked halos, scaling and polling");
+    return true;
+}
+
+#ifdef UR_CURSOR_TEST_ONLY
+int main() { return testCursorCore() ? 0 : 1; }
+#else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -1507,6 +1561,7 @@ bool testHostWinPacerAndReinitSafety() {
 } // namespace
 
 int main() {
+    if (!testCursorCore()) return 1;
     if (!testDynamicDisplay()) return 1;
     if (!testHevcBitstreamRoundTrip()) return 1;
     if (!testDirectTlsLoopback()) return 1;
@@ -1524,3 +1579,5 @@ int main() {
     std::printf("ALL WIN UNIT TESTS PASSED!\n");
     return 0;
 }
+
+#endif // UR_CURSOR_TEST_ONLY
