@@ -560,3 +560,11 @@ test('F11 toggles only the idle Windows home page, leaving remote function keys 
   assert(f11());
   assert.deepEqual(calls,[['fullscreen',true],['fullscreen',false]]);
 });
+
+test('resolution selector exposes only standard presets without device-specific 3024x1964',async t=>{
+  const {html}=await setup(t);
+  const select=html.match(/<select id="resolution"[\s\S]*?<\/select>/);
+  assert(select);
+  const values=[...select[0].matchAll(/<option[^>]*value="([^"]+)"/g)].map(m=>m[1]);
+  assert.deepEqual(values,['1920x1080','2560x1600','3520x1980','3840x2160']);
+});
