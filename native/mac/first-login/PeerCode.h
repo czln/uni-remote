@@ -13,4 +13,4 @@ bool URRestrictConnection(NSXPCConnection *connection,URComponent peer);
 extern "C" __attribute__((visibility("default"))) bool URInstalledPair(void);
 extern "C" __attribute__((visibility("default"))) const char *URFirstLoginInstallation(void);
 extern "C" __attribute__((visibility("default"))) bool URCopyFirstLoginInstallation(char *out,size_t capacity);
-extern "C" __attribute__((visibility("default"))) bool URCanManageFirstLogin(void);
+extern "C" __attribute__((visibility("default"))) bool URVerifyFirstLoginPackage(bool remove,const void *bytes,size_t length);

@@ -86,6 +86,7 @@ constexpr uint64_t next=first+1;
 @interface TestRegistrar : NSObject<URFirstRegistrar,NSXPCListenerDelegate>
 @property(atomic,strong) NSXPCConnection *peer;
 @property(nonatomic,strong) dispatch_semaphore_t disconnected;
+@property(atomic) BOOL deny;
 @end
 @implementation TestRegistrar {
     bool _registered;
@@ -108,14 +109,15 @@ constexpr uint64_t next=first+1;
     CHECK(NSXPCConnection.currentConnection==self.peer);
     if (_registered) {reply(NO);return;}
     _registered=true;
-    reply(YES);
+    reply(!self.deny);
 }
 @end
 
-static void run(bool closeClient) {
+static void run(bool closeClient,bool deny=false) {
     auto ready=dispatch_semaphore_create(0);
     auto invalidated=dispatch_semaphore_create(0);
     TestRegistrar *registrar=[TestRegistrar new];
+    registrar.deny=deny;
     registrar.disconnected=dispatch_semaphore_create(0);
     TestSurface *surface=[TestSurface new];
     NSXPCListener *listener=NSXPCListener.anonymousListener;
@@ -136,10 +138,19 @@ static void run(bool closeClient) {
     [client activate];
     void (^failure)(NSError *)=^(NSError *) {failed(__LINE__);};
     id<URFirstRegistrar> registration=[client remoteObjectProxyWithErrorHandler:failure];
-    [registration registerSurface:^(BOOL ok) {CHECK(ok);dispatch_semaphore_signal(ready);}];
+    [registration registerSurface:^(BOOL ok) {CHECK(ok==!deny);dispatch_semaphore_signal(ready);}];
     waitFor(ready);
+    registrar.deny=NO;
     [registration registerSurface:^(BOOL ok) {CHECK(!ok);dispatch_semaphore_signal(ready);}];
     waitFor(ready);
+    if (deny) {
+        [client invalidate];
+        waitFor(invalidated);
+        waitFor(registrar.disconnected);
+        [listener invalidate];
+        registrar.peer=nil;
+        return;
+    }
     id<URFirstSurface> remote=[registrar.peer remoteObjectProxyWithErrorHandler:failure];
     __block NSFileHandle *channel=nil;
     __block BOOL expectedNotice=NO;
@@ -192,6 +203,7 @@ int main(int argc,char **) {
     alarm(15);
     @autoreleasepool { run(false); }
     @autoreleasepool { run(true); }
-    puts("PASS anonymous XPC registration, handle transfer, order, stale generation and invalidation");
+    @autoreleasepool { run(true,true); }
+    puts("PASS anonymous XPC registration, final refusal, handle transfer, order, stale generation and invalidation");
     return 0;
 }

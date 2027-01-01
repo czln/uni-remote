@@ -207,6 +207,53 @@ test('standard mode never provisions or grants until confirmed, including an alr
   }
 });
 
+test('a live broker without files offers cleanup without granting access and is rechecked after Installer',async t=>{
+  for(const after of [false,true,null]) {
+    let loaded=true,checks=0;
+    const {settings,state}=setup(t,false,{installer:{
+      present:()=>false,problem:()=>'',
+      loaded:async()=>{checks++;return loaded;},
+      open:async(action,allowed)=>{
+        assert.equal(action,'remove');
+        assert(allowed());
+        loaded=after;
+        return true;
+      }
+    }});
+    const first=settings.refresh();
+    assert.equal(first,settings.refresh());
+    const status=await first;
+    assert(status.canRemove && !status.installed && !status.eligible && !status.enabled);
+    assert.equal(checks,1);
+    await settings.configure('remove');
+    assert.equal(checks,3);
+    assert.equal(state.dialogs.length,1);
+    const result=await settings.refresh();
+    assert.equal(result.canRemove,after===true);
+    assert.match(result.message,after===false?/已移除/:/移除已取消/);
+  }
+});
+
+test('a stale or indeterminate broker probe cannot trigger a removal dialog',async t=>{
+  for (const reason of ['unknown','absent','revoked','focus','files']) {
+    const probe=Promise.withResolvers();
+    let files=false;
+    const {settings,state}=setup(t,false,{installer:{
+      present:()=>files,problem:()=>'',loaded:()=>probe.promise,
+      open:()=>assert.fail('unexpected installer invocation')
+    }});
+    const pending=settings.configure('remove');
+    assert(settings.busy);
+    if (reason==='revoked') settings.revoke();
+    if (reason==='focus') state.foreground=false;
+    if (reason==='files') files=true;
+    probe.resolve(reason==='unknown'?null:reason!=='absent');
+    await pending;
+    assert(!settings.busy);
+    assert.equal(state.dialogs.length,0);
+  }
+});
+
 test('only an eligible local host can open setup and only a new verified generation enables it',async t=>{
   for(const key of ['enabled','approved','ready','foreground','problem']) {
     const {settings,state}=setup(t,false);
@@ -257,6 +304,34 @@ test('installer requests are serialized and never survive lost local focus befor
   }
 });
 
+test('while Installer is open setup stays exclusive and a delayed completion cannot restore revoked access',async t=>{
+  for (const result of ['canceled','revoked','installed']) {
+    const {settings,state}=setup(t,false);
+    const started=Promise.withResolvers(),closed=Promise.withResolvers();
+    state.open=async()=>{
+      started.resolve();
+      await closed.promise;
+      if (result!=='canceled') state.token=fresh;
+      return true;
+    };
+    const pending=settings.configure('enable');
+    await started.promise;
+    assert(settings.busy);
+    assert.equal((await settings.refresh()).eligible,false);
+    await settings.configure('enable');
+    await settings.configure('remove');
+    await settings.change(peer);
+    assert.equal(state.dialogs.length,1);
+    if (result==='revoked') settings.revoke();
+    closed.resolve();
+    await pending;
+    assert.equal(settings.busy,false);
+    assert.equal(settings.read().enabled,result==='installed');
+    assert.deepEqual(settings.read().enabledPeers,[]);
+    assert.equal(settings.active(),false);
+  }
+});
+
 test('after confirmation a focus change is harmless but locking or a new session still cancels setup',async t=>{
   for (const blocked of [false,true]) {
     let available=true,checks=0;
@@ -284,6 +359,15 @@ test('corrupt private enrollment can be cleaned by enabling or removing the serv
     assert.equal(settings.read().enabled,action==='enable');
     assert(!settings.active() && !fs.existsSync(file));
   }
+});
+
+test('a synchronous-only installation reader gives the same verified state on refresh',async t=>{
+  const {settings,state}=setup(t);
+  assert.deepEqual(await settings.refresh(),settings.read());
+  assert((await settings.refresh()).enabled);
+  state.token='invalid';
+  assert.deepEqual(await settings.refresh(),settings.read());
+  assert(!(await settings.refresh()).enabled);
 });
 
 test('focus refreshes share only an in-flight background probe, never a grant or authorization',async t=>{

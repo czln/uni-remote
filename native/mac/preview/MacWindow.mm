@@ -14,7 +14,6 @@
 #ifdef UR_SYSTEM_LOGIN_ONLY
 #include "../first-login/LoginConsole.hpp"
 #include "../first-login/NoticeTransition.hpp"
-#include <pwd.h>
 #endif
 
 namespace preview {
@@ -68,12 +67,8 @@ bool verifiedOwner(pid_t pid,Owner owner,Role role,Strategy strategy) {
     // macOS can put the entire logged-out UI in SecurityAgent.bundle.
     // Bind the system account as well as the Apple code identity. Never
     // infer ownership from a window title or a process's display name.
-    static const uid_t securityUID=[]() -> uid_t {
-        struct passwd entry{},*result=nullptr;
-        char buf[16384];
-        if (getpwnam_r("_securityagent",&entry,buf,sizeof(buf),&result) || !result) return 0;
-        return entry.pw_uid;
-    }();
+    static ur::login::SystemAccount securityAgent("_securityagent");
+    const uid_t securityUID=securityAgent.resolve();
     struct proc_bsdinfo info{};
     return owner==Owner::securityAgent && pid>1 && securityUID &&
         proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,sizeof(info))==sizeof(info) &&

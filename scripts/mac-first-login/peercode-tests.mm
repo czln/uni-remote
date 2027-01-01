@@ -170,6 +170,24 @@ void checkHardened() {
     }
 }
 
+void checkPackageSeal() {
+    auto url=[NSURL fileURLWithPath:@"Fixture.app" isDirectory:YES];
+    SecStaticCodeRef file=nullptr;
+    assert(!SecStaticCodeCreateWithPath((__bridge CFURLRef)url,kSecCSDefaultFlags,&file));
+    assert(!SecStaticCodeCheckValidity(file,staticFlags,nullptr));
+    NSData *enable=[@"enable" dataUsingEncoding:NSASCIIStringEncoding];
+    NSData *remove=[@"remove" dataUsingEncoding:NSASCIIStringEncoding];
+    assert(sealedPackage(file,false,enable) && sealedPackage(file,true,remove));
+    assert(!sealedPackage(file,false,remove) && !sealedPackage(file,true,enable));
+    assert(!sealedPackage(file,true,[@"removE" dataUsingEncoding:NSASCIIStringEncoding]));
+    assert(!sealedPackage(file,false,nil));
+    CFRelease(file);
+    assert(!URVerifyFirstLoginPackage(false,nullptr,6));
+    assert(!URVerifyFirstLoginPackage(false,enable.bytes,0));
+    assert(!URVerifyFirstLoginPackage(false,enable.bytes,8*1024*1024+1));
+    assert(!URVerifyFirstLoginPackage(false,enable.bytes,enable.length));
+}
+
 void checkLocalAdHoc() {
     // A locally ad-hoc-signed copy with the exact expected broker identifier
     // and hardened runtime must still fail the Apple anchor and team checks.
@@ -217,6 +235,7 @@ int main() {
         checkRules();
         checkRolesAndFiles();
         checkHardened();
+        checkPackageSeal();
         checkLocalAdHoc();
         puts("Local component requirements and ad-hoc rejection passed");
     }

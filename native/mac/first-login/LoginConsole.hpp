@@ -1,8 +1,32 @@
 #pragma once
 #include "../preview/Preview.hpp"
+#include <atomic>
+#include <pwd.h>
 
 namespace ur::login {
 preview::Console currentLoginConsole();
+
+// Directory services can be unavailable on the first polls after boot. Pin
+// only a successful system-account lookup, shared by capture and input checks.
+class SystemAccount {
+    const char *name;
+    std::atomic<uid_t> cached{0};
+    static uid_t lookup(const char *name) {
+        struct passwd entry{},*result=nullptr;
+        char buffer[16384];
+        if (getpwnam_r(name,&entry,buffer,sizeof(buffer),&result) || !result) return 0;
+        return result->pw_uid;
+    }
+public:
+    explicit constexpr SystemAccount(const char *name):name(name) {}
+    uid_t resolve(uid_t (*find)(const char *)=lookup) {
+        uid_t current=cached.load();
+        if (current) return current;
+        const uid_t value=find(name);
+        if (!value || value>=501) return 0;
+        return cached.compare_exchange_strong(current,value) ? value : current;
+    }
+};
 
 // The caller supplies observations from this process, the physical console
 // device, the system account database and the current Quartz session only.

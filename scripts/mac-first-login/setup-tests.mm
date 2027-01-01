@@ -47,7 +47,7 @@ void checkJobs(NSString *team,NSData *appHash,NSData *brokerHash,NSData *brokerD
 bool inspect(NSString *path) {
     FD file(open(path.fileSystemRepresentation,readFlags|O_DIRECTORY));
     struct stat root{};
-    return file.value>=0 && !fstat(file.value,&root) && sealNode(file.value,getuid(),root.st_dev,true,false);
+    return file.value>=0 && !fstat(file.value,&root) && sealNode(file.value,{getuid(),root.st_dev,0},true,false);
 }
 
 void checkACL(NSString *path) {
@@ -70,6 +70,69 @@ void checkACL(NSString *path) {
     assert(acl && !acl_set_fd_np(file.value,acl,ACL_TYPE_EXTENDED));
     acl_free(acl);
 }
+void checkSetupLock() {
+    const int flags=O_RDWR|O_CREAT|O_NOFOLLOW_ANY|O_CLOEXEC|O_NONBLOCK;
+    FD contender(open("setup.lock",flags,0600));
+    assert(contender.value>=0);
+    const uid_t uid=getuid();
+    const gid_t gid=getgid();
+    {
+        FD owner(open("setup.lock",flags,0600));
+        assert(!takeSetupLock(owner.value,0,0));
+        assert(!takeSetupLock(owner.value,uid,gid+1));
+        assert(!fchmod(owner.value,0644) && !takeSetupLock(owner.value,uid,gid));
+        assert(!fchmod(owner.value,0600) && !link("setup.lock","second"));
+        assert(!takeSetupLock(owner.value,uid,gid) && !unlink("second"));
+        assert(takeSetupLock(owner.value,uid,gid));
+        assert(!takeSetupLock(contender.value,uid,gid));
+    }
+    assert(takeSetupLock(contender.value,uid,gid));
+    assert(!unlink("setup.lock"));
+}
+
+void checkLoadedBroker() {
+    NSString *listing=[NSString stringWithFormat:
+        @"system/%@ = {\n\tpath = %@\n\ttype = LaunchDaemon\n\tstate = not running\n"
+         "\tprogram = %@\n\targuments = {\n\t\t%@\n\t}\n\tusername = host\n}\n",
+         brokerID,brokerFile,brokerPath,brokerPath];
+    auto state=[](NSString *text,int status=0,NSString *account=@"host") {
+        return brokerState(status,[text dataUsingEncoding:NSUTF8StringEncoding],account);
+    };
+    // No managed files need remain. A live, matching job can still be retired.
+    assert(state(listing)==BrokerState::loaded);
+    assert(state(listing,0,@"other")==BrokerState::unknown);
+    assert(state(@"",113)==BrokerState::absent);
+    assert(state(@"",1)==BrokerState::unknown && state(listing,113)==BrokerState::unknown);
+    assert(state(nil,-1)==BrokerState::unknown && state(@"")==BrokerState::unknown);
+    for (NSString *part in @[@"system/",brokerFile,@"LaunchDaemon",@"\tprogram = ",@"\targuments = {",
+                            @"\t\t/Library/",@"\tusername = host",@"\n}\n"]) {
+        assert(state([listing stringByReplacingOccurrencesOfString:part withString:@"?"])==BrokerState::unknown);
+    }
+    for (NSString *line in @[@"\tusername = host\n",@"\tusername = other\n",@"\tprogram = /tmp/other\n"]) {
+        NSString *extra=[listing stringByReplacingOccurrencesOfString:@"\tstate = " withString:line];
+        assert(state(extra)==BrokerState::unknown);
+    }
+    assert(state([listing stringByReplacingOccurrencesOfString:@"\t}\n" withString:@"\t\t--extra\n\t}\n"])==BrokerState::unknown);
+}
+
+void checkGroupFile() {
+    assert(!mkdir("staging",0700));
+    FD parent(open("staging",readFlags|O_DIRECTORY));
+    FD writer(openat(parent.value,"resource",O_CREAT|O_EXCL|O_RDWR,0600));
+    assert(writer.value>=0 && write(writer.value,"verified",8)==8 && !fchmod(writer.value,0664));
+    FD input(openat(parent.value,"resource",readFlags));
+    struct stat before{},after{};
+    assert(!fstat(input.value,&before));
+    const Bundle policy{getuid(),before.st_dev,0};
+    assert(sealNode(input.value,policy,false,true,1,parent.value,"resource"));
+    assert(!fstatat(parent.value,"resource",&after,AT_SYMLINK_NOFOLLOW));
+    assert(before.st_ino!=after.st_ino && (after.st_mode&07777)==0644);
+    assert(pwrite(writer.value,"obsolete",8,0)==8);
+    assert([readSmall(@"staging/resource") isEqual:[@"verified" dataUsingEncoding:NSUTF8StringEncoding]]);
+    assert(!unlinkat(parent.value,"resource",0));
+    assert(!rmdir("staging"));
+}
+
 void checkFiles() {
     assert(prepareHelperDirectories(@"absent/helpers",true));
     assert(absent(@"absent"));
@@ -85,12 +148,13 @@ void checkFiles() {
     FD tree(open("fixture",readFlags|O_DIRECTORY));
     struct stat root{};
     assert(!fstat(tree.value,&root) && sameBundle(@"fixture",root));
-    assert(sealNode(tree.value,getuid(),root.st_dev,true,false));
+    const Bundle policy{getuid(),root.st_dev,0};
+    assert(sealNode(tree.value,policy,true,false));
     assert(!rename("fixture","original"));
     assert(!mkdir("fixture",0700) && !sameBundle(@"fixture",root));
     assert(!rmdir("fixture") && !rename("original","fixture"));
     assert(!mkfifo("fixture/added",0600));
-    assert(!sealNode(tree.value,getuid(),root.st_dev,true,false));
+    assert(!sealNode(tree.value,policy,true,false));
     assert(!unlink("fixture/added"));
     checkACL(path);
     assert(!chmod("fixture",0775));
@@ -98,6 +162,8 @@ void checkFiles() {
     assert(inspect(@"fixture"));
     struct stat entry{};
     assert(!stat("fixture/job",&entry));
+    const Bundle launcher{getuid(),root.st_dev,entry.st_ino};
+    assert(sealNode(tree.value,launcher,true,false)==(entry.st_gid==0 || entry.st_gid==80));
     entry.st_mode=S_IFREG|02755;
     assert(!sealable(entry,getuid(),false));
     entry.st_mode=S_IFREG|0664;
@@ -140,6 +206,9 @@ void checkSigned(NSString *app,NSString *source,NSString *team) {
 int main(int argc,const char **argv) {
     @autoreleasepool {
         assert(getuid()>=501 && getuid()==geteuid());
+        checkSetupLock();
+        checkLoadedBroker();
+        checkGroupFile();
         checkFiles();
         NSData *app=[@"00000000000000000000" dataUsingEncoding:NSASCIIStringEncoding];
         NSData *broker=[@"11111111111111111111" dataUsingEncoding:NSASCIIStringEncoding];

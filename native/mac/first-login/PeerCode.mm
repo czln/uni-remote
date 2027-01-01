@@ -75,11 +75,20 @@ const char *URFirstLoginInstallation() {
     return URCopyFirstLoginInstallation(value,sizeof(value))?value:nullptr;
 }
 
+namespace {
+// A writable ancestor can be renamed and restored during the bundle scan.
+// Match the actual snapshot against the resource seal of the same signed app.
+bool sealedPackage(SecStaticCodeRef file,bool remove,NSData *data) {
+    CFStringRef path=remove ? CFSTR("Resources/FirstLogin/Remove.pkg") : CFSTR("Resources/FirstLogin/Enable.pkg");
+    return file && data.length && SecCodeValidateFileResource(file,path,(__bridge CFDataRef)data,kSecCSDefaultFlags)==errSecSuccess;
+}
+}
+
 // Only called on an explicit local request, outside capture and settings refresh.
-// Check the entire sealed application, including the bundled installer packages.
-bool URCanManageFirstLogin() {
+bool URVerifyFirstLoginPackage(bool remove,const void *bytes,size_t length) {
     @autoreleasepool {
-        if (getuid()<501 || getuid()!=geteuid() || getgid()!=getegid() || getgid()==0) return false;
+        if (!bytes || !length || length>8*1024*1024 || getuid()<501 || getuid()!=geteuid() ||
+            getgid()!=getegid() || getgid()==0) return false;
         SecCodeRef self=nullptr;
         if (SecCodeCopySelf(kSecCSDefaultFlags,&self)) return false;
         SecStaticCodeRef file=nullptr;
@@ -89,7 +98,8 @@ bool URCanManageFirstLogin() {
         NSString *team=info[(__bridge id)kSecCodeInfoTeamIdentifier];
         NSString *rule=exactRule(desktopID,team,info[(__bridge id)kSecCodeInfoUnique]);
         ok=ok && hardened(info,true) && [main isKindOfClass:NSURL.class] && [main.path isEqual:agentPath] &&
-            matches(self,rule) && SecStaticCodeCheckValidity(file,staticFlags,nullptr)==errSecSuccess;
+            matches(self,rule) && SecStaticCodeCheckValidity(file,staticFlags,nullptr)==errSecSuccess &&
+            sealedPackage(file,remove,[NSData dataWithBytes:bytes length:length]);
         if (file) CFRelease(file);
         CFRelease(self);
         return ok;

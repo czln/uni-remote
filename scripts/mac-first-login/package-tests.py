@@ -116,25 +116,50 @@ class Policy(unittest.TestCase):
         parent = types.SimpleNamespace(st_uid=0, st_gid=80, st_mode=0o40775)
         def read(path):
             return jobs[str(path.relative_to("/Library"))]
-        with patch.object(pkg, "check_node") as node, patch.object(pkg, "run") as run, \
+        with patch.object(pkg, "check_node") as node, patch.object(pkg, "check_acl") as acl, \
              patch.object(Path, "lstat", return_value=parent), patch.object(Path, "read_bytes", read), \
              patch.object(pkg, "verify_signatures", return_value=PINS), \
              patch("pwd.getpwuid", return_value=types.SimpleNamespace(pw_name=account)):
-            run.return_value.stdout = b"normal entry\n"
             with patch("builtins.print"):
                 pkg.check_target()
             self.assertEqual(node.call_count, len(pkg.MODES)+7)
-            self.assertTrue(all(call.args[:2] == ("/bin/ls", "-ldne") for call in run.call_args_list))
+            self.assertEqual(acl.call_count, node.call_count+1)
+            acl.assert_any_call(Path("/Applications"), parent)
             jobs[pkg.LD] = pkg.jobs("another", *PINS)[pkg.LD]
             with self.assertRaises(ValueError):
                 pkg.check_target()
             jobs.update(pkg.jobs(account, *PINS))
-            run.return_value.stdout += b"unexpected ACL\n"
+            acl.side_effect = ValueError("unexpected ACL")
             with self.assertRaises(ValueError):
                 pkg.check_target()
+            acl.side_effect = None
             node.side_effect = ValueError("unsafe path")
             with self.assertRaises(ValueError):
                 pkg.check_target()
+
+    def test_target_acl_matches_native_deny_only_policy(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "fixture"
+            path.write_bytes(b"inert")
+            original = path.lstat()
+            pkg.check_acl(path, original)
+            try:
+                pkg.run("/bin/chmod", "+a", "everyone deny delete", path)
+                pkg.check_acl(path, path.lstat())
+                pkg.run("/bin/chmod", "+a", "everyone allow read", path)
+                with self.assertRaises(ValueError):
+                    pkg.check_acl(path, path.lstat())
+                pkg.run("/bin/chmod", "-N", path)
+                pkg.run("/bin/chmod", "+a", "everyone allow read", path)
+                with self.assertRaises(ValueError):
+                    pkg.check_acl(path, path.lstat())
+            finally:
+                pkg.run("/bin/chmod", "-N", path)
+            other = path.with_name("other")
+            other.write_bytes(b"inert")
+            with self.assertRaises(ValueError):
+                pkg.check_acl(other, original)
+            self.assertFalse(pkg.no_additional_grants(-1))
 
     def test_distribution_is_fixed(self):
         extra = (f'<pkg-ref id="{pkg.DESKTOP}"><bundle-version><bundle id="{pkg.DESKTOP}" '

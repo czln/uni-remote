@@ -13,6 +13,7 @@
     NSXPCConnection *_connection;
     URFirstServer *_server;
     NSXPCListener *_listener;
+    bool _registrationAttempted;
 }
 
 - (void)endAfter:(dispatch_time_t)exitAfter {
@@ -63,11 +64,14 @@
 - (void)registerSurface:(void (^)(BOOL))reply {
     NSXPCConnection *source=NSXPCConnection.currentConnection;
     dispatch_async(dispatch_get_main_queue(),^{
-        if (source!=self->_connection || self->_server || source.effectiveUserIdentifier!=0) {
+        if (!source || source!=self->_connection || self->_registrationAttempted || source.effectiveUserIdentifier!=0) {
             reply(NO);return;
         }
+        // A refusal is final. Let the agent receive it and disconnect instead
+        // of racing the reply with exit. The startup watchdog bounds the wait.
+        self->_registrationAttempted=true;
         UREnrollment *grant=UREnrollment.readCurrent;
-        if (!grant) {reply(NO);[self end];return;}
+        if (!grant) {reply(NO);return;}
         __weak URBroker *weakSelf=self;
         id<URFirstSurface> remote=[source remoteObjectProxyWithErrorHandler:^(NSError *error){
             dispatch_async(dispatch_get_main_queue(),^{
@@ -78,7 +82,7 @@
         self->_server=[[URFirstServer alloc] initWithAccess:grant surface:remote ended:^(dispatch_time_t exitAfter) {
             [weakSelf endAfter:exitAfter];
         }];
-        if (!self->_server) {reply(NO);[self end];return;}
+        if (!self->_server) {reply(NO);return;}
         reply(YES);
         [self->_server start];
     });

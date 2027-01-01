@@ -16,6 +16,20 @@
 
 using namespace ur::login;
 
+static void systemAccounts() {
+    SystemAccount windowServer("_windowserver"),security("_securityagent");
+    const auto boot=[&](uid_t (*lookup)(const char *)) {
+        return loginConsole(true,false,88,0,0,0,windowServer.resolve(lookup)).matches(preview::Role::loginWindow);
+    };
+    assert(!boot([](const char *) -> uid_t {return 0;}));
+    assert(!boot([](const char *) -> uid_t {return 501;}));
+    assert(boot([](const char *name) -> uid_t {assert(!strcmp(name,"_windowserver"));return 88;}));
+    assert(boot([](const char *) -> uid_t {assert(false);return 0;}));
+    assert(!security.resolve([](const char *) -> uid_t {return 0;}));
+    assert(security.resolve([](const char *name) -> uid_t {assert(!strcmp(name,"_securityagent"));return 92;})==92);
+    assert(security.resolve([](const char *) -> uid_t {assert(false);return 0;})==92);
+}
+
 static void loginSurfaces() {
     using namespace preview;
     const Console loggedOut{true,false,{},0,0},locked{true,true,true,501,501};
@@ -385,7 +399,7 @@ static void confirmations() {
 
 int main() {
     @autoreleasepool {
-        loginSurfaces();noticeInput();sessionClicks();network();transitions();brokerLifetime();inputs();confirmations();
+        systemAccounts();loginSurfaces();noticeInput();sessionClicks();network();transitions();brokerLifetime();inputs();confirmations();
         puts("PASS: login surfaces, notice dismissal, stale input, click routing, private LAN, session transitions, input release and confirmation timestamps");
     }
 }

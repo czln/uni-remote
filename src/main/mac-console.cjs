@@ -118,12 +118,16 @@ function macConsole(packaged) {
     if (packaged) {
       try { base.firstLoginInstalled=lib.func('bool URInstalledPair()'); } catch {}
       try {
-        base.firstLoginInstallation=lib.func('const char *URFirstLoginInstallation()');
-        const verify=lib.func('bool URCanManageFirstLogin()');
-        base.verifyLoginInstaller=()=>new Promise(resolve=>verify.async((error,result)=>resolve(!error && result===true)));
+        const installation=lib.func('const char *URFirstLoginInstallation()');
+        const verify=lib.func('bool URVerifyFirstLoginPackage(bool, const void *, size_t)');
+        const copy=lib.func('bool URCopyFirstLoginInstallation(void *, size_t)');
+        // Never advertise installation or enrollment on a partial native interface.
+        base.firstLoginInstallation=installation;
+        base.verifyLoginInstaller=(action,data)=>new Promise(resolve=>{
+          verify.async(action==='remove',data,data.length,(error,result)=>resolve(!error && result===true));
+        });
         // A Koffi worker may be reused before its completion callback runs.
         // Give each refresh its own result buffer instead of a thread-local pointer.
-        const copy=lib.func('bool URCopyFirstLoginInstallation(void *, size_t)');
         base.firstLoginInstallationAsync=()=>new Promise(resolve=>{
           const out=Buffer.alloc(33);
           copy.async(out,out.length,(error,ok)=>resolve(!error && ok===true && !out[32] ?

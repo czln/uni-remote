@@ -10,11 +10,12 @@ const {t}=require('../src/shared/i18n-main.mjs');
 
 // Only mock native symbols are ever loaded. Run both bundle layouts even on CI
 // platforms where neither Koffi nor the macOS production library is available.
-function fixture({packaged=false,available=true,missing,selectStatus=1}={}) {
+function fixture({packaged=false,available=true,missing,selectStatus=1,extra={}}={}) {
   const filename=require.resolve('../src/main/mac-console.cjs');
   const nativeRequire=createRequire(filename);
   const calls=[],loads=[];
   const symbols={
+    ...extra,
     ur_console_flags:()=>7,
     ur_output_state:()=>1,
     ur_layout_permitted:()=>true,
@@ -32,14 +33,14 @@ function fixture({packaged=false,available=true,missing,selectStatus=1}={}) {
   };
   delete symbols[missing];
   const lib={func(signature){
-    const name=signature.match(/(ur_\w+)\(/)?.[1];
+    const name=signature.match(/((?:ur_|UR)\w+)\(/)?.[1];
     if (!symbols[name]) throw Error('unavailable symbol');
     return symbols[name];
   }};
   const module={exports:{}};
   const resourcesPath=path.resolve('mock.app/Contents/Resources');
   vm.runInNewContext(fs.readFileSync(filename,'utf8'),{
-    __dirname:path.dirname(filename),module,
+    __dirname:path.dirname(filename),module,Buffer,
     process:{platform:'darwin',arch:'arm64',resourcesPath,argv:[]},
     require(name) {
       if (name==='koffi') return {load(file){loads.push(file);return lib;}};
@@ -49,6 +50,37 @@ function fixture({packaged=false,available=true,missing,selectStatus=1}={}) {
   },{filename});
   return {machine:module.exports.macConsole(packaged),calls,loads,resourcesPath};
 }
+
+test('first-login settings require the entire native interface and verify the selected snapshot',async()=>{
+  const id='a'.repeat(32);
+  const extra={
+    URFirstLoginInstallation:()=>id,
+    URVerifyFirstLoginPackage:{async(remove,bytes,size,reply){
+      assert.equal(size,bytes.length);
+      reply(null,bytes.toString()===(remove?'remove':'enable'));
+    }},
+    URCopyFirstLoginInstallation:{async(out,size,reply){
+      assert.equal(size,33);
+      out.write(id);
+      reply(null,true);
+    }}
+  };
+  for(const missing of Object.keys(extra)) {
+    const {machine}=fixture({packaged:true,extra,missing});
+    assert.equal(machine.firstLoginInstallation,undefined);
+    assert.equal(machine.verifyLoginInstaller,undefined);
+    assert.equal(machine.firstLoginInstallationAsync,undefined);
+    assert(machine.canHostLogin);
+  }
+  assert.equal(fixture({extra}).machine.firstLoginInstallation,undefined);
+  const {machine}=fixture({packaged:true,extra});
+  assert.equal(machine.firstLoginInstallation(),id);
+  assert.equal(await machine.firstLoginInstallationAsync(),id);
+  for (const action of ['enable','remove']) {
+    assert(await machine.verifyLoginInstaller(action,Buffer.from(action)));
+    assert(!await machine.verifyLoginInstaller(action,Buffer.from('wrong')));
+  }
+});
 
 test('an inventory alone never enables login hosting or probes the desktop',async()=>{
   for (const opts of [
